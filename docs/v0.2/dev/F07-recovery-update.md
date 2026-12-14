@@ -362,8 +362,12 @@ key 没问题而路由坏了：
 ```console
 $ sudo andromeda rescue reset-routes
 在线模式。将以 operator 身份提交并应用变更：models/providers.toml、models/routes.toml 恢复为出厂内容，密钥不变。继续？[y/N] y
-已激活代际 21。验证：model.route 通过（anthropic，HTTP 200，230 ms）。审计序号 48322。
+代际 21 已激活（变更 …）：模型路由回到出厂的内容，代际通过了验证。
 ```
+
+出厂层在用户设置路由之前没有默认（`chat`）路由，所以这一代的 `model.route` 不适用：验证结果里记为跳过（`skipped: "no_default_route"`，T08 §4.8，发布项 46），而不是失败；
+变更本身带 `removes_default_route` 警告（T08 V5）。重置之后 LISA 没有默认模型，重新运行 `andromeda setup` 选一个（它的探测会核对这条路由）。
+（协调方 2026-12-14 的裁定：去掉基础代际默认路由的变更今后要求批准，那时在线形式按 T10 §4.8 撤回变更并指向直接模式；这条随发布项 46 的后续落地。）
 
 **C · `andromedad` 起不来（容器）**
 
@@ -587,7 +591,7 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 | F07-A4 | LISA 不可用、守护进程停止 | `sudo andromeda rescue rollback --last-good`，再启动守护进程 | 启动成功；`audit verify` 通过；审计里有 `rescue.invoked` | G-C2 |
 | F07-A5 | 某代际让 `andromedad` 在第 13 步之前 panic | 连续启动 3 次 | 第 4 次改用良好代际并正常启动 | G-C2 |
 | F07-A6 | 端口 7780 被占用 | 连续启动 5 次 | 每次以 69 退出，`boot.json` 的 `attempts` 不增加，不发生回滚 | — |
-| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效，`model.route` 验证通过，密钥列表不变 | G-C2 |
+| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效并通过验证（出厂层没有默认路由时 `model.route` 记为跳过 `no_default_route`，变更带 `removes_default_route` 警告，重新运行 `andromeda setup` 之前没有默认模型），密钥列表不变；那时 T02 因 `removes_default_route` 要求批准（#472），主体分离降级时在线方式撤回、退出 5，改用直接模式 | G-C2 |
 | F07-A8 | `kernel/secrets/` 下的文件被改成别的属主与 0644 | 启动 | 以 65 退出，stderr 与 `startup-failure.json` 符合 §3.5，容器保持运行；`fix-perms` 后正常启动 | G-C2 |
 | F07-A9 | `VERSION` 写成比程序 `CURRENT` 大 1 | 启动 | `volume_too_new`；卷内任何文件的 mtime 不变 | — |
 | F07-A10 | 测试构建里注入一条在 `prepare` 中失败的迁移 | 启动 | `migration_failed`；`VERSION` 不变，`work/` 以外的文件内容逐字节不变 | G-C2 |

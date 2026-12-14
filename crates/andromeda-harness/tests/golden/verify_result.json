@@ -16,6 +16,12 @@
       "ok": true
     },
     {
+      "ms": 0,
+      "name": "model.route",
+      "ok": true,
+      "skipped": "no_default_route"
+    },
+    {
       "ms": 30000,
       "name": "lisa.health",
       "ok": false
