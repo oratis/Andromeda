@@ -131,6 +131,13 @@ const AF_BLUETOOTH: u64 = 31;
 const AF_VSOCK: u64 = 40;
 const SOCK_DGRAM: u64 = 2;
 const SOCK_RAW: u64 = 3;
+/// Every socket type but `SOCK_STREAM` (1): datagram, raw, reliable
+/// datagram, sequenced packet, DCCP, packet.
+const NOT_STREAM: [u64; 6] = [SOCK_DGRAM, SOCK_RAW, 4, 5, 6, 10];
+/// The protocols an IP stream socket may name under `deny_dgram_raw`: the
+/// default (0) and TCP (6). MPTCP (262) and SCTP (132) are other transports
+/// whose connects Landlock's TCP hooks do not see (#452 review).
+const TCP_PROTOCOLS: [u64; 2] = [0, 6];
 
 /// The address families `socket` and `socketpair` may use, by tier.
 /// `deny_all` and `deny_dgram_raw` are allowlists: a family that opens its
@@ -243,9 +250,12 @@ fn build_for(inet: InetRule, families: Option<&[u64]>) -> Result<[BpfProgram; 2]
             .map(|f| socket_family(*f))
             .collect::<Result<_, _>>()?,
     };
+    // `deny_dgram_raw`: an IP socket is TCP or nothing. Every other type
+    // is refused, and a stream socket naming another protocol (MPTCP,
+    // SCTP) too: Landlock's connect rule (release item 36) covers TCP only.
     if inet == InetRule::DenyDgramRaw {
         for family in [AF_INET, AF_INET6] {
-            for kind in [SOCK_DGRAM, SOCK_RAW] {
+            for kind in NOT_STREAM {
                 socket.push(rule(vec![
                     cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, family)?,
                     cond(
@@ -256,6 +266,17 @@ fn build_for(inet: InetRule, families: Option<&[u64]>) -> Result<[BpfProgram; 2]
                     )?,
                 ])?);
             }
+            let mut other_protocol =
+                vec![cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, family)?];
+            for protocol in TCP_PROTOCOLS {
+                other_protocol.push(cond(
+                    2,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Ne,
+                    protocol,
+                )?);
+            }
+            socket.push(rule(other_protocol)?);
         }
     }
     rules.insert(libc::SYS_socketpair, socket.clone());
@@ -564,8 +585,20 @@ mod tests {
         for family in [AF_INET, AF_INET6] {
             assert_eq!(socket(InetRule::DenyDgramRaw, family, SOCK_STREAM), ALLOW);
             // SOCK_NONBLOCK | SOCK_CLOEXEC do not hide the type.
-            for kind in [SOCK_DGRAM, SOCK_RAW, SOCK_DGRAM | 0o4_000 | 0o2_000_000] {
-                assert_eq!(socket(InetRule::DenyDgramRaw, family, kind), EPERM);
+            for kind in [
+                SOCK_DGRAM,
+                SOCK_RAW,
+                SOCK_DGRAM | 0o4_000 | 0o2_000_000,
+                4,
+                5,
+                6,
+                10,
+            ] {
+                assert_eq!(
+                    socket(InetRule::DenyDgramRaw, family, kind),
+                    EPERM,
+                    "{kind}"
+                );
             }
             assert_eq!(socket(InetRule::Allow, family, SOCK_DGRAM), ALLOW);
         }
@@ -581,6 +614,49 @@ mod tests {
                 SOCK_STREAM
             ),
             ALLOW
+        );
+    }
+
+    /// #452 review: under `deny_dgram_raw` an IP stream socket is TCP or
+    /// nothing: protocol 0 and 6 pass; MPTCP (262) and SCTP (132), whose
+    /// connects Landlock's TCP hooks do not see, are refused, as `AF_SMC`
+    /// (43) is. `allow` keeps them (the packet filter governs those runs).
+    #[test]
+    fn ip_stream_sockets_are_tcp_only_under_deny_dgram_raw() {
+        const SOCK_STREAM: u64 = 1;
+        const IPPROTO_MPTCP: u64 = 262;
+        const IPPROTO_SCTP: u64 = 132;
+        const AF_SMC: u64 = 43;
+        let socket = |inet, family, kind, protocol| {
+            verdict(inet, libc::SYS_socket, [family, kind, protocol, 0, 0, 0])
+        };
+        for family in [AF_INET, AF_INET6] {
+            for protocol in [0, 6] {
+                assert_eq!(
+                    socket(InetRule::DenyDgramRaw, family, SOCK_STREAM, protocol),
+                    ALLOW
+                );
+            }
+            for protocol in [IPPROTO_MPTCP, IPPROTO_SCTP, 17] {
+                assert_eq!(
+                    socket(InetRule::DenyDgramRaw, family, SOCK_STREAM, protocol),
+                    EPERM,
+                    "{family}/{protocol}"
+                );
+                assert_eq!(
+                    socket(InetRule::Allow, family, SOCK_STREAM, protocol),
+                    ALLOW
+                );
+            }
+            // SCTP's one-to-many style is a sequenced-packet socket.
+            assert_eq!(
+                socket(InetRule::DenyDgramRaw, family, 5, IPPROTO_SCTP),
+                EPERM
+            );
+        }
+        assert_eq!(
+            socket(InetRule::DenyDgramRaw, AF_SMC, SOCK_STREAM, 0),
+            EPERM
         );
     }
 
