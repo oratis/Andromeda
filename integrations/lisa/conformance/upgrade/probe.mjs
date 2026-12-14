@@ -3,7 +3,9 @@
 //   {"api_version", "api_header", "sandbox": {mode, allowNetwork},
 //    "tools": [sorted registry names], "unregistered": [sorted names],
 //    "bwrap": {case: argv}, "warden_names": {"mcp": {name: category},
-//    "unknown": {name: category}}, "warden_words": {SET_NAME: [words]}}
+//    "unknown": {name: category}}, "warden_words": {SET_NAME: [words]},
+//    "input_fields": {name: [inputSchema properties]}, "apply_patch":
+//    {problems: [schema mismatches], category, targets}}
 // usage: node probe.mjs <path to node_modules/@oratis/lisa>
 //
 // The sandbox settings are LISA's own: the environment is the deployed one
@@ -22,7 +24,7 @@
 // in the image that is Andromeda's shim), and `process.platform` "linux".
 // The scratch directory, and its real path where they differ, are written
 // as `<home>` and `<tmp>`; it is removed on exit.
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync, symlinkSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -66,7 +68,8 @@ async function probe() {
   const { resolveSandboxMode } = await load("dist/sandbox/mode.js");
   const { grepTool } = await load("dist/tools/grep.js");
   const { createTaskTool } = await load("dist/tools/task.js");
-  const { classifyToolCall } = await load("dist/warden/classify.js");
+  const { classifyToolCall, fileMutationTargets } = await load("dist/warden/classify.js");
+  const { resolveChatWorkspaceRoot } = await load("dist/warden/paths.js");
   const { buildActionRequest } = await load("dist/warden/request.js");
   const { evaluate } = await load("dist/warden/policy.js");
   const { parseRules } = await load("dist/warden/rules.js");
@@ -77,7 +80,15 @@ async function probe() {
   if (mode !== "workspace-write") {
     throw new Error(`LISA_SANDBOX_MODE=workspace-write resolves to ${JSON.stringify(mode)}`);
   }
-  const tools = [...new Set(buildToolRegistry({ includeVoice: true }).map((tool) => tool.name))].sort();
+  const registry = buildToolRegistry({ includeVoice: true });
+  const tools = [...new Set(registry.map((tool) => tool.name))].sort();
+  // The input keys each tool's schema names, for check.py to hold
+  // tool-map.toml's `field`s against (an `apply_patch` read as `patch`
+  // while LISA sends `patches` refused every real call).
+  const inputFields = {};
+  for (const tool of registry) {
+    inputFields[tool.name] = Object.keys(tool.inputSchema?.properties ?? {}).sort();
+  }
   // Tools LISA adds outside the registry (cli.ts): their names, from LISA.
   const none = () => [];
   const task = createTaskTool({
@@ -88,6 +99,16 @@ async function probe() {
     defaultModel: "probe",
   });
   const unregistered = [task.name].sort();
+  // Each tool's inputs and their JSON types, for the gate's allowlist
+  // (tool-inputs.json, T11-11): unknown keys and wrong types are refused.
+  const inputTypes = {};
+  for (const tool of [...registry, task]) {
+    inputTypes[tool.name] = Object.fromEntries(
+      Object.entries(tool.inputSchema?.properties ?? {})
+        .map(([key, schema]) => [key, typeof schema?.type === "string" ? schema.type : "unknown"])
+        .sort(([a], [b]) => (a < b ? -1 : 1)),
+    );
+  }
 
   // The deployed spec, and the shapes the shim must still read or refuse.
   const workspace = defaultSandboxSpec({ cwd: "/workspace/repo" });
@@ -181,6 +202,73 @@ async function probe() {
       taints: built.taintSource,
     };
   }
+  // An apply_patch input in LISA's shape (apply-patch-input.json): checked
+  // against the tool's own schema, then classified by LISA's classifier.
+  const patchCase = JSON.parse(readFileSync(new URL("apply-patch-input.json", import.meta.url), "utf8"));
+  const patchTool = registry.find((tool) => tool.name === "apply_patch");
+  const problems = [];
+  const schema = patchTool?.inputSchema;
+  if (!schema) problems.push("LISA has no apply_patch tool");
+  for (const key of schema?.required ?? []) {
+    if (!(key in patchCase.input)) problems.push(`the input lacks ${key}`);
+  }
+  const item = schema?.properties?.patches?.items;
+  for (const [index, patch] of (patchCase.input.patches ?? []).entries()) {
+    for (const key of item?.required ?? []) {
+      if (!(key in patch)) problems.push(`patches[${index}] lacks ${key}`);
+    }
+    for (const key of Object.keys(patch)) {
+      if (!(key in (item?.properties ?? {}))) problems.push(`patches[${index}].${key} is not in the schema`);
+    }
+    const actions = item?.properties?.action?.enum ?? [];
+    if (!actions.includes(patch.action)) problems.push(`patches[${index}].action ${patch.action} is not one of ${actions}`);
+  }
+  const patchClass = classifyToolCall("apply_patch", patchCase.input, patchTool, {
+    workspaceRoot: "/workspace",
+    sandboxMode: workspace.mode,
+  });
+  const applyPatch = {
+    properties: Object.keys(item?.properties ?? {}).sort(),
+    actions: [...(item?.properties?.action?.enum ?? [])].sort(),
+    problems,
+    category: patchClass.category,
+    targets: [...new Set(patchClass.targets)].sort(),
+  };
+  // What a LISA file tool's path touches (path-resolution.json): LISA's
+  // Warden on a tree with links, built under the scratch directory.
+  const resolution = JSON.parse(readFileSync(new URL("path-resolution.json", import.meta.url), "utf8"));
+  mkdirSync(path.join(scratch, "tree"));
+  const root = realpathSync(path.join(scratch, "tree"));
+  for (const dir of resolution.tree.dirs) mkdirSync(path.join(root, dir), { recursive: true });
+  for (const file of resolution.tree.files) writeFileSync(path.join(root, file), "x");
+  for (const [link, target] of Object.entries(resolution.tree.links)) {
+    symlinkSync(path.join(root, target), path.join(root, link));
+  }
+  const pathTargets = {};
+  for (const [name, c] of Object.entries(resolution.cases)) {
+    const found = fileMutationTargets("write", { path: c.path.replace("<root>", root) }, path.join(root, resolution.cwd)) ?? [];
+    pathTargets[name] = [...new Set(found.map((p) => path.relative(root, p)))].sort();
+  }
+  // The directory LISA's Web server runs a turn's tools in
+  // (chat-workspace.json), from LISA's own resolveChatWorkspaceRoot.
+  const chat = JSON.parse(readFileSync(new URL("chat-workspace.json", import.meta.url), "utf8"));
+  mkdirSync(path.join(scratch, "chat"));
+  const chatRoot = realpathSync(path.join(scratch, "chat"));
+  for (const dir of chat.tree.dirs) mkdirSync(path.join(chatRoot, dir), { recursive: true });
+  for (const [link, target] of Object.entries(chat.tree.links)) {
+    symlinkSync(path.join(chatRoot, target), path.join(chatRoot, link));
+  }
+  const atRoot = (p) => p.replace("<root>", chatRoot);
+  const chatWorkspace = {};
+  for (const [name, c] of Object.entries(chat.cases)) {
+    const { workspaceRoot } = resolveChatWorkspaceRoot(atRoot(c.cwd), {
+      configuredRoot: atRoot(c.configured ?? chat.configured),
+      homeDir: path.join(chatRoot, chat.home),
+      lisaHomes: chat.lisa_homes.map((home) => path.join(chatRoot, home)),
+    });
+    const inside = workspaceRoot === chatRoot || workspaceRoot.startsWith(chatRoot + path.sep);
+    chatWorkspace[name] = inside ? path.relative(chatRoot, workspaceRoot) : workspaceRoot;
+  }
   // T11 §9 #13 (way 1): a model call with the proxy variables set, through
   // LISA's own bootstrap (lisa-proxy-call.json). One stand-in listener plays
   // the gateway's shared 7780, the proxy URL and the base URL both on it, as
@@ -227,6 +315,11 @@ async function probe() {
     warden_words: wardenWords,
     warden_seed: wardenSeed,
     proxy_call: proxyCall,
+    input_fields: inputFields,
+    input_types: Object.fromEntries(Object.entries(inputTypes).sort(([a], [b]) => (a < b ? -1 : 1))),
+    path_targets: pathTargets,
+    chat_workspace: chatWorkspace,
+    apply_patch: applyPatch,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }

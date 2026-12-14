@@ -211,6 +211,7 @@ async fn older_at_bound(kernel: &Kernel, sessions: &[SessionId], stages: &mut St
         );
         stages.mark(format!("bound_{}_lookups", n + 1));
     }
+    let probes = firsts.clone();
     let mut together = tokio::task::JoinSet::new();
     for (id, first, decided) in firsts {
         let svc = kernel.svc.clone();
@@ -226,7 +227,48 @@ async fn older_at_bound(kernel: &Kernel, sessions: &[SessionId], stages: &mut St
         done.expect("a lookup");
     }
     stages.mark("bound_concurrent_lookups");
-    json!({"sessions": sessions.len(), "calls_per_session": usize::try_from(OLDER_CAPACITY)
+    // The whole-log reads on top (#406 review): `GET ?calls=200` past the
+    // window on a session at the bound (`find_newest` reads and folds its
+    // 20 032-call log), then that session's sibling closed and its first
+    // call looked up (a closed session's cold path: the closed log folded,
+    // then searched), so the claim covers the real worst case.
+    let (newest_id, _, _) = &probes[0];
+    let newest = kernel
+        .svc
+        .get(Principal::Operator, *newest_id, 200)
+        .await
+        .expect("a view");
+    let newest_calls = match &newest {
+        andromeda_runtime::sessions::SessionView::Full(view) => view.recent_calls.len(),
+        other @ andromeda_runtime::sessions::SessionView::Corrupt { .. } => {
+            panic!("not a full view: {other:?}")
+        }
+    };
+    // The answer is sent and dropped; what stays is the read's retention.
+    drop(newest);
+    stages.mark("whole_log_newest");
+    let mut closed_lookup = None;
+    if let Some((closed_id, first, _)) = probes.get(1) {
+        kernel
+            .svc
+            .close(Principal::Harness, *closed_id, None, Utc::now())
+            .await
+            .expect("close");
+        stages.mark("closed");
+        let start = Instant::now();
+        let looked = kernel
+            .svc
+            .authorized_execute(*closed_id, first.call, Utc::now())
+            .await
+            .expect("a closed session's cold lookup");
+        closed_lookup = Some(start.elapsed().as_secs_f64() * 1e3);
+        assert!(
+            !matches!(looked, andromeda_runtime::sessions::ExecLookup::NotFound),
+            "a closed session's old call is found: {looked:?}"
+        );
+        stages.mark("closed_cold_lookup");
+    }
+    json!({"newest_calls": newest_calls, "closed_lookup_ms": closed_lookup,"sessions": sessions.len(), "calls_per_session": usize::try_from(OLDER_CAPACITY)
                .expect("capacity") + RECENT_CALLS,
            "long_evicted_call_found": true, "never_issued_id_unknown": true,
            "found_ms": found, "unknown_ms": unknown})
