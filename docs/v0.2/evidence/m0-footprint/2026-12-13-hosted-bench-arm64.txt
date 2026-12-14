@@ -1,0 +1,27 @@
+ENV date=2026-12-13T08:27:07Z commit=a94b37bbef82b3cab683a34d9588af5480f5d173 kernel=Linux 7.0.0-1020-azure arch=aarch64
+ENV nproc=4 cpu=Neoverse-N2
+ENV volume=/dev/sda1 ext4   rw,relatime,discard,journal_async_commit,nobarrier,errors=remount-ro,commit=30,data=writeback
+ENV limits cpus=2 memory_bytes=6442450944 swap_bytes=0
+RUN evaluate-ebfdfb3d96ad7565
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+evaluate_16_actions_256_grants: p50 815.738µs, p99 845.41µs (5000 calls)
+evaluate_16_actions_256_grants
+                        time:   [814.74 µs 816.33 µs 818.30 µs]
+Found 11 outliers among 100 measurements (11.00%)
+  1 (1.00%) high mild
+  10 (10.00%) high severe
+
+evaluate_model_call: p50 4.871µs, p99 5.032µs (50000 calls)
+evaluate_model_call     time:   [4.8209 µs 4.8234 µs 4.8259 µs]
+
+RUN runtime-f6ac6040b0c124c3
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+BENCH {"bytes_per_write":4096,"distribution":{"max_us":2978.4579999999996,"n":2000,"p50_us":270.04699999999997,"p90_us":505.862,"p999_us":1703.798,"p99_us":969.0229999999999},"name":"fdatasync"}
+BENCH {"distribution":{"max_us":10796.253,"n":6400,"p50_us":194.336,"p90_us":230.36599999999999,"p999_us":8850.892000000002,"p99_us":3052.0719999999997},"grants_per_envelope":256,"name":"authorize_batched","sessions":64}
+BENCH {"distribution":{"max_us":12288.658,"n":1920,"p50_us":545.528,"p90_us":783.9970000000001,"p999_us":1224.281,"p99_us":1016.1619999999999},"grants_per_envelope":256,"name":"authorize_sync","sessions":64}
+BENCH {"after_bytes":28020736,"before_bytes":3555328,"delta_bytes":24465408,"grants_per_envelope":256,"name":"resident_memory","peak_bytes":28020736,"sessions":64}
+BENCH {"audit_records":8384,"distribution":{"max_us":432943.124,"n":3,"p50_us":432340.23,"p90_us":432943.124,"p999_us":432943.124,"p99_us":432943.124},"name":"startup_recovery","session_log_bytes":29668217,"sessions":64}
+BENCH {"best_seconds":0.046205649,"bytes":4274328,"mb_per_second":92.50661104229917,"name":"chain_verify_sessions","records":8384}
+BENCH {"name":"writer_throughput_batched","records":32000,"records_per_second":29965.791118409394,"seconds":1.0678843709999999,"submitters":16}
+BENCH {"name":"writer_throughput_sync","records":8000,"records_per_second":5293.371112811104,"seconds":1.5113242260000002,"submitters":16}
+BENCH {"best_seconds":0.130131553,"bytes":10708881,"mb_per_second":82.29273187879345,"name":"chain_verify","records":40000}

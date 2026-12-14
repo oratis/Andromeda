@@ -9,7 +9,9 @@
 [Refused] andromedad refused this request (reason: quota).
 [Refused] andromedad refused this from the agent's own desktop or terminal: an operator decision must come from a separate terminal, an SSH session, a container exec or the host app.
 [ApplyUnavailable] This build of andromedad cannot apply changes yet: the change stays approved. Applying it again will not help until a build that can apply changes is installed.
+[ApplyUnavailable] This build cannot yet apply changes to packages; the change stays approved.
 [ApplyUnavailable] The kernel's parts are not up yet: the change stays approved. Apply it again shortly; see `andromeda doctor`.
+[ApplyUnavailable] The kernel's parts are not up yet: the change stays approved. Apply it again shortly; see `andromeda doctor`. The part that cannot take effect: packages.
 [ApplyUnavailable] The approved change cannot take effect right now (reason: something_else); it stays approved.
 [ApplyUnavailable] The approved change cannot take effect right now; it stays approved.
 [NeedsOperatorOther] This command is not available to the host_app principal (uid=1000(ada)). Run it as an operator.
@@ -132,6 +134,76 @@
 [Keys::RemovePrompt] Deleting cannot be undone (rolling back a generation does not restore keys). Continue? [y/N] 
 [Keys::RemoveNeedsYes] Deleting anthropic_api_key needs a confirmation: pass --yes when there is no terminal to confirm on.
 [Keys::Removed] Deleted anthropic_api_key.
+[Keys::FileNotOwned] The key file belongs to another user: it must be yours or root's.
+[Keys::SetupNeedsFlags] setup --non-interactive needs --provider and --key-file.
+[Keys::SetupStopped] Andromeda is in emergency stop: nothing was written. Resume it first (`andromeda resume`).
+[Keys::SetupNotServed] This andromedad does not serve GET /v2/models/routes yet: nothing was written.
+[Keys::SetupNotServed] This andromedad does not serve POST /v2/changes yet: the key is stored; the routes are unchanged.
+[Keys::SetupNotEnabled] Provider local is not enabled: setup --non-interactive does not enable providers (the interactive wizard will). Nothing was written.
+[Keys::SetupNeedsModel] --model is needed: the built-in registry suggests no model for anthropic. Nothing was written.
+[Keys::SetupUnroutable] LISA cannot route this model to anthropic (it recognises the provider by the claude- prefix). Choose another model. Nothing was written.
+[Keys::SetupModelNotListed] claude-mock-x is not in the model list anthropic returned: the key is stored, the routes are unchanged (the activation's model.route check would fail).
+[Keys::SetupRoutesKept] Routes exist and no --model was given: only the key was stored; the routes are unchanged.
+[Keys::SetupActivated] Generation 2 is active (change 0b6f2c1e): chat · plan · execute · triage · summarize → anthropic claude-mock-x. It passed its verification.
+[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet: it was withdrawn. The key is stored; the routes are unchanged.
+[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet: it could not be withdrawn and waits for an approval, but approving it applies nothing. The key is stored; the routes are unchanged.
+[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (ring1_loosen), which this CLI does not give a change yet: it was withdrawn. Enabling local is a Ring 1 loosening, which T02 lets through without asking only under full principal separation. The routes are unchanged.
+[Keys::SetupRefused] andromedad refused change 0b6f2c1e (manifest_invalid): the key is stored; the routes are unchanged.
+[Keys::SetupRefused] andromedad refused change 0b6f2c1e (manifest_invalid): the routes are unchanged.
+[Keys::SetupRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The key is stored; the routes are as they were.
+[Keys::SetupRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The routes are as they were.
+[Keys::SetupProvidersNotFactory] Enabling the provider replaces the whole of models/providers.toml, and the preview of change 0b6f2c1e would remove settings from it, not only comments (or could not be read): setup does not replace a file that holds more than the factory's. The change was withdrawn; nothing was applied. The key is stored.
+[Keys::SetupProvidersNotFactory] Enabling the provider replaces the whole of models/providers.toml, and the preview of change 0b6f2c1e would remove settings from it, not only comments (or could not be read): setup does not replace a file that holds more than the factory's. The change could not be withdrawn: it stays approved and unapplied (POST /v2/changes/0b6f2c1e/withdraw withdraws it); nothing was applied.
+[Keys::SetupSuperseded] Another generation was activated while change 0b6f2c1e waited: it was not applied. Run the command again.
+[Keys::SetupUnverified] Generation 2 (change 0b6f2c1e) was applied, but its verification failed and it could not be rolled back (verification_unrecovered): the current generation needs a person. `andromeda doctor` shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last good generation.
+[Keys::SetupUnknown] Change 0b6f2c1e was submitted, but what became of it is not known (the connection closed): `andromeda doctor` shows the current generation.
+[Keys::SetupUnclear] andromedad's answer about change 0b6f2c1e did not carry change.digest: the key is stored; nothing was applied.
+[Keys::SetupUnclear] andromedad answered the change without change.id: the key is stored; whether the change was submitted is not known, and nothing was applied.
+[Keys::SetupUnclear] andromedad's answer did not carry generation: nothing was written.
+[Keys::SetupNeedsTerminal] setup asks its questions on a terminal; in a script use setup --non-interactive.
+[Keys::WizardTitle] Andromeda 0.2.0 · first configuration
+[Keys::WizardIdentity] Identity   operator (uid 0)
+[Keys::WizardPostureNote]            setup does not change the posture. To tighten it to personal: set [posture] force_kind in /opt/example/andromedad.toml, then restart andromedad.
+[Keys::WizardState] Now       no key stored, no default model.
+[Keys::WizardStep] Step 1 of 4  choose providers (andromeda keys add adds more later)
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   not enabled; enabled in step 4 if it becomes the default provider
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   not enabled; storing a key does not enable it (2 makes it the default and enables it)
+[Keys::WizardEnableNeedsApproval] With principal separation degraded, enabling a provider needs an approval, which setup cannot give yet: a change that enables one is withdrawn (exit 5).
+[Keys::WizardKeepsKey] anthropic_api_key is kept as it is.
+[Keys::WizardKeyNotDeleted] andromedad did not delete anthropic_api_key: it is still stored.
+[Keys::WizardChooseProviders] Numbers, several separated by commas: 
+[Keys::WizardBadChoice] Not one of the choices; try again.
+[Keys::WizardNoKeyNeeded] local needs no key.
+[Keys::WizardRetryOptions]   r) type it again   k) keep it and go on (check later with andromeda keys test openrouter)   s) delete this key and skip the provider
+[Keys::WizardRetryPrompt] Choose [r]: 
+[Keys::WizardNoKeyedProvider] No chosen provider has a key: there is no default model to choose.
+[Keys::WizardDefaultProvider] Default provider  1) anthropic   2) openrouter
+[Keys::WizardDefaultPrompt] Choose [1]: 
+[Keys::WizardModelListTitle] anthropic's models (from the provider, 9):
+[Keys::WizardModelRow]   2) claude-mock-b      ← the release's recommendation
+[Keys::WizardModelHint]   m) type a model id      / type a keyword to filter
+[Keys::WizardModelListUnavailable] local gave no model list: type the model id.
+[Keys::WizardStrongPrompt] Chat, planning and execution (strong tier) [2]: 
+[Keys::WizardSmallPrompt] Small background work (small tier: triage, classification, summaries; Enter = the same as above): 
+[Keys::WizardManualPrompt] Model id: 
+[Keys::WizardUnroutable] LISA cannot route this model to anthropic (it recognises the provider by the claude- prefix). Choose another model.
+[Keys::WizardNotListed] claude-mock-x is not in the model list anthropic returned; use it anyway? [y/N]: 
+[Keys::WizardPlanTitle] A new generation will hold:
+[Keys::WizardPlanStrong]   models/routes.toml   chat · plan · execute   anthropic   claude-mock-b
+[Keys::WizardPlanSmall]                        triage · summarize      anthropic   claude-mock-a
+[Keys::WizardPlanEnable]   models/providers.toml   local enabled (the whole file is replaced; it holds only the factory's)
+[Keys::WizardPlanRestart] LISA restarts once to use the new routes; conversations in progress are resumed by LISA.
+[Keys::WizardConfirm] Continue? [Y/n]: 
+[Keys::WizardActivated] Generation 2 is active (change 0b6f2c1e); it passed its verification.
+[Keys::WizardDone] Done. Model usage: andromeda usage. Keys: andromeda keys list.
+[Keys::WizardEnded] Stopped: the keys stored stay (anthropic_api_key); no routes were written. Run andromeda setup again to choose the default model.
+[Keys::WizardCannotEnable] local cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite.
+[Keys::WizardCannotEnablePriced] local cannot be enabled here: models/providers.toml turns pricing on ([pricing]), and setup would replace that whole file.
+[Keys::WizardViewsDiffer] andromedad's providers (generation 3) and routes (generation 4) come from different generations: run andromeda setup again.
+[Keys::WizardMenu] 1) add a provider  2) change the default model  3) test every key  q) quit
+[Keys::WizardMenuPrompt] Choose: 
+[Keys::WizardCurrentProvider]   anthropic    key stored
+[Keys::WizardCurrentRoute]   route chat       → anthropic claude-mock-b
 [Keys::ProbeFailed auth_failed] openrouter ✘ authentication failed (HTTP 401): the key is invalid or revoked. Enter it again with `andromeda keys add openrouter`.
 [Keys::ProbeFailed auth_failed] openrouter ✘ authentication failed: the key is invalid or revoked. Enter it again with `andromeda keys add openrouter`.
 [Keys::ProbeFailed network] openrouter ✘ network error: could not resolve openrouter.ai. Check this machine's DNS and outbound network; the key itself was not checked.
@@ -163,6 +235,63 @@
 [Ops::StillStopped] Still in emergency stop.
 [Ops::ResumeIncomplete] The emergency stop is lifted, but not every step finished: the lisa service did not start within 30 s. Check with `andromeda services list`.
 [Ops::BadService] That is not a service name; see `andromeda services list`.
+[Approvals::BadId] An approval ID, or at least its first 8 characters, is expected.
+[Approvals::NoSuchItem] No approval among the 200 newest starts with that ID.
+[Approvals::Ambiguous] That ID starts 2 approvals; give more of it.
+[Approvals::NoneListed] No approvals (pending).
+[Approvals::ListHeader] ID	KIND	RISK	TAINT	LEFT	SESSION	SUMMARY
+[Approvals::Yes] yes
+[Approvals::No] no
+[Approvals::ListFooter] 2 pending. Details: andromeda approvals show <ID>
+[Approvals::ListFooter] 0 pending. Details: andromeda approvals show <ID>
+[Approvals::WatchHeader] — updated 15:13:30 UTC —
+[Approvals::Title] Approval 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11 · state pending · 08:41 left
+[Approvals::Title] Approval 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11 · state approved
+[Approvals::Facts] kind call · risk L3 · session 7979a783 (interactive) · generation 17
+[Approvals::Facts] kind change · risk L2
+[Approvals::Tainted] TAINTED: this session read untrusted content — web https://example.com/post (15:01:12Z)
+[Approvals::Tainted] TAINTED: this session read untrusted content (sources not reported)
+[Approvals::Tainted] TAINTED: this session read untrusted content — web https://example.com/post (15:01:12Z) (and 3 more, not listed)
+[Approvals::Untrusted] The harness says (untrusted): git push origin main
+[Approvals::OperationsTitle] Files the change touches:
+[Approvals::ActionsTitle] Actions the kernel resolved:
+[Approvals::Reasons] Why it asks: needs_confirmation: github.com:443 is not on the allowlist
+[Approvals::Scopes] Scopes offered: once | session
+[Approvals::Tool] Tool: bash
+[Approvals::SessionGrants] --scope session would also allow, for the rest of this session: {"host":{"host":"github.com","match":"exact"},"port":443,"type":"network"}
+[Approvals::ConfirmsForSession] Approving also confirms for this session (later calls like these are not asked again):
+[Approvals::ConfirmsForSessionKey]   - program /usr/bin/git (rule mode_ask_mutating)
+[Approvals::ConfirmsForSessionUnknown] Whether approving also confirms anything for this session: unknown (andromedad did not say)
+[Approvals::Binds] Also bound by the digest: {"call":"7979a783-3202-4c37-81e0-5504bb5f6051","generation":17}
+[Approvals::Digest] Digest: sha256 9f2c41d7a0e35b1c…b7e1
+[Approvals::AskStats] This session was asked 3 times in the last 60 minutes, 1 denied.
+[Approvals::NotPending] This approval is no longer pending (it is expired); nothing was sent.
+[Approvals::NotThisDigest] The digest given is not this approval's; nothing was sent.
+[Approvals::DigestDiffers] The approval's digest does not match what it binds as this CLI computes it; nothing was sent. Report this.
+[Approvals::CannotVerify] This CLI cannot check a digest of kind some_future_kind, so it does not approve this item. Denying works here.
+[Approvals::ChangeDiffers] andromedad's record of the change does not agree with the approval (preview.files: andromeda:tools/repo_digest/tool.toml); nothing was sent. Report this.
+[Approvals::ChangeNotAwaiting] The change is no longer awaiting approval (it is withdrawn); nothing was sent.
+[Approvals::Approved] Approved (once). Audit seq 48231.
+[Approvals::Approved] Approved (session).
+[Approvals::Denied] Denied. Audit seq 48232.
+[Approvals::Denied] Denied.
+[Approvals::Replaced] The approval changed after it was shown (andromedad has another digest for it); look at it again.
+[Approvals::AgentSurface] andromedad refused: this terminal belongs to the agent's desktop (controlling tty /dev/pts/3 owned by agent). Decide from an operator's own terminal.
+[Approvals::AgentSurfaceNoNewPrivs] andromedad refused: this shell runs with no_new_privs, as every process the agent starts does, so no decision is taken from it (process 4242 runs with no_new_privs, as every spawn of the privileged helper does). Usual causes: a container started with --security-opt no-new-privileges (its docker exec shells inherit it), or a terminal launched from a systemd unit with NoNewPrivileges=. Approve from a shell without it.
+[Approvals::NeedsDigest] Without a terminal, approve and deny need the whole ID and --digest (`andromeda approvals show --json <ID>` shows both); --yes does not stand in for them.
+[Approvals::HarnessContext] approve does not run where ANDROMEDA_SESSION is set: that is the harness's context, and andromedad refuses it too. Approve from an operator's terminal.
+[Approvals::ScopeNotOffered] That scope is not offered; this approval offers: once.
+[Approvals::CodePrompt] This session read untrusted content. Type K7Q2 to approve, or press Enter to cancel: 
+[Approvals::CodePrompt] Type K7Q2 to approve, or press Enter to cancel: 
+[Approvals::Cancelled] Nothing was decided.
+[Approvals::ReasonTooLong] The reason is longer than 500 characters.
+[Approvals::DenyPrompt] Press Enter to deny, or Ctrl-D to cancel: 
+[Audit::NoRecords] no audit records match
+[Audit::More] more records may match; continue with --after-seq 48236, keeping the same filters
+[Audit::More] older records may match; continue with --before-seq 48236, keeping the same filters
+[Audit::More] more records may match; narrow with --since and --until, or page oldest first with --after-seq or --reverse
+[Audit::ScanLimitHit] andromedad stopped at its scan limit; the records shown may not be all that match
+[Audit::Reconnecting] andromedad did not answer; trying again in 5 s
 [Exec::NotRun] The command did not run.
 [Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
 [Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it
@@ -188,6 +317,10 @@
 [Exec::Ended] the executor lost its sandbox helper; the command's outcome is unknown
 [Exec::Ended] the command ended: rebooted (SIGTERM)
 [Exec::Ended] the command was killed by a signal
+[Doctor::ProbeUnreachable] andromedad does not answer (cannot connect to /srv/andromeda/andromedad.sock). The environment report is collected by andromedad, with its privileged helper's sandbox facts and the deployment's posture; `andromeda doctor` shows what can be checked without it.
+[Doctor::ProbeNotServed] this andromedad does not serve GET /v2/posture yet, so it has no environment report to show
+[Doctor::ProbeHidden] only the operator and the host see the environment report (its mount roots can name host users); you are the agent principal
+[Doctor::ProbeNotCollected] andromedad has no environment report yet: its posture stays pending until startup step 7 collects one
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · state volume schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad (version not reported) · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · andromedad is not reachable
@@ -235,7 +368,7 @@
 [Doctor::Egress] outbound network cooperative: the allowlist is not enforced by the kernel
 [Doctor::Egress] outbound network none: nothing controls outbound traffic
 [Doctor::LimitsDelegated] cgroup limits delegated
-[Doctor::LimitsNotDelegated] cgroups not delegated: limits fall back to rlimits
+[Doctor::LimitsNotDelegated] cgroups not delegated: per-execution cgroup limits and approval-origin check 2 are unavailable (limits fall back to rlimits). The default Docker container cannot delegate them; use the VM unit (Delegate=yes), or set [spawner] cgroup_base to a root-owned subtree with the cpu, memory and pids controllers
 [Doctor::Resources] CPU 2000m · memory 6.0 GiB (2000m and 5.5 GiB recommended)
 [Doctor::Resources] CPU unknown · memory unknown (2000m and 5.5 GiB recommended)
 [Doctor::PersonalDataHidden] no personal data visible to tools
@@ -285,6 +418,9 @@
 [Doctor::ProcReadable] /proc shows other processes
 [Doctor::ProcHidden] /proc is mounted with hidepid, so where an approval comes from cannot be checked
 [Doctor::NoProc] no /proc here
+[Doctor::NoNewPrivsClear] this shell does not run with no_new_privs
+[Doctor::NoNewPrivsSet] this shell runs with no_new_privs, as the agent's processes do: andromedad refuses every approval decision from it (fail closed). Usual causes: a container started with --security-opt no-new-privileges (its docker exec shells inherit it), or a terminal launched from a systemd unit with NoNewPrivileges=. Approve from a shell without it
+[Doctor::NoNewPrivsUnknown] NoNewPrivs cannot be read for this shell or one of its parents: andromedad refuses every approval decision from it
 [Doctor::TerminalPrivate] this terminal is not writable by its group
 [Doctor::TerminalGroupWritable] other users may write to this terminal: run `mesg n`
 [Doctor::NoTerminal] not run from a terminal
@@ -299,6 +435,159 @@
 [Doctor::OfflineStartupFailure] startup  the last start failed: config_invalid: bad toml.
 [Doctor::OfflineCheck] check    andromedad --check exited 78: andromedad.toml: unknown key
 [Doctor::OfflineCheck] check    andromedad --check did not finish
+[Console::NotOperator] the console is for the operator; this account is the viewer principal (see `andromeda whoami`)
+[Console::NotTerminal] the console needs a terminal on stdin and stdout
+[Console::DumbTerminal] the console cannot draw on TERM=dumb
+[Console::AgentEnvironment] this is the agent's working environment (ANDROMEDA_SESSION is set): do not make approvals here
+[Console::TopBar]  Andromeda console · operator alice · generation 17 · disposable/full/enforced · ● running   15:21:44Z
+[Console::TopBar]  Andromeda console · operator alice · generation ? · posture ? · ■ stopped   15:21:44Z
+[Console::TopBar]  Andromeda console · operator alice · generation ? · posture ? · connection lost, retrying   15:21:44Z
+[Console::Tabs]  [1 Pending 2]  2 Tasks  3 Audit  4 Budget  5 Generations  6 Services  7 Stop   ? help  q quit
+[Console::Tabs]  1 Pending ?  2 Tasks  [3 Audit]  4 Budget  5 Generations  6 Services  7 Stop   ? help  q quit
+[Console::ListHeader]    ID        KIND    RISK  TAINT  LEFT     SESSION   SUMMARY
+[Console::ListRow] 0b6f2c1e  call    L3    yes    08:41    7979a783  git push origin main
+[Console::ListRow] 5d21aa07  change  L3    no     -        -         repo_digest
+[Console::ListEmpty]    Nothing is waiting for a person.
+[Console::ListNotServed]    This andromedad does not serve /v2/approvals yet.
+[Console::ListFilter]    Filter "git": 1 of 2
+[Console::ListKeys]  Enter details   d deny   Space mark   D deny marked   / filter   h handled   r refresh   q quit
+[Console::HandledTitle]    Recently handled
+[Console::HandledRow]    a41c9f03  call    L3    denied     7979a783  curl -X POST https://hooks.example.net/
+[Console::HandledRow]    c0ffee00  change  L2    expired    -         repo_digest
+[Console::HandledNone]    Nothing handled yet.
+[Console::FileHeader] ── put andromeda:tools/repo_digest/tool.toml 0644 ──
+[Console::FileBinary]    binary, 20480 bytes, sha256 77ab
+[Console::FileBinary]    binary, ? bytes, sha256 
+[Console::FileTruncated]    (the diff is cut here at 64 KiB)
+[Console::DetailEnd] ── end ──
+[Console::DetailMore] ── lines 1–9 of 31 · PgDn for more ──
+[Console::DetailKeys]  a approve once   s allow for this session   d deny   x raw JSON   Esc back
+[Console::DetailKeys]  (page through all of it before approving)   d deny   x raw JSON   Tab next file   Esc back
+[Console::ApprovePrompt]  The session is tainted. Approve (once): type KQTW and Enter, Esc cancels: KQ
+[Console::DenyPrompt]  Deny: Enter denies, Esc cancels
+[Console::ChangeBase] Proposed by "harness", on generation 17
+[Console::ChangeClassification] Classification (bound by the digest): {"direction":"neutral","executable":true,"ring":"ring2"}
+[Console::ChangeEffects] Effects: {"restarts":["lisa"]}
+[Console::ChangeWarning] Warning: {"code":"secret_missing","severity":"warning"}
+[Console::DiffsByDaemon] The files below are as andromedad draws them; the digest binds each file's content by its sha256.
+[Console::PasteCancelled]  A paste cancels the prompt: type the code
+[Console::NoCode]  No confirmation code could be made: nothing can be approved
+[Console::MesgFailed]  Other users can still write to this terminal (mesg n failed: Operation not permitted (os error 1))
+[Console::DenyMarkedPrompt]  Deny the 3 marked: Enter denies them, Esc cancels
+[Console::FilterPrompt]  Filter (Enter applies, Esc clears): git
+[Console::Approved]  Approved (session), audit #48231
+[Console::Denied]  Denied
+[Console::BatchDenied]  Denied 2; 1 not denied
+[Console::NothingMarked]  Mark items with Space first
+[Console::ReadToTheEnd]  Page through all of it first (PgDn): only then can it be approved
+[Console::ScopeNotOffered]  This item does not offer the session scope
+[Console::Refused]  Not done: the item is no longer pending (approved)
+[Console::Help]    1–7 Tab: screens · j k ↑ ↓ g G PgUp PgDn: move · Enter Esc: open, back · a s d: approve once, for the session, deny · Space D: mark, deny marked (there is no batch approval) · / filter · h handled · x raw JSON · c cancel a task · f follow the audit · = compare with the current generation · R roll back, restart · p pin · m mark good · S S stop · U resume · r refresh · q quit · any key closes this
+[Console::NotServedRoute]    This andromedad does not serve /v2/usage yet.
+[Console::Loading]    Asking andromedad…
+[Console::RefreshKeys]  r refresh   q quit
+[Console::TasksHeader]    TASK      STATE               REV   ACTS  EVENTS UPDATED  INTENT
+[Console::TaskRow] 4c1d9e20  running             7     3     12     15:20Z   Inspect /workspace/repo
+[Console::TasksEmpty]    No tasks.
+[Console::TasksKeys]  Enter details (last 50 events)   c cancel   r refresh
+[Console::AuditHeader]  Following ● · filter call.
+[Console::AuditHeader]  Following ○ · filter none
+[Console::AuditRow] 48236   15:21:07Z  harness   call.authorized      7979a783  execute: cargo test → allow
+[Console::AuditEmpty]    No audit records yet.
+[Console::AuditKeys]  f follow on/off   / filter   Enter record   g/G first/last
+[Console::BudgetHeader]    SCOPE              REQUESTS          TOKENS IN              TOKENS OUT             COST
+[Console::BudgetScope] Today
+[Console::BudgetScope] This month
+[Console::BudgetScope] Session 7979a783
+[Console::BudgetScope] Source heartbeat
+[Console::BudgetRow]    Today              212/2k            1.84M/10M ██░░░░░░     96k/1M █░░░░░░░        $3.12
+[Console::BudgetRow]    Session 7979a783   200/200           402k                   18k                    —   requests used up
+[Console::BudgetProviders]    By provider: anthropic 198 · openrouter 14 (failed 14)
+[Console::BudgetNone]    No budget has a limit.
+[Console::GenerationsHeader]     GEN   TIME         SOURCE                          MARKS              TITLE
+[Console::GenerationRow] *17    12-03 15:20  change 5d21aa07 (harness)       current, review    repo_digest
+[Console::GenerationRow]  16    12-03 11:02  change 91c04e2b (operator)      good, pinned       routes
+[Console::GenerationsEmpty]    No generations.
+[Console::GenerationsKeys]  Enter details   = compare with current   R roll back to this   p pin/unpin   m mark good
+[Console::ServicesHeader]    NAME      ACCOUNT  STATE      PID     UP       RESTARTS  MEMORY
+[Console::ServiceRow] lisa      harness  ready      412     2h13m    0         212 MiB
+[Console::ServicesInternal]    Internal: gateway ready · spawner ready
+[Console::ServicesEmpty]    No services.
+[Console::ServicesKeys]  R restart the selected one   l log tail   r refresh
+[Console::StopState]  State: ● running
+[Console::StopState]  State: ■ stopped since 15:02Z by operator
+[Console::StopWill]  A stop kills every process of the agent account, stops lisa and the resident services, makes the model gateway refuse every request and pauses the schedules.
+[Console::StopWont]  It does not delete data, roll back a generation or take back requests already sent. The stop holds across restarts.
+[Console::StopKeys]  S stop now (S again to confirm)
+[Console::StopKeys]  U resume (type the code)
+[Console::OverlayKeys]  j/k PgUp/PgDn move   Esc back
+[Console::DiffNone]    No differences.
+[Console::CancelPrompt]  Move task 4c1d9e20 to cancelling: Enter, Esc cancels
+[Console::CannotCancel]  A task that is succeeded cannot be cancelled
+[Console::RollbackPrompt]  Roll back to generation 15: type KQTW and Enter, Esc cancels: K
+[Console::PinPrompt]  Pin generation 16: Enter, Esc cancels
+[Console::PinPrompt]  Unpin generation 16: Enter, Esc cancels
+[Console::MarkGoodPrompt]  Mark generation 17 good (clears the review mark): Enter, Esc cancels
+[Console::RestartPrompt]  Restart lisa: type KQTW and Enter, Esc cancels: 
+[Console::StopPrompt]  Press S again to stop everything now; any other key cancels
+[Console::ResumePrompt]  Resume: type KQTW and Enter, Esc cancels: KQT
+[Console::AuditFilterPrompt]  Filter by kind (Enter applies, Esc clears): approval.
+[Console::TaskMoved]  Task 4c1d9e20 is now cancelling
+[Console::RolledBack]  Rolled back: a new generation with generation 15's content
+[Console::PinDone]  Generation 16 pinned
+[Console::PinDone]  Generation 16 unpinned
+[Console::MarkedGood]  Generation 17 marked good
+[Console::Restarting]  Restarting lisa
+[Console::StoppedNow]  Stopped. U resumes.
+[Console::ResumedNow]  Resumed
+[Console::AlreadyStopped]  Already stopped
+[Console::NotStopped]  Nothing is stopped
+[Console::LogsLater]  andromedad does not serve service logs yet: see logs/ on the volume
+[Console::StopUnknown]  State: not known (no current answer from andromedad): S and U do nothing
+[Console::ScreenRefused]    andromedad answered 503 storage_unavailable
+[Console::TasksUnreadable]    2 task records could not be read (andromedad's warnings)
+[Console::NotConfirmed]  andromedad answered, but its answer does not say it was done
+[Rescue::RollbackPrompt] A new generation will have generation 15's content (the current one is 17). No package step runs and nothing verifies it now or at the next start. Continue? [y/N] 
+[Rescue::ResetRoutesPrompt] A new generation will put models/providers.toml and models/routes.toml back to the factory's (the current one is 17). Continue? [y/N] 
+[Rescue::LisaPrompt] Everything under LISA_HOME that no generation tracks will be removed: LISA's memory, SOUL, sessions and tasks. The 12 tracked paths stay. Type lisa to continue: 
+[Rescue::NoGood] No generation is marked good (generations/good is missing): name one with --to <N>.
+[Rescue::StoreRecoveryPending] An earlier apply was interrupted; andromedad finishes it at its next start. Start andromedad once, then run this again. Nothing was changed.
+[Rescue::StoreRefused] The capability store refused this (not_found): generation 40 does not exist
+[Rescue::DriftAdopted] Skill files LISA had changed, taken in by generation 18 and marked tainted (LISA wrote them): 2.
+[Rescue::DriftReverted] Protected paths LISA had changed, put back: 1.
+[Rescue::DriftUnreverted] tools/web.toml could not be put back (permission denied), nor 1 more: the rollback did not run.
+[Rescue::NotRecorded] Its audit record could not be written (disk full). What was done stays; a new generation's journal stays too, and andromedad records it at its next start (marked recovered).
+[Rescue::RolledBack] Generation 18 is active, with generation 15's content.
+[Rescue::StoreLeaves] No package step ran and nothing verified the new generation; the next start does not either. Check it with `andromeda doctor` once andromedad is up.
+[Rescue::RoutesReset] Generation 18 is active: models/providers.toml and models/routes.toml are the factory's again.
+[Rescue::RoutesAlready] The model routes are already the factory's: nothing to reset.
+[Rescue::RollbackAlready] That generation's content is already active: nothing to roll back.
+[Rescue::LisaRemoved] Removed: memory/notes.md
+[Rescue::LisaCleared] 3 paths removed from LISA_HOME; what generations track stayed.
+[Rescue::RoutesOnlinePrompt] andromedad is running: a change will make models/providers.toml, models/routes.toml the factory's in a new generation (the current one is 17), verified as for any activation; should andromedad ask for an approval, the change is withdrawn and nothing is applied. Continue? [y/N] 
+[Rescue::RoutesOnlineRefused] andromedad refused change 0b6f2c1e (ring0_immutable): the model routes are unchanged.
+[Rescue::RoutesOnlineApplied] Generation 18 is active (change 0b6f2c1e): the model routes are the factory's again, and the generation passed its verification.
+[Rescue::RoutesOnlineRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The model routes are as they were.
+[Rescue::RoutesOnlineSuperseded] Another generation was activated while change 0b6f2c1e waited: it was not applied. Run the command again.
+[Rescue::RoutesOnlineUnknown] Change 0b6f2c1e was submitted, but what became of it is not known (the connection closed): `andromeda rescue status` shows the current generation.
+[Rescue::RoutesOnlineUnverified] Generation 18 (change 0b6f2c1e) was applied, but its verification failed and it could not be rolled back (verification_unrecovered): the current generation needs a person. `andromeda doctor` shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last good generation.
+[Rescue::RoutesOnlineUnclear] andromedad's answer about change 0b6f2c1e did not carry change.digest: nothing was applied; `andromeda rescue status` shows the current generation.
+[Rescue::RoutesOnlineUnclear] andromedad answered the change without change.id: whether it was submitted is not known, and nothing was applied.
+[Rescue::RoutesOnlineUnclear] andromedad's answer did not carry current: nothing was submitted.
+[Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet (it cannot check a change's digest): it was withdrawn. Nothing was applied. To reset the routes, stop andromedad (restart the container, or `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`.
+[Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet (it cannot check a change's digest): it could not be withdrawn and waits for an approval, but approving it applies nothing. Nothing was applied. To reset the routes, stop andromedad (restart the container, or `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`.
+[Rescue::RoutesOnlineMoved] The active view is generation 17, andromedad's current one is 18: a generation is being activated. Nothing was submitted; run the command again.
+[Rescue::RoutesPinned] Done online: the two files keep an overlay equal to today's factory content, so a later image update that changes them keeps this content (listed as a factory-update conflict). With andromedad stopped, `andromeda rescue reset-routes` removes the overlay instead.
+[Rescue::ChangesNotServed] This andromedad does not serve /v2/changes yet: nothing was changed.
+[Rescue::RollbackDone] Generation 18 is active; andromedad verifies it as for any activation.
+[Rescue::RollbackOnlinePrompt] A new generation will have generation 15's content (the current one is 17); andromedad verifies it as for any activation. Continue? [y/N] 
+[Rescue::RollbackNotServed] This andromedad does not serve POST /v2/generations/rollback yet: nothing was changed. Stop it and run `rescue rollback` in direct mode.
+[Rescue::GenerationUnknown] There is no generation 40 (never made, or pruned): see `andromeda rescue status` for the current and good ones. Nothing was changed.
+[Rescue::DriftNotRecorded] drift.reverted could not be written (disk full): what LISA changed is put back, but the rollback did not run.
+[Rescue::LisaLeft] Not removed: /srv/andromeda/lisa/.andromeda-removing-aside-7-0 (cannot be opened: permission denied)
+[Rescue::LisaNotCleared] 1 of LISA's paths could not be removed (listed above): LISA_HOME is not back to its factory state. Run this again as root, or remove them by hand.
+[Rescue::SafeModeStays] Safe mode is still on (kernel/safe-mode): when andromedad starts it holds the service it names again. Once this generation is what you want, clear it with `andromeda rescue clear-safe-mode`.
+[Rescue::RollbackNeedsTarget] rescue rollback needs --last-good or --to <N>, N at least 1.
 [Rescue::ResetEmpties]   empty  /srv/andromeda/generations
 [Rescue::ResetKeeps] Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log. The next start is a first start: a new kernel signing key, generation 1, an empty lisa/; the audit chain goes on.
 [Rescue::ResetKeeps] Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log, and the workspace. The next start is a first start: a new kernel signing key, generation 1, an empty lisa/; the audit chain goes on.
@@ -308,7 +597,6 @@
 [Rescue::ResetLeft]   left   /srv/workspace/mnt: another filesystem or a mount point
 [Rescue::ResetDone] Factory reset done: 412 entries removed.
 [Rescue::ResetDone] Factory reset done: 410 entries removed, 1 left (listed above; remove them by hand if they belong to the volume).
-[Rescue::ResetDirectPending] factory-reset --level lisa in direct mode needs T08's offline generation entry points, not in this build yet: nothing was changed. With andromedad running, --level harness works online.
 [Rescue::ResetOnlineOnlyHarness] factory-reset --level all works only with andromedad stopped (direct mode): stop it, then run it again.
 [Rescue::ResetHarnessDone] Generation 18 has the factory content (generation 1's); andromedad verifies and activates it.
 [Rescue::ResetHarnessDone] A generation with the factory content (generation 1's) was made; andromedad verifies and activates it.
@@ -344,6 +632,7 @@
 [Rescue::Restored] Restored: schema 2 → 1 (1 steps undone; what they created is kept in kernel/migrations/undone/).
 [Rescue::RestoreNext] Start with an image that supports schema 1: a newer image migrates again.
 [Rescue::RestoreOnline] restore-backup works only with andromedad stopped (direct mode): stop it, then run it again.
+[Rescue::ResetImportPending] an import was cut short (/tmp/t/home/.import-5e0c); a reset now could clear what it already put in place: run `sudo andromeda state import --resume` first
 [Rescue::RestoreFailed] The restore did not finish (restore_refused): backup/1/sessions.json does not match its manifest. A refused restore changes nothing; one that stopped part way resumes when you run the same command again.
 [Rescue::PermsRefusedLeft] 2 entries were left as they are (listed above). Look at them and remove them by hand if they do not belong, then run fix-perms again: andromedad's startup step 3 refuses links and special files, and a file with other names is not the kernel's alone.
 [Rescue::SafeModeUnknown] andromedad's health answer does not say whether it is in safe mode, so nothing was changed: see `andromeda rescue status`, or stop andromedad and run `andromeda rescue clear-safe-mode` in direct mode.
@@ -376,3 +665,50 @@
 [Rescue::NextStep] Rescue does not start andromedad: restart the container (or let andromeda-init start it again); on a VM, `systemctl start andromedad`.
 [Rescue::Online] andromedad degraded · generation 17 · emergency stop no · safe mode yes · audit tail #48231
 [Rescue::Online] andromedad stopped · generation unknown · emergency stop unknown · safe mode unknown · audit tail unknown
+[State::NeedsRoot] state export and state import need root: run them with sudo
+[State::Held] kernel/.lock is held by pid 812: andromedad, rescue or another state command is running; stop it first
+[State::NeverStarted] andromedad has never started on /tmp/t/home: there is no state to export
+[State::Locked] andromedad is not running; the state volume's lock is held (/tmp/t/home)
+[State::Locked] andromedad never started on /tmp/t/home: kernel/ and its lock were made, the kernel account's
+[State::OutputExists] /backup/a.tar exists; give a new path (an export never overwrites a file)
+[State::OutputInVolume] /tmp/t/home/a.tar is on the state volume itself; write the export elsewhere
+[State::StdoutJson] --json cannot go with `-`: the archive itself goes to stdout
+[State::StdoutTerminal] refusing to write archive contents to a terminal: give a path, or redirect stdout
+[State::ArchiveMissing] /backup/a.tar does not exist
+[State::Exported] Exported: 17 generations (current 17) · audit 48240 records · LISA's home
+[State::Exported] Exported: 2 generations (current none) · audit log left out · LISA's home with its sessions · the workspace
+[State::LeftOut] Not exported: secrets, the kernel's signing key, sessions, pending approvals and changes, the workspace, logs
+[State::LeftOut] Not exported: secrets, the kernel's signing key, sessions, pending approvals and changes, logs
+[State::Excluded] Left out: LISA's secret store 12 · LISA's sessions 2 · locks and interrupted writes 1 · links in LISA's files and the workspace 3
+[State::Written] Written to /backup/a.tar: 88213504 bytes, sha256 4be19c
+[State::WrittenStdout] Written to stdout: 1024 bytes, sha256 4be19c
+[State::Posture] The source's posture was disposable; it is only recorded: andromedad determines the posture where the archive is imported
+[State::Posture] No posture was recorded on the source
+[State::WorkspaceNotice] The workspace is exported as it is: it can hold anything, credentials included
+[State::Unaudited] the audit record could not be written (disk full); with --without-audit it went to logs/rescue.log
+[State::AuditRefused] the audit record cannot be written: disk full; nothing was done (--without-audit writes it to logs/rescue.log instead)
+[State::Refused] refused: lisa/x is a Symlink
+[State::Verify] verification failed: the tree digest is 1; EXPORT.json says 2
+[State::Version] not an archive this release can import: export format 2 (this release reads 1)
+[State::Target] this volume cannot take an import: the target volume has usage records
+[State::Pending] a volume migration is in progress
+[State::Io] No space left on device
+[State::Resumed] an interrupted import that had not gone live was removed (.import-5e0c)
+[State::Resumed] an interrupted import was finished (.import-5e0c)
+[State::Resumed] a finished import's leftovers were removed (.import-5e0c.done)
+[State::Verified] Verified: export 5e0c of 2026-12-03T16:00:00Z by andromeda 0.2.0 · 17 generations (current 17) · audit 48240 records
+[State::Replaces] Importing replaces this volume's generations, usage, tasks and LISA's home; its audit log is kept
+[State::Replaces] Importing gives this volume its state; it has none yet
+[State::Prompt] Type `import` to go on: 
+[State::NeedsYes] importing needs a confirmation: run it on a terminal, or give --yes
+[State::NeedsYesStdin] with the archive on stdin there is no terminal to ask on: add --yes
+[State::Cancelled] not imported; the staged copy was removed
+[State::Imported] Imported. Generation 17 is current and marked pending review: it was approved on another machine
+[State::AuditArchive] The archive's audit log is kept apart in kernel/audit/imported/5e0c
+[State::ReenterKeys] Keys to enter again: anthropic_api_key, openrouter_api_key (andromeda keys add)
+[State::NewSigningKey] andromedad makes a new signing key at its next start
+[State::LisaInUse] the target's lisa/ is in use (devices 1 · the Warden store 4 · the Warden rules 1 · memory 12 · settings 1 · andromedad's plugin and system skills 2); it must hold only what `sudo andromeda rescue factory-reset --level lisa` leaves (--yes does not override this)
+[State::UnknownGroup] [accounts] workspace_group names andromeda-ws, which is no group on this host
+[State::NothingToResume] no import was cut short: nothing to resume
+[State::FinishedEarlier] an earlier import (.import-5e0c) was finished and is now the volume's; this archive was not imported
+[State::ResumeFirst] an import was cut short (/tmp/t/home/.import-5e0c): run `sudo andromeda state import --resume` first, which finishes or rolls it back

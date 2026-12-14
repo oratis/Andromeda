@@ -192,7 +192,7 @@ section!(Limits {
 });
 
 section!(Approvals {
-    call_ttl_seconds: u64 = 600,
+    call_ttl_seconds: u64 = andromeda_lisa::DEFAULT_CALL_TTL_SECONDS,
     change_ttl_seconds: u64 = 86_400,
 });
 
@@ -223,7 +223,6 @@ section!(
     Sessions {
         checkpoint_every_records: u64 = 1000,
         cache_bytes: u64 = 16_777_216,
-        recent_calls_in_memory: u32 = 1024,
         idle_evict_seconds: u64 = 600,
         retain_closed_days: u32 = 7,
         retain_closed_max_bytes: u64 = 536_870_912,
@@ -783,10 +782,6 @@ impl DeploymentConfig {
             ("audit.retain_max_bytes", self.audit.retain_max_bytes),
             ("supervisor.stop_grace_seconds", sup.stop_grace_seconds),
             ("sessions.cache_bytes", self.sessions.cache_bytes),
-            (
-                "sessions.recent_calls_in_memory",
-                u64::from(self.sessions.recent_calls_in_memory),
-            ),
             (
                 "sessions.idle_evict_seconds",
                 self.sessions.idle_evict_seconds,

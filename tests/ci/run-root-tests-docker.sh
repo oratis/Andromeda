@@ -24,8 +24,9 @@ status=0
 extra=()
 anchors=detection
 sys_admin=0
-# The state volume's root tests (T03-15's offline audit log and T10-17's
-# rescue, #319 review) need no capability: they run in the default
+# The state volume's root tests (T03-15's offline audit log, T10-17's
+# rescue, #319 review, and T10-18's state export/import) need no
+# capability: they run in the default
 # container, the way most users run the image, and again with
 # CAP_SYS_ADMIN, where rescue's bind-mount test can mount (#342 review).
 volume=0
@@ -65,6 +66,7 @@ docker run --rm "${extra[@]}" \
       # plant reaching nothing root owns.
       cargo test -p andromeda-runtime --locked --test audit_offline || failed=1
       cargo test -p andromeda-cli --locked --test rescue || failed=1
+      cargo test -p andromeda-state --locked --test state_root || failed=1
     fi
     exit "$failed"
   ' || status=$?

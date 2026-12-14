@@ -125,7 +125,12 @@ fn io<'a>(
 
 /// Empty login scripts: `bash -lc` reads one of them for every hook, and a
 /// writable one could shadow `exec` or change `PATH` (T11 §4.2.3, §4.4.2).
-const LOGIN_SCRIPTS: [&str; 4] = [".bash_profile", ".bash_login", ".profile", ".bashrc"];
+const LOGIN_SCRIPTS: [&str; 4] = [
+    ".home/.bash_profile",
+    ".home/.bash_login",
+    ".home/.profile",
+    ".home/.bashrc",
+];
 
 /// Fixed `.gitconfig` for LISA's own repositories (SOUL, knowledge base).
 /// Hooks are disabled, so a repository LISA touches cannot run code as `lisa`.
@@ -145,10 +150,55 @@ pub const PLACEHOLDERS: [(&str, &str); 3] = [
     ("heartbeat.json", "{\"tasks\":[]}\n"),
 ];
 
-/// The Warden rules seed: trust the `andromeda` MCP server so its results do
-/// not taint every session (T11 §4.10).
-pub const WARDEN_RULES_SEED: &str = "{\"version\":1,\"categories\":{},\"tools\":{},\"targets\":{},\
-\"trustedMcpServers\":[\"andromeda\"]}\n";
+/// The Warden rules seed (T11 §4.10), written once at first initialization:
+/// trust the `andromeda` MCP server so its results do not taint every
+/// session. Nothing is loosened (coordinator, 2026-12-13): Warden cannot
+/// scope a rule to the workspace, LISA's own file tools run outside the
+/// executor (02 §6.3), and a loosening rule ignores whether a call is
+/// sandboxed. The upgrade check evaluates it with LISA's own policy
+/// (`conformance/upgrade/warden-seed-cases.json`).
+pub const WARDEN_RULES_SEED: &str = include_str!("../warden-rules.seed.json");
+
+/// The directories [`prepare_lisa_home`] makes below `LISA_HOME`.
+pub const SEED_DIRS: [&str; 4] = [".home", "plugins", "skills", "warden"];
+
+/// How a file [`prepare_lisa_home`] writes is kept afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seeded {
+    /// Written again before every start when it differs (`.home/`'s login
+    /// scripts and `.gitconfig`, `config.env`): its content is never state.
+    Fixed,
+    /// Written once; later content is a generation's (`mcp.json`,
+    /// `channels.json`, `heartbeat.json`).
+    Placeholder,
+    /// Written once into `warden/`, then LISA's (`warden/rules.json`).
+    Warden,
+}
+
+/// Every file [`prepare_lisa_home`] writes, relative to `LISA_HOME`, with
+/// its exact bytes and how it is kept: the one list the preparation writes
+/// from, and what `andromeda state import` compares a target's `lisa/`
+/// against (T10-18, #424: a fresh start's `lisa/` is factory-fresh).
+#[must_use]
+pub fn seed_files() -> Vec<(&'static str, &'static [u8], Seeded)> {
+    let mut out: Vec<(&'static str, &'static [u8], Seeded)> = LOGIN_SCRIPTS
+        .iter()
+        .map(|path| (*path, &b""[..], Seeded::Fixed))
+        .collect();
+    out.push((".home/.gitconfig", GITCONFIG.as_bytes(), Seeded::Fixed));
+    out.push(("config.env", CONFIG_ENV.as_bytes(), Seeded::Fixed));
+    out.extend(
+        PLACEHOLDERS
+            .iter()
+            .map(|(path, content)| (*path, content.as_bytes(), Seeded::Placeholder)),
+    );
+    out.push((
+        "warden/rules.json",
+        WARDEN_RULES_SEED.as_bytes(),
+        Seeded::Warden,
+    ));
+    out
+}
 
 /// Prepares `home` (`LISA_HOME`).
 ///
@@ -172,48 +222,44 @@ pub fn prepare_lisa_home(home: &Path, owners: &Owners) -> Result<PrepareReport, 
     };
 
     ensure_dir(home, &layout(""), owners, &mut report, true)?;
-    for dir in [".home", "plugins", "skills"] {
+    // `warden/` is made by `seed_warden`, private until its seed is in.
+    for dir in SEED_DIRS.iter().filter(|d| **d != "warden") {
         ensure_dir(&home.join(dir), &layout(dir), owners, &mut report, false)?;
     }
+    // Everything written comes from `seed_files`, the list `state import`
+    // compares against.
+    let seeds = seed_files();
     let dotfile = layout(".home/.profile");
-    for script in LOGIN_SCRIPTS {
+    for (path, bytes, _) in seeds.iter().filter(|s| s.0.starts_with(".home/")) {
         ensure_file(
-            &home.join(".home").join(script),
-            b"",
+            &home.join(path),
+            bytes,
             &dotfile,
             owners,
             Content::Fixed,
             &mut report,
         )?;
     }
-    ensure_file(
-        &home.join(".home/.gitconfig"),
-        GITCONFIG.as_bytes(),
-        &dotfile,
-        owners,
-        Content::Fixed,
-        &mut report,
-    )?;
     clean_home_dir(&home.join(".home"), &mut report)?;
-    ensure_file(
-        &home.join("config.env"),
-        CONFIG_ENV.as_bytes(),
-        &layout("config.env"),
-        owners,
-        Content::Fixed,
-        &mut report,
-    )?;
-    for (name, placeholder) in PLACEHOLDERS {
+    for (path, bytes, kind) in &seeds {
+        let content = match kind {
+            _ if path.starts_with(".home/") => continue,
+            Seeded::Fixed => Content::Fixed,
+            Seeded::Placeholder => Content::Placeholder,
+            Seeded::Warden => {
+                seed_warden(home, owners, path, bytes, &mut report)?;
+                continue;
+            }
+        };
         ensure_file(
-            &home.join(name),
-            placeholder.as_bytes(),
-            &layout(name),
+            &home.join(path),
+            bytes,
+            &layout(path),
             owners,
-            Content::Placeholder,
+            content,
             &mut report,
         )?;
     }
-    seed_warden(home, owners, &mut report)?;
     Ok(report)
 }
 
@@ -402,10 +448,10 @@ fn ensure_file(
 /// if `.home/` was ever writable by `lisa`; fixing the mode later does not
 /// remove what was written.
 fn clean_home_dir(dir: &Path, report: &mut PrepareReport) -> Result<(), PrepareError> {
-    let managed: Vec<&str> = LOGIN_SCRIPTS
-        .iter()
-        .copied()
-        .chain([".gitconfig"])
+    // The files `seed_files` puts in `.home/`.
+    let managed: Vec<&str> = seed_files()
+        .into_iter()
+        .filter_map(|(path, ..)| path.strip_prefix(".home/"))
         .collect();
     let entries = fs::read_dir(dir).map_err(io("list", dir))?;
     for entry in entries {
@@ -456,23 +502,20 @@ pub(crate) fn write_atomic(
     result
 }
 
+/// `warden/` and its seed `seed` (a path below `LISA_HOME`, in `warden/`)
+/// with `bytes`.
 fn seed_warden(
     home: &Path,
     owners: &Owners,
+    seed: &str,
+    bytes: &[u8],
     report: &mut PrepareReport,
 ) -> Result<(), PrepareError> {
     const MODE: u32 = 0o2770;
     let dir = home.join("warden");
-    let rules = dir.join("rules.json");
-    let write_seed = |rules: &Path| {
-        write_atomic(
-            rules,
-            WARDEN_RULES_SEED.as_bytes(),
-            owners.kernel_uid,
-            owners.harness_gid,
-            0o660,
-        )
-    };
+    let rules = home.join(seed);
+    let write_seed =
+        |rules: &Path| write_atomic(rules, bytes, owners.kernel_uid, owners.harness_gid, 0o660);
     match fs::symlink_metadata(&dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Seed while the directory is still private (0700), then open it
@@ -556,7 +599,7 @@ mod tests {
             assert_eq!(mode(&home.join(path)), expected, "{path}");
         }
         for script in LOGIN_SCRIPTS {
-            assert_eq!(fs::read(home.join(".home").join(script)).unwrap(), b"");
+            assert_eq!(fs::read(home.join(script)).unwrap(), b"");
         }
         assert_eq!(
             fs::read_to_string(home.join("config.env")).unwrap(),
@@ -570,6 +613,18 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(home.join("warden/rules.json")).unwrap())
                 .unwrap();
         assert_eq!(seed["trustedMcpServers"], serde_json::json!(["andromeda"]));
+        // Nothing loosened (coordinator, 2026-12-13): no category, tool or
+        // target rule, no origin scope; only the trusted server.
+        assert_eq!(
+            seed,
+            serde_json::json!({
+                "version": 1,
+                "categories": {},
+                "tools": {},
+                "targets": {},
+                "trustedMcpServers": ["andromeda"],
+            })
+        );
 
         let again = prepare_lisa_home(&home, &owners).unwrap();
         assert!(again.is_clean(), "{again:?}");

@@ -681,8 +681,10 @@ ok STATELESS
 
 # --- 8. LISA version (the setuid and secret scans are their own scripts) ---------------------
 lock="$(toml_value "${root}/integrations/lisa/lisa.lock.toml" lisa version)"
-package="$(in_container cat /usr/lib/andromeda/lisa/current/package.json)" \
-    || fail "cannot read /usr/lib/andromeda/lisa/current/package.json"
+# Where andromedad's preflight reads it (launch.rs `lisa_package`): runtime/
+# installed by npm ci (T11 §4.2.1).
+package="$(in_container cat /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json)" \
+    || fail "cannot read /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json"
 installed="$("${PYTHON}" -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "${package}")"
 [[ "${installed}" == "${lock}" ]] || fail "LISA ${installed} is installed; lisa.lock.toml pins ${lock}"
 ok LISA_VERSION "version=${installed}"
@@ -742,20 +744,18 @@ import json, sys
 # no longer skips, so no entry outlives its step. The posture is served
 # since startup step 7 (T07-9, T07-10): its checks are hard ones.
 PENDING_SKIPS = {
-    "sandbox": "T04-6:services-not-served",
-    "services": "T04-6:services-not-served",
+    "sandbox": "T04-6:spawner-not-reported",
     "providers": "T05-13:providers-not-served",
-    "generation": "T04-3:health-generation-null",
     "approvals": "T04-3:health-approvals-null",
     "disk": "T04-3:health-disk-null",
 }
 # Posture checks that fail in a default container until a step lands, the
 # same way: a failure of anything else fails, and so does an entry that no
-# longer fails. Without CAP_NET_ADMIN there is no egress control until the
-# egress proxy runs (T06-11), and tool processes reach the LISA web server on
-# the loopback (T07 reports it) until T11-10 hardens it.
+# longer fails. Tool processes reach the LISA web server on the loopback
+# (T07 reports it) until T11-10 hardens it. Without CAP_NET_ADMIN egress is
+# cooperative now that the egress proxy runs (T06 §4.9.3): posture.egress
+# warns, and a failure of it fails.
 PENDING_FAILS = {
-    "posture.egress": "T06-11:egress-proxy-not-started",
     "posture.lisa_web": "T11-10:lisa-web-loopback-trusted",
 }
 # Skips that are not a pending step: docker exec gives doctor no terminal.

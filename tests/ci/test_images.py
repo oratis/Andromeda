@@ -518,7 +518,8 @@ class LayerTests(unittest.TestCase):
 LOCK = {"node": {"version": "24.23.0"}, "lisa": {"version": "0.34.0"}}
 DOC = "usr/share/doc"
 NOTICES = DOC + "/andromeda/third-party"
-LISA_DIR = "usr/lib/andromeda/lisa/0.34.0"
+LISA_DIR = "usr/lib/andromeda/lisa"
+LISA_PKG = LISA_DIR + "/node_modules/@oratis/lisa"
 
 
 def andromeda_binary(*extra):
@@ -540,12 +541,15 @@ def image_files(drop=(), **replace):
                                 b'<li data-crate-unlinked="toml_writer@1.2.0">toml_writer 1.2.0</li>',
         NOTICES + "/node/LICENSE": b"Node.js licence",
         "usr/lib/andromeda/node/LICENSE": b"Node.js licence",
-        NOTICES + "/npm.txt": b"# name\tversion\tlicence\tpath\n@oratis/lisa\t0.34.0\tMIT\t.\n"
+        NOTICES + "/npm.txt": b"# name\tversion\tlicence\tpath\n"
+                              b"andromeda-lisa-runtime\t0.34.0\tApache-2.0\t.\n"
+                              b"@oratis/lisa\t0.34.0\tMIT\tnode_modules/@oratis/lisa\n"
                               b"a\t1.0.0\tISC\tnode_modules/a\n",
-        LISA_DIR + "/package.json": b'{"name": "@oratis/lisa", "version": "0.34.0"}',
+        # integrations/lisa/runtime/, as npm ci installs it (T11 §4.2.1).
+        LISA_DIR + "/package.json": b'{"name": "andromeda-lisa-runtime", "version": "0.34.0", "private": true}',
+        LISA_PKG + "/package.json": b'{"name": "@oratis/lisa", "version": "0.34.0"}',
         LISA_DIR + "/node_modules/a/package.json": b'{"name": "a", "version": "1.0.0"}',
         LISA_DIR + "/node_modules/a/lib/package.json": b'{"type": "module"}',
-        "usr/lib/andromeda/lisa/current": ("0.34.0", "sym"),
         "usr/bin/andromeda": andromeda_binary(),
         "usr/bin/andromedad": andromeda_binary(),
         "usr/bin/andromeda-sandbox": andromeda_binary(),
@@ -609,8 +613,14 @@ class SbomTests(unittest.TestCase):
         self.assertEqual([n for n, a in result.items() if a], ["Node notice"])
         result = self.check(files=image_files(**{"usr/bin/andromeda": elf([(b".text", b"x")])}))
         self.assertEqual(result["Rust in SBOM"], ["andromeda: no cargo auditable data"])
-        result = self.check(files=image_files(**{LISA_DIR + "/package.json": b'{"name": "@oratis/lisa", '
+        result = self.check(files=image_files(**{LISA_PKG + "/package.json": b'{"name": "@oratis/lisa", '
                                                                             b'"version": "0.33.0"}'}))
+        self.assertTrue(result["LISA in SBOM"])
+        # LISA where the daemon looks for it, not elsewhere (#391: the old
+        # lisa/<version> layout left preflight without a package.json).
+        result = self.check(files=image_files(drop={LISA_PKG + "/package.json"},
+                                              **{LISA_DIR + "/0.34.0/package.json":
+                                                 b'{"name": "@oratis/lisa", "version": "0.34.0"}'}))
         self.assertTrue(result["LISA in SBOM"])
 
     def test_an_unreviewed_crate_cannot_pass_as_not_compiled_in(self):
@@ -687,8 +697,8 @@ class SbomTests(unittest.TestCase):
 # The doctor checks a running container still skips, in the order the run
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
-                          ["APPROVALS", "DISK", "GENERATION", "POSTURE_EGRESS", "POSTURE_LISA_WEB",
-                           "PROVIDERS", "SANDBOX", "SERVICES"])
+                          ["APPROVALS", "DISK", "POSTURE_LISA_WEB",
+                           "PROVIDERS", "SANDBOX"])
 
 FAKE_DOCKER = r'''#!PYTHON
 import io, json, os, sys, tarfile
@@ -745,7 +755,7 @@ PS = """    1     0     0 /usr/bin/andromeda-init
     7     1     0 /usr/bin/andromeda-sandbox spawner
     9     7     0 /proc/self/exe apt-worker --config /etc/andromeda/andromedad.toml
     8     1   950 /usr/bin/andromedad --config /etc/andromeda/andromedad.toml
-   21     7   951 /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.js serve
+   21     7   951 /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js serve
    40     0     0 ps -eo pid=,ppid=,uid=,args=
 """
 DAEMON = env("FAKE_DAEMON", "present") == "present"
@@ -900,7 +910,10 @@ if command == "exec":
             if doctor == "started_and_failed":
                 offline["startup_failure"] = {"step": 5, "code": "x"}
             say(json.dumps({"health": None, "offline": offline, "checks": checks[:1]}) + "\n", 3)
-        pending = ["sandbox", "services", "generation", "approvals", "disk", "operator_tty"]
+        # GET /v2/services is served (#266): its services check answers; the
+        # sandbox one waits for the spawner in its components.
+        checks.append({"name": "services", "status": "pass", "message": ""})
+        pending = ["sandbox", "approvals", "disk", "operator_tty"]
         if doctor == "posture_not_served":
             pending.append("posture")
         if doctor == "providers_served":
@@ -919,8 +932,10 @@ if command == "exec":
         # fail in a default container until their steps land.
         if doctor != "posture_not_served":
             checks += [{"name": "posture.boundary", "status": "pass", "message": ""},
+                       # The egress proxy runs: cooperative without
+                       # CAP_NET_ADMIN, a warning (T07 §4.2).
                        {"name": "posture.egress",
-                        "status": "warn" if doctor == "egress_enforced" else "fail", "message": ""},
+                        "status": "fail" if doctor == "egress_uncontrolled" else "warn", "message": ""},
                        {"name": "posture.lisa_web", "status": "fail", "message": ""},
                        {"name": "posture.harness", "status": "warn", "message": ""}]
         say(json.dumps({"health": {}, "checks": checks}) + "\n", 8)
@@ -1179,8 +1194,8 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending=" + DOCTOR_PENDING,
                       result.stdout)
         self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
-        self.assertRegex(result.stdout,
-                         r"(?m)^ANDROMEDA_TEST_DOCTOR_POSTURE_EGRESS_PENDING reason=T06-11:egress-proxy-not-started$")
+        # The egress proxy runs (T06 §4.9.3): posture.egress only warns.
+        self.assertNotIn("DOCTOR_POSTURE_EGRESS", result.stdout)
         self.assertNotIn("DOCTOR_POSTURE_PENDING", result.stdout)
         self.assertNotIn("OPERATOR_TTY", result.stdout + result.stderr)
         self.assertIn("exec unit-boot-", "\n".join(c for c in self.calls() if "audit verify" in c))
@@ -1282,8 +1297,8 @@ class ScriptTests(unittest.TestCase):
             # does a pending failure that no longer fails.
             ({"FAKE_DOCTOR": "posture_not_served"}, "complete", complete,
              "skipped without a pending step: posture"),
-            ({"FAKE_DOCTOR": "egress_enforced"}, "complete", complete,
-             "no longer failing, clear PENDING_FAILS: posture.egress"),
+            ({"FAKE_DOCTOR": "egress_uncontrolled"}, "complete", complete,
+             "failed: posture.egress"),
         ]
         for env, name, run, message in cases:
             with self.subTest(env=env, run=name):

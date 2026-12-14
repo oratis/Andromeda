@@ -68,6 +68,11 @@ pub struct HookTiming {
 /// Longest supported confirmation lifetime (one week).
 const MAX_CALL_TTL_SECONDS: u64 = 7 * 24 * 3600;
 
+/// `[approvals] call_ttl_seconds` when the deployment configuration does
+/// not set it: the daemon's default (F04 §3.5), and what `andromeda state
+/// import` renders the plugin with (#424).
+pub const DEFAULT_CALL_TTL_SECONDS: u64 = 600;
+
 impl HookTiming {
     /// `<T> = (ttl + 60) × 1000`, `<W> = ttl + 30` (T11 §4.4.2).
     ///
@@ -465,6 +470,65 @@ fn check_prepared_dir(
 /// P2 leaves it, and [`PluginError::Prepare`] or [`PluginError::Io`] when
 /// the tree cannot be written or cleaned.
 pub fn materialize(
+    lisa_home: &Path,
+    files: &[PluginFile],
+    owners: &Owners,
+) -> Result<MaterializeReport, PluginError> {
+    materialize_inner(lisa_home, files, owners)
+}
+
+/// P3 (T11 §4.2.4) as `andromedad` runs it before every start of `lisa`,
+/// after [`crate::prepare_lisa_home`]: the plugin rendered from the
+/// installed templates (`Paths::defaults_lisa_plugin`) and written with
+/// [`materialize`], then the system skills with [`materialize_skills`].
+/// Returns what was reverted. [`p3_files`] is what it writes.
+///
+/// # Errors
+/// A template cannot be read, the timing or binary path is refused, or a
+/// file cannot be written.
+pub fn p3(
+    lisa_home: &Path,
+    paths: &Paths,
+    profile: HookProfile,
+    timing: HookTiming,
+    version: &str,
+    owners: &Owners,
+) -> Result<Vec<PathBuf>, PluginError> {
+    let templates = PluginTemplates::load(&paths.defaults_lisa_plugin())?;
+    let files = render(&templates, profile, timing, paths, version)?;
+    let plugin = materialize(lisa_home, &files, owners)?;
+    let skills = materialize_skills(lisa_home, owners)?;
+    Ok([plugin.reverted, skills.reverted].concat())
+}
+
+/// What [`p3`] writes, with the same inputs: every file, relative to
+/// `LISA_HOME`, with its exact bytes (the plugin under
+/// `plugins/andromeda/`, the system skills under `skills/`). `andromeda
+/// state import` compares a target's `lisa/` with it (#424).
+///
+/// # Errors
+/// A template cannot be read, or the timing or binary path is refused.
+pub fn p3_files(
+    paths: &Paths,
+    profile: HookProfile,
+    timing: HookTiming,
+    version: &str,
+) -> Result<Vec<(String, Vec<u8>)>, PluginError> {
+    let templates = PluginTemplates::load(&paths.defaults_lisa_plugin())?;
+    let mut out: Vec<(String, Vec<u8>)> = render(&templates, profile, timing, paths, version)?
+        .into_iter()
+        .map(|file| (format!("{ANDROMEDA_PLUGIN}/{}", file.path), file.content))
+        .collect();
+    out.extend(SYSTEM_SKILLS.iter().map(|(name, content)| {
+        (
+            format!("skills/{name}/SKILL.md"),
+            content.as_bytes().to_vec(),
+        )
+    }));
+    Ok(out)
+}
+
+fn materialize_inner(
     lisa_home: &Path,
     files: &[PluginFile],
     owners: &Owners,

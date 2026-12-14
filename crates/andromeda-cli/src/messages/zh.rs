@@ -4,8 +4,9 @@
 use std::fmt::Write as _;
 
 use super::{
-    BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg,
-    RescueTarget, Step, Who,
+    ApprovalsMsg, AuditMsg, BasisSignal, Code, ConsoleMsg, ConsoleState, DoctorMsg, ExecEnd,
+    ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, StateMsg, StateResumed,
+    Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -157,18 +158,33 @@ pub(super) fn render(message: &Msg) -> String {
             }
             text
         }
-        Msg::ApplyUnavailable { reason } => match reason.as_deref() {
-            Some("not_wired") => "这个版本的 andromedad 还不能应用变更：变更保持已批准。\
+        // `not_wired` 带 part：只有那一部分还不能生效，不是整个版本。
+        Msg::ApplyUnavailable {
+            reason: Some(reason),
+            part: Some(part),
+        } if reason == "not_wired" => {
+            format!("这个版本还不能应用对 {part} 的变更；变更保持已批准。")
+        }
+        Msg::ApplyUnavailable { reason, part } => {
+            let base = match reason.as_deref() {
+                Some("not_wired") => "这个版本的 andromedad 还不能应用变更：变更保持已批准。\
                                   在装上能应用变更的版本之前，再次应用也没有用。"
-                .to_owned(),
-            Some("components_not_ready") => {
-                "内核的部件还没有就绪：变更保持已批准。稍后再应用一次；\
+                    .to_owned(),
+                Some("components_not_ready") => {
+                    "内核的部件还没有就绪：变更保持已批准。稍后再应用一次；\
                                              参见 `andromeda doctor`。"
-                    .to_owned()
+                        .to_owned()
+                }
+                Some(other) => {
+                    format!("已批准的变更暂时无法生效（原因：{other}），变更保持已批准。")
+                }
+                None => "已批准的变更暂时无法生效，变更保持已批准。".to_owned(),
+            };
+            match part {
+                Some(part) => format!("{base}不能生效的部分：{part}。"),
+                None => base,
             }
-            Some(other) => format!("已批准的变更暂时无法生效（原因：{other}），变更保持已批准。"),
-            None => "已批准的变更暂时无法生效，变更保持已批准。".to_owned(),
-        },
+        }
         Msg::NeedsOperatorOther {
             principal,
             who: identity,
@@ -250,10 +266,14 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } => format!("andromedad 的应答无法读取：{detail}"),
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
+        Msg::Console(message) => console(message),
         Msg::Ops(message) => ops(message),
+        Msg::Approvals(message) => approvals(message),
+        Msg::Audit(message) => audit(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
+        Msg::State(message) => state(message),
     }
 }
 
@@ -569,6 +589,208 @@ fn keys(message: &KeysMsg) -> String {
             format!("删除 {name} 需要确认：没有可以确认的终端时请带 --yes。")
         }
         KeysMsg::Removed { name } => format!("已删除 {name}。"),
+        KeysMsg::FileNotOwned => "key 文件属于别的用户：必须属于你或 root。".to_owned(),
+        KeysMsg::SetupNeedsFlags => "setup --non-interactive 需要 --provider 与 --key-file。".to_owned(),
+        KeysMsg::SetupStopped => {
+            "Andromeda 处于紧急停止：没有写入任何东西。请先恢复（`andromeda resume`）。".to_owned()
+        }
+        KeysMsg::SetupNotServed { what, stored } => {
+            if *stored {
+                format!("这个 andromedad 还不提供 {what}：key 已保存，路由不变。")
+            } else {
+                format!("这个 andromedad 还不提供 {what}：没有写入任何东西。")
+            }
+        }
+        KeysMsg::SetupNotEnabled { provider } => format!(
+            "服务商 {provider} 未启用：setup --non-interactive 不启用服务商（交互式向导会）。没有写入任何东西。"
+        ),
+        KeysMsg::SetupNeedsModel { provider } => {
+            format!("需要 --model：内置注册表没有为 {provider} 提供推荐模型。没有写入任何东西。")
+        }
+        KeysMsg::SetupUnroutable { provider, prefix } => format!(
+            "LISA 无法把这个模型名路由到 {provider}（LISA 按 {prefix} 前缀识别该服务商）。请换一个模型。没有写入任何东西。"
+        ),
+        KeysMsg::SetupModelNotListed { provider, model } => format!(
+            "{model} 不在 {provider} 返回的模型列表中：key 已保存，路由不变（激活时的 model.route 验证会失败）。"
+        ),
+        KeysMsg::SetupRoutesKept => {
+            "已有路由，没给 --model：只录入了 key，路由不变。".to_owned()
+        }
+        KeysMsg::SetupActivated {
+            generation,
+            provider,
+            model,
+            change,
+        } => format!(
+            "已激活代际 {}（变更 {change}）：chat · plan · execute · triage · summarize → {provider} {model}。验证通过。",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string())
+        ),
+        KeysMsg::SetupNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+            stored,
+            enabling,
+        } => {
+            let state = if *withdrawn {
+                "已撤回它"
+            } else {
+                "没能撤回，它在等待批准，但批准它什么都不会应用"
+            };
+            let why = enabling.as_ref().map_or_else(String::new, |provider| {
+                format!("启用 {provider} 是 Ring 1 的放宽，只有主体分离为 full 时 T02 才不问就允许。")
+            });
+            let kept = if *stored { "key 已保存，路由不变。" } else { "路由不变。" };
+            format!(
+                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更：{state}。{why}{kept}"
+            )
+        }
+        KeysMsg::SetupRefused {
+            change,
+            reasons,
+            stored,
+        } => {
+            let kept = if *stored { "key 已保存，路由不变。" } else { "路由不变。" };
+            format!("andromedad 拒绝了变更 {change}（{reasons}）：{kept}")
+        }
+        KeysMsg::SetupRolledBack {
+            change,
+            reason,
+            stored,
+        } => {
+            let kept = if *stored {
+                "key 已保存，路由保持原样。"
+            } else {
+                "路由保持原样。"
+            };
+            format!("变更 {change} 已回滚：新代际没有通过验证（{reason}）。{kept}")
+        }
+        KeysMsg::SetupProvidersNotFactory {
+            change,
+            withdrawn,
+            stored,
+        } => {
+            let state = if *withdrawn {
+                "已撤回该变更".to_owned()
+            } else {
+                format!(
+                    "没能撤回该变更：它仍是已批准、未应用（POST /v2/changes/{change}/withdraw 可撤回）"
+                )
+            };
+            let kept = if *stored { "key 已保存。" } else { "" };
+            format!(
+                "启用服务商会替换整个 models/providers.toml，而变更 {change} 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。{state}，什么都没有应用。{kept}"
+            )
+        }
+        KeysMsg::SetupSuperseded { change } => {
+            format!("变更 {change} 等待期间有别的代际生效：它没有被应用。请再运行一次。")
+        }
+        KeysMsg::SetupUnverified {
+            generation,
+            change,
+            code,
+        } => format!(
+            "代际 {}（变更 {change}）已应用，但没有通过验证，也没能回滚（{code}）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string())
+        ),
+        KeysMsg::SetupUnknown { change, why } => format!(
+            "变更 {change} 已提交，但结果不知道（{why}）：`andromeda doctor` 显示当前代际。"
+        ),
+        KeysMsg::SetupNeedsTerminal => "setup 需要在终端上提问；脚本里请用 setup --non-interactive。".to_owned(),
+        KeysMsg::WizardTitle { version, first } => if *first { format!("Andromeda {version} · 首次配置") } else { format!("Andromeda {version} · 配置") },
+        KeysMsg::WizardIdentity { principal, uid } => match uid { Some(uid) => format!("身份     {principal}（uid {uid}）"), None => format!("身份     {principal}") },
+        KeysMsg::WizardPostureNote { config } => format!("         向导不修改姿态。要调严为 personal：编辑 {config} 的 [posture] force_kind，然后重启 andromedad。"),
+        KeysMsg::WizardState { keys, routed } => format!("现状     {}，{}。", if *keys == 0 { "没有已录入的 key".to_owned() } else { format!("{keys} 个服务商已录入 key") }, if *routed { "已有默认模型" } else { "没有默认模型" }),
+        KeysMsg::WizardStep { step, total } => format!("第 {step} 步 / 共 {total} 步  {}", match step { 1 => "选择服务商（之后可用 andromeda keys add 继续添加）", 2 => "录入 key", 3 => "选择默认模型", _ => "确认" }),
+        KeysMsg::WizardProviderRow {
+            index,
+            display,
+            id,
+            enabled,
+            menu,
+        } => {
+            let hint = match (enabled, menu) {
+                (true, _) => "",
+                (false, false) => "   当前未启用；在第 3 步设为默认服务商时，第 4 步一并启用",
+                (false, true) => "   当前未启用；录入 key 不会启用它（菜单 2 设为默认时一并启用）",
+            };
+            format!("  {index}) {display:<24} {id}{hint}")
+        }
+        KeysMsg::WizardEnableNeedsApproval { separation } => format!(
+            "主体分离为 {separation} 时，启用服务商需要批准，而 setup 还不能给：启用服务商的变更会被撤回（退出码 5）。"
+        ),
+        KeysMsg::WizardKeepsKey { name } => format!("{name} 保持不变。"),
+        KeysMsg::WizardKeyNotDeleted { name } => {
+            format!("andromedad 没有删除 {name}：它仍然保存着。")
+        }
+        KeysMsg::WizardChooseProviders => "输入编号，多个用逗号分隔: ".to_owned(),
+        KeysMsg::WizardBadChoice => "不是可选的一项，请重新输入。".to_owned(),
+        KeysMsg::WizardNoKeyNeeded { provider } => format!("{provider} 不需要 key。"),
+        KeysMsg::WizardRetryOptions { provider } => format!(
+            "  r) 重新输入   k) 保留并继续（之后用 andromeda keys test {provider} 复查）   s) 删除这个 key 并跳过该服务商"
+        ),
+        KeysMsg::WizardRetryPrompt => "选择 [r]: ".to_owned(),
+        KeysMsg::WizardNoKeyedProvider => "选中的服务商都没有 key：没有可选的默认模型。".to_owned(),
+        KeysMsg::WizardDefaultProvider { names } => format!(
+            "默认服务商  {}",
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| format!("{}) {n}", i + 1))
+                .collect::<Vec<_>>()
+                .join("   ")
+        ),
+        KeysMsg::WizardDefaultPrompt => "选择 [1]: ".to_owned(),
+        KeysMsg::WizardModelListTitle { provider, count, page, pages } => if *pages > 1 { format!("{provider} 的模型列表（来自服务商，{count} 个），第 {page}/{pages} 页（n 下一页，p 上一页）:") } else { format!("{provider} 的模型列表（来自服务商，{count} 个）:") },
+        KeysMsg::WizardModelRow { index, model, recommended } => format!("  {index}) {model}{}", if *recommended { "      ← 发行版推荐" } else { "" }),
+        KeysMsg::WizardModelHint => "  m) 手动输入模型 ID      / 输入关键字过滤".to_owned(),
+        KeysMsg::WizardModelListUnavailable { provider } => format!("{provider} 没有给出模型列表：请手动输入模型 ID。"),
+        KeysMsg::WizardStrongPrompt { default } => match default { Some(d) => format!("对话、规划与执行（strong 档）[{d}]: "), None => "对话、规划与执行（strong 档）: ".to_owned() },
+        KeysMsg::WizardSmallPrompt => "后台小任务（small 档：分诊、分类、摘要；回车 = 与上面相同）: ".to_owned(),
+        KeysMsg::WizardManualPrompt => "模型 ID: ".to_owned(),
+        KeysMsg::WizardUnroutable { provider, prefix } => format!("LISA 无法把这个模型名路由到 {provider}（LISA 按 {prefix} 前缀识别该服务商）。请换一个模型。"),
+        KeysMsg::WizardNotListed { provider, model } => format!("{model} 不在 {provider} 返回的模型列表中，仍要使用？[y/N]: "),
+        KeysMsg::WizardPlanTitle => "将生成一个新代际，内容：".to_owned(),
+        KeysMsg::WizardPlanStrong { provider, model } => {
+            format!("  models/routes.toml   chat · plan · execute（对话、规划、执行）   {provider}   {model}")
+        }
+        KeysMsg::WizardPlanSmall { provider, model } => {
+            format!("                       triage · summarize（分诊、摘要）      {provider}   {model}")
+        }
+        KeysMsg::WizardPlanEnable { provider } => {
+            format!("  models/providers.toml   启用 {provider}（替换整个文件；它现在只有出厂内容）")
+        }
+        KeysMsg::WizardPlanRestart => {
+            "LISA 会重启一次以使用新路由；进行中的对话由 LISA 自行恢复。".to_owned()
+        }
+        KeysMsg::WizardConfirm => "继续？[Y/n]: ".to_owned(),
+        KeysMsg::WizardActivated { generation, change } => format!("已激活代际 {}（变更 {change}），验证通过。", generation.map_or_else(|| "?".to_owned(), |g| g.to_string())),
+        KeysMsg::WizardDone => "完成。查看用量：andromeda usage。管理 key：andromeda keys list。".to_owned(),
+        KeysMsg::WizardEnded { stored } => if stored.is_empty() { "已中止：什么都没有录入，也没有写路由。再运行 andromeda setup 继续。".to_owned() } else { format!("已中止：已录入的 key 保留（{}）；没有写路由。再运行 andromeda setup 选择默认模型。", stored.join("、")) },
+        KeysMsg::WizardCannotEnablePriced { provider } => format!(
+            "无法在这里启用 {provider}：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。"
+        ),
+        KeysMsg::WizardViewsDiffer { providers, routes } => format!(
+            "andromedad 的服务商（代际 {providers}）与路由（代际 {routes}）来自不同的代际：请再运行 andromeda setup。"
+        ),
+        KeysMsg::WizardCannotEnable { provider } => format!("无法在这里启用 {provider}：models/providers.toml 已有别的覆盖，向导不改写它们。"),
+        KeysMsg::WizardMenuPrompt => "选择: ".to_owned(),
+        KeysMsg::WizardMenu => "1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出".to_owned(),
+        KeysMsg::WizardCurrentProvider { id, key, enabled } => format!("  {id:<12} {}{}", if *key { "已录入 key" } else { "没有 key" }, if *enabled { "" } else { " · 未启用" }),
+        KeysMsg::WizardCurrentRoute { purpose, provider, model } => format!("  路由 {purpose:<10} → {provider} {model}"),
+        KeysMsg::SetupUnclear {
+            field,
+            change,
+            stored,
+        } => match (change, stored) {
+            (Some(change), _) => format!(
+                "andromedad 关于变更 {change} 的应答里没有 {field}：key 已保存，什么都没有应用。"
+            ),
+            (None, true) => format!(
+                "andromedad 对变更的应答里没有 {field}：key 已保存，不知道变更是否已提交，什么都没有应用。"
+            ),
+            (None, false) => format!("andromedad 的应答里没有 {field}：没有写入任何东西。"),
+        },
         KeysMsg::KeyWorks {
             provider,
             status,
@@ -701,6 +923,158 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
         (Some(since), None) => format!("（自 {since} 起）"),
         (None, Some(by)) => format!("（由 {by} 发起）"),
         (None, None) => String::new(),
+    }
+}
+
+fn seq_text(seq: Option<u64>) -> String {
+    seq.map(|seq| format!("审计序号 {seq}。"))
+        .unwrap_or_default()
+}
+
+// 每条消息一个分支。
+#[allow(clippy::too_many_lines)]
+fn approvals(message: &ApprovalsMsg) -> String {
+    match message {
+        ApprovalsMsg::BadId => "需要待确认事项的 ID，或至少它的前 8 个字符。".to_owned(),
+        ApprovalsMsg::NoSuchItem => "最近 200 个待确认事项里没有以此开头的 ID。".to_owned(),
+        ApprovalsMsg::Ambiguous { count } => format!("有 {count} 个事项以此开头；请多给几位。"),
+        ApprovalsMsg::NoneListed { state } => format!("没有待确认事项（{state}）。"),
+        ApprovalsMsg::ListHeader => "ID\t种类\t风险\t污点\t剩余\t会话\t摘要".to_owned(),
+        ApprovalsMsg::Yes => "是".to_owned(),
+        ApprovalsMsg::No => "否".to_owned(),
+        ApprovalsMsg::ListFooter { pending } => {
+            format!("{pending} 项待确认。详情：andromeda approvals show <ID>")
+        }
+        ApprovalsMsg::WatchHeader { at } => format!("— 更新于 {at} —"),
+        ApprovalsMsg::Title { id, state, left } => match left {
+            Some(left) => format!("待确认事项 {id}  状态 {state} · 剩余 {left}"),
+            None => format!("待确认事项 {id}  状态 {state}"),
+        },
+        ApprovalsMsg::Facts {
+            kind,
+            risk,
+            session,
+            origin,
+            generation,
+        } => {
+            let mut text = format!("种类 {kind} · 风险 {risk}");
+            if let Some(session) = session {
+                let _ = write!(text, " · 会话 {session}");
+                if let Some(origin) = origin {
+                    let _ = write!(text, "（{origin}）");
+                }
+            }
+            if let Some(generation) = generation {
+                let _ = write!(text, " · 代际 {generation}");
+            }
+            text
+        }
+        ApprovalsMsg::Tainted { sources, dropped } => {
+            let mut text = "污点：该会话读入过不可信内容".to_owned();
+            if sources.is_empty() && *dropped == 0 {
+                text.push_str("（来源未报告）");
+            } else if !sources.is_empty() {
+                let _ = write!(text, " —— {}", sources.join("；"));
+            }
+            if *dropped > 0 {
+                let _ = write!(text, "（另有 {dropped} 个来源未列出）");
+            }
+            text
+        }
+        ApprovalsMsg::Untrusted { text } => format!("harness 自述（不可信）  {text}"),
+        ApprovalsMsg::OperationsTitle => "变更涉及的文件：".to_owned(),
+        ApprovalsMsg::ActionsTitle => "内核解析出的动作：".to_owned(),
+        ApprovalsMsg::Reasons { reasons } => format!("需要确认的原因  {}", reasons.join("；")),
+        ApprovalsMsg::Tool { name } => format!("工具            {name}"),
+        ApprovalsMsg::SessionGrants { grants } => {
+            format!("选 --scope session 时本会话内还将允许  {}", grants.join("；"))
+        }
+        ApprovalsMsg::ConfirmsForSession => {
+            "批准同时为本会话确认下列各项（之后同样的调用不再询问）：".to_owned()
+        }
+        ApprovalsMsg::ConfirmsForSessionKey { key } => format!("  - {key}"),
+        ApprovalsMsg::ConfirmsForSessionUnknown => {
+            "批准是否还为本会话确认了别的：未知（andromedad 没有说）".to_owned()
+        }
+        ApprovalsMsg::Binds { text } => format!("摘要还绑定了    {text}"),
+        ApprovalsMsg::Scopes { scopes } => format!("可选范围        {}", scopes.join(" | ")),
+        ApprovalsMsg::Digest { short } => format!("摘要            sha256 {short}"),
+        ApprovalsMsg::AskStats {
+            asked,
+            denied,
+            minutes,
+        } => format!("本会话最近 {minutes} 分钟内被询问 {asked} 次，拒绝 {denied} 次。"),
+        ApprovalsMsg::NotPending { state } => {
+            format!("该事项已不是待确认状态（现在是 {state}）；没有发出任何决定。")
+        }
+        ApprovalsMsg::NotThisDigest => "给出的摘要不是该事项的；没有发出任何决定。".to_owned(),
+        ApprovalsMsg::DigestDiffers => {
+            "该事项的摘要与本 CLI 按它绑定的内容算出的不符；没有发出任何决定。请报告此问题。"
+                .to_owned()
+        }
+        ApprovalsMsg::CannotVerify { kind } => {
+            format!("本 CLI 不能核对 {kind} 类的摘要，所以不批准这个事项。拒绝可以在这里做。")
+        }
+        ApprovalsMsg::ChangeDiffers { what } => format!(
+            "andromedad 对这个变更的记录与该事项不符（{what}）；没有发出任何决定。请报告此问题。"
+        ),
+        ApprovalsMsg::ChangeNotAwaiting { state } => {
+            format!("这个变更已不在等待批准（现在是 {state}）；没有发出任何决定。")
+        }
+        ApprovalsMsg::Approved { scope, seq } => format!("已批准（{scope}）。{}", seq_text(*seq)),
+        ApprovalsMsg::Denied { seq } => format!("已拒绝。{}", seq_text(*seq)),
+        ApprovalsMsg::Replaced => {
+            "该事项在显示之后变了（andromedad 记的摘要不同）；请重新查看。".to_owned()
+        }
+        ApprovalsMsg::AgentSurface { evidence } => format!(
+            "andromedad 拒绝了：这个终端属于 agent 的桌面（{evidence}）。请在操作员自己的终端里决定。"
+        ),
+        ApprovalsMsg::AgentSurfaceNoNewPrivs { evidence } => format!(
+            "andromedad 拒绝了：当前 shell 带着 no_new_privs，与 agent 起的每个进程一样，所以不接受从这里\
+             做出的决定（{evidence}）。常见原因：容器以 --security-opt no-new-privileges 启动（docker \
+             exec 进来的 shell 会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。请换一个\
+             不带它的 shell 来批准。"
+        ),
+        ApprovalsMsg::NeedsDigest => "没有终端时，approve 与 deny 必须给出完整 ID 与 --digest\
+                                      （`andromeda approvals show --json <ID>` 里都有）；--yes 不能代替。"
+            .to_owned(),
+        ApprovalsMsg::HarnessContext => "设置了 ANDROMEDA_SESSION 的环境里不运行 approve：那是 \
+                                         harness 的上下文，andromedad 同样会拒绝。请在操作员的终端里批准。"
+            .to_owned(),
+        ApprovalsMsg::ScopeNotOffered { offered } => {
+            format!("没有提供这个范围；该事项提供：{}。", offered.join("、"))
+        }
+        ApprovalsMsg::CodePrompt { code, tainted } => format!(
+            "{}输入确认码 {code} 批准，直接回车取消: ",
+            if *tainted {
+                "该会话读入过不可信内容。"
+            } else {
+                ""
+            }
+        ),
+        ApprovalsMsg::Cancelled => "没有做出任何决定。".to_owned(),
+        ApprovalsMsg::ReasonTooLong => "原因超过 500 个字符。".to_owned(),
+        ApprovalsMsg::DenyPrompt => "按回车拒绝，Ctrl-D 取消: ".to_owned(),
+    }
+}
+
+fn audit(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::NoRecords => "没有匹配的审计记录".to_owned(),
+        AuditMsg::More {
+            after_seq: Some(seq),
+            ..
+        } => format!("可能还有匹配的记录；保持同样的过滤条件，用 --after-seq {seq} 继续"),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!("可能还有更早的匹配记录；保持同样的过滤条件，用 --before-seq {seq} 继续"),
+        AuditMsg::More { .. } => {
+            "可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页"
+                .to_owned()
+        }
+        AuditMsg::ScanLimitHit => "andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录".to_owned(),
+        AuditMsg::Reconnecting { seconds } => format!("andromedad 没有应答；{seconds} 秒后重试"),
     }
 }
 
@@ -840,6 +1214,19 @@ fn doctor(message: &DoctorMsg) -> String {
             crate::client::API_VERSION
         ),
         DoctorMsg::NotServed => "这个 andromedad 还不报告这一项".to_owned(),
+        DoctorMsg::ProbeUnreachable { detail } => format!(
+            "andromedad 不应答（{detail}）。环境报告由 andromedad 采集，带着特权助手的沙箱事实与部署姿态；\
+             不经它能查的内容请用 `andromeda doctor`。"
+        ),
+        DoctorMsg::ProbeNotServed => {
+            "这个 andromedad 还不提供 GET /v2/posture，没有环境报告可显示".to_owned()
+        }
+        DoctorMsg::ProbeHidden { principal } => format!(
+            "环境报告只给 operator 与 host 看（挂载的根路径里可能有宿主的用户名）；你是 {principal} 主体"
+        ),
+        DoctorMsg::ProbeNotCollected => {
+            "andromedad 还没有环境报告：启动第 7 步采集之前，姿态一直是待定".to_owned()
+        }
         DoctorMsg::NotVisible { principal } => format!("不向 {principal} 主体显示"),
         DoctorMsg::RequestFailed { detail } => format!("无法读取：{detail}"),
         DoctorMsg::NotReported => "andromedad 没有报告这一项".to_owned(),
@@ -880,7 +1267,11 @@ fn doctor(message: &DoctorMsg) -> String {
             other => format!("出网控制 {other}：出站流量不受控制"),
         },
         DoctorMsg::LimitsDelegated => "cgroup 限额已委派".to_owned(),
-        DoctorMsg::LimitsNotDelegated => "cgroup 未委派：限额退回 rlimit".to_owned(),
+        DoctorMsg::LimitsNotDelegated => "cgroup 未委派：每次执行的 cgroup 限额与批准来源检查第 2 条都不可用\
+                                          （限额退回 rlimit）。默认的 Docker 容器无法委派；请改用 VM 单元\
+                                          （Delegate=yes），或把 [spawner] cgroup_base 设为一个属 root、\
+                                          cpu、memory 与 pids 控制器可用的子树"
+            .to_owned(),
         DoctorMsg::Resources {
             cpu_millis,
             memory_bytes,
@@ -1006,6 +1397,16 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::ProcReadable => "/proc 能看到其他进程".to_owned(),
         DoctorMsg::ProcHidden => "/proc 以 hidepid 挂载，无法核对批准来自哪里".to_owned(),
         DoctorMsg::NoProc => "这里没有 /proc".to_owned(),
+        DoctorMsg::NoNewPrivsClear => "当前 shell 没有 no_new_privs".to_owned(),
+        DoctorMsg::NoNewPrivsSet => "当前 shell 带着 no_new_privs，与 agent 的进程一样：andromedad \
+                                     会拒绝从这里做出的每个批准决定（失败关闭）。常见原因：容器以 \
+                                     --security-opt no-new-privileges 启动（docker exec 进来的 shell \
+                                     会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。\
+                                     请换一个不带它的 shell 来批准"
+            .to_owned(),
+        DoctorMsg::NoNewPrivsUnknown => "读不到当前 shell 或其某个上级进程的 NoNewPrivs：andromedad 会拒绝\
+                                         从这里做出的每个批准决定"
+            .to_owned(),
         DoctorMsg::TerminalPrivate => "当前终端的属组不可写".to_owned(),
         DoctorMsg::TerminalGroupWritable => "其他用户可以写入当前终端：运行 `mesg n`".to_owned(),
         DoctorMsg::NoTerminal => "不是在终端里运行".to_owned(),
@@ -1150,6 +1551,9 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RestoreOnline => {
             "restore-backup 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。".to_owned()
         }
+        RescueMsg::ResetImportPending { staging } => format!(
+            "有一次导入中断了（{staging}）；现在重置可能清掉它已放好的内容：请先运行 `sudo andromeda state import --resume`"
+        ),
         RescueMsg::RestoreFailed { code, error } => format!(
             "还原没有完成（{code}）：{error}。被拒绝的还原什么都没改；做到一半停下的，再运行同一条命令即从停下处继续。"
         ),
@@ -1167,9 +1571,6 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::ResetDone { removed, left: 0 } => format!("出厂重置完成：删除了 {removed} 项。"),
         RescueMsg::ResetDone { removed, left } => format!(
             "出厂重置完成：删除了 {removed} 项，留下 {left} 项（见上；属于状态卷的请手工删除）。"
-        ),
-        RescueMsg::ResetDirectPending { level } => format!(
-            "直接模式下的 factory-reset --level {level} 需要 T08 的离线代际接口，本版还没有：什么都没改。andromedad 运行时可以在线做 --level harness。"
         ),
         RescueMsg::ResetOnlineOnlyHarness { level } => {
             format!("factory-reset --level {level} 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。")
@@ -1288,6 +1689,142 @@ fn rescue(message: &RescueMsg) -> String {
                                 VM 上运行 `systemctl start andromedad`。"
                 .to_owned()
         }
+        RescueMsg::RollbackPrompt { current, to } => format!(
+            "将生成一个新代际，内容等于代际 {to}（当前是 {}）。不跑软件包步骤，现在和下次启动都不验证它。继续？[y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::ResetRoutesPrompt { current } => format!(
+            "将生成一个新代际，把 models/providers.toml 与 models/routes.toml 换回出厂层的内容（当前是 {}）。继续？[y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::LisaPrompt { kept } => format!(
+            "LISA_HOME 下所有不受代际跟踪的内容都会被删除：LISA 的记忆、SOUL、会话与任务。受跟踪的 {kept} 个路径保留。输入 lisa 继续："
+        ),
+        RescueMsg::NoGood => "没有标记为良好的代际（generations/good 不存在）：用 --to <N> 指定一个。".to_owned(),
+        RescueMsg::StoreRecoveryPending => {
+            "之前有一次生效被中断，andromedad 下次启动时会把它做完。先启动一次 andromedad，再重新运行这一步。什么都没有改动。".to_owned()
+        }
+        RescueMsg::StoreRefused { code, error } => format!("能力存储拒绝了这一步（{code}）：{error}"),
+        RescueMsg::DriftAdopted { generation, count } => format!(
+            "LISA 改过 {count} 个技能文件：代际 {generation} 把它们收进来，并标记为有污点（是 LISA 写的）。"
+        ),
+        RescueMsg::DriftReverted { count } => format!("LISA 改过的 {count} 个受保护路径已还原。"),
+        RescueMsg::DriftUnreverted { path, error, more } => format!(
+            "{path} 没能还原（{error}）{}：回滚没有执行。",
+            if *more > 0 {
+                format!("，另有 {more} 个也没有")
+            } else {
+                String::new()
+            }
+        ),
+        RescueMsg::NotRecorded { error } => format!(
+            "它的审计记录写不进去（{error}）。已做的不会撤回；新代际的日志也留着，andromedad 下次启动时补记（标为 recovered）。"
+        ),
+        RescueMsg::RolledBack { generation, to } => {
+            format!("代际 {generation} 已激活，内容等于代际 {to}。")
+        }
+        RescueMsg::StoreLeaves => {
+            "没有跑软件包步骤，也没有验证新代际，下次启动也不会。andromedad 起来后用 `andromeda doctor` 检查。".to_owned()
+        }
+        RescueMsg::RoutesReset { generation } => format!(
+            "代际 {generation} 已激活：models/providers.toml 与 models/routes.toml 已换回出厂层的内容。"
+        ),
+        RescueMsg::RoutesAlready => "模型路由已经是出厂层的内容：没有可重置的。".to_owned(),
+        RescueMsg::RollbackAlready => "那个代际的内容已经在生效：没有可回滚的。".to_owned(),
+        RescueMsg::LisaRemoved { path } => format!("已删除：{path}"),
+        RescueMsg::LisaCleared { count } => {
+            format!("已从 LISA_HOME 删除 {count} 个路径；受代际跟踪的保留。")
+        }
+        RescueMsg::RoutesOnlinePrompt { current, files } => format!(
+            "andromedad 在运行：将经一次变更在新代际里把 {files} 换成出厂的内容（当前是 {}），并像对待任何一次生效那样验证；andromedad 要求批准时撤回变更，什么都不应用。继续？[y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RoutesOnlineRefused { change, reasons } => {
+            format!("andromedad 拒绝了变更 {change}（{reasons}）：模型路由没有改动。")
+        }
+        RescueMsg::RoutesOnlineApplied { generation, change } => format!(
+            "代际 {} 已激活（变更 {change}）：模型路由回到出厂的内容，代际通过了验证。",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineRolledBack { change, reason } => {
+            format!("变更 {change} 已回滚：新代际没有通过验证（{reason}）。模型路由保持原样。")
+        }
+        RescueMsg::RoutesOnlineSuperseded { change } => {
+            format!("变更 {change} 等待期间有别的代际生效：它没有被应用。请再运行一次。")
+        }
+        RescueMsg::RoutesOnlineUnknown { change, why } => format!(
+            "变更 {change} 已提交，但结果不知道（{why}）：`andromeda rescue status` 显示当前代际。"
+        ),
+        RescueMsg::RoutesOnlineUnverified {
+            generation,
+            change,
+            code,
+        } => format!(
+            "代际 {}（变更 {change}）已应用，但没有通过验证，也没能回滚（{code}）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "已撤回它"
+            } else {
+                "没能撤回，它在等待批准，但批准它什么都不会应用"
+            };
+            format!(
+                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更（它无法核对变更的摘要）：{state}。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
+            )
+        }
+        RescueMsg::RoutesOnlineUnclear {
+            field,
+            change,
+            submitted,
+        } => match change {
+            Some(change) => format!(
+                "andromedad 关于变更 {change} 的应答里没有 {field}：什么都没有应用；`andromeda rescue status` 显示当前代际。"
+            ),
+            None if *submitted => format!(
+                "andromedad 对变更的应答里没有 {field}：不知道它是否已提交，什么都没有应用。"
+            ),
+            None => format!("andromedad 的应答里没有 {field}：什么都没有提交。"),
+        },
+        RescueMsg::RoutesOnlineMoved { view, current } => format!(
+            "生效中的视图是代际 {}，andromedad 的当前代际是 {current}：有代际正在激活。什么都没有提交；请再运行一次。",
+            or_unknown(*view)
+        ),
+        RescueMsg::RoutesPinned => "在线完成：这两个文件保留着等于今天出厂内容的覆盖，所以之后镜像更新若改了它们，仍保留这份内容（记作出厂更新的冲突项）。停掉 andromedad 后运行 `andromeda rescue reset-routes` 则会去掉覆盖。".to_owned(),
+        RescueMsg::ChangesNotServed => {
+            "这个 andromedad 还不提供 /v2/changes：什么都没有改动。".to_owned()
+        }
+        RescueMsg::RollbackOnlinePrompt { current, to } => format!(
+            "将生成一个新代际，内容等于代际 {to}（当前是 {}）；andromedad 像对待任何一次生效那样验证它。继续？[y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RollbackDone { generation } => format!(
+            "代际 {} 已激活；andromedad 像对待任何一次生效那样验证它。",
+            or_unknown(*generation)
+        ),
+        RescueMsg::GenerationUnknown { generation } => format!(
+            "没有代际 {generation}（从未生成，或已被清理）：当前与良好的代际见 `andromeda rescue status`。什么都没有改动。"
+        ),
+        RescueMsg::DriftNotRecorded { error } => format!(
+            "drift.reverted 写不进审计日志（{error}）：LISA 改过的内容已还原，但回滚没有执行。"
+        ),
+        RescueMsg::LisaLeft { path, why } => format!("没有删除：{path}（{why}）"),
+        RescueMsg::LisaNotCleared { left } => format!(
+            "LISA 的 {left} 个路径删不掉（见上）：LISA_HOME 还没有回到出厂状态。以 root 重新运行，或手工删除它们。"
+        ),
+        RescueMsg::SafeModeStays => {
+            "安全模式仍然开着（kernel/safe-mode）：andromedad 启动后仍会扣住它点名的服务。确认这个代际是你要的之后，用 `andromeda rescue clear-safe-mode` 清除。".to_owned()
+        }
+        RescueMsg::RollbackNeedsTarget => {
+            "rescue rollback 需要 --last-good 或 --to <N>（N 至少为 1）。".to_owned()
+        }
+        RescueMsg::RollbackNotServed => {
+            "这个 andromedad 还不提供 POST /v2/generations/rollback：什么都没改。停掉它，在直接模式里运行 `rescue rollback`。".to_owned()
+        }
         RescueMsg::Online {
             status,
             generation,
@@ -1309,4 +1846,594 @@ fn gib(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss, reason = "a display value, one decimal")]
     let gib = bytes as f64 / f64::from(1u32 << 30);
     format!("{gib:.1} GiB")
+}
+
+/// 导出时略去的一类文件（`EXPORT.json` 里的名字）。
+fn excluded_class(class: &str) -> &str {
+    match class {
+        "lisa_secret_store" => "LISA 的密钥库",
+        "lisa_pairing" => "LISA 的配对信息",
+        "lisa_accounts" => "LISA 的账户与登录",
+        "lisa_push" => "LISA 的推送登记",
+        "lisa_tokens" => "LISA 连接器的令牌",
+        "lisa_fleet" => "LISA 的设备群身份",
+        "lisa_config" => "LISA 的 config.env",
+        "lisa_sessions" => "LISA 的会话",
+        "audit_quarantine" => "审计隔离区",
+        "scratch" => "锁与中断的写入",
+        "ledger_folded" => "已折叠的账本文件",
+        "link" => "LISA 文件与工作区里的链接",
+        other => other,
+    }
+}
+
+fn lisa_class(class: &str) -> &str {
+    match class {
+        "pairing" => "配对信息",
+        "devices" => "设备",
+        "warden_store" => "Warden 存储",
+        "accounts" => "账户",
+        "memory" => "记忆",
+        "sessions" => "会话",
+        "other_credentials" => "其他凭据",
+        "warden_rules" => "Warden 规则",
+        "settings" => "设置",
+        "plugins" => "andromedad 的插件与系统技能",
+        "other" => "其他文件",
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn state(message: &StateMsg) -> String {
+    let count = |n: Option<u64>| n.map_or_else(|| "无".to_owned(), |n| n.to_string());
+    match message {
+        StateMsg::NeedsRoot => "state export 与 state import 需要 root：请用 sudo 运行".to_owned(),
+        StateMsg::Held { pid } => format!(
+            "kernel/.lock 被 {pid} 持有：andromedad、rescue 或另一条 state 命令正在运行；请先停掉它"
+        ),
+        StateMsg::NeverStarted { home } => {
+            format!("andromedad 从未在 {home} 上启动过：没有可导出的状态")
+        }
+        StateMsg::Locked {
+            home,
+            created: false,
+        } => {
+            format!("andromedad 未运行，已取得状态卷锁（{home}）")
+        }
+        StateMsg::Locked {
+            home,
+            created: true,
+        } => format!("andromedad 从未在 {home} 上启动过：已建好 kernel/ 与它的锁，属主为内核账户"),
+        StateMsg::OutputExists { path } => {
+            format!("{path} 已存在；请给一个新路径（导出从不覆盖文件）")
+        }
+        StateMsg::OutputInVolume { path } => {
+            format!("{path} 在状态卷上；请把导出写到别处")
+        }
+        StateMsg::StdoutTerminal => {
+            "拒绝把导出包的内容写到终端：请给一个路径，或把 stdout 重定向".to_owned()
+        }
+        StateMsg::StdoutJson => "--json 不能与 `-` 同用：导出包本身写到 stdout".to_owned(),
+        StateMsg::ArchiveMissing { path } => format!("{path} 不存在"),
+        StateMsg::Exported {
+            generations,
+            current,
+            audit,
+            sessions,
+            workspace,
+        } => format!(
+            "导出：代际 {generations} 个（当前 {}）· {} · LISA 的目录{}{}",
+            count(*current),
+            audit.map_or_else(|| "审计日志未包含".to_owned(), |n| format!("审计 {n} 条")),
+            if *sessions { "（含会话）" } else { "" },
+            if *workspace { " · 工作区" } else { "" },
+        ),
+        StateMsg::LeftOut { workspace } => format!(
+            "不含：密钥、内核签名密钥、会话、待确认事项与变更、{}日志",
+            if *workspace { "" } else { "工作区、" }
+        ),
+        StateMsg::Excluded { counts } => format!(
+            "略去：{}",
+            counts
+                .iter()
+                .map(|(class, n)| format!("{} {n} 个", excluded_class(class)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+        StateMsg::Written {
+            path,
+            bytes,
+            sha256,
+        } => {
+            format!("已写入 {path}：{bytes} 字节，sha256 {sha256}")
+        }
+        StateMsg::WrittenStdout { bytes, sha256 } => {
+            format!("已写到 stdout：{bytes} 字节，sha256 {sha256}")
+        }
+        StateMsg::Posture {
+            posture: Some(posture),
+        } => format!("源机器的姿态是 {posture}；只作记录：导入处的姿态由 andromedad 在那里判定"),
+        StateMsg::Posture { posture: None } => "源机器没有记录过姿态".to_owned(),
+        StateMsg::WorkspaceNotice => "工作区原样导出：里面可能有任何东西，包括凭据".to_owned(),
+        StateMsg::Unaudited { error } => format!(
+            "审计记录写不进去（{error}）；因为给了 --without-audit，已改写到 logs/rescue.log"
+        ),
+        StateMsg::AuditRefused { error } => format!(
+            "审计记录写不进去：{error}；什么都没做（--without-audit 会改写到 logs/rescue.log）"
+        ),
+        StateMsg::Refused { error } => format!("拒绝：{error}"),
+        StateMsg::Verify { error } => format!("校验未通过：{error}"),
+        StateMsg::Version { error } => format!("不是本版本能导入的导出包：{error}"),
+        StateMsg::Target { error } => format!("这个卷不能接受导入：{error}"),
+        StateMsg::Pending { error } => format!("有未完成的操作：{error}"),
+        StateMsg::Io { error } => format!("读写失败：{error}"),
+        StateMsg::Resumed { what, staging } => match what {
+            StateResumed::RolledBack => {
+                format!("已删除一次尚未生效、被中断的导入（{staging}）")
+            }
+            StateResumed::Finished => format!("已完成一次被中断的导入（{staging}）"),
+            StateResumed::Cleaned => format!("已清理一次完成的导入留下的文件（{staging}）"),
+        },
+        StateMsg::Verified {
+            export_id,
+            created_at,
+            version,
+            generations,
+            current,
+            audit,
+        } => format!(
+            "校验通过：导出 {export_id}（{created_at}，andromeda {version}）· 代际 {generations} 个（当前 {}）· 审计 {} 条",
+            count(*current),
+            count(*audit)
+        ),
+        StateMsg::Replaces {
+            never_started: false,
+        } => "导入会替换这个卷的代际、用量、任务与 LISA 的目录；审计日志保留".to_owned(),
+        StateMsg::Replaces {
+            never_started: true,
+        } => "导入会给这个卷建立状态；它还没有任何状态".to_owned(),
+        StateMsg::Prompt => "输入 `import` 继续：".to_owned(),
+        StateMsg::NeedsYes => "导入需要确认：请在终端上运行，或加 --yes".to_owned(),
+        StateMsg::NeedsYesStdin => "导出包来自 stdin 时没有终端可以确认：请加 --yes".to_owned(),
+        StateMsg::Cancelled => "未导入；暂存的副本已删除".to_owned(),
+        StateMsg::Imported { current } => format!(
+            "已导入。当前代际 {} 已标为“待复核”：它是在另一台机器上批准的",
+            count(*current)
+        ),
+        StateMsg::AuditArchive { path } => format!("导出包里的审计日志单独放在 {path}"),
+        StateMsg::ReenterKeys { names } => {
+            format!("需要重新录入的密钥：{names}（andromeda keys add）")
+        }
+        StateMsg::NewSigningKey => "andromedad 下次启动时生成新的签名密钥".to_owned(),
+        StateMsg::LisaInUse { classes } => format!(
+            "目标卷的 lisa/ 正在使用（{}）；它只能有 `sudo andromeda rescue factory-reset --level lisa` 留下的内容（--yes 不能越过这一条）",
+            classes
+                .iter()
+                .map(|(class, n)| format!("{} {n}", lisa_class(class)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+        StateMsg::UnknownGroup { group } => {
+            format!("[accounts] workspace_group 指定的 {group} 在本机不是一个组")
+        }
+        StateMsg::NothingToResume => "没有中断的导入：无需继续".to_owned(),
+        StateMsg::FinishedEarlier { staging } => {
+            format!("之前的一次导入（{staging}）已完成，现在卷上就是它；这个导出包没有导入")
+        }
+        StateMsg::ResumeFirst { staging } => format!(
+            "有一次导入中断了（{staging}）：请先运行 `sudo andromeda state import --resume`，它会完成或撤销那次导入"
+        ),
+    }
+}
+
+fn console(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::NotOperator { principal } => format!(
+            "console 只给 operator 用；这个账户是 {principal} 主体（见 `andromeda whoami`）"
+        ),
+        ConsoleMsg::NotTerminal => "console 需要 stdin 与 stdout 都是终端".to_owned(),
+        ConsoleMsg::DumbTerminal => "TERM=dumb 时 console 无法绘制".to_owned(),
+        ConsoleMsg::AgentEnvironment { evidence } => {
+            format!("这是 agent 的工作环境（{evidence}），不要在这里做批准")
+        }
+        ConsoleMsg::TopBar { .. } | ConsoleMsg::Tabs { .. } => console_frame(message),
+        ConsoleMsg::ListHeader => {
+            "   ID        种类    风险  污点   剩余     会话      摘要".to_owned()
+        }
+        ConsoleMsg::ListRow { .. } | ConsoleMsg::HandledRow { .. } => console_row(message),
+        ConsoleMsg::ListEmpty => "   没有等人决定的事项。".to_owned(),
+        ConsoleMsg::ListNotServed => "   这个 andromedad 还不提供 /v2/approvals。".to_owned(),
+        ConsoleMsg::ListFilter { filter, shown, total } => {
+            format!("   过滤“{filter}”：{total} 项中的 {shown} 项")
+        }
+        ConsoleMsg::ListKeys => " Enter 详情   d 拒绝   Space 标记   D 拒绝已标记   / 过滤   \
+                                  h 显示已处理   r 刷新   q 退出"
+            .to_owned(),
+        ConsoleMsg::HandledTitle => "   最近处理".to_owned(),
+        ConsoleMsg::HandledNone => "   还没有处理过的事项。".to_owned(),
+        ConsoleMsg::FileHeader { name, op, mode } => format!("── {op} {name} {mode} ──"),
+        ConsoleMsg::FileBinary { size, sha256 } => format!(
+            "   二进制，{} 字节，sha256 {sha256}",
+            size.map_or_else(|| "?".to_owned(), |s| s.to_string())
+        ),
+        ConsoleMsg::FileTruncated => "   （差异超过 64 KiB，在此截断）".to_owned(),
+        ConsoleMsg::DetailEnd => "── 已到末尾 ──".to_owned(),
+        ConsoleMsg::DetailMore { from, to, total } => {
+            format!("── 第 {from}–{to} 行，共 {total} 行 · PgDn 继续 ──")
+        }
+        ConsoleMsg::DetailKeys {
+            can_approve,
+            files,
+            session,
+        } => format!(
+            " {}   d 拒绝   x 原始 JSON{}   Esc 返回",
+            match (can_approve, session) {
+                (true, true) => "a 批准一次   s 本会话内允许",
+                (true, false) => "a 批准一次",
+                (false, _) => "（逐页翻完后才能批准）",
+            },
+            if *files { "   Tab 切换文件" } else { "" }
+        ),
+        ConsoleMsg::ApprovePrompt { .. }
+        | ConsoleMsg::DenyPrompt
+        | ConsoleMsg::DenyMarkedPrompt { .. }
+        | ConsoleMsg::FilterPrompt { .. } => console_prompt(message),
+        ConsoleMsg::Approved { scope, seq } => format!(" 已批准（{scope}）{}", audit_seq(*seq)),
+        ConsoleMsg::Denied { seq } => format!(" 已拒绝{}", audit_seq(*seq)),
+        ConsoleMsg::BatchDenied { denied, refused } => {
+            format!(" 已拒绝 {denied} 项；{refused} 项没有拒绝")
+        }
+        ConsoleMsg::NothingMarked => " 先用 Space 标记事项".to_owned(),
+        ConsoleMsg::ReadToTheEnd => " 先逐页翻完（PgDn）才能批准".to_owned(),
+        ConsoleMsg::ScopeNotOffered { scope } => format!(" 这个事项不提供 {scope} 范围"),
+        ConsoleMsg::Refused { reason } => format!(" 没有做：{reason}"),
+        ConsoleMsg::Help => "   1–7 Tab：切换屏 · j k ↑ ↓ g G PgUp PgDn：移动 · Enter Esc：详情、返回 · \
+                             a s d：批准一次、本会话内允许、拒绝 · Space D：标记、拒绝已标记（没有批量批准）· \
+                             / 过滤 · h 已处理 · x 原始 JSON · c 取消任务 · f 跟随审计 · = 与当前代际对比 · \
+                             R 回滚、重启 · p 固定 · m 标记良好 · S S 紧急停止 · U 恢复 · r 刷新 · q 退出 · 按任意键关闭"
+            .to_owned(),
+        // The screens' lines (T10-16): each helper answers its own and
+        // leaves the rest empty; `no_message_renders_empty` holds them to it.
+        _ => [console_screen, console_state, console_act]
+            .iter()
+            .map(|render| render(message))
+            .find(|text| !text.is_empty())
+            .unwrap_or_default(),
+    }
+}
+
+fn audit_seq(seq: Option<u64>) -> String {
+    seq.map_or_else(String::new, |s| format!("，审计 #{s}"))
+}
+
+fn console_frame(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::TopBar {
+            operator,
+            generation,
+            posture,
+            state,
+            time,
+        } => format!(
+            " Andromeda console · operator {operator} · 代际 {} · {} · {}   {time}",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string()),
+            posture.as_deref().unwrap_or("姿态 ?"),
+            match state {
+                ConsoleState::Running => "● 运行中",
+                ConsoleState::Stopped => "■ 已停止",
+                ConsoleState::Lost => "连接中断，重试中",
+            }
+        ),
+        ConsoleMsg::Tabs { pending, active } => {
+            let pending = pending.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let names = [
+                format!("1 待确认 {pending}"),
+                "2 任务".to_owned(),
+                "3 审计".to_owned(),
+                "4 预算".to_owned(),
+                "5 代际".to_owned(),
+                "6 服务".to_owned(),
+                "7 紧急停止".to_owned(),
+            ];
+            format!(" {}   ? 帮助  q 退出", super::tab_row(&names, *active))
+        }
+        _ => String::new(),
+    }
+}
+
+fn console_row(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::ListRow {
+            id,
+            kind,
+            risk,
+            tainted,
+            left,
+            session,
+            summary,
+        } => format!(
+            "{id:<9} {kind:<7} {risk:<5} {:<6} {:<8} {session:<9} {summary}",
+            if *tainted { "是" } else { "否" },
+            left.as_deref().unwrap_or("-")
+        ),
+        ConsoleMsg::HandledRow {
+            id,
+            kind,
+            risk,
+            state,
+            session,
+            summary,
+        } => {
+            let state = match state.as_str() {
+                "approved" => "已批准",
+                "denied" => "已拒绝",
+                "expired" => "已过期",
+                "cancelled" => "已取消",
+                other => other,
+            };
+            format!(
+                "   {id:<9} {kind:<7} {risk:<5} {} {session:<9} {summary}",
+                pad_columns(state, 10)
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+/// `text` padded to `columns` terminal columns: a CJK character takes two.
+fn pad_columns(text: &str, columns: usize) -> String {
+    let wide = |c: char| matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}');
+    let used: usize = text.chars().map(|c| if wide(c) { 2 } else { 1 }).sum();
+    format!("{text}{}", " ".repeat(columns.saturating_sub(used)))
+}
+
+fn console_prompt(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::ApprovePrompt {
+            scope,
+            code,
+            typed,
+            tainted,
+        } => format!(
+            " {}批准（{scope}）：输入 {code} 后回车，Esc 取消：{typed}",
+            if *tainted { "会话带污点。" } else { "" }
+        ),
+        ConsoleMsg::DenyPrompt => " 拒绝：回车拒绝，Esc 取消".to_owned(),
+        ConsoleMsg::DenyMarkedPrompt { count } => {
+            format!(" 拒绝已标记的 {count} 项：回车拒绝，Esc 取消")
+        }
+        ConsoleMsg::FilterPrompt { typed } => format!(" 过滤（回车应用，Esc 清除）：{typed}"),
+        _ => String::new(),
+    }
+}
+
+fn console_screen(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::NotServedRoute { route } => format!("   这个 andromedad 还不提供 {route}。"),
+        ConsoleMsg::Loading => "   正在询问 andromedad……".to_owned(),
+        ConsoleMsg::RefreshKeys => " r 刷新   q 退出".to_owned(),
+        ConsoleMsg::TasksHeader => {
+            "   任务      状态                修订  动作  事件   更新时间 意图".to_owned()
+        }
+        ConsoleMsg::TaskRow {
+            id,
+            state,
+            revision,
+            actions,
+            events,
+            updated,
+            intent,
+        } => format!(
+            "{id:<9} {state:<19} {revision:<5} {actions:<5} {events:<6} {updated:<8} {intent}"
+        ),
+        ConsoleMsg::TasksEmpty => "   没有任务。".to_owned(),
+        ConsoleMsg::TasksKeys => {
+            " Enter 详情（最近 50 条事件）   c 取消（转 cancelling）   r 刷新".to_owned()
+        }
+        ConsoleMsg::AuditHeader { follow, filter } => format!(
+            " 跟随 {} · 过滤 {}",
+            if *follow { "●" } else { "○" },
+            filter.as_deref().unwrap_or("无")
+        ),
+        ConsoleMsg::AuditRow {
+            seq,
+            ts,
+            principal,
+            kind,
+            session,
+            summary,
+        } => format!("{seq:<7} {ts:<10} {principal:<9} {kind:<20} {session:<9} {summary}"),
+        ConsoleMsg::AuditEmpty => "   还没有审计记录。".to_owned(),
+        ConsoleMsg::AuditKeys => " f 跟随开关   / 过滤   Enter 记录详情   g/G 首尾".to_owned(),
+        ConsoleMsg::BudgetHeader => {
+            "   范围               请求              输入 token             输出 token             花费"
+                .to_owned()
+        }
+        ConsoleMsg::BudgetScope { scope, key } => match scope.as_str() {
+            "day" => "今日合计".to_owned(),
+            "month" => "本月合计".to_owned(),
+            "session" => format!("会话 {key}"),
+            "source" => format!("来源 {key}"),
+            _ => format!("{scope} {key}"),
+        },
+        ConsoleMsg::BudgetRow {
+            scope,
+            requests,
+            tokens_in,
+            tokens_out,
+            cost,
+            exhausted,
+        } => format!(
+            "   {} {requests:<17} {tokens_in:<22} {tokens_out:<22} {cost}{}",
+            pad_columns(scope, 18),
+            exhausted
+                .as_ref()
+                .map_or_else(String::new, |d| format!("   {d} 已用尽"))
+        ),
+        ConsoleMsg::BudgetProviders { text } => format!("   按服务商：{text}"),
+        ConsoleMsg::BudgetNone => "   没有设了上限的预算。".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn console_state(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::GenerationsHeader => {
+            "    代际  时间         来源                            标记               标题".to_owned()
+        }
+        ConsoleMsg::GenerationRow { .. } => generation_row(message),
+        ConsoleMsg::GenerationsEmpty => "   没有代际。".to_owned(),
+        ConsoleMsg::GenerationsKeys => {
+            " Enter 详情   = 与当前对比   R 回滚到此   p 固定/取消   m 标记良好".to_owned()
+        }
+        ConsoleMsg::ServicesHeader => {
+            "   名称      账户     状态       PID     已运行   窗口内重启 内存".to_owned()
+        }
+        ConsoleMsg::ServiceRow {
+            name,
+            account,
+            state,
+            pid,
+            uptime,
+            restarts,
+            memory,
+        } => format!(
+            "{name:<9} {account:<8} {state:<10} {pid:<7} {uptime:<8} {restarts:<10} {memory}"
+        ),
+        ConsoleMsg::ServicesInternal { text } => format!("   内部：{text}"),
+        ConsoleMsg::ServicesEmpty => "   没有服务。".to_owned(),
+        ConsoleMsg::ServicesKeys => " R 重启所选   l 查看日志尾部   r 刷新".to_owned(),
+        ConsoleMsg::StopState { stopped, since, by } => match (stopped, since, by) {
+            (false, ..) => " 状态：● 运行中".to_owned(),
+            (true, since, by) => format!(
+                " 状态：■ 已停止（{} 起，{}）",
+                since.as_deref().unwrap_or("?"),
+                by.as_deref().unwrap_or("?")
+            ),
+        },
+        ConsoleMsg::StopWill => {
+            " 紧急停止会：终止全部 agent 身份的进程；停止 lisa 与常驻服务；模型网关拒绝一切请求；暂停日程。"
+                .to_owned()
+        }
+        ConsoleMsg::StopWont => {
+            " 不会：删除任何数据、回滚代际、撤销已发出的外部请求。停止状态跨重启保持。".to_owned()
+        }
+        ConsoleMsg::StopKeys { stopped } => if *stopped {
+            " U 恢复（输入确认码）"
+        } else {
+            " S 立即停止（再按一次 S 确认）"
+        }
+        .to_owned(),
+        ConsoleMsg::OverlayKeys => " j/k PgUp/PgDn 移动   Esc 返回".to_owned(),
+        ConsoleMsg::DiffNone => "   没有差异。".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn generation_row(message: &ConsoleMsg) -> String {
+    let ConsoleMsg::GenerationRow {
+        generation,
+        current,
+        good,
+        pinned,
+        review,
+        time,
+        source,
+        title,
+    } = message
+    else {
+        return String::new();
+    };
+    let marks: Vec<&str> = [
+        (*current, "当前"),
+        (*good, "良好"),
+        (*pinned, "已固定"),
+        (*review, "待复核"),
+    ]
+    .into_iter()
+    .filter_map(|(on, word)| on.then_some(word))
+    .collect();
+    let marks = if marks.is_empty() {
+        "-".to_owned()
+    } else {
+        marks.join("、")
+    };
+    let star = if *current { "*" } else { " " };
+    format!(
+        "{star}{generation:<5} {time:<12} {source:<31} {} {title}",
+        pad_columns(&marks, 18)
+    )
+}
+
+fn console_act(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::CancelPrompt { id, to } => {
+            format!(" 把任务 {id} 转为 {to}：回车确认，Esc 取消")
+        }
+        ConsoleMsg::CannotCancel { state } => format!(" {state} 状态的任务不能取消"),
+        ConsoleMsg::RollbackPrompt {
+            generation,
+            code,
+            typed,
+        } => format!(" 回滚到第 {generation} 代：输入 {code} 后回车，Esc 取消：{typed}"),
+        ConsoleMsg::PinPrompt { generation, pin } => format!(
+            " {}第 {generation} 代：回车确认，Esc 取消",
+            if *pin { "固定" } else { "取消固定" }
+        ),
+        ConsoleMsg::MarkGoodPrompt { generation } => {
+            format!(" 把第 {generation} 代标记为良好（并清除待复核）：回车确认，Esc 取消")
+        }
+        ConsoleMsg::RestartPrompt {
+            service,
+            code,
+            typed,
+        } => format!(" 重启 {service}：输入 {code} 后回车，Esc 取消：{typed}"),
+        ConsoleMsg::StopPrompt => " 再按一次 S 立即全部停止，按其他键取消".to_owned(),
+        ConsoleMsg::ResumePrompt { code, typed } => {
+            format!(" 恢复：输入 {code} 后回车，Esc 取消：{typed}")
+        }
+        ConsoleMsg::AuditFilterPrompt { typed } => {
+            format!(" 按种类过滤（回车应用，Esc 清除）：{typed}")
+        }
+        ConsoleMsg::TaskMoved { id, to } => format!(" 任务 {id} 已转为 {to}"),
+        ConsoleMsg::RolledBack { generation } => {
+            format!(" 已回滚：生成了内容同第 {generation} 代的新代际")
+        }
+        ConsoleMsg::PinDone { generation, pin } => format!(
+            " 第 {generation} 代已{}",
+            if *pin { "固定" } else { "取消固定" }
+        ),
+        ConsoleMsg::MarkedGood { generation } => format!(" 第 {generation} 代已标记为良好"),
+        ConsoleMsg::Restarting { service } => format!(" 正在重启 {service}"),
+        ConsoleMsg::StoppedNow => " 已停止。按 U 恢复。".to_owned(),
+        ConsoleMsg::ResumedNow => " 已恢复".to_owned(),
+        ConsoleMsg::AlreadyStopped => " 已经是停止状态".to_owned(),
+        ConsoleMsg::NotStopped => " 没有处于停止状态".to_owned(),
+        ConsoleMsg::LogsLater => " andromedad 还不提供服务日志：请看状态卷上的 logs/".to_owned(),
+        ConsoleMsg::StopUnknown => {
+            " 状态：不知道（andromedad 当前没有回答），S 与 U 都不起作用".to_owned()
+        }
+        ConsoleMsg::ScreenRefused { status, code } => format!("   andromedad 回答 {status} {code}"),
+        ConsoleMsg::TasksUnreadable { count } => {
+            format!("   有 {count} 条任务记录读不了（andromedad 的警告）")
+        }
+        ConsoleMsg::NotConfirmed => " andromedad 回答了，但回答里没有说已经完成".to_owned(),
+        ConsoleMsg::ChangeBase {
+            proposer,
+            base_generation,
+        } => format!("提出者 {proposer}，基于第 {base_generation} 代"),
+        ConsoleMsg::ChangeClassification { text } => format!("归类（计入摘要）：{text}"),
+        ConsoleMsg::ChangeEffects { text } => format!("影响：{text}"),
+        ConsoleMsg::ChangeWarning { text } => format!("警告：{text}"),
+        ConsoleMsg::DiffsByDaemon => {
+            "下面的文件差异由 andromedad 绘出；摘要按 sha256 绑定每个文件的内容。".to_owned()
+        }
+        ConsoleMsg::PasteCancelled => " 粘贴会取消提示：请手动输入确认码".to_owned(),
+        ConsoleMsg::NoCode => " 无法生成确认码：不能批准".to_owned(),
+        ConsoleMsg::MesgFailed { error } => {
+            format!(" 其他用户仍能向这个终端写入（mesg n 失败：{error}）")
+        }
+        _ => String::new(),
+    }
 }

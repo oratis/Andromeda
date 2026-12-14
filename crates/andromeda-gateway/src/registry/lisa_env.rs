@@ -25,7 +25,7 @@ use crate::config::GatewayDeploy;
 /// - the proxy variables would send the token through a proxy;
 /// - the preset `*_API_KEY`s make LISA send the key to hard-coded public
 ///   endpoints, so they must never hold the token (T11 F16).
-pub const ALWAYS_UNSET: [&str; 34] = [
+pub const ALWAYS_UNSET: [&str; 32] = [
     "ANTHROPIC_AUTH_TOKEN",
     "GOOGLE_API_KEY",
     "TAKO_KEY",
@@ -38,8 +38,6 @@ pub const ALWAYS_UNSET: [&str; 34] = [
     "GOOGLE_GENAI_USE_VERTEXAI",
     "GOOGLE_GEMINI_BASE_URL",
     "GOOGLE_VERTEX_BASE_URL",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
     "ALL_PROXY",
     "http_proxy",
     "https_proxy",
@@ -303,7 +301,7 @@ mod tests {
                 .collect::<BTreeMap<_, _>>(),
             expected
         );
-        assert_eq!(env.unset(), &ALWAYS_UNSET[..31]);
+        assert_eq!(env.unset(), &ALWAYS_UNSET[..29]);
         for preset in ["XAI_API_KEY", "MOONSHOT_API_KEY", "DEEPSEEK_API_KEY"] {
             assert!(
                 !resolved.contains_key(preset),
@@ -439,7 +437,7 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "LISA_API_KEY",
             "XAI_API_KEY",
-            "HTTPS_PROXY",
+            "ALL_PROXY",
         ] {
             assert!(names.contains(&name), "{name}");
         }

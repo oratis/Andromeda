@@ -743,6 +743,111 @@ pub fn open_ledger(dir: &Path, now: DateTime<Utc>) -> Result<OpenedLedger, Usage
     })
 }
 
+/// What [`verify_ledger`] found: the files a copy of the ledger takes and
+/// how much of each.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerCheck {
+    /// `aggregates.json`, when there is one.
+    pub snapshot: Option<PathBuf>,
+    /// Each retained day file, oldest first, with its verified length: the
+    /// last may end in a torn record, which that length leaves out.
+    pub files: Vec<(PathBuf, u64)>,
+    /// Records in the files, up to those lengths.
+    pub records: u64,
+    /// The last record's seq and hash (the snapshot's, or genesis, when no
+    /// file has one).
+    pub head: (u64, String),
+    /// The last file ends in a torn record.
+    pub torn_tail: bool,
+}
+
+/// Verify the ledger at `dir` without changing anything (`state export`
+/// and `state import`, T10-18): the snapshot, every retained day file
+/// chained across days (only the last may end in a torn record), and every
+/// record read and replayed with this release's types, as [`open_ledger`]
+/// does. Files an interrupted compaction already folded into the snapshot
+/// are left out, as [`open_ledger`] deletes them. No directory is an empty
+/// ledger.
+///
+/// # Errors
+/// I/O errors, a broken chain, a torn record before the last file's end,
+/// or records that do not parse or add up.
+pub fn verify_ledger(dir: &Path) -> Result<LedgerCheck, UsageError> {
+    if !dir.exists() {
+        return Ok(LedgerCheck {
+            head: (0, ChainStart::genesis().prev),
+            ..LedgerCheck::default()
+        });
+    }
+    let snapshot = read_snapshot(dir)?;
+    let mut totals = seeded(snapshot.as_ref());
+    let carried: Vec<Reservation> = totals
+        .open
+        .values()
+        .map(|o| o.reservation.clone())
+        .collect();
+    for what in &carried {
+        totals.charge_parties(what, &what.usage, true);
+    }
+    let lent: Vec<Allocation> = totals.held.values().cloned().collect();
+    for a in &lent {
+        totals.charge_holder(a, &a.usage, true);
+    }
+    let mut start = snapshot
+        .as_ref()
+        .map_or_else(ChainStart::genesis, |s| ChainStart {
+            first_seq: s.through_seq + 1,
+            prev: s.through_hash.clone(),
+        });
+    let through = start.first_seq - 1;
+    let mut files = ledger_files(dir)?;
+    if snapshot.is_some() {
+        while files.len() > 1 {
+            let last = read_lines(&files[0].1)?.last().map(|(l, _)| l.seq);
+            if last.is_none_or(|seq| seq > through) {
+                break;
+            }
+            files.remove(0);
+        }
+    }
+    let mut check = LedgerCheck {
+        snapshot: snapshot.as_ref().map(|_| dir.join(AGGREGATES)),
+        head: (start.first_seq - 1, start.prev.clone()),
+        ..LedgerCheck::default()
+    };
+    let count = files.len();
+    for (i, (_, path)) in files.into_iter().enumerate() {
+        let (head, recovery) = chain::verify(&path, &start, valid_line)?;
+        if recovery != Recovery::Clean {
+            if i + 1 < count {
+                return Err(UsageError::Corrupt(format!(
+                    "{} ends in a torn record",
+                    path.display()
+                )));
+            }
+            check.torn_tail = true;
+        }
+        let bytes = fs::read(&path).map_err(io(&path))?;
+        let verified = usize::try_from(head.offset)
+            .ok()
+            .and_then(|end| bytes.get(..end))
+            .ok_or_else(|| UsageError::Corrupt(format!("{} shrank", path.display())))?;
+        for l in verified.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let line: Line = serde_json::from_slice(l)
+                .map_err(|e| UsageError::Corrupt(format!("{}: {e}", path.display())))?;
+            totals.apply(&line.rec, line.ts)?;
+            check.records += 1;
+        }
+        check.files.push((path, head.offset));
+        check.head = (head.seq, head.hash.clone());
+        start = ChainStart {
+            first_seq: head.seq + 1,
+            prev: head.hash,
+        };
+    }
+    Ok(check)
+}
+
 struct Inner {
     totals: Totals,
     day: NaiveDate,
@@ -916,7 +1021,10 @@ impl UsageStore {
 
     /// Record usage metered after the fact (T05 §4.8.4 `record_model`). It
     /// counts in memory at once and stays counted even if the write fails,
-    /// because the usage already happened; the write is `Batched`.
+    /// because the usage already happened. No reservation stands behind it,
+    /// so a lost line would leave the ledger under the real usage, which it
+    /// must never be: the write is `Sync` (#363 review; such records are
+    /// rare).
     ///
     /// # Errors
     /// Writer failures (the gateway then refuses new requests, T05 §4.8.4).
@@ -931,7 +1039,7 @@ impl UsageStore {
                     .writer
                     .write(Txn {
                         appends: vec![line_for(rec, at)],
-                        durability: Durability::Batched,
+                        durability: Durability::Sync,
                     })
                     .await
                     .map(|_| ())
@@ -973,12 +1081,28 @@ impl UsageStore {
                 exceeds(actual, &reserved)
             },
         };
+        crash_point!(U2 if !allocation);
+        // A settlement within its bound may be lost to a power cut: recovery
+        // then charges the whole bound, never less than was used. One past
+        // its bound may not, or recovery would charge the bound, below the
+        // real usage (#363 review): it is written `Sync`.
+        let exceeded = matches!(
+            rec,
+            LedgerRec::Settle {
+                exceeded_reservation: true,
+                ..
+            }
+        );
         let written = match self.roll_day(now).await {
             Ok(()) => self
                 .writer
                 .write(Txn {
                     appends: vec![line_for(rec.clone(), now)],
-                    durability: Durability::Batched,
+                    durability: if exceeded {
+                        Durability::Sync
+                    } else {
+                        Durability::Batched
+                    },
                 })
                 .await
                 .map(|_| ())

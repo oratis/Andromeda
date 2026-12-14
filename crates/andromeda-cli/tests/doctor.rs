@@ -203,6 +203,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "disk",
             "cli_path",
             "approval_provenance",
+            "approval_no_new_privs",
             "operator_tty"
         ]
     );
@@ -213,6 +214,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "operator_tty" | "posture.lisa_web" => "skip",
             // Linux reads /proc; elsewhere there is none.
             "approval_provenance" if !Path::new("/proc/self/mountinfo").exists() => "skip",
+            "approval_no_new_privs" if !Path::new("/proc/self/status").exists() => "skip",
             _ => "pass",
         };
         assert_eq!(status, expected, "{name}");
@@ -459,7 +461,9 @@ fn an_unknown_caller_is_explained() {
 }
 
 /// #245 review: every string andromedad sends is sanitized: principals,
-/// degraded codes, service names, provider ids.
+/// degraded codes, service names, provider ids; and `--probe`'s report,
+/// whose strings come back as `\uXXXX` (still JSON) where a terminal would
+/// act on them: CSI (U+009B), DEL, bidi overrides, zero-width, U+2028.
 #[test]
 fn every_daemon_string_is_sanitized() {
     let mut routes = complete();
@@ -487,4 +491,146 @@ fn every_daemon_string_is_sanitized() {
     let stdout = text(&output.stdout);
     assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
     assert!(stdout.contains("x\\x1b[2Jy"), "{stdout}");
+
+    let hostile = "a\u{9b}2J\u{7f}b\u{202e}c\u{200b}d\u{2028}e\u{1b}f";
+    let mut routes = complete();
+    routes[2].2["report"]["notes"] = json!([hostile]);
+    let server = serve(routes);
+    let output = doctor(&server.path, path.path(), &["doctor", "--probe"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    for c in [
+        '\u{9b}', '\u{7f}', '\u{202e}', '\u{200b}', '\u{2028}', '\u{1b}',
+    ] {
+        assert!(!stdout.contains(c), "{c:?} in {stdout:?}");
+    }
+    assert!(
+        stdout.contains("\\u009b") && stdout.contains("\\u202e"),
+        "{stdout}"
+    );
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["notes"][0], hostile, "the same JSON");
+}
+
+/// `doctor --probe` (T10 §4.6.2): the operator gets T07's environment
+/// report whole, as andromedad collected it, and nothing else; `--json`
+/// the same document.
+#[test]
+fn probe_prints_the_operators_environment_report() {
+    let server = serve(complete());
+    let path = bin();
+    for args in [&["doctor", "--probe"][..], &["--json", "doctor", "--probe"]] {
+        let output = doctor(&server.path, path.path(), args);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report, posture()["report"], "{args:?}");
+    }
+}
+
+/// The report can name host users in mount roots: another principal does
+/// not get it (exit 4); for the operator, a posture with no report yet
+/// is not an empty report (exit 1); nor is an andromedad without the
+/// route (exit 1). Without andromedad there is no report at all (exit 3):
+/// the CLI alone lacks the helper's sandbox facts. `--strict` belongs to
+/// the checks.
+#[test]
+fn probe_refuses_what_it_cannot_show() {
+    let path = bin();
+    let mut routes = complete();
+    routes[1].2 = json!({"principal": "agent", "uid": 1002, "listener": "control"});
+    routes[2].2 = json!({"posture": posture()["posture"].clone()});
+    let server = serve(routes);
+    let output = doctor(&server.path, path.path(), &["doctor", "--probe"]);
+    assert_eq!(output.status.code(), Some(4), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("only the operator and the host"));
+    assert!(text(&output.stderr).contains("agent"));
+    assert_eq!(text(&output.stdout), "");
+
+    let mut routes = complete();
+    routes[2].2 = json!({"posture": posture()["posture"].clone(), "report": null});
+    let server = serve(routes);
+    let output = doctor(&server.path, path.path(), &["doctor", "--probe"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("no environment report yet"));
+    assert_eq!(text(&output.stdout), "");
+
+    let server = serve(today());
+    let output = doctor(&server.path, path.path(), &["doctor", "--probe"]);
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("does not serve GET /v2/posture"));
+
+    // A `whoami` that fails is that failure, not a refusal (exit 4).
+    let mut routes = complete();
+    routes[1].1 = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    routes[1].2 = json!({"error": "internal_error", "message": "boom"});
+    routes[2].2 = json!({"posture": posture()["posture"].clone()});
+    let server = serve(routes);
+    let output = doctor(&server.path, path.path(), &["doctor", "--probe"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+
+    let nowhere = tempfile::TempDir::new().unwrap();
+    let output = doctor(
+        &nowhere.path().join("andromedad.sock"),
+        path.path(),
+        &["doctor", "--probe"],
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("andromedad does not answer"));
+    assert_eq!(text(&output.stdout), "", "no report of the CLI's own");
+
+    let output = doctor(
+        &server.path,
+        path.path(),
+        &["doctor", "--probe", "--strict"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+}
+
+/// F04 §6.2.2 check 4(a): from a shell with `no_new_privs` (here a thread
+/// that set it, as `--security-opt no-new-privileges` would), every
+/// approval decision is refused; `doctor` warns and names the usual
+/// causes, never fails. Without the flag the check passes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_with_no_new_privs_is_warned_that_decisions_are_refused() {
+    let server = serve(complete());
+    let path = bin();
+    let socket = server.path.clone();
+    let dir = path.path().to_owned();
+    let run = move |no_new_privs: bool, args: &'static [&'static str]| {
+        let (socket, dir) = (socket.clone(), dir.clone());
+        std::thread::spawn(move || {
+            if no_new_privs {
+                rustix::thread::set_no_new_privs(true).unwrap();
+            }
+            doctor(&socket, &dir, args)
+        })
+        .join()
+        .unwrap()
+    };
+    let output = run(false, &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let own = std::fs::read_to_string("/proc/self/status").unwrap();
+    if own.contains("NoNewPrivs:\t1") {
+        eprintln!("skipped: this test process runs with no_new_privs");
+        return;
+    }
+    assert_eq!(status_of(&checks(&report), "approval_no_new_privs"), "pass");
+
+    let output = run(true, &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(0), "a warning, not a failure");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "approval_no_new_privs"), "warn");
+    let human = text(&run(true, &["doctor"]).stdout);
+    let line = human
+        .lines()
+        .find(|line| line.contains("approval_no_new_privs"))
+        .unwrap_or_else(|| panic!("{human}"));
+    for named in [
+        "refuses every approval decision",
+        "--security-opt no-new-privileges",
+        "NoNewPrivileges=",
+    ] {
+        assert!(line.contains(named), "{line}");
+    }
 }

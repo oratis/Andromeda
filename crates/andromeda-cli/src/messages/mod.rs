@@ -237,8 +237,13 @@ pub(crate) enum Msg {
     VersionDaemonFailed,
     /// 503 `apply_unavailable` (00 §4.4, T08): the approved change cannot
     /// take effect now, by `details.reason` (`not_wired`,
-    /// `components_not_ready`, or another, escaped).
-    ApplyUnavailable { reason: Option<String> },
+    /// `components_not_ready`, or another, escaped), naming
+    /// `details.part` when the daemon gives it (`packages`: the part of the
+    /// change that cannot apply yet; coordinator, 2026-12-13).
+    ApplyUnavailable {
+        reason: Option<String>,
+        part: Option<String>,
+    },
     /// A daemon error code from 00 §4.4 (the four above excepted).
     Code { code: Code },
     /// A daemon error whose code this CLI does not know, or none.
@@ -277,14 +282,158 @@ pub(crate) enum Msg {
     InvalidRequest { detail: String },
     /// `andromeda keys` (T10 §4.6.1, F01 §3.5).
     Keys(KeysMsg),
+    /// `andromeda console` (T10 §4.7).
+    Console(ConsoleMsg),
     /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
     Ops(OpsMsg),
+    /// `andromeda approvals` (T10 §4.6.3).
+    Approvals(ApprovalsMsg),
+    /// `andromeda audit tail|query` (T10 §4.6.5).
+    Audit(AuditMsg),
     /// `andromeda exec` (T10 §4.6.7).
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
     Doctor(DoctorMsg),
     /// `andromeda rescue` (T10 §4.8).
     Rescue(RescueMsg),
+    /// `andromeda state export|import` (T10 §4.6.9, F07 §5.3).
+    State(StateMsg),
+}
+
+/// What a rerun of `state import` found of an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateResumed {
+    RolledBack,
+    Finished,
+    Cleaned,
+}
+
+/// The lines of `andromeda state export|import`. Paths, errors and names
+/// from the volume or the archive are sanitized by the caller; credential
+/// paths are never shown, only counts per class (`excluded`, keyed by the
+/// `EXPORT.json` class names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StateMsg {
+    NeedsRoot,
+    Held {
+        pid: String,
+    },
+    NeverStarted {
+        home: String,
+    },
+    Locked {
+        home: String,
+        created: bool,
+    },
+    OutputExists {
+        path: String,
+    },
+    OutputInVolume {
+        path: String,
+    },
+    StdoutJson,
+    StdoutTerminal,
+    ArchiveMissing {
+        path: String,
+    },
+    Exported {
+        generations: u64,
+        current: Option<u64>,
+        audit: Option<u64>,
+        sessions: bool,
+        workspace: bool,
+    },
+    LeftOut {
+        workspace: bool,
+    },
+    Excluded {
+        counts: Vec<(String, u64)>,
+    },
+    Written {
+        path: String,
+        bytes: u64,
+        sha256: String,
+    },
+    WrittenStdout {
+        bytes: u64,
+        sha256: String,
+    },
+    Posture {
+        posture: Option<String>,
+    },
+    WorkspaceNotice,
+    Unaudited {
+        error: String,
+    },
+    AuditRefused {
+        error: String,
+    },
+    Refused {
+        error: String,
+    },
+    Verify {
+        error: String,
+    },
+    Version {
+        error: String,
+    },
+    Target {
+        error: String,
+    },
+    Pending {
+        error: String,
+    },
+    Io {
+        error: String,
+    },
+    Resumed {
+        what: StateResumed,
+        staging: String,
+    },
+    Verified {
+        export_id: String,
+        created_at: String,
+        version: String,
+        generations: u64,
+        current: Option<u64>,
+        audit: Option<u64>,
+    },
+    Replaces {
+        never_started: bool,
+    },
+    Prompt,
+    NeedsYes,
+    NeedsYesStdin,
+    Cancelled,
+    Imported {
+        current: Option<u64>,
+    },
+    AuditArchive {
+        path: String,
+    },
+    ReenterKeys {
+        names: String,
+    },
+    NewSigningKey,
+    /// The target's `lisa/` holds more than `rescue factory-reset --level
+    /// lisa` leaves: by class and count.
+    LisaInUse {
+        classes: Vec<(String, u64)>,
+    },
+    /// `[accounts] workspace_group` names no group.
+    UnknownGroup {
+        group: String,
+    },
+    /// `--resume` found no import cut short.
+    NothingToResume,
+    /// A rerun finished an earlier import: this archive was not imported.
+    FinishedEarlier {
+        staging: String,
+    },
+    /// An import was cut short: `state import --resume` first.
+    ResumeFirst {
+        staging: String,
+    },
 }
 
 /// What `rescue clear-*` clears.
@@ -382,6 +531,11 @@ pub(crate) enum RescueMsg {
         code: String,
         error: String,
     },
+    /// A factory reset while an import was cut short (`state import
+    /// --resume` first).
+    ResetImportPending {
+        staging: String,
+    },
     ResetEmpties {
         path: String,
     },
@@ -398,9 +552,6 @@ pub(crate) enum RescueMsg {
     ResetDone {
         removed: usize,
         left: usize,
-    },
-    ResetDirectPending {
-        level: String,
     },
     ResetOnlineOnlyHarness {
         level: String,
@@ -487,6 +638,132 @@ pub(crate) enum RescueMsg {
         log: String,
     },
     NextStep,
+    /// Rescue part 2 (T10 §4.8): the capability store in direct mode, and
+    /// `rescue rollback` online.
+    RollbackPrompt {
+        current: Option<u64>,
+        to: u64,
+    },
+    ResetRoutesPrompt {
+        current: Option<u64>,
+    },
+    LisaPrompt {
+        kept: usize,
+    },
+    NoGood,
+    StoreRecoveryPending,
+    StoreRefused {
+        code: String,
+        error: String,
+    },
+    DriftAdopted {
+        generation: u64,
+        count: usize,
+    },
+    DriftReverted {
+        count: usize,
+    },
+    DriftUnreverted {
+        path: String,
+        error: String,
+        more: usize,
+    },
+    NotRecorded {
+        error: String,
+    },
+    RolledBack {
+        generation: u64,
+        to: u64,
+    },
+    StoreLeaves,
+    RoutesReset {
+        generation: u64,
+    },
+    RoutesAlready,
+    RollbackAlready,
+    LisaRemoved {
+        path: String,
+    },
+    LisaCleared {
+        count: usize,
+    },
+    /// Online `reset-routes` (form A): the change to confirm.
+    RoutesOnlinePrompt {
+        current: Option<u64>,
+        files: String,
+    },
+    RoutesOnlineRefused {
+        change: String,
+        reasons: String,
+    },
+    RoutesOnlineApplied {
+        generation: Option<u64>,
+        change: String,
+    },
+    /// The verification failed and the generation was rolled back.
+    RoutesOnlineRolledBack {
+        change: String,
+        reason: String,
+    },
+    /// Another generation was activated while the change waited.
+    RoutesOnlineSuperseded {
+        change: String,
+    },
+    /// Submitted, but what became of it is not known.
+    RoutesOnlineUnknown {
+        change: String,
+        why: String,
+    },
+    /// Applied, but its verification failed and could not be rolled back.
+    RoutesOnlineUnverified {
+        generation: Option<u64>,
+        change: String,
+        code: String,
+    },
+    RoutesOnlineUnclear {
+        field: String,
+        change: Option<String>,
+        /// POST /v2/changes answered (without the field), so a change may
+        /// exist.
+        submitted: bool,
+    },
+    /// T02 asks for an approval, which this CLI cannot give a change; the
+    /// change is withdrawn (or could not be).
+    RoutesOnlineNeedsApproval {
+        change: String,
+        reasons: String,
+        withdrawn: bool,
+    },
+    RoutesOnlineMoved {
+        view: Option<u64>,
+        current: u64,
+    },
+    /// The online form keeps the overlay entries, equal to the factory's.
+    RoutesPinned,
+    ChangesNotServed,
+    RollbackOnlinePrompt {
+        current: Option<u64>,
+        to: u64,
+    },
+    RollbackDone {
+        generation: Option<u64>,
+    },
+    RollbackNotServed,
+    GenerationUnknown {
+        generation: u64,
+    },
+    DriftNotRecorded {
+        error: String,
+    },
+    LisaLeft {
+        path: String,
+        why: String,
+    },
+    LisaNotCleared {
+        left: usize,
+    },
+    SafeModeStays,
+    RollbackNeedsTarget,
     Online {
         status: String,
         generation: Option<u64>,
@@ -494,6 +771,149 @@ pub(crate) enum RescueMsg {
         safe_mode: Option<bool>,
         tail_seq: Option<u64>,
     },
+}
+
+/// The lines of `andromeda approvals` (T10 §4.6.3, F04). Every text that
+/// came from the daemon or the harness is sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApprovalsMsg {
+    BadId,
+    NoSuchItem,
+    Ambiguous {
+        count: usize,
+    },
+    NoneListed {
+        state: String,
+    },
+    ListHeader,
+    Yes,
+    No,
+    ListFooter {
+        pending: u64,
+    },
+    WatchHeader {
+        at: String,
+    },
+    Title {
+        id: String,
+        state: String,
+        left: Option<String>,
+    },
+    Facts {
+        kind: String,
+        risk: String,
+        session: Option<String>,
+        origin: Option<String>,
+        generation: Option<u64>,
+    },
+    Tainted {
+        sources: Vec<String>,
+        /// Sources past T03's cap that are not listed (`taint_dropped`).
+        dropped: u64,
+    },
+    /// The tool the call is for.
+    Tool {
+        name: String,
+    },
+    /// The grants `--scope session` would add (`offered_grants`).
+    SessionGrants {
+        grants: Vec<String>,
+    },
+    /// What approving also confirms for the rest of the session (F04 §3.3,
+    /// `details.confirms_for_session`, #254): the title, then one line per
+    /// key as andromedad words it.
+    ConfirmsForSession,
+    ConfirmsForSessionKey {
+        key: String,
+    },
+    /// The answer does not say (unknown, never "nothing").
+    ConfirmsForSessionUnknown,
+    /// The rest of what the digest binds, canonical JSON.
+    Binds {
+        text: String,
+    },
+    Untrusted {
+        text: String,
+    },
+    OperationsTitle,
+    ActionsTitle,
+    Reasons {
+        reasons: Vec<String>,
+    },
+    Scopes {
+        scopes: Vec<String>,
+    },
+    Digest {
+        short: String,
+    },
+    AskStats {
+        asked: u64,
+        denied: u64,
+        minutes: u64,
+    },
+    NotPending {
+        state: String,
+    },
+    NotThisDigest,
+    DigestDiffers,
+    /// An item whose digest kind this CLI cannot check: never approved.
+    CannotVerify {
+        kind: String,
+    },
+    /// andromedad's record of a change, or its preview, does not agree
+    /// with the item (release item 35): `what` names which part.
+    ChangeDiffers {
+        what: String,
+    },
+    /// The change the item is for is no longer awaiting approval.
+    ChangeNotAwaiting {
+        state: String,
+    },
+    Approved {
+        scope: String,
+        seq: Option<u64>,
+    },
+    Denied {
+        seq: Option<u64>,
+    },
+    Replaced,
+    AgentSurface {
+        evidence: String,
+    },
+    /// The refusal is `no_new_privs` (F04 §6.2.2 check 4(a)): this shell has
+    /// the flag the agent's processes have.
+    AgentSurfaceNoNewPrivs {
+        evidence: String,
+    },
+    NeedsDigest,
+    HarnessContext,
+    ScopeNotOffered {
+        offered: Vec<String>,
+    },
+    CodePrompt {
+        code: String,
+        tainted: bool,
+    },
+    Cancelled,
+    ReasonTooLong,
+    DenyPrompt,
+}
+
+/// The notes of `andromeda audit tail|query`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AuditMsg {
+    /// The query matched nothing.
+    NoRecords,
+    /// More records match than were shown: ascending pages go on with
+    /// `--after-seq`, a newest-first page has older records behind it.
+    More {
+        after_seq: Option<u64>,
+        before_seq: Option<u64>,
+    },
+    /// The daemon stopped scanning at its limit (F06 §3.4).
+    ScanLimitHit,
+    /// `tail -f`: andromedad did not answer; the next try is after this.
+    Reconnecting { seconds: u64 },
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -544,6 +964,310 @@ pub(crate) enum OpsMsg {
     ResumeIncomplete { detail: String },
     /// `services restart` with no name, `.` or `..`.
     BadService,
+}
+
+/// The console's tab row: the active one in brackets (T10 §4.7).
+pub(crate) fn tab_row(names: &[String], active: usize) -> String {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            if i + 1 == active {
+                format!("[{name}]")
+            } else {
+                name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// What the console's top bar says about andromedad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsoleState {
+    Running,
+    Stopped,
+    /// The connection dropped; retrying.
+    Lost,
+}
+
+/// The lines of `andromeda console` (T10 §4.7). Text from andromedad is
+/// sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConsoleMsg {
+    NotOperator {
+        principal: String,
+    },
+    NotTerminal,
+    DumbTerminal,
+    AgentEnvironment {
+        evidence: String,
+    },
+    TopBar {
+        operator: String,
+        generation: Option<u64>,
+        posture: Option<String>,
+        state: ConsoleState,
+        time: String,
+    },
+    Tabs {
+        pending: Option<usize>,
+        active: usize,
+    },
+    ListHeader,
+    ListRow {
+        id: String,
+        kind: String,
+        risk: String,
+        tainted: bool,
+        left: Option<String>,
+        session: String,
+        summary: String,
+    },
+    ListEmpty,
+    ListNotServed,
+    ListFilter {
+        filter: String,
+        shown: usize,
+        total: usize,
+    },
+    ListKeys,
+    HandledTitle,
+    HandledRow {
+        id: String,
+        kind: String,
+        risk: String,
+        state: String,
+        session: String,
+        summary: String,
+    },
+    HandledNone,
+    FileHeader {
+        name: String,
+        op: String,
+        mode: String,
+    },
+    FileBinary {
+        size: Option<u64>,
+        sha256: String,
+    },
+    FileTruncated,
+    DetailEnd,
+    DetailMore {
+        from: usize,
+        to: usize,
+        total: usize,
+    },
+    DetailKeys {
+        can_approve: bool,
+        files: bool,
+        session: bool,
+    },
+    ChangeBase {
+        proposer: String,
+        base_generation: String,
+    },
+    ChangeClassification {
+        text: String,
+    },
+    ChangeEffects {
+        text: String,
+    },
+    ChangeWarning {
+        text: String,
+    },
+    /// Before a change's files: the diffs are andromedad's; the digest
+    /// binds each file's content.
+    DiffsByDaemon,
+    PasteCancelled,
+    NoCode,
+    MesgFailed {
+        error: String,
+    },
+    ApprovePrompt {
+        scope: String,
+        code: String,
+        typed: String,
+        tainted: bool,
+    },
+    DenyPrompt,
+    DenyMarkedPrompt {
+        count: usize,
+    },
+    FilterPrompt {
+        typed: String,
+    },
+    Approved {
+        scope: String,
+        seq: Option<u64>,
+    },
+    Denied {
+        seq: Option<u64>,
+    },
+    BatchDenied {
+        denied: usize,
+        refused: usize,
+    },
+    NothingMarked,
+    ReadToTheEnd,
+    ScopeNotOffered {
+        scope: String,
+    },
+    Refused {
+        reason: String,
+    },
+    Help,
+    NotServedRoute {
+        route: String,
+    },
+    Loading,
+    RefreshKeys,
+    TasksHeader,
+    TaskRow {
+        id: String,
+        state: String,
+        revision: String,
+        actions: String,
+        events: String,
+        updated: String,
+        intent: String,
+    },
+    TasksEmpty,
+    TasksKeys,
+    AuditHeader {
+        follow: bool,
+        filter: Option<String>,
+    },
+    AuditRow {
+        seq: String,
+        ts: String,
+        principal: String,
+        kind: String,
+        session: String,
+        summary: String,
+    },
+    AuditEmpty,
+    AuditKeys,
+    BudgetHeader,
+    BudgetScope {
+        scope: String,
+        key: String,
+    },
+    BudgetRow {
+        scope: String,
+        requests: String,
+        tokens_in: String,
+        tokens_out: String,
+        cost: String,
+        exhausted: Option<String>,
+    },
+    BudgetProviders {
+        text: String,
+    },
+    BudgetNone,
+    GenerationsHeader,
+    GenerationRow {
+        generation: String,
+        current: bool,
+        good: bool,
+        pinned: bool,
+        review: bool,
+        time: String,
+        source: String,
+        title: String,
+    },
+    GenerationsEmpty,
+    GenerationsKeys,
+    ServicesHeader,
+    ServiceRow {
+        name: String,
+        account: String,
+        state: String,
+        pid: String,
+        uptime: String,
+        restarts: String,
+        memory: String,
+    },
+    ServicesInternal {
+        text: String,
+    },
+    ServicesEmpty,
+    ServicesKeys,
+    StopState {
+        stopped: bool,
+        since: Option<String>,
+        by: Option<String>,
+    },
+    StopWill,
+    StopWont,
+    StopKeys {
+        stopped: bool,
+    },
+    OverlayKeys,
+    DiffNone,
+    CancelPrompt {
+        id: String,
+        to: String,
+    },
+    CannotCancel {
+        state: String,
+    },
+    RollbackPrompt {
+        generation: u64,
+        code: String,
+        typed: String,
+    },
+    PinPrompt {
+        generation: u64,
+        pin: bool,
+    },
+    MarkGoodPrompt {
+        generation: u64,
+    },
+    RestartPrompt {
+        service: String,
+        code: String,
+        typed: String,
+    },
+    StopPrompt,
+    ResumePrompt {
+        code: String,
+        typed: String,
+    },
+    AuditFilterPrompt {
+        typed: String,
+    },
+    TaskMoved {
+        id: String,
+        to: String,
+    },
+    RolledBack {
+        generation: u64,
+    },
+    PinDone {
+        generation: u64,
+        pin: bool,
+    },
+    MarkedGood {
+        generation: u64,
+    },
+    Restarting {
+        service: String,
+    },
+    StoppedNow,
+    ResumedNow,
+    AlreadyStopped,
+    NotStopped,
+    LogsLater,
+    StopUnknown,
+    ScreenRefused {
+        status: u16,
+        code: String,
+    },
+    TasksUnreadable {
+        count: usize,
+    },
+    NotConfirmed,
 }
 
 /// The lines of `andromeda keys`. Every text that came from the daemon or
@@ -688,6 +1412,208 @@ pub(crate) enum KeysMsg {
     },
     Removed {
         name: String,
+    },
+    /// `setup --key-file` names a file another user owns (F01 §3.4).
+    FileNotOwned,
+    /// `setup --non-interactive` without `--provider` and `--key-file`.
+    SetupNeedsFlags,
+    /// The emergency stop is in force: nothing is written (F01-A15).
+    SetupStopped,
+    /// andromedad does not serve what setup needs: `what` names it.
+    SetupNotServed {
+        what: String,
+        /// The key was stored already.
+        stored: bool,
+    },
+    SetupNotEnabled {
+        provider: String,
+    },
+    /// No `--model`, no routes yet, and the registry suggests none.
+    SetupNeedsModel {
+        provider: String,
+    },
+    /// LISA could not route this model to the provider (T05 §4.5.3).
+    SetupUnroutable {
+        provider: String,
+        prefix: String,
+    },
+    SetupModelNotListed {
+        provider: String,
+        model: String,
+    },
+    /// Routes exist and no `--model`: only the key was stored.
+    SetupRoutesKept,
+    SetupActivated {
+        generation: Option<u64>,
+        provider: String,
+        model: String,
+        change: String,
+    },
+    SetupNeedsApproval {
+        change: String,
+        reasons: String,
+        withdrawn: bool,
+        /// A key was stored by this command.
+        stored: bool,
+        /// The provider the change enables too, when it does.
+        enabling: Option<String>,
+    },
+    SetupRefused {
+        change: String,
+        reasons: String,
+        stored: bool,
+    },
+    SetupRolledBack {
+        change: String,
+        reason: String,
+        stored: bool,
+    },
+    SetupProvidersNotFactory {
+        change: String,
+        withdrawn: bool,
+        stored: bool,
+    },
+    SetupSuperseded {
+        change: String,
+    },
+    SetupUnverified {
+        generation: Option<u64>,
+        change: String,
+        code: String,
+    },
+    SetupUnknown {
+        change: String,
+        why: String,
+    },
+    SetupUnclear {
+        field: String,
+        change: Option<String>,
+        /// The key was stored already.
+        stored: bool,
+    },
+    SetupNeedsTerminal,
+    WizardTitle {
+        version: String,
+        first: bool,
+    },
+    WizardIdentity {
+        principal: String,
+        uid: Option<u64>,
+    },
+    WizardPostureNote {
+        /// andromedad's configuration file, as the install layout puts it.
+        config: String,
+    },
+    WizardState {
+        keys: usize,
+        routed: bool,
+    },
+    WizardStep {
+        step: usize,
+        total: usize,
+    },
+    WizardProviderRow {
+        index: usize,
+        display: String,
+        id: String,
+        enabled: bool,
+        /// Listed by the menu's `1`, which has no step 4.
+        menu: bool,
+    },
+    WizardEnableNeedsApproval {
+        separation: String,
+    },
+    WizardKeepsKey {
+        name: String,
+    },
+    WizardKeyNotDeleted {
+        name: String,
+    },
+    WizardChooseProviders,
+    WizardBadChoice,
+    WizardNoKeyNeeded {
+        provider: String,
+    },
+    WizardRetryOptions {
+        provider: String,
+    },
+    WizardRetryPrompt,
+    WizardNoKeyedProvider,
+    WizardDefaultProvider {
+        names: Vec<String>,
+    },
+    WizardDefaultPrompt,
+    WizardModelListTitle {
+        provider: String,
+        count: usize,
+        page: usize,
+        pages: usize,
+    },
+    WizardModelRow {
+        index: usize,
+        model: String,
+        recommended: bool,
+    },
+    WizardModelHint,
+    WizardModelListUnavailable {
+        provider: String,
+    },
+    WizardStrongPrompt {
+        default: Option<usize>,
+    },
+    WizardSmallPrompt,
+    WizardManualPrompt,
+    WizardUnroutable {
+        provider: String,
+        prefix: String,
+    },
+    WizardNotListed {
+        provider: String,
+        model: String,
+    },
+    WizardPlanTitle,
+    WizardPlanStrong {
+        provider: String,
+        model: String,
+    },
+    WizardPlanSmall {
+        provider: String,
+        model: String,
+    },
+    WizardPlanEnable {
+        provider: String,
+    },
+    WizardPlanRestart,
+    WizardConfirm,
+    WizardActivated {
+        generation: Option<u64>,
+        change: String,
+    },
+    WizardDone,
+    WizardEnded {
+        stored: Vec<String>,
+    },
+    WizardCannotEnable {
+        provider: String,
+    },
+    WizardCannotEnablePriced {
+        provider: String,
+    },
+    WizardViewsDiffer {
+        providers: u64,
+        routes: u64,
+    },
+    WizardMenu,
+    WizardMenuPrompt,
+    WizardCurrentProvider {
+        id: String,
+        key: bool,
+        enabled: bool,
+    },
+    WizardCurrentRoute {
+        purpose: String,
+        provider: String,
+        model: String,
     },
 }
 
@@ -984,6 +1910,9 @@ pub(crate) enum DoctorMsg {
     ProcReadable,
     ProcHidden,
     NoProc,
+    NoNewPrivsClear,
+    NoNewPrivsSet,
+    NoNewPrivsUnknown,
     TerminalPrivate,
     TerminalGroupWritable,
     NoTerminal,
@@ -1016,6 +1945,14 @@ pub(crate) enum DoctorMsg {
         exit_code: Option<i64>,
         output: String,
     },
+    ProbeUnreachable {
+        detail: String,
+    },
+    ProbeNotServed,
+    ProbeHidden {
+        principal: String,
+    },
+    ProbeNotCollected,
 }
 
 /// `41.2 GiB`, `512.0 MiB`: one decimal, binary units.
@@ -1071,6 +2008,7 @@ mod tests {
     /// The variant's name. Exhaustive on purpose: a new variant does not
     /// compile until it is named here, and the coverage test then asks for
     /// a sample of it.
+    #[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
     fn variant(message: &Msg) -> &'static str {
         match message {
             Msg::PrincipalUnknown { .. } => "PrincipalUnknown",
@@ -1103,6 +2041,7 @@ mod tests {
             Msg::UnreadableResponse { .. } => "UnreadableResponse",
             Msg::InvalidRequest { .. } => "InvalidRequest",
             Msg::Keys(keys) => keys_variant(keys),
+            Msg::Console(console) => console_variant(console),
             Msg::Ops(ops) => match ops {
                 OpsMsg::ServicesHeader => "Ops::ServicesHeader",
                 OpsMsg::ServicesFooter { .. } => "Ops::ServicesFooter",
@@ -1121,13 +2060,168 @@ mod tests {
                 OpsMsg::ResumeIncomplete { .. } => "Ops::ResumeIncomplete",
                 OpsMsg::BadService => "Ops::BadService",
             },
+            Msg::Approvals(approvals) => match approvals {
+                ApprovalsMsg::BadId => "Approvals::BadId",
+                ApprovalsMsg::NoSuchItem => "Approvals::NoSuchItem",
+                ApprovalsMsg::Ambiguous { .. } => "Approvals::Ambiguous",
+                ApprovalsMsg::NoneListed { .. } => "Approvals::NoneListed",
+                ApprovalsMsg::ListHeader => "Approvals::ListHeader",
+                ApprovalsMsg::Yes => "Approvals::Yes",
+                ApprovalsMsg::No => "Approvals::No",
+                ApprovalsMsg::ListFooter { .. } => "Approvals::ListFooter",
+                ApprovalsMsg::WatchHeader { .. } => "Approvals::WatchHeader",
+                ApprovalsMsg::Title { .. } => "Approvals::Title",
+                ApprovalsMsg::Facts { .. } => "Approvals::Facts",
+                ApprovalsMsg::Tainted { .. } => "Approvals::Tainted",
+                ApprovalsMsg::Untrusted { .. } => "Approvals::Untrusted",
+                ApprovalsMsg::OperationsTitle => "Approvals::OperationsTitle",
+                ApprovalsMsg::ActionsTitle => "Approvals::ActionsTitle",
+                ApprovalsMsg::Reasons { .. } => "Approvals::Reasons",
+                ApprovalsMsg::Scopes { .. } => "Approvals::Scopes",
+                ApprovalsMsg::Tool { .. } => "Approvals::Tool",
+                ApprovalsMsg::SessionGrants { .. } => "Approvals::SessionGrants",
+                ApprovalsMsg::ConfirmsForSession => "Approvals::ConfirmsForSession",
+                ApprovalsMsg::ConfirmsForSessionKey { .. } => "Approvals::ConfirmsForSessionKey",
+                ApprovalsMsg::ConfirmsForSessionUnknown => "Approvals::ConfirmsForSessionUnknown",
+                ApprovalsMsg::Binds { .. } => "Approvals::Binds",
+                ApprovalsMsg::Digest { .. } => "Approvals::Digest",
+                ApprovalsMsg::AskStats { .. } => "Approvals::AskStats",
+                ApprovalsMsg::NotPending { .. } => "Approvals::NotPending",
+                ApprovalsMsg::NotThisDigest => "Approvals::NotThisDigest",
+                ApprovalsMsg::DigestDiffers => "Approvals::DigestDiffers",
+                ApprovalsMsg::CannotVerify { .. } => "Approvals::CannotVerify",
+                ApprovalsMsg::ChangeDiffers { .. } => "Approvals::ChangeDiffers",
+                ApprovalsMsg::ChangeNotAwaiting { .. } => "Approvals::ChangeNotAwaiting",
+                ApprovalsMsg::Approved { .. } => "Approvals::Approved",
+                ApprovalsMsg::Denied { .. } => "Approvals::Denied",
+                ApprovalsMsg::Replaced => "Approvals::Replaced",
+                ApprovalsMsg::AgentSurface { .. } => "Approvals::AgentSurface",
+                ApprovalsMsg::AgentSurfaceNoNewPrivs { .. } => "Approvals::AgentSurfaceNoNewPrivs",
+                ApprovalsMsg::NeedsDigest => "Approvals::NeedsDigest",
+                ApprovalsMsg::HarnessContext => "Approvals::HarnessContext",
+                ApprovalsMsg::ScopeNotOffered { .. } => "Approvals::ScopeNotOffered",
+                ApprovalsMsg::CodePrompt { .. } => "Approvals::CodePrompt",
+                ApprovalsMsg::Cancelled => "Approvals::Cancelled",
+                ApprovalsMsg::ReasonTooLong => "Approvals::ReasonTooLong",
+                ApprovalsMsg::DenyPrompt => "Approvals::DenyPrompt",
+            },
+            Msg::Audit(audit) => match audit {
+                AuditMsg::NoRecords => "Audit::NoRecords",
+                AuditMsg::More { .. } => "Audit::More",
+                AuditMsg::ScanLimitHit => "Audit::ScanLimitHit",
+                AuditMsg::Reconnecting { .. } => "Audit::Reconnecting",
+            },
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
             Msg::Rescue(_) => "Rescue",
+            Msg::State(_) => "State",
+        }
+    }
+
+    fn console_variant(message: &ConsoleMsg) -> &'static str {
+        match message {
+            ConsoleMsg::NotOperator { .. } => "Console::NotOperator",
+            ConsoleMsg::NotTerminal => "Console::NotTerminal",
+            ConsoleMsg::DumbTerminal => "Console::DumbTerminal",
+            ConsoleMsg::AgentEnvironment { .. } => "Console::AgentEnvironment",
+            ConsoleMsg::TopBar { .. } => "Console::TopBar",
+            ConsoleMsg::Tabs { .. } => "Console::Tabs",
+            ConsoleMsg::ListHeader => "Console::ListHeader",
+            ConsoleMsg::ListRow { .. } => "Console::ListRow",
+            ConsoleMsg::ListEmpty => "Console::ListEmpty",
+            ConsoleMsg::ListNotServed => "Console::ListNotServed",
+            ConsoleMsg::ListFilter { .. } => "Console::ListFilter",
+            ConsoleMsg::ListKeys => "Console::ListKeys",
+            ConsoleMsg::HandledTitle => "Console::HandledTitle",
+            ConsoleMsg::HandledRow { .. } => "Console::HandledRow",
+            ConsoleMsg::HandledNone => "Console::HandledNone",
+            ConsoleMsg::FileHeader { .. } => "Console::FileHeader",
+            ConsoleMsg::FileBinary { .. } => "Console::FileBinary",
+            ConsoleMsg::FileTruncated => "Console::FileTruncated",
+            ConsoleMsg::DetailEnd => "Console::DetailEnd",
+            ConsoleMsg::DetailMore { .. } => "Console::DetailMore",
+            ConsoleMsg::DetailKeys { .. } => "Console::DetailKeys",
+            ConsoleMsg::ChangeBase { .. } => "Console::ChangeBase",
+            ConsoleMsg::ChangeClassification { .. } => "Console::ChangeClassification",
+            ConsoleMsg::ChangeEffects { .. } => "Console::ChangeEffects",
+            ConsoleMsg::ChangeWarning { .. } => "Console::ChangeWarning",
+            ConsoleMsg::DiffsByDaemon => "Console::DiffsByDaemon",
+            ConsoleMsg::PasteCancelled => "Console::PasteCancelled",
+            ConsoleMsg::NoCode => "Console::NoCode",
+            ConsoleMsg::MesgFailed { .. } => "Console::MesgFailed",
+            ConsoleMsg::ApprovePrompt { .. } => "Console::ApprovePrompt",
+            ConsoleMsg::DenyPrompt => "Console::DenyPrompt",
+            ConsoleMsg::DenyMarkedPrompt { .. } => "Console::DenyMarkedPrompt",
+            ConsoleMsg::FilterPrompt { .. } => "Console::FilterPrompt",
+            ConsoleMsg::Approved { .. } => "Console::Approved",
+            ConsoleMsg::Denied { .. } => "Console::Denied",
+            ConsoleMsg::BatchDenied { .. } => "Console::BatchDenied",
+            ConsoleMsg::NothingMarked => "Console::NothingMarked",
+            ConsoleMsg::ReadToTheEnd => "Console::ReadToTheEnd",
+            ConsoleMsg::ScopeNotOffered { .. } => "Console::ScopeNotOffered",
+            ConsoleMsg::Refused { .. } => "Console::Refused",
+            ConsoleMsg::Help => "Console::Help",
+            ConsoleMsg::NotServedRoute { .. } => "Console::NotServedRoute",
+            ConsoleMsg::Loading => "Console::Loading",
+            ConsoleMsg::RefreshKeys => "Console::RefreshKeys",
+            ConsoleMsg::TasksHeader => "Console::TasksHeader",
+            ConsoleMsg::TaskRow { .. } => "Console::TaskRow",
+            ConsoleMsg::TasksEmpty => "Console::TasksEmpty",
+            ConsoleMsg::TasksKeys => "Console::TasksKeys",
+            ConsoleMsg::AuditHeader { .. } => "Console::AuditHeader",
+            ConsoleMsg::AuditRow { .. } => "Console::AuditRow",
+            ConsoleMsg::AuditEmpty => "Console::AuditEmpty",
+            ConsoleMsg::AuditKeys => "Console::AuditKeys",
+            ConsoleMsg::BudgetHeader => "Console::BudgetHeader",
+            ConsoleMsg::BudgetScope { .. } => "Console::BudgetScope",
+            ConsoleMsg::BudgetRow { .. } => "Console::BudgetRow",
+            ConsoleMsg::BudgetProviders { .. } => "Console::BudgetProviders",
+            ConsoleMsg::BudgetNone => "Console::BudgetNone",
+            ConsoleMsg::GenerationsHeader => "Console::GenerationsHeader",
+            ConsoleMsg::GenerationRow { .. } => "Console::GenerationRow",
+            ConsoleMsg::GenerationsEmpty => "Console::GenerationsEmpty",
+            ConsoleMsg::GenerationsKeys => "Console::GenerationsKeys",
+            ConsoleMsg::ServicesHeader => "Console::ServicesHeader",
+            ConsoleMsg::ServiceRow { .. } => "Console::ServiceRow",
+            ConsoleMsg::ServicesInternal { .. } => "Console::ServicesInternal",
+            ConsoleMsg::ServicesEmpty => "Console::ServicesEmpty",
+            ConsoleMsg::ServicesKeys => "Console::ServicesKeys",
+            ConsoleMsg::StopState { .. } => "Console::StopState",
+            ConsoleMsg::StopWill => "Console::StopWill",
+            ConsoleMsg::StopWont => "Console::StopWont",
+            ConsoleMsg::StopKeys { .. } => "Console::StopKeys",
+            ConsoleMsg::OverlayKeys => "Console::OverlayKeys",
+            ConsoleMsg::DiffNone => "Console::DiffNone",
+            ConsoleMsg::CancelPrompt { .. } => "Console::CancelPrompt",
+            ConsoleMsg::CannotCancel { .. } => "Console::CannotCancel",
+            ConsoleMsg::RollbackPrompt { .. } => "Console::RollbackPrompt",
+            ConsoleMsg::PinPrompt { .. } => "Console::PinPrompt",
+            ConsoleMsg::MarkGoodPrompt { .. } => "Console::MarkGoodPrompt",
+            ConsoleMsg::RestartPrompt { .. } => "Console::RestartPrompt",
+            ConsoleMsg::StopPrompt => "Console::StopPrompt",
+            ConsoleMsg::ResumePrompt { .. } => "Console::ResumePrompt",
+            ConsoleMsg::AuditFilterPrompt { .. } => "Console::AuditFilterPrompt",
+            ConsoleMsg::TaskMoved { .. } => "Console::TaskMoved",
+            ConsoleMsg::RolledBack { .. } => "Console::RolledBack",
+            ConsoleMsg::PinDone { .. } => "Console::PinDone",
+            ConsoleMsg::MarkedGood { .. } => "Console::MarkedGood",
+            ConsoleMsg::Restarting { .. } => "Console::Restarting",
+            ConsoleMsg::StoppedNow => "Console::StoppedNow",
+            ConsoleMsg::ResumedNow => "Console::ResumedNow",
+            ConsoleMsg::AlreadyStopped => "Console::AlreadyStopped",
+            ConsoleMsg::NotStopped => "Console::NotStopped",
+            ConsoleMsg::LogsLater => "Console::LogsLater",
+            ConsoleMsg::StopUnknown => "Console::StopUnknown",
+            ConsoleMsg::ScreenRefused { .. } => "Console::ScreenRefused",
+            ConsoleMsg::TasksUnreadable { .. } => "Console::TasksUnreadable",
+            ConsoleMsg::NotConfirmed => "Console::NotConfirmed",
         }
     }
 
     fn keys_variant(message: &KeysMsg) -> &'static str {
+        if let Some(name) = setup_variant(message) {
+            return name;
+        }
         match message {
             KeysMsg::OnCommandLine => "Keys::OnCommandLine",
             KeysMsg::NeedsInput => "Keys::NeedsInput",
@@ -1171,7 +2265,77 @@ mod tests {
             KeysMsg::RemovePrompt => "Keys::RemovePrompt",
             KeysMsg::RemoveNeedsYes { .. } => "Keys::RemoveNeedsYes",
             KeysMsg::Removed { .. } => "Keys::Removed",
+            KeysMsg::FileNotOwned => "Keys::FileNotOwned",
+            _ => unreachable!("a setup message is named by setup_variant"),
         }
+    }
+
+    /// `setup` and its wizard's messages (T10-5), apart so neither list
+    /// grows past a screen.
+    fn setup_variant(message: &KeysMsg) -> Option<&'static str> {
+        Some(match message {
+            KeysMsg::SetupNeedsFlags => "Keys::SetupNeedsFlags",
+            KeysMsg::SetupStopped => "Keys::SetupStopped",
+            KeysMsg::SetupNotServed { .. } => "Keys::SetupNotServed",
+            KeysMsg::SetupNotEnabled { .. } => "Keys::SetupNotEnabled",
+            KeysMsg::SetupNeedsModel { .. } => "Keys::SetupNeedsModel",
+            KeysMsg::SetupUnroutable { .. } => "Keys::SetupUnroutable",
+            KeysMsg::SetupModelNotListed { .. } => "Keys::SetupModelNotListed",
+            KeysMsg::SetupRoutesKept => "Keys::SetupRoutesKept",
+            KeysMsg::SetupActivated { .. } => "Keys::SetupActivated",
+            KeysMsg::SetupNeedsApproval { .. } => "Keys::SetupNeedsApproval",
+            KeysMsg::SetupRefused { .. } => "Keys::SetupRefused",
+            KeysMsg::SetupRolledBack { .. } => "Keys::SetupRolledBack",
+            KeysMsg::SetupProvidersNotFactory { .. } => "Keys::SetupProvidersNotFactory",
+            KeysMsg::SetupSuperseded { .. } => "Keys::SetupSuperseded",
+            KeysMsg::SetupUnverified { .. } => "Keys::SetupUnverified",
+            KeysMsg::SetupUnknown { .. } => "Keys::SetupUnknown",
+            KeysMsg::SetupUnclear { .. } => "Keys::SetupUnclear",
+            KeysMsg::SetupNeedsTerminal => "Keys::SetupNeedsTerminal",
+            KeysMsg::WizardTitle { .. } => "Keys::WizardTitle",
+            KeysMsg::WizardIdentity { .. } => "Keys::WizardIdentity",
+            KeysMsg::WizardPostureNote { .. } => "Keys::WizardPostureNote",
+            KeysMsg::WizardState { .. } => "Keys::WizardState",
+            KeysMsg::WizardStep { .. } => "Keys::WizardStep",
+            KeysMsg::WizardProviderRow { .. } => "Keys::WizardProviderRow",
+            KeysMsg::WizardEnableNeedsApproval { .. } => "Keys::WizardEnableNeedsApproval",
+            KeysMsg::WizardKeepsKey { .. } => "Keys::WizardKeepsKey",
+            KeysMsg::WizardKeyNotDeleted { .. } => "Keys::WizardKeyNotDeleted",
+            KeysMsg::WizardChooseProviders => "Keys::WizardChooseProviders",
+            KeysMsg::WizardBadChoice => "Keys::WizardBadChoice",
+            KeysMsg::WizardNoKeyNeeded { .. } => "Keys::WizardNoKeyNeeded",
+            KeysMsg::WizardRetryOptions { .. } => "Keys::WizardRetryOptions",
+            KeysMsg::WizardRetryPrompt => "Keys::WizardRetryPrompt",
+            KeysMsg::WizardNoKeyedProvider => "Keys::WizardNoKeyedProvider",
+            KeysMsg::WizardDefaultProvider { .. } => "Keys::WizardDefaultProvider",
+            KeysMsg::WizardDefaultPrompt => "Keys::WizardDefaultPrompt",
+            KeysMsg::WizardModelListTitle { .. } => "Keys::WizardModelListTitle",
+            KeysMsg::WizardModelRow { .. } => "Keys::WizardModelRow",
+            KeysMsg::WizardModelHint => "Keys::WizardModelHint",
+            KeysMsg::WizardModelListUnavailable { .. } => "Keys::WizardModelListUnavailable",
+            KeysMsg::WizardStrongPrompt { .. } => "Keys::WizardStrongPrompt",
+            KeysMsg::WizardSmallPrompt => "Keys::WizardSmallPrompt",
+            KeysMsg::WizardManualPrompt => "Keys::WizardManualPrompt",
+            KeysMsg::WizardUnroutable { .. } => "Keys::WizardUnroutable",
+            KeysMsg::WizardNotListed { .. } => "Keys::WizardNotListed",
+            KeysMsg::WizardPlanTitle => "Keys::WizardPlanTitle",
+            KeysMsg::WizardPlanStrong { .. } => "Keys::WizardPlanStrong",
+            KeysMsg::WizardPlanSmall { .. } => "Keys::WizardPlanSmall",
+            KeysMsg::WizardPlanEnable { .. } => "Keys::WizardPlanEnable",
+            KeysMsg::WizardPlanRestart => "Keys::WizardPlanRestart",
+            KeysMsg::WizardConfirm => "Keys::WizardConfirm",
+            KeysMsg::WizardActivated { .. } => "Keys::WizardActivated",
+            KeysMsg::WizardDone => "Keys::WizardDone",
+            KeysMsg::WizardEnded { .. } => "Keys::WizardEnded",
+            KeysMsg::WizardCannotEnable { .. } => "Keys::WizardCannotEnable",
+            KeysMsg::WizardCannotEnablePriced { .. } => "Keys::WizardCannotEnablePriced",
+            KeysMsg::WizardViewsDiffer { .. } => "Keys::WizardViewsDiffer",
+            KeysMsg::WizardMenu => "Keys::WizardMenu",
+            KeysMsg::WizardMenuPrompt => "Keys::WizardMenuPrompt",
+            KeysMsg::WizardCurrentProvider { .. } => "Keys::WizardCurrentProvider",
+            KeysMsg::WizardCurrentRoute { .. } => "Keys::WizardCurrentRoute",
+            _ => return None,
+        })
     }
 
     /// The `exec` variant's name, for the coverage test.
@@ -1285,9 +2449,151 @@ mod tests {
     const VARIANTS: &[&str] = &[
         "ApiVersionMismatch",
         "ApplyUnavailable",
+        "Approvals::ActionsTitle",
+        "Approvals::AgentSurface",
+        "Approvals::AgentSurfaceNoNewPrivs",
+        "Approvals::Ambiguous",
+        "Approvals::Approved",
+        "Approvals::AskStats",
+        "Approvals::BadId",
+        "Approvals::Binds",
+        "Approvals::Cancelled",
+        "Approvals::CannotVerify",
+        "Approvals::ChangeDiffers",
+        "Approvals::ChangeNotAwaiting",
+        "Approvals::CodePrompt",
+        "Approvals::ConfirmsForSession",
+        "Approvals::ConfirmsForSessionKey",
+        "Approvals::ConfirmsForSessionUnknown",
+        "Approvals::Denied",
+        "Approvals::DenyPrompt",
+        "Approvals::Digest",
+        "Approvals::DigestDiffers",
+        "Approvals::Facts",
+        "Approvals::HarnessContext",
+        "Approvals::ListFooter",
+        "Approvals::ListHeader",
+        "Approvals::NeedsDigest",
+        "Approvals::No",
+        "Approvals::NoSuchItem",
+        "Approvals::NoneListed",
+        "Approvals::NotPending",
+        "Approvals::NotThisDigest",
+        "Approvals::OperationsTitle",
+        "Approvals::ReasonTooLong",
+        "Approvals::Reasons",
+        "Approvals::Replaced",
+        "Approvals::ScopeNotOffered",
+        "Approvals::Scopes",
+        "Approvals::SessionGrants",
+        "Approvals::Tainted",
+        "Approvals::Title",
+        "Approvals::Tool",
+        "Approvals::Untrusted",
+        "Approvals::WatchHeader",
+        "Approvals::Yes",
+        "Audit::More",
+        "Audit::NoRecords",
+        "Audit::Reconnecting",
+        "Audit::ScanLimitHit",
         "ClosedWithoutAnswer",
         "Code",
         "ConnectFailed",
+        "Console::AgentEnvironment",
+        "Console::AlreadyStopped",
+        "Console::ApprovePrompt",
+        "Console::Approved",
+        "Console::AuditEmpty",
+        "Console::AuditFilterPrompt",
+        "Console::AuditHeader",
+        "Console::AuditKeys",
+        "Console::AuditRow",
+        "Console::BatchDenied",
+        "Console::BudgetHeader",
+        "Console::BudgetNone",
+        "Console::BudgetProviders",
+        "Console::BudgetRow",
+        "Console::BudgetScope",
+        "Console::CancelPrompt",
+        "Console::CannotCancel",
+        "Console::ChangeBase",
+        "Console::ChangeClassification",
+        "Console::ChangeEffects",
+        "Console::ChangeWarning",
+        "Console::Denied",
+        "Console::DenyMarkedPrompt",
+        "Console::DenyPrompt",
+        "Console::DetailEnd",
+        "Console::DetailKeys",
+        "Console::DetailMore",
+        "Console::DiffNone",
+        "Console::DiffsByDaemon",
+        "Console::DumbTerminal",
+        "Console::FileBinary",
+        "Console::FileHeader",
+        "Console::FileTruncated",
+        "Console::FilterPrompt",
+        "Console::GenerationRow",
+        "Console::GenerationsEmpty",
+        "Console::GenerationsHeader",
+        "Console::GenerationsKeys",
+        "Console::HandledNone",
+        "Console::HandledRow",
+        "Console::HandledTitle",
+        "Console::Help",
+        "Console::ListEmpty",
+        "Console::ListFilter",
+        "Console::ListHeader",
+        "Console::ListKeys",
+        "Console::ListNotServed",
+        "Console::ListRow",
+        "Console::Loading",
+        "Console::LogsLater",
+        "Console::MarkGoodPrompt",
+        "Console::MarkedGood",
+        "Console::MesgFailed",
+        "Console::NoCode",
+        "Console::NotConfirmed",
+        "Console::NotOperator",
+        "Console::NotServedRoute",
+        "Console::NotStopped",
+        "Console::NotTerminal",
+        "Console::NothingMarked",
+        "Console::OverlayKeys",
+        "Console::PasteCancelled",
+        "Console::PinDone",
+        "Console::PinPrompt",
+        "Console::ReadToTheEnd",
+        "Console::RefreshKeys",
+        "Console::Refused",
+        "Console::RestartPrompt",
+        "Console::Restarting",
+        "Console::ResumePrompt",
+        "Console::ResumedNow",
+        "Console::RollbackPrompt",
+        "Console::RolledBack",
+        "Console::ScopeNotOffered",
+        "Console::ScreenRefused",
+        "Console::ServiceRow",
+        "Console::ServicesEmpty",
+        "Console::ServicesHeader",
+        "Console::ServicesInternal",
+        "Console::ServicesKeys",
+        "Console::StopKeys",
+        "Console::StopPrompt",
+        "Console::StopState",
+        "Console::StopUnknown",
+        "Console::StopWill",
+        "Console::StopWont",
+        "Console::StoppedNow",
+        "Console::Tabs",
+        "Console::TaskMoved",
+        "Console::TaskRow",
+        "Console::TasksEmpty",
+        "Console::TasksHeader",
+        "Console::TasksKeys",
+        "Console::TasksUnreadable",
+        "Console::TopBar",
         "DaemonSaid",
         "Doctor",
         "Exec",
@@ -1305,6 +2611,7 @@ mod tests {
         "Keys::Empty",
         "Keys::ExistsNeedsYes",
         "Keys::FileExposed",
+        "Keys::FileNotOwned",
         "Keys::FileUnreadable",
         "Keys::Footer",
         "Keys::Header",
@@ -1330,11 +2637,71 @@ mod tests {
         "Keys::RemovePrompt",
         "Keys::Removed",
         "Keys::ReplacePrompt",
+        "Keys::SetupActivated",
+        "Keys::SetupModelNotListed",
+        "Keys::SetupNeedsApproval",
+        "Keys::SetupNeedsFlags",
+        "Keys::SetupNeedsModel",
+        "Keys::SetupNeedsTerminal",
+        "Keys::SetupNotEnabled",
+        "Keys::SetupNotServed",
+        "Keys::SetupProvidersNotFactory",
+        "Keys::SetupRefused",
+        "Keys::SetupRolledBack",
+        "Keys::SetupRoutesKept",
+        "Keys::SetupStopped",
+        "Keys::SetupSuperseded",
+        "Keys::SetupUnclear",
+        "Keys::SetupUnknown",
+        "Keys::SetupUnroutable",
+        "Keys::SetupUnverified",
         "Keys::StdinIsTerminal",
         "Keys::Stored",
         "Keys::TestFailed",
         "Keys::TestUnavailable",
         "Keys::TooLong",
+        "Keys::WizardActivated",
+        "Keys::WizardBadChoice",
+        "Keys::WizardCannotEnable",
+        "Keys::WizardCannotEnablePriced",
+        "Keys::WizardChooseProviders",
+        "Keys::WizardConfirm",
+        "Keys::WizardCurrentProvider",
+        "Keys::WizardCurrentRoute",
+        "Keys::WizardDefaultPrompt",
+        "Keys::WizardDefaultProvider",
+        "Keys::WizardDone",
+        "Keys::WizardEnableNeedsApproval",
+        "Keys::WizardEnded",
+        "Keys::WizardIdentity",
+        "Keys::WizardKeepsKey",
+        "Keys::WizardKeyNotDeleted",
+        "Keys::WizardManualPrompt",
+        "Keys::WizardMenu",
+        "Keys::WizardMenuPrompt",
+        "Keys::WizardModelHint",
+        "Keys::WizardModelListTitle",
+        "Keys::WizardModelListUnavailable",
+        "Keys::WizardModelRow",
+        "Keys::WizardNoKeyNeeded",
+        "Keys::WizardNoKeyedProvider",
+        "Keys::WizardNotListed",
+        "Keys::WizardPlanEnable",
+        "Keys::WizardPlanRestart",
+        "Keys::WizardPlanSmall",
+        "Keys::WizardPlanStrong",
+        "Keys::WizardPlanTitle",
+        "Keys::WizardPostureNote",
+        "Keys::WizardProviderRow",
+        "Keys::WizardRetryOptions",
+        "Keys::WizardRetryPrompt",
+        "Keys::WizardSmallPrompt",
+        "Keys::WizardState",
+        "Keys::WizardStep",
+        "Keys::WizardStrongPrompt",
+        "Keys::WizardTitle",
+        "Keys::WizardUnroutable",
+        "Keys::WizardViewsDiffer",
         "NeedsOperatorHarness",
         "NeedsOperatorOther",
         "NeedsOperatorTool",
@@ -1361,6 +2728,7 @@ mod tests {
         "Rescue",
         "Ring0Immutable",
         "SocketMissing",
+        "State",
         "Stopped",
         "StreamInterrupted",
         "TimedOut",
@@ -1428,14 +2796,28 @@ mod tests {
             },
             Msg::ApplyUnavailable {
                 reason: Some("not_wired".into()),
+                part: None,
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("not_wired".into()),
+                part: Some("packages".into()),
             },
             Msg::ApplyUnavailable {
                 reason: Some("components_not_ready".into()),
+                part: None,
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("components_not_ready".into()),
+                part: Some("packages".into()),
             },
             Msg::ApplyUnavailable {
                 reason: Some("something_else".into()),
+                part: None,
             },
-            Msg::ApplyUnavailable { reason: None },
+            Msg::ApplyUnavailable {
+                reason: None,
+                part: None,
+            },
             Msg::NeedsOperatorOther {
                 principal: "host_app".into(),
                 who: user(),
@@ -1617,10 +2999,778 @@ mod tests {
             .into_iter()
             .map(Msg::Ops),
         );
+        samples.extend(
+            [
+                ApprovalsMsg::BadId,
+                ApprovalsMsg::NoSuchItem,
+                ApprovalsMsg::Ambiguous { count: 2 },
+                ApprovalsMsg::NoneListed {
+                    state: "pending".into(),
+                },
+                ApprovalsMsg::ListHeader,
+                ApprovalsMsg::Yes,
+                ApprovalsMsg::No,
+                ApprovalsMsg::ListFooter { pending: 2 },
+                ApprovalsMsg::ListFooter { pending: 0 },
+                ApprovalsMsg::WatchHeader {
+                    at: "15:13:30 UTC".into(),
+                },
+                ApprovalsMsg::Title {
+                    id: "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11".into(),
+                    state: "pending".into(),
+                    left: Some("08:41".into()),
+                },
+                ApprovalsMsg::Title {
+                    id: "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11".into(),
+                    state: "approved".into(),
+                    left: None,
+                },
+                ApprovalsMsg::Facts {
+                    kind: "call".into(),
+                    risk: "L3".into(),
+                    session: Some("7979a783".into()),
+                    origin: Some("interactive".into()),
+                    generation: Some(17),
+                },
+                ApprovalsMsg::Facts {
+                    kind: "change".into(),
+                    risk: "L2".into(),
+                    session: None,
+                    origin: None,
+                    generation: None,
+                },
+                ApprovalsMsg::Tainted {
+                    sources: vec!["web https://example.com/post (15:01:12Z)".into()],
+                    dropped: 0,
+                },
+                ApprovalsMsg::Tainted {
+                    sources: vec![],
+                    dropped: 0,
+                },
+                ApprovalsMsg::Tainted {
+                    sources: vec!["web https://example.com/post (15:01:12Z)".into()],
+                    dropped: 3,
+                },
+                ApprovalsMsg::Untrusted {
+                    text: "git push origin main".into(),
+                },
+                ApprovalsMsg::OperationsTitle,
+                ApprovalsMsg::ActionsTitle,
+                ApprovalsMsg::Reasons {
+                    reasons: vec![
+                        "needs_confirmation: github.com:443 is not on the allowlist".into(),
+                    ],
+                },
+                ApprovalsMsg::Scopes {
+                    scopes: vec!["once".into(), "session".into()],
+                },
+                ApprovalsMsg::Tool {
+                    name: "bash".into(),
+                },
+                ApprovalsMsg::SessionGrants {
+                    grants: vec![
+                        "{\"host\":{\"host\":\"github.com\",\"match\":\"exact\"},\"port\":443,\"type\":\"network\"}"
+                            .into(),
+                    ],
+                },
+                ApprovalsMsg::ConfirmsForSession,
+                ApprovalsMsg::ConfirmsForSessionKey {
+                    key: "program /usr/bin/git (rule mode_ask_mutating)".into(),
+                },
+                ApprovalsMsg::ConfirmsForSessionUnknown,
+                ApprovalsMsg::Binds {
+                    text: "{\"call\":\"7979a783-3202-4c37-81e0-5504bb5f6051\",\"generation\":17}".into(),
+                },
+                ApprovalsMsg::Digest {
+                    short: "9f2c41d7a0e35b1c…b7e1".into(),
+                },
+                ApprovalsMsg::AskStats {
+                    asked: 3,
+                    denied: 1,
+                    minutes: 60,
+                },
+                ApprovalsMsg::NotPending {
+                    state: "expired".into(),
+                },
+                ApprovalsMsg::NotThisDigest,
+                ApprovalsMsg::DigestDiffers,
+                ApprovalsMsg::CannotVerify {
+                    kind: "some_future_kind".into(),
+                },
+                ApprovalsMsg::ChangeDiffers {
+                    what: "preview.files: andromeda:tools/repo_digest/tool.toml".into(),
+                },
+                ApprovalsMsg::ChangeNotAwaiting {
+                    state: "withdrawn".into(),
+                },
+                ApprovalsMsg::Approved {
+                    scope: "once".into(),
+                    seq: Some(48231),
+                },
+                ApprovalsMsg::Approved {
+                    scope: "session".into(),
+                    seq: None,
+                },
+                ApprovalsMsg::Denied { seq: Some(48232) },
+                ApprovalsMsg::Denied { seq: None },
+                ApprovalsMsg::Replaced,
+                ApprovalsMsg::AgentSurface {
+                    evidence: "controlling tty /dev/pts/3 owned by agent".into(),
+                },
+                ApprovalsMsg::AgentSurfaceNoNewPrivs {
+                    evidence: "process 4242 runs with no_new_privs, as every spawn of the \
+                               privileged helper does"
+                        .into(),
+                },
+                ApprovalsMsg::NeedsDigest,
+                ApprovalsMsg::HarnessContext,
+                ApprovalsMsg::ScopeNotOffered {
+                    offered: vec!["once".into()],
+                },
+                ApprovalsMsg::CodePrompt {
+                    code: "K7Q2".into(),
+                    tainted: true,
+                },
+                ApprovalsMsg::CodePrompt {
+                    code: "K7Q2".into(),
+                    tainted: false,
+                },
+                ApprovalsMsg::Cancelled,
+                ApprovalsMsg::ReasonTooLong,
+                ApprovalsMsg::DenyPrompt,
+            ]
+            .into_iter()
+            .map(Msg::Approvals),
+        );
+        samples.extend(
+            [
+                AuditMsg::NoRecords,
+                AuditMsg::More {
+                    after_seq: Some(48236),
+                    before_seq: None,
+                },
+                AuditMsg::More {
+                    after_seq: None,
+                    before_seq: Some(48_236),
+                },
+                AuditMsg::More {
+                    after_seq: None,
+                    before_seq: None,
+                },
+                AuditMsg::ScanLimitHit,
+                AuditMsg::Reconnecting { seconds: 5 },
+            ]
+            .into_iter()
+            .map(Msg::Audit),
+        );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
+        samples.extend(
+            vec![
+                ConsoleMsg::NotOperator {
+                    principal: "viewer".into(),
+                },
+                ConsoleMsg::NotTerminal,
+                ConsoleMsg::DumbTerminal,
+                ConsoleMsg::AgentEnvironment {
+                    evidence: "ANDROMEDA_SESSION is set".into(),
+                },
+                ConsoleMsg::TopBar {
+                    operator: "alice".into(),
+                    generation: Some(17),
+                    posture: Some("disposable/full/enforced".into()),
+                    state: ConsoleState::Running,
+                    time: "15:21:44Z".into(),
+                },
+                ConsoleMsg::TopBar {
+                    operator: "alice".into(),
+                    generation: None,
+                    posture: None,
+                    state: ConsoleState::Stopped,
+                    time: "15:21:44Z".into(),
+                },
+                ConsoleMsg::TopBar {
+                    operator: "alice".into(),
+                    generation: None,
+                    posture: None,
+                    state: ConsoleState::Lost,
+                    time: "15:21:44Z".into(),
+                },
+                ConsoleMsg::Tabs {
+                    pending: Some(2),
+                    active: 1,
+                },
+                ConsoleMsg::Tabs {
+                    pending: None,
+                    active: 3,
+                },
+                ConsoleMsg::ListHeader,
+                ConsoleMsg::ListRow {
+                    id: "0b6f2c1e".into(),
+                    kind: "call".into(),
+                    risk: "L3".into(),
+                    tainted: true,
+                    left: Some("08:41".into()),
+                    session: "7979a783".into(),
+                    summary: "git push origin main".into(),
+                },
+                ConsoleMsg::ListRow {
+                    id: "5d21aa07".into(),
+                    kind: "change".into(),
+                    risk: "L3".into(),
+                    tainted: false,
+                    left: None,
+                    session: "-".into(),
+                    summary: "repo_digest".into(),
+                },
+                ConsoleMsg::ListEmpty,
+                ConsoleMsg::ListNotServed,
+                ConsoleMsg::ListFilter {
+                    filter: "git".into(),
+                    shown: 1,
+                    total: 2,
+                },
+                ConsoleMsg::ListKeys,
+                ConsoleMsg::HandledTitle,
+                ConsoleMsg::HandledRow {
+                    id: "a41c9f03".into(),
+                    kind: "call".into(),
+                    risk: "L3".into(),
+                    state: "denied".into(),
+                    session: "7979a783".into(),
+                    summary: "curl -X POST https://hooks.example.net/".into(),
+                },
+                ConsoleMsg::HandledRow {
+                    id: "c0ffee00".into(),
+                    kind: "change".into(),
+                    risk: "L2".into(),
+                    state: "expired".into(),
+                    session: "-".into(),
+                    summary: "repo_digest".into(),
+                },
+                ConsoleMsg::HandledNone,
+                ConsoleMsg::FileHeader {
+                    name: "andromeda:tools/repo_digest/tool.toml".into(),
+                    op: "put".into(),
+                    mode: "0644".into(),
+                },
+                ConsoleMsg::FileBinary {
+                    size: Some(20480),
+                    sha256: "77ab".into(),
+                },
+                ConsoleMsg::FileBinary {
+                    size: None,
+                    sha256: String::new(),
+                },
+                ConsoleMsg::FileTruncated,
+                ConsoleMsg::DetailEnd,
+                ConsoleMsg::DetailMore {
+                    from: 1,
+                    to: 9,
+                    total: 31,
+                },
+                ConsoleMsg::DetailKeys {
+                    can_approve: true,
+                    files: false,
+                    session: true,
+                },
+                ConsoleMsg::DetailKeys {
+                    can_approve: false,
+                    files: true,
+                    session: false,
+                },
+                ConsoleMsg::ApprovePrompt {
+                    scope: "once".into(),
+                    code: "KQTW".into(),
+                    typed: "KQ".into(),
+                    tainted: true,
+                },
+                ConsoleMsg::DenyPrompt,
+                ConsoleMsg::ChangeBase {
+                    proposer: "\"harness\"".into(),
+                    base_generation: "17".into(),
+                },
+                ConsoleMsg::ChangeClassification {
+                    text: r#"{"direction":"neutral","executable":true,"ring":"ring2"}"#.into(),
+                },
+                ConsoleMsg::ChangeEffects {
+                    text: r#"{"restarts":["lisa"]}"#.into(),
+                },
+                ConsoleMsg::ChangeWarning {
+                    text: r#"{"code":"secret_missing","severity":"warning"}"#.into(),
+                },
+                ConsoleMsg::DiffsByDaemon,
+                ConsoleMsg::PasteCancelled,
+                ConsoleMsg::NoCode,
+                ConsoleMsg::MesgFailed {
+                    error: "Operation not permitted (os error 1)".into(),
+                },
+                ConsoleMsg::DenyMarkedPrompt { count: 3 },
+                ConsoleMsg::FilterPrompt {
+                    typed: "git".into(),
+                },
+                ConsoleMsg::Approved {
+                    scope: "session".into(),
+                    seq: Some(48231),
+                },
+                ConsoleMsg::Denied { seq: None },
+                ConsoleMsg::BatchDenied {
+                    denied: 2,
+                    refused: 1,
+                },
+                ConsoleMsg::NothingMarked,
+                ConsoleMsg::ReadToTheEnd,
+                ConsoleMsg::ScopeNotOffered {
+                    scope: "session".into(),
+                },
+                ConsoleMsg::Refused {
+                    reason: "the item is no longer pending (approved)".into(),
+                },
+                ConsoleMsg::Help,
+                ConsoleMsg::NotServedRoute {
+                    route: "/v2/usage".into(),
+                },
+                ConsoleMsg::Loading,
+                ConsoleMsg::RefreshKeys,
+                ConsoleMsg::TasksHeader,
+                ConsoleMsg::TaskRow {
+                    id: "4c1d9e20".into(),
+                    state: "running".into(),
+                    revision: "7".into(),
+                    actions: "3".into(),
+                    events: "12".into(),
+                    updated: "15:20Z".into(),
+                    intent: "Inspect /workspace/repo".into(),
+                },
+                ConsoleMsg::TasksEmpty,
+                ConsoleMsg::TasksKeys,
+                ConsoleMsg::AuditHeader {
+                    follow: true,
+                    filter: Some("call.".into()),
+                },
+                ConsoleMsg::AuditHeader {
+                    follow: false,
+                    filter: None,
+                },
+                ConsoleMsg::AuditRow {
+                    seq: "48236".into(),
+                    ts: "15:21:07Z".into(),
+                    principal: "harness".into(),
+                    kind: "call.authorized".into(),
+                    session: "7979a783".into(),
+                    summary: "execute: cargo test → allow".into(),
+                },
+                ConsoleMsg::AuditEmpty,
+                ConsoleMsg::AuditKeys,
+                ConsoleMsg::BudgetHeader,
+                ConsoleMsg::BudgetScope {
+                    scope: "day".into(),
+                    key: "2026-12-03".into(),
+                },
+                ConsoleMsg::BudgetScope {
+                    scope: "month".into(),
+                    key: "2026-12".into(),
+                },
+                ConsoleMsg::BudgetScope {
+                    scope: "session".into(),
+                    key: "7979a783".into(),
+                },
+                ConsoleMsg::BudgetScope {
+                    scope: "source".into(),
+                    key: "heartbeat".into(),
+                },
+                ConsoleMsg::BudgetRow {
+                    scope: "Today".into(),
+                    requests: "212/2k".into(),
+                    tokens_in: "1.84M/10M ██░░░░░░".into(),
+                    tokens_out: "96k/1M █░░░░░░░".into(),
+                    cost: "$3.12".into(),
+                    exhausted: None,
+                },
+                ConsoleMsg::BudgetRow {
+                    scope: "Session 7979a783".into(),
+                    requests: "200/200".into(),
+                    tokens_in: "402k".into(),
+                    tokens_out: "18k".into(),
+                    cost: "—".into(),
+                    exhausted: Some("requests".into()),
+                },
+                ConsoleMsg::BudgetProviders {
+                    text: "anthropic 198 · openrouter 14 (failed 14)".into(),
+                },
+                ConsoleMsg::BudgetNone,
+                ConsoleMsg::GenerationsHeader,
+                ConsoleMsg::GenerationRow {
+                    generation: "17".into(),
+                    current: true,
+                    good: false,
+                    pinned: false,
+                    review: true,
+                    time: "12-03 15:20".into(),
+                    source: "change 5d21aa07 (harness)".into(),
+                    title: "repo_digest".into(),
+                },
+                ConsoleMsg::GenerationRow {
+                    generation: "16".into(),
+                    current: false,
+                    good: true,
+                    pinned: true,
+                    review: false,
+                    time: "12-03 11:02".into(),
+                    source: "change 91c04e2b (operator)".into(),
+                    title: "routes".into(),
+                },
+                ConsoleMsg::GenerationsEmpty,
+                ConsoleMsg::GenerationsKeys,
+                ConsoleMsg::ServicesHeader,
+                ConsoleMsg::ServiceRow {
+                    name: "lisa".into(),
+                    account: "harness".into(),
+                    state: "ready".into(),
+                    pid: "412".into(),
+                    uptime: "2h13m".into(),
+                    restarts: "0".into(),
+                    memory: "212 MiB".into(),
+                },
+                ConsoleMsg::ServicesInternal {
+                    text: "gateway ready · spawner ready".into(),
+                },
+                ConsoleMsg::ServicesEmpty,
+                ConsoleMsg::ServicesKeys,
+                ConsoleMsg::StopState {
+                    stopped: false,
+                    since: None,
+                    by: None,
+                },
+                ConsoleMsg::StopState {
+                    stopped: true,
+                    since: Some("15:02Z".into()),
+                    by: Some("operator".into()),
+                },
+                ConsoleMsg::StopWill,
+                ConsoleMsg::StopWont,
+                ConsoleMsg::StopKeys { stopped: false },
+                ConsoleMsg::StopKeys { stopped: true },
+                ConsoleMsg::OverlayKeys,
+                ConsoleMsg::DiffNone,
+                ConsoleMsg::CancelPrompt {
+                    id: "4c1d9e20".into(),
+                    to: "cancelling".into(),
+                },
+                ConsoleMsg::CannotCancel {
+                    state: "succeeded".into(),
+                },
+                ConsoleMsg::RollbackPrompt {
+                    generation: 15,
+                    code: "KQTW".into(),
+                    typed: "K".into(),
+                },
+                ConsoleMsg::PinPrompt {
+                    generation: 16,
+                    pin: true,
+                },
+                ConsoleMsg::PinPrompt {
+                    generation: 16,
+                    pin: false,
+                },
+                ConsoleMsg::MarkGoodPrompt { generation: 17 },
+                ConsoleMsg::RestartPrompt {
+                    service: "lisa".into(),
+                    code: "KQTW".into(),
+                    typed: String::new(),
+                },
+                ConsoleMsg::StopPrompt,
+                ConsoleMsg::ResumePrompt {
+                    code: "KQTW".into(),
+                    typed: "KQT".into(),
+                },
+                ConsoleMsg::AuditFilterPrompt {
+                    typed: "approval.".into(),
+                },
+                ConsoleMsg::TaskMoved {
+                    id: "4c1d9e20".into(),
+                    to: "cancelling".into(),
+                },
+                ConsoleMsg::RolledBack { generation: 15 },
+                ConsoleMsg::PinDone {
+                    generation: 16,
+                    pin: true,
+                },
+                ConsoleMsg::PinDone {
+                    generation: 16,
+                    pin: false,
+                },
+                ConsoleMsg::MarkedGood { generation: 17 },
+                ConsoleMsg::Restarting {
+                    service: "lisa".into(),
+                },
+                ConsoleMsg::StoppedNow,
+                ConsoleMsg::ResumedNow,
+                ConsoleMsg::AlreadyStopped,
+                ConsoleMsg::NotStopped,
+                ConsoleMsg::LogsLater,
+                ConsoleMsg::StopUnknown,
+                ConsoleMsg::ScreenRefused {
+                    status: 503,
+                    code: "storage_unavailable".into(),
+                },
+                ConsoleMsg::TasksUnreadable { count: 2 },
+                ConsoleMsg::NotConfirmed,
+            ]
+            .into_iter()
+            .map(Msg::Console),
+        );
         samples.extend(rescue_samples().into_iter().map(Msg::Rescue));
+        samples.extend(state_samples().into_iter().map(Msg::State));
         samples
+    }
+
+    /// The state variant's name, for the coverage test.
+    fn state_variant(message: &StateMsg) -> &'static str {
+        match message {
+            StateMsg::NeedsRoot => "NeedsRoot",
+            StateMsg::Held { .. } => "Held",
+            StateMsg::NeverStarted { .. } => "NeverStarted",
+            StateMsg::Locked { .. } => "Locked",
+            StateMsg::OutputExists { .. } => "OutputExists",
+            StateMsg::OutputInVolume { .. } => "OutputInVolume",
+            StateMsg::StdoutJson => "StdoutJson",
+            StateMsg::StdoutTerminal => "StdoutTerminal",
+            StateMsg::ArchiveMissing { .. } => "ArchiveMissing",
+            StateMsg::Exported { .. } => "Exported",
+            StateMsg::LeftOut { .. } => "LeftOut",
+            StateMsg::Excluded { .. } => "Excluded",
+            StateMsg::Written { .. } => "Written",
+            StateMsg::WrittenStdout { .. } => "WrittenStdout",
+            StateMsg::Posture { .. } => "Posture",
+            StateMsg::WorkspaceNotice => "WorkspaceNotice",
+            StateMsg::Unaudited { .. } => "Unaudited",
+            StateMsg::AuditRefused { .. } => "AuditRefused",
+            StateMsg::Refused { .. } => "Refused",
+            StateMsg::Verify { .. } => "Verify",
+            StateMsg::Version { .. } => "Version",
+            StateMsg::Target { .. } => "Target",
+            StateMsg::Pending { .. } => "Pending",
+            StateMsg::Io { .. } => "Io",
+            StateMsg::Resumed { .. } => "Resumed",
+            StateMsg::Verified { .. } => "Verified",
+            StateMsg::Replaces { .. } => "Replaces",
+            StateMsg::Prompt => "Prompt",
+            StateMsg::NeedsYes => "NeedsYes",
+            StateMsg::NeedsYesStdin => "NeedsYesStdin",
+            StateMsg::Cancelled => "Cancelled",
+            StateMsg::Imported { .. } => "Imported",
+            StateMsg::AuditArchive { .. } => "AuditArchive",
+            StateMsg::ReenterKeys { .. } => "ReenterKeys",
+            StateMsg::NewSigningKey => "NewSigningKey",
+            StateMsg::LisaInUse { .. } => "LisaInUse",
+            StateMsg::UnknownGroup { .. } => "UnknownGroup",
+            StateMsg::NothingToResume => "NothingToResume",
+            StateMsg::FinishedEarlier { .. } => "FinishedEarlier",
+            StateMsg::ResumeFirst { .. } => "ResumeFirst",
+        }
+    }
+
+    const STATE_NAMES: &[&str] = &[
+        "NeedsRoot",
+        "Held",
+        "NeverStarted",
+        "Locked",
+        "OutputExists",
+        "OutputInVolume",
+        "StdoutJson",
+        "StdoutTerminal",
+        "ArchiveMissing",
+        "Exported",
+        "LeftOut",
+        "Excluded",
+        "Written",
+        "WrittenStdout",
+        "Posture",
+        "WorkspaceNotice",
+        "Unaudited",
+        "AuditRefused",
+        "Refused",
+        "Verify",
+        "Version",
+        "Target",
+        "Pending",
+        "Io",
+        "Resumed",
+        "Verified",
+        "Replaces",
+        "Prompt",
+        "NeedsYes",
+        "NeedsYesStdin",
+        "Cancelled",
+        "Imported",
+        "AuditArchive",
+        "ReenterKeys",
+        "NewSigningKey",
+        "LisaInUse",
+        "UnknownGroup",
+        "NothingToResume",
+        "FinishedEarlier",
+        "ResumeFirst",
+    ];
+
+    #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
+    fn state_samples() -> Vec<StateMsg> {
+        let text = |s: &str| s.to_owned();
+        vec![
+            StateMsg::NeedsRoot,
+            StateMsg::Held {
+                pid: text("pid 812"),
+            },
+            StateMsg::NeverStarted {
+                home: text("/tmp/t/home"),
+            },
+            StateMsg::Locked {
+                home: text("/tmp/t/home"),
+                created: false,
+            },
+            StateMsg::Locked {
+                home: text("/tmp/t/home"),
+                created: true,
+            },
+            StateMsg::OutputExists {
+                path: text("/backup/a.tar"),
+            },
+            StateMsg::OutputInVolume {
+                path: text("/tmp/t/home/a.tar"),
+            },
+            StateMsg::StdoutJson,
+            StateMsg::StdoutTerminal,
+            StateMsg::ArchiveMissing {
+                path: text("/backup/a.tar"),
+            },
+            StateMsg::Exported {
+                generations: 17,
+                current: Some(17),
+                audit: Some(48_240),
+                sessions: false,
+                workspace: false,
+            },
+            StateMsg::Exported {
+                generations: 2,
+                current: None,
+                audit: None,
+                sessions: true,
+                workspace: true,
+            },
+            StateMsg::LeftOut { workspace: false },
+            StateMsg::LeftOut { workspace: true },
+            StateMsg::Excluded {
+                counts: vec![
+                    (text("lisa_secret_store"), 12),
+                    (text("lisa_sessions"), 2),
+                    (text("scratch"), 1),
+                    (text("link"), 3),
+                ],
+            },
+            StateMsg::Written {
+                path: text("/backup/a.tar"),
+                bytes: 88_213_504,
+                sha256: text("4be19c"),
+            },
+            StateMsg::WrittenStdout {
+                bytes: 1024,
+                sha256: text("4be19c"),
+            },
+            StateMsg::Posture {
+                posture: Some(text("disposable")),
+            },
+            StateMsg::Posture { posture: None },
+            StateMsg::WorkspaceNotice,
+            StateMsg::Unaudited {
+                error: text("disk full"),
+            },
+            StateMsg::AuditRefused {
+                error: text("disk full"),
+            },
+            StateMsg::Refused {
+                error: text("lisa/x is a Symlink"),
+            },
+            StateMsg::Verify {
+                error: text("the tree digest is 1; EXPORT.json says 2"),
+            },
+            StateMsg::Version {
+                error: text("export format 2 (this release reads 1)"),
+            },
+            StateMsg::Target {
+                error: text("the target volume has usage records"),
+            },
+            StateMsg::Pending {
+                error: text("a volume migration is in progress"),
+            },
+            StateMsg::Io {
+                error: text("No space left on device"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::RolledBack,
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::Finished,
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::Cleaned,
+                staging: text(".import-5e0c.done"),
+            },
+            StateMsg::Verified {
+                export_id: text("5e0c"),
+                created_at: text("2026-12-03T16:00:00Z"),
+                version: text("0.2.0"),
+                generations: 17,
+                current: Some(17),
+                audit: Some(48_240),
+            },
+            StateMsg::Replaces {
+                never_started: false,
+            },
+            StateMsg::Replaces {
+                never_started: true,
+            },
+            StateMsg::Prompt,
+            StateMsg::NeedsYes,
+            StateMsg::NeedsYesStdin,
+            StateMsg::Cancelled,
+            StateMsg::Imported { current: Some(17) },
+            StateMsg::AuditArchive {
+                path: text("kernel/audit/imported/5e0c"),
+            },
+            StateMsg::ReenterKeys {
+                names: text("anthropic_api_key, openrouter_api_key"),
+            },
+            StateMsg::NewSigningKey,
+            StateMsg::LisaInUse {
+                classes: vec![
+                    (text("devices"), 1),
+                    (text("warden_store"), 4),
+                    (text("warden_rules"), 1),
+                    (text("memory"), 12),
+                    (text("settings"), 1),
+                    (text("plugins"), 2),
+                ],
+            },
+            StateMsg::UnknownGroup {
+                group: text("andromeda-ws"),
+            },
+            StateMsg::NothingToResume,
+            StateMsg::FinishedEarlier {
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::ResumeFirst {
+                staging: text("/tmp/t/home/.import-5e0c"),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_state_variant_has_a_sample() {
+        let sampled: BTreeSet<&str> = state_samples().iter().map(state_variant).collect();
+        assert_eq!(sampled, name_set(STATE_NAMES));
     }
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
@@ -1772,6 +3922,240 @@ mod tests {
             KeysMsg::Removed {
                 name: "anthropic_api_key".into(),
             },
+            KeysMsg::FileNotOwned,
+            KeysMsg::SetupNeedsFlags,
+            KeysMsg::SetupStopped,
+            KeysMsg::SetupNotServed {
+                what: "GET /v2/models/routes".into(),
+                stored: false,
+            },
+            KeysMsg::SetupNotServed {
+                what: "POST /v2/changes".into(),
+                stored: true,
+            },
+            KeysMsg::SetupNotEnabled {
+                provider: "local".into(),
+            },
+            KeysMsg::SetupNeedsModel {
+                provider: "anthropic".into(),
+            },
+            KeysMsg::SetupUnroutable {
+                provider: "anthropic".into(),
+                prefix: "claude-".into(),
+            },
+            KeysMsg::SetupModelNotListed {
+                provider: "anthropic".into(),
+                model: "claude-mock-x".into(),
+            },
+            KeysMsg::SetupRoutesKept,
+            KeysMsg::SetupActivated {
+                generation: Some(2),
+                provider: "anthropic".into(),
+                model: "claude-mock-x".into(),
+                change: "0b6f2c1e".into(),
+            },
+            KeysMsg::SetupNeedsApproval {
+                change: "0b6f2c1e".into(),
+                reasons: "adds_egress".into(),
+                withdrawn: true,
+                stored: true,
+                enabling: None,
+            },
+            KeysMsg::SetupNeedsApproval {
+                change: "0b6f2c1e".into(),
+                reasons: "adds_egress".into(),
+                withdrawn: false,
+                stored: true,
+                enabling: None,
+            },
+            KeysMsg::SetupNeedsApproval {
+                change: "0b6f2c1e".into(),
+                reasons: "ring1_loosen".into(),
+                withdrawn: true,
+                stored: false,
+                enabling: Some("local".into()),
+            },
+            KeysMsg::SetupRefused {
+                change: "0b6f2c1e".into(),
+                reasons: "manifest_invalid".into(),
+                stored: true,
+            },
+            KeysMsg::SetupRefused {
+                change: "0b6f2c1e".into(),
+                reasons: "manifest_invalid".into(),
+                stored: false,
+            },
+            KeysMsg::SetupRolledBack {
+                change: "0b6f2c1e".into(),
+                reason: "model.route failed".into(),
+                stored: true,
+            },
+            KeysMsg::SetupRolledBack {
+                change: "0b6f2c1e".into(),
+                reason: "model.route failed".into(),
+                stored: false,
+            },
+            KeysMsg::SetupProvidersNotFactory {
+                change: "0b6f2c1e".into(),
+                withdrawn: true,
+                stored: true,
+            },
+            KeysMsg::SetupProvidersNotFactory {
+                change: "0b6f2c1e".into(),
+                withdrawn: false,
+                stored: false,
+            },
+            KeysMsg::SetupSuperseded {
+                change: "0b6f2c1e".into(),
+            },
+            KeysMsg::SetupUnverified {
+                generation: Some(2),
+                change: "0b6f2c1e".into(),
+                code: "verification_unrecovered".into(),
+            },
+            KeysMsg::SetupUnknown {
+                change: "0b6f2c1e".into(),
+                why: "the connection closed".into(),
+            },
+            KeysMsg::SetupUnclear {
+                field: "change.digest".into(),
+                change: Some("0b6f2c1e".into()),
+                stored: true,
+            },
+            KeysMsg::SetupUnclear {
+                field: "change.id".into(),
+                change: None,
+                stored: true,
+            },
+            KeysMsg::SetupUnclear {
+                field: "generation".into(),
+                change: None,
+                stored: false,
+            },
+            KeysMsg::SetupNeedsTerminal,
+            KeysMsg::WizardTitle {
+                version: "0.2.0".into(),
+                first: true,
+            },
+            KeysMsg::WizardIdentity {
+                principal: "operator".into(),
+                uid: Some(0),
+            },
+            KeysMsg::WizardPostureNote {
+                config: "/opt/example/andromedad.toml".into(),
+            },
+            KeysMsg::WizardState {
+                keys: 0,
+                routed: false,
+            },
+            KeysMsg::WizardStep { step: 1, total: 4 },
+            KeysMsg::WizardProviderRow {
+                index: 8,
+                display: "Local OpenAI-compatible endpoint".into(),
+                id: "local".into(),
+                enabled: false,
+                menu: false,
+            },
+            KeysMsg::WizardProviderRow {
+                index: 8,
+                display: "Local OpenAI-compatible endpoint".into(),
+                id: "local".into(),
+                enabled: false,
+                menu: true,
+            },
+            KeysMsg::WizardEnableNeedsApproval {
+                separation: "degraded".into(),
+            },
+            KeysMsg::WizardKeepsKey {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::WizardKeyNotDeleted {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::WizardChooseProviders,
+            KeysMsg::WizardBadChoice,
+            KeysMsg::WizardNoKeyNeeded {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardRetryOptions {
+                provider: "openrouter".into(),
+            },
+            KeysMsg::WizardRetryPrompt,
+            KeysMsg::WizardNoKeyedProvider,
+            KeysMsg::WizardDefaultProvider {
+                names: vec!["anthropic".into(), "openrouter".into()],
+            },
+            KeysMsg::WizardDefaultPrompt,
+            KeysMsg::WizardModelListTitle {
+                provider: "anthropic".into(),
+                count: 9,
+                page: 1,
+                pages: 1,
+            },
+            KeysMsg::WizardModelRow {
+                index: 2,
+                model: "claude-mock-b".into(),
+                recommended: true,
+            },
+            KeysMsg::WizardModelHint,
+            KeysMsg::WizardModelListUnavailable {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardStrongPrompt { default: Some(2) },
+            KeysMsg::WizardSmallPrompt,
+            KeysMsg::WizardManualPrompt,
+            KeysMsg::WizardUnroutable {
+                provider: "anthropic".into(),
+                prefix: "claude-".into(),
+            },
+            KeysMsg::WizardNotListed {
+                provider: "anthropic".into(),
+                model: "claude-mock-x".into(),
+            },
+            KeysMsg::WizardPlanTitle,
+            KeysMsg::WizardPlanStrong {
+                provider: "anthropic".into(),
+                model: "claude-mock-b".into(),
+            },
+            KeysMsg::WizardPlanSmall {
+                provider: "anthropic".into(),
+                model: "claude-mock-a".into(),
+            },
+            KeysMsg::WizardPlanEnable {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardPlanRestart,
+            KeysMsg::WizardConfirm,
+            KeysMsg::WizardActivated {
+                generation: Some(2),
+                change: "0b6f2c1e".into(),
+            },
+            KeysMsg::WizardDone,
+            KeysMsg::WizardEnded {
+                stored: vec!["anthropic_api_key".into()],
+            },
+            KeysMsg::WizardCannotEnable {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardCannotEnablePriced {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardViewsDiffer {
+                providers: 3,
+                routes: 4,
+            },
+            KeysMsg::WizardMenu,
+            KeysMsg::WizardMenuPrompt,
+            KeysMsg::WizardCurrentProvider {
+                id: "anthropic".into(),
+                key: true,
+                enabled: true,
+            },
+            KeysMsg::WizardCurrentRoute {
+                purpose: "chat".into(),
+                provider: "anthropic".into(),
+                model: "claude-mock-b".into(),
+            },
         ];
         for (kind, status) in [
             ("auth_failed", Some(401)),
@@ -1798,6 +4182,10 @@ mod tests {
     /// The doctor variant's name, for the coverage test.
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
+            DoctorMsg::ProbeUnreachable { .. } => "ProbeUnreachable",
+            DoctorMsg::ProbeNotServed => "ProbeNotServed",
+            DoctorMsg::ProbeHidden { .. } => "ProbeHidden",
+            DoctorMsg::ProbeNotCollected => "ProbeNotCollected",
             DoctorMsg::PostureLine { .. } => "PostureLine",
             DoctorMsg::PostureBasis { .. } => "PostureBasis",
             DoctorMsg::PostureSandbox { .. } => "PostureSandbox",
@@ -1864,6 +4252,9 @@ mod tests {
             DoctorMsg::ProcReadable => "ProcReadable",
             DoctorMsg::ProcHidden => "ProcHidden",
             DoctorMsg::NoProc => "NoProc",
+            DoctorMsg::NoNewPrivsClear => "NoNewPrivsClear",
+            DoctorMsg::NoNewPrivsSet => "NoNewPrivsSet",
+            DoctorMsg::NoNewPrivsUnknown => "NoNewPrivsUnknown",
             DoctorMsg::TerminalPrivate => "TerminalPrivate",
             DoctorMsg::TerminalGroupWritable => "TerminalGroupWritable",
             DoctorMsg::NoTerminal => "NoTerminal",
@@ -1912,6 +4303,9 @@ mod tests {
         "LimitsNotDelegated",
         "LisaWebNotReported",
         "LisaWebReachable",
+        "NoNewPrivsClear",
+        "NoNewPrivsSet",
+        "NoNewPrivsUnknown",
         "NoProc",
         "NoSandbox",
         "NoTerminal",
@@ -1935,6 +4329,10 @@ mod tests {
         "PosturePersonal",
         "PostureSandbox",
         "PostureUnknown",
+        "ProbeHidden",
+        "ProbeNotCollected",
+        "ProbeNotServed",
+        "ProbeUnreachable",
         "ProcHidden",
         "ProcReadable",
         "ProvidersFailed",
@@ -1963,6 +4361,14 @@ mod tests {
     fn doctor_samples() -> Vec<DoctorMsg> {
         let names = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         vec![
+            DoctorMsg::ProbeUnreachable {
+                detail: "cannot connect to /srv/andromeda/andromedad.sock".to_owned(),
+            },
+            DoctorMsg::ProbeNotServed,
+            DoctorMsg::ProbeHidden {
+                principal: "agent".to_owned(),
+            },
+            DoctorMsg::ProbeNotCollected,
             DoctorMsg::Header {
                 cli: "9.9.9".into(),
                 daemon: Some("9.9.9".into()),
@@ -2280,6 +4686,9 @@ mod tests {
             DoctorMsg::ProcReadable,
             DoctorMsg::ProcHidden,
             DoctorMsg::NoProc,
+            DoctorMsg::NoNewPrivsClear,
+            DoctorMsg::NoNewPrivsSet,
+            DoctorMsg::NoNewPrivsUnknown,
             DoctorMsg::TerminalPrivate,
             DoctorMsg::TerminalGroupWritable,
             DoctorMsg::NoTerminal,
@@ -2332,6 +4741,7 @@ mod tests {
     }
 
     /// The rescue variant's name, for the coverage test.
+    #[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
     fn rescue_variant(message: &RescueMsg) -> &'static str {
         match message {
             RescueMsg::NeedsRoot => "NeedsRoot",
@@ -2360,6 +4770,7 @@ mod tests {
             RescueMsg::Restored { .. } => "Restored",
             RescueMsg::RestoreNext { .. } => "RestoreNext",
             RescueMsg::RestoreOnline => "RestoreOnline",
+            RescueMsg::ResetImportPending { .. } => "ResetImportPending",
             RescueMsg::RestoreFailed { .. } => "RestoreFailed",
             RescueMsg::ResetEmpties { .. } => "ResetEmpties",
             RescueMsg::ResetKeeps { .. } => "ResetKeeps",
@@ -2368,7 +4779,6 @@ mod tests {
             RescueMsg::ResetNeedsYes => "ResetNeedsYes",
             RescueMsg::ResetLeft { .. } => "ResetLeft",
             RescueMsg::ResetDone { .. } => "ResetDone",
-            RescueMsg::ResetDirectPending { .. } => "ResetDirectPending",
             RescueMsg::ResetOnlineOnlyHarness { .. } => "ResetOnlineOnlyHarness",
             RescueMsg::ResetHarnessDone { .. } => "ResetHarnessDone",
             RescueMsg::ResetKeepIgnored { .. } => "ResetKeepIgnored",
@@ -2394,6 +4804,44 @@ mod tests {
             RescueMsg::AuditRefused { .. } => "AuditRefused",
             RescueMsg::WithoutAudit { .. } => "WithoutAudit",
             RescueMsg::NextStep => "NextStep",
+            RescueMsg::RollbackPrompt { .. } => "RollbackPrompt",
+            RescueMsg::ResetRoutesPrompt { .. } => "ResetRoutesPrompt",
+            RescueMsg::LisaPrompt { .. } => "LisaPrompt",
+            RescueMsg::NoGood => "NoGood",
+            RescueMsg::StoreRecoveryPending => "StoreRecoveryPending",
+            RescueMsg::StoreRefused { .. } => "StoreRefused",
+            RescueMsg::DriftAdopted { .. } => "DriftAdopted",
+            RescueMsg::DriftReverted { .. } => "DriftReverted",
+            RescueMsg::DriftUnreverted { .. } => "DriftUnreverted",
+            RescueMsg::NotRecorded { .. } => "NotRecorded",
+            RescueMsg::RolledBack { .. } => "RolledBack",
+            RescueMsg::StoreLeaves => "StoreLeaves",
+            RescueMsg::RoutesReset { .. } => "RoutesReset",
+            RescueMsg::RoutesAlready => "RoutesAlready",
+            RescueMsg::RollbackAlready => "RollbackAlready",
+            RescueMsg::LisaRemoved { .. } => "LisaRemoved",
+            RescueMsg::LisaCleared { .. } => "LisaCleared",
+            RescueMsg::RoutesOnlinePrompt { .. } => "RoutesOnlinePrompt",
+            RescueMsg::RoutesOnlineRefused { .. } => "RoutesOnlineRefused",
+            RescueMsg::RoutesOnlineApplied { .. } => "RoutesOnlineApplied",
+            RescueMsg::RoutesOnlineRolledBack { .. } => "RoutesOnlineRolledBack",
+            RescueMsg::RoutesOnlineSuperseded { .. } => "RoutesOnlineSuperseded",
+            RescueMsg::RoutesOnlineUnknown { .. } => "RoutesOnlineUnknown",
+            RescueMsg::RoutesOnlineUnverified { .. } => "RoutesOnlineUnverified",
+            RescueMsg::RoutesOnlineUnclear { .. } => "RoutesOnlineUnclear",
+            RescueMsg::RoutesOnlineNeedsApproval { .. } => "RoutesOnlineNeedsApproval",
+            RescueMsg::RoutesOnlineMoved { .. } => "RoutesOnlineMoved",
+            RescueMsg::RoutesPinned => "RoutesPinned",
+            RescueMsg::ChangesNotServed => "ChangesNotServed",
+            RescueMsg::RollbackDone { .. } => "RollbackDone",
+            RescueMsg::RollbackOnlinePrompt { .. } => "RollbackOnlinePrompt",
+            RescueMsg::RollbackNotServed => "RollbackNotServed",
+            RescueMsg::GenerationUnknown { .. } => "GenerationUnknown",
+            RescueMsg::DriftNotRecorded { .. } => "DriftNotRecorded",
+            RescueMsg::LisaLeft { .. } => "LisaLeft",
+            RescueMsg::LisaNotCleared { .. } => "LisaNotCleared",
+            RescueMsg::SafeModeStays => "SafeModeStays",
+            RescueMsg::RollbackNeedsTarget => "RollbackNeedsTarget",
             RescueMsg::Online { .. } => "Online",
         }
     }
@@ -2410,19 +4858,32 @@ mod tests {
         "BackupListed",
         "BackupUnfinished",
         "CannotSwitch",
+        "ChangesNotServed",
         "Cleared",
         "Config",
+        "DriftAdopted",
+        "DriftNotRecorded",
+        "DriftReverted",
+        "DriftUnreverted",
         "FileFailed",
+        "GenerationUnknown",
         "Generations",
         "Header",
         "Hung",
         "KernelDir",
+        "LisaCleared",
+        "LisaLeft",
+        "LisaNotCleared",
+        "LisaPrompt",
+        "LisaRemoved",
         "LockUnreadable",
         "NeedsRoot",
         "NextStep",
         "NoBackups",
+        "NoGood",
         "NoLockFile",
         "NoStartupFailure",
+        "NotRecorded",
         "NothingToClear",
         "Online",
         "PermsApplied",
@@ -2435,7 +4896,6 @@ mod tests {
         "PermsPrompt",
         "PermsRefused",
         "PermsRefusedLeft",
-        "ResetDirectPending",
         "ResetDone",
         "ResetEmpties",
         "ResetHarnessDone",
@@ -2448,18 +4908,44 @@ mod tests {
         "ResetOnlineOnlyHarness",
         "ResetPrompt",
         "ResetRollbackNotServed",
+        "ResetRoutesPrompt",
         "RestoreFailed",
         "RestoreNeedsYes",
         "RestoreNext",
         "RestoreOnline",
+        "ResetImportPending",
         "RestorePrompt",
         "Restored",
+        "RollbackAlready",
+        "RollbackDone",
+        "RollbackNeedsTarget",
+        "RollbackNotServed",
+        "RollbackOnlinePrompt",
+        "RollbackPrompt",
+        "RolledBack",
         "RootAccount",
+        "RoutesAlready",
+        "RoutesOnlineApplied",
+        "RoutesOnlineMoved",
+        "RoutesOnlineNeedsApproval",
+        "RoutesOnlinePrompt",
+        "RoutesOnlineRefused",
+        "RoutesOnlineRolledBack",
+        "RoutesOnlineSuperseded",
+        "RoutesOnlineUnclear",
+        "RoutesOnlineUnknown",
+        "RoutesOnlineUnverified",
+        "RoutesPinned",
+        "RoutesReset",
         "SafeMode",
         "SafeModeNoService",
+        "SafeModeStays",
         "SafeModeUnknown",
         "StartupFailure",
         "Stopped",
+        "StoreLeaves",
+        "StoreRecoveryPending",
+        "StoreRefused",
         "UnknownAccount",
         "Volume",
         "WithoutAudit",
@@ -2469,6 +4955,121 @@ mod tests {
     fn rescue_samples() -> Vec<RescueMsg> {
         let text = |s: &str| s.to_owned();
         vec![
+            RescueMsg::RollbackPrompt {
+                current: Some(17),
+                to: 15,
+            },
+            RescueMsg::ResetRoutesPrompt { current: Some(17) },
+            RescueMsg::LisaPrompt { kept: 12 },
+            RescueMsg::NoGood,
+            RescueMsg::StoreRecoveryPending,
+            RescueMsg::StoreRefused {
+                code: text("not_found"),
+                error: text("generation 40 does not exist"),
+            },
+            RescueMsg::DriftAdopted {
+                generation: 18,
+                count: 2,
+            },
+            RescueMsg::DriftReverted { count: 1 },
+            RescueMsg::DriftUnreverted {
+                path: text("tools/web.toml"),
+                error: text("permission denied"),
+                more: 1,
+            },
+            RescueMsg::NotRecorded {
+                error: text("disk full"),
+            },
+            RescueMsg::RolledBack {
+                generation: 18,
+                to: 15,
+            },
+            RescueMsg::StoreLeaves,
+            RescueMsg::RoutesReset { generation: 18 },
+            RescueMsg::RoutesAlready,
+            RescueMsg::RollbackAlready,
+            RescueMsg::LisaRemoved {
+                path: text("memory/notes.md"),
+            },
+            RescueMsg::LisaCleared { count: 3 },
+            RescueMsg::RoutesOnlinePrompt {
+                current: Some(17),
+                files: text("models/providers.toml, models/routes.toml"),
+            },
+            RescueMsg::RoutesOnlineRefused {
+                change: text("0b6f2c1e"),
+                reasons: text("ring0_immutable"),
+            },
+            RescueMsg::RoutesOnlineApplied {
+                generation: Some(18),
+                change: text("0b6f2c1e"),
+            },
+            RescueMsg::RoutesOnlineRolledBack {
+                change: text("0b6f2c1e"),
+                reason: text("model.route failed"),
+            },
+            RescueMsg::RoutesOnlineSuperseded {
+                change: text("0b6f2c1e"),
+            },
+            RescueMsg::RoutesOnlineUnknown {
+                change: text("0b6f2c1e"),
+                why: text("the connection closed"),
+            },
+            RescueMsg::RoutesOnlineUnverified {
+                generation: Some(18),
+                change: text("0b6f2c1e"),
+                code: text("verification_unrecovered"),
+            },
+            RescueMsg::RoutesOnlineUnclear {
+                field: text("change.digest"),
+                change: Some(text("0b6f2c1e")),
+                submitted: true,
+            },
+            RescueMsg::RoutesOnlineUnclear {
+                field: text("change.id"),
+                change: None,
+                submitted: true,
+            },
+            RescueMsg::RoutesOnlineUnclear {
+                field: text("current"),
+                change: None,
+                submitted: false,
+            },
+            RescueMsg::RoutesOnlineNeedsApproval {
+                change: text("0b6f2c1e"),
+                reasons: text("adds_egress"),
+                withdrawn: true,
+            },
+            RescueMsg::RoutesOnlineNeedsApproval {
+                change: text("0b6f2c1e"),
+                reasons: text("adds_egress"),
+                withdrawn: false,
+            },
+            RescueMsg::RoutesOnlineMoved {
+                view: Some(17),
+                current: 18,
+            },
+            RescueMsg::RoutesPinned,
+            RescueMsg::ChangesNotServed,
+            RescueMsg::RollbackDone {
+                generation: Some(18),
+            },
+            RescueMsg::RollbackOnlinePrompt {
+                current: Some(17),
+                to: 15,
+            },
+            RescueMsg::RollbackNotServed,
+            RescueMsg::GenerationUnknown { generation: 40 },
+            RescueMsg::DriftNotRecorded {
+                error: text("disk full"),
+            },
+            RescueMsg::LisaLeft {
+                path: text("/srv/andromeda/lisa/.andromeda-removing-aside-7-0"),
+                why: text("cannot be opened: permission denied"),
+            },
+            RescueMsg::LisaNotCleared { left: 1 },
+            RescueMsg::SafeModeStays,
+            RescueMsg::RollbackNeedsTarget,
             RescueMsg::ResetEmpties {
                 path: text("/srv/andromeda/generations"),
             },
@@ -2492,9 +5093,6 @@ mod tests {
             RescueMsg::ResetDone {
                 removed: 410,
                 left: 1,
-            },
-            RescueMsg::ResetDirectPending {
-                level: text("lisa"),
             },
             RescueMsg::ResetOnlineOnlyHarness { level: text("all") },
             RescueMsg::ResetHarnessDone {
@@ -2596,6 +5194,9 @@ mod tests {
             },
             RescueMsg::RestoreNext { schema: 1 },
             RescueMsg::RestoreOnline,
+            RescueMsg::ResetImportPending {
+                staging: "/tmp/t/home/.import-5e0c".into(),
+            },
             RescueMsg::RestoreFailed {
                 code: text("restore_refused"),
                 error: text("backup/1/sessions.json does not match its manifest"),
@@ -2732,6 +5333,7 @@ mod tests {
                 Msg::Exec(exec) => format!("Exec::{}", exec_variant(exec)),
                 Msg::Doctor(doctor) => format!("Doctor::{}", doctor_variant(doctor)),
                 Msg::Rescue(rescue) => format!("Rescue::{}", rescue_variant(rescue)),
+                Msg::State(state) => format!("State::{}", state_variant(state)),
                 other => variant(other).to_owned(),
             };
             let _ = writeln!(text, "[{label}] {}", message.render(lang));
@@ -2772,6 +5374,21 @@ mod tests {
         assert_eq!(sampled, name_set(VARIANTS));
     }
 
+    /// No message says nothing, in either language: the console's helpers
+    /// answer only their own variants and leave the rest empty.
+    #[test]
+    fn no_message_renders_empty() {
+        for message in samples() {
+            for lang in [Lang::En, Lang::Zh] {
+                assert!(
+                    !message.render(lang).trim().is_empty(),
+                    "{} is empty in {lang:?}",
+                    variant(&message)
+                );
+            }
+        }
+    }
+
     /// The Chinese catalog is Chinese: every message has CJK text, apart
     /// from the few that are only names and numbers in both languages.
     #[test]
@@ -2782,7 +5399,20 @@ mod tests {
             // Only names and numbers in both languages.
             let same_in_both = matches!(
                 message,
-                Msg::VersionDaemon { .. } | Msg::WhoamiLine { listener: None, .. }
+                Msg::VersionDaemon { .. }
+                    | Msg::WhoamiLine { listener: None, .. }
+                    // andromedad's own wording of a key, under a translated title.
+                    | Msg::Approvals(ApprovalsMsg::ConfirmsForSessionKey { .. })
+                    // A file's operation, path and mode, above its diff;
+                    // rows of andromedad's names and numbers, under a
+                    // translated header line.
+                    | Msg::Console(
+                        ConsoleMsg::FileHeader { .. }
+                            | ConsoleMsg::TaskRow { .. }
+                            | ConsoleMsg::AuditRow { .. }
+                            | ConsoleMsg::ServiceRow { .. }
+                            | ConsoleMsg::BudgetRow { .. }
+                    )
             );
             assert!(cjk(&zh) || same_in_both, "untranslated: {zh}");
             assert!(!zh.contains('\n'), "one line: {zh:?}");
@@ -2982,11 +5612,7 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 3] = [
-        ("approvals", "T10-12"),
-        ("setup", "T10-5"),
-        ("usage", "T10-11"),
-    ];
+    const PLANNED: [(&str, &str); 2] = [("change", "T10-13"), ("usage", "T10-11")];
 
     /// #179 review: every `andromeda <command>` a message tells the user to
     /// run (always in backticks) exists in the CLI, or is listed in
