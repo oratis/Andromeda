@@ -49,6 +49,12 @@ pub struct OpenedRec {
     pub predecessor: Option<SessionId>,
     pub envelope: Envelope,
     pub audit_seq: u64,
+    /// The key of the session's filter of calls that left its window (T03
+    /// §4.7.2), 32 hex characters, random at creation. Only the kernel's
+    /// log holds it, so a harness cannot choose call IDs that collide in
+    /// the filter. Absent from logs written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_key: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature

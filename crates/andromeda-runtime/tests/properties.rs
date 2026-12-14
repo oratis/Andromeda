@@ -19,7 +19,9 @@
 //!   `p3_a_changed_byte_in_a_kernel_log_is_detected`): any byte of any
 //!   record but the last changed to any other value is a broken chain,
 //!   never repaired; in a workload's audit segments (`verify_all`), ledger
-//!   (`open_ledger`) and open session logs (the restart sets it aside).
+//!   (`open_ledger`), open session logs (the restart sets them aside) and
+//!   closed ones (set aside by the restart or by the first read, `Corrupt`
+//!   to every read).
 //! - **P4** (`p4_a_viewer_sees_only_whitelisted_keys_and_no_summary`):
 //!   audit records of every registered kind with random `data`; the viewer
 //!   gets no `summary`, no `prev`, and only the §4.4.4 whitelist's keys.
@@ -1067,7 +1069,8 @@ enum KernelLog {
     /// An open session's log: the start walks it from genesis.
     Session,
     /// A closed session's log: the start walks it from its close
-    /// checkpoint (T03 §4.9.1), reading it walks it from genesis.
+    /// checkpoint (T03 §4.9.1), a read walks it from genesis and sets it
+    /// aside if it fails.
     Closed,
 }
 
@@ -1078,6 +1081,36 @@ fn jsonl_in(dir: &Path) -> Vec<PathBuf> {
     files.retain(|p| p.extension().is_some_and(|e| e == "jsonl"));
     files.sort();
     files
+}
+
+/// The logs of one kind a stopped workload left, with their sessions.
+fn kernel_logs(w: &World, target: KernelLog) -> Vec<(Option<SessionId>, PathBuf)> {
+    match target {
+        KernelLog::Audit => andromeda_runtime::audit::list_segments(&w.paths.audit_dir())
+            .unwrap()
+            .into_iter()
+            .map(|(_, p)| (None, p))
+            .collect(),
+        KernelLog::Ledger => jsonl_in(&w.paths.usage_dir().join("ledger"))
+            .into_iter()
+            .map(|p| (None, p))
+            .collect(),
+        KernelLog::Session => open_logs(w)
+            .into_iter()
+            .map(|(id, p)| (Some(id), p))
+            .collect(),
+        KernelLog::Closed => w
+            .sessions
+            .iter()
+            .map(|id| {
+                (
+                    Some(*id),
+                    w.paths_dirs().closed_dir(*id).join("events.jsonl"),
+                )
+            })
+            .filter(|(_, p)| p.exists())
+            .collect(),
+    }
 }
 
 #[test]
@@ -1104,32 +1137,7 @@ fn p3_a_changed_byte_in_a_kernel_log_is_detected() {
             w.stop().await;
             let audit_dir = w.paths.audit_dir();
             let ledger_dir = w.paths.usage_dir().join("ledger");
-            let candidates: Vec<(Option<SessionId>, PathBuf)> = match target {
-                KernelLog::Audit => andromeda_runtime::audit::list_segments(&audit_dir)
-                    .unwrap()
-                    .into_iter()
-                    .map(|(_, p)| (None, p))
-                    .collect(),
-                KernelLog::Ledger => jsonl_in(&ledger_dir)
-                    .into_iter()
-                    .map(|p| (None, p))
-                    .collect(),
-                KernelLog::Session => open_logs(&w)
-                    .into_iter()
-                    .map(|(id, p)| (Some(id), p))
-                    .collect(),
-                KernelLog::Closed => w
-                    .sessions
-                    .iter()
-                    .map(|id| {
-                        (
-                            Some(*id),
-                            w.paths_dirs().closed_dir(*id).join("events.jsonl"),
-                        )
-                    })
-                    .filter(|(_, p)| p.exists())
-                    .collect(),
-            };
+            let candidates = kernel_logs(&w, target);
             let candidates: Vec<_> = candidates
                 .into_iter()
                 .filter(|(_, p)| file_lines(p).len() >= 2)
@@ -1166,16 +1174,21 @@ fn p3_a_changed_byte_in_a_kernel_log_is_detected() {
                     prop_assert!(!w.k().svc.is_open(id), "{}", what);
                     w.stop().await;
                 }
-                // Set aside at the start, or refused when it is read.
+                // Set aside at the start (a record after the close
+                // checkpoint), or by the read that finds it; either way
+                // every read answers `Corrupt`.
                 (KernelLog::Closed, Some(id)) => {
                     w.start().await?;
-                    let view = w.k().svc.get(Principal::Operator, id, 0).await;
-                    prop_assert!(
-                        !matches!(view, Ok(SessionView::Full(_))),
-                        "{}: {:?}",
-                        what,
-                        view
-                    );
+                    for _ in 0..2 {
+                        let view = w.k().svc.get(Principal::Operator, id, 0).await;
+                        prop_assert!(
+                            matches!(view, Ok(SessionView::Corrupt { .. })),
+                            "{}: {:?}",
+                            what,
+                            view
+                        );
+                    }
+                    prop_assert!(w.k().dirs.is_corrupt(id), "{}", what);
                     w.stop().await;
                 }
                 (KernelLog::Session | KernelLog::Closed, None) => unreachable!(),
@@ -1196,6 +1209,7 @@ fn whitelist(kind: &str) -> &'static [&'static str] {
         ("call.authorized", _) => &["effect", "risk", "reason_codes", "tool"],
         ("call.outcome", _) => &["status", "duration_ms"],
         ("model.request", _) => &["provider", "model", "status", "tokens_in", "tokens_out"],
+        ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
         (_, "session") => &["origin", "mode", "reason"],
         (_, "exec") => &["exit_code", "duration_ms", "profile"],
         (_, "approval" | "change" | "generation") => {
@@ -1222,6 +1236,8 @@ const KEYS: &[&str] = &[
     "origin",
     "mode",
     "reason",
+    "count",
+    "blocks",
     "exit_code",
     "profile",
     "kind",
