@@ -1,0 +1,79 @@
+{
+  "about": "What the andromeda MCP server answers LISA (T11 §6, T11-11), from serve as mcp serve configures it: the versions it speaks (newest first; a client asking for another gets the newest), its initialize answer at the newest (the others differ only in protocolVersion), and at each version the answers to tools/call andromeda_posture from the harness (a result) and from an operator (a refusal). The compat check's stand-in replays them to the pinned LISA's MCP client.",
+  "calls": {
+    "2025-03-26": [
+      {
+        "content": [
+          {
+            "text": "andromeda: this machine's posture\n{\n  \"boundary\": {\n    \"kind\": \"container\"\n  },\n  \"degraded\": [],\n  \"egress\": \"enforced\",\n  \"personal_data_unhidden\": false,\n  \"posture\": \"disposable\",\n  \"principal_separation\": \"full\",\n  \"sandbox\": {\n    \"backend\": \"linux-landlock\",\n    \"features\": [\n      \"landlock\",\n      \"seccomp\"\n    ]\n  }\n}\n",
+            "type": "text"
+          }
+        ],
+        "isError": false
+      },
+      {
+        "content": [
+          {
+            "text": "[andromeda:principal_mismatch] this MCP server is connected as operator, not as the harness\nAndromeda refused this tool for the harness. Do not retry; tell the user.",
+            "type": "text"
+          }
+        ],
+        "isError": true
+      }
+    ],
+    "2025-06-18": [
+      {
+        "content": [
+          {
+            "text": "andromeda: this machine's posture\n{\n  \"boundary\": {\n    \"kind\": \"container\"\n  },\n  \"degraded\": [],\n  \"egress\": \"enforced\",\n  \"personal_data_unhidden\": false,\n  \"posture\": \"disposable\",\n  \"principal_separation\": \"full\",\n  \"sandbox\": {\n    \"backend\": \"linux-landlock\",\n    \"features\": [\n      \"landlock\",\n      \"seccomp\"\n    ]\n  }\n}\n",
+            "type": "text"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "boundary": {
+            "kind": "container"
+          },
+          "degraded": [],
+          "egress": "enforced",
+          "personal_data_unhidden": false,
+          "posture": "disposable",
+          "principal_separation": "full",
+          "sandbox": {
+            "backend": "linux-landlock",
+            "features": [
+              "landlock",
+              "seccomp"
+            ]
+          }
+        }
+      },
+      {
+        "content": [
+          {
+            "text": "[andromeda:principal_mismatch] this MCP server is connected as operator, not as the harness\nAndromeda refused this tool for the harness. Do not retry; tell the user.",
+            "type": "text"
+          }
+        ],
+        "isError": true
+      }
+    ]
+  },
+  "initialize": {
+    "capabilities": {
+      "tools": {
+        "listChanged": false
+      }
+    },
+    "instructions": "Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat.",
+    "protocolVersion": "2025-06-18",
+    "serverInfo": {
+      "name": "andromeda",
+      "version": "0.2.0"
+    }
+  },
+  "protocol_versions": [
+    "2025-06-18",
+    "2025-03-26"
+  ]
+}
