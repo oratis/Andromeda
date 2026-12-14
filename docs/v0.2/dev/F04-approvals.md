@@ -333,6 +333,7 @@ files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`ef
 **变更**：`digest = ` T08 §4.5 的变更摘要（`andromeda_harness::change::change_digest`），即 `{base_generation, proposer, operations, classification}` 的规范化 JSON 的 sha256：
 put 取 `{op,domain,path,mode,sha256}`，delete 只取 `{op,domain,path}`。定义以 T08 §4.5 为准。
 文件内容经 sha256 进入摘要；`apply` 再次核对 `expected_digest` 与基础代际（T08 §4.8 第 1、2 步），物化时按 sha256 从对象库取内容。
+两个人类界面（`approvals approve` 与 console）都用同一个函数从事项的 `details` 重算这个摘要（`andromeda_harness::change::DigestInput`，与 `andromedad` 同一份实现），批准前还对照 `andromedad` 的变更记录与一次新的预览（T10 §4.6.3，发布事项 35）；对不上就不批准。
 
 **不参与摘要**：`summary`、`title`、`rationale`（自由文本）、时间戳、`ApprovalId`、`scope`（由批准人选择，签名决定里另行签入）。
 

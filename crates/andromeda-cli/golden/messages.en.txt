@@ -135,7 +135,6 @@
 [Keys::RemoveNeedsYes] Deleting anthropic_api_key needs a confirmation: pass --yes when there is no terminal to confirm on.
 [Keys::Removed] Deleted anthropic_api_key.
 [Keys::FileNotOwned] The key file belongs to another user: it must be yours or root's.
-[Keys::SetupWizardLater] The interactive wizard is not built yet (T10-5 part 2). Run `andromeda setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`, or `andromeda keys add`.
 [Keys::SetupNeedsFlags] setup --non-interactive needs --provider and --key-file.
 [Keys::SetupStopped] Andromeda is in emergency stop: nothing was written. Resume it first (`andromeda resume`).
 [Keys::SetupNotServed] This andromedad does not serve GET /v2/models/routes yet: nothing was written.
@@ -148,14 +147,63 @@
 [Keys::SetupActivated] Generation 2 is active (change 0b6f2c1e): chat · plan · execute · triage · summarize → anthropic claude-mock-x. It passed its verification.
 [Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet: it was withdrawn. The key is stored; the routes are unchanged.
 [Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet: it could not be withdrawn and waits for an approval, but approving it applies nothing. The key is stored; the routes are unchanged.
+[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (ring1_loosen), which this CLI does not give a change yet: it was withdrawn. Enabling local is a Ring 1 loosening, which T02 lets through without asking only under full principal separation. The routes are unchanged.
 [Keys::SetupRefused] andromedad refused change 0b6f2c1e (manifest_invalid): the key is stored; the routes are unchanged.
+[Keys::SetupRefused] andromedad refused change 0b6f2c1e (manifest_invalid): the routes are unchanged.
 [Keys::SetupRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The key is stored; the routes are as they were.
+[Keys::SetupRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The routes are as they were.
+[Keys::SetupProvidersNotFactory] Enabling the provider replaces the whole of models/providers.toml, and the preview of change 0b6f2c1e would remove settings from it, not only comments (or could not be read): setup does not replace a file that holds more than the factory's. The change was withdrawn; nothing was applied. The key is stored.
+[Keys::SetupProvidersNotFactory] Enabling the provider replaces the whole of models/providers.toml, and the preview of change 0b6f2c1e would remove settings from it, not only comments (or could not be read): setup does not replace a file that holds more than the factory's. The change could not be withdrawn: it stays approved and unapplied (POST /v2/changes/0b6f2c1e/withdraw withdraws it); nothing was applied.
 [Keys::SetupSuperseded] Another generation was activated while change 0b6f2c1e waited: it was not applied. Run the command again.
 [Keys::SetupUnverified] Generation 2 (change 0b6f2c1e) was applied, but its verification failed and it could not be rolled back (verification_unrecovered): the current generation needs a person. `andromeda doctor` shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last good generation.
 [Keys::SetupUnknown] Change 0b6f2c1e was submitted, but what became of it is not known (the connection closed): `andromeda doctor` shows the current generation.
 [Keys::SetupUnclear] andromedad's answer about change 0b6f2c1e did not carry change.digest: the key is stored; nothing was applied.
 [Keys::SetupUnclear] andromedad answered the change without change.id: the key is stored; whether the change was submitted is not known, and nothing was applied.
 [Keys::SetupUnclear] andromedad's answer did not carry generation: nothing was written.
+[Keys::SetupNeedsTerminal] setup asks its questions on a terminal; in a script use setup --non-interactive.
+[Keys::WizardTitle] Andromeda 0.2.0 · first configuration
+[Keys::WizardIdentity] Identity   operator (uid 0)
+[Keys::WizardPostureNote]            setup does not change the posture. To tighten it to personal: set [posture] force_kind in /opt/example/andromedad.toml, then restart andromedad.
+[Keys::WizardState] Now       no key stored, no default model.
+[Keys::WizardStep] Step 1 of 4  choose providers (andromeda keys add adds more later)
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   not enabled; enabled in step 4 if it becomes the default provider
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   not enabled; storing a key does not enable it (2 makes it the default and enables it)
+[Keys::WizardEnableNeedsApproval] With principal separation degraded, enabling a provider needs an approval, which setup cannot give yet: a change that enables one is withdrawn (exit 5).
+[Keys::WizardKeepsKey] anthropic_api_key is kept as it is.
+[Keys::WizardKeyNotDeleted] andromedad did not delete anthropic_api_key: it is still stored.
+[Keys::WizardChooseProviders] Numbers, several separated by commas: 
+[Keys::WizardBadChoice] Not one of the choices; try again.
+[Keys::WizardNoKeyNeeded] local needs no key.
+[Keys::WizardRetryOptions]   r) type it again   k) keep it and go on (check later with andromeda keys test openrouter)   s) delete this key and skip the provider
+[Keys::WizardRetryPrompt] Choose [r]: 
+[Keys::WizardNoKeyedProvider] No chosen provider has a key: there is no default model to choose.
+[Keys::WizardDefaultProvider] Default provider  1) anthropic   2) openrouter
+[Keys::WizardDefaultPrompt] Choose [1]: 
+[Keys::WizardModelListTitle] anthropic's models (from the provider, 9):
+[Keys::WizardModelRow]   2) claude-mock-b      ← the release's recommendation
+[Keys::WizardModelHint]   m) type a model id      / type a keyword to filter
+[Keys::WizardModelListUnavailable] local gave no model list: type the model id.
+[Keys::WizardStrongPrompt] Chat, planning and execution (strong tier) [2]: 
+[Keys::WizardSmallPrompt] Small background work (small tier: triage, classification, summaries; Enter = the same as above): 
+[Keys::WizardManualPrompt] Model id: 
+[Keys::WizardUnroutable] LISA cannot route this model to anthropic (it recognises the provider by the claude- prefix). Choose another model.
+[Keys::WizardNotListed] claude-mock-x is not in the model list anthropic returned; use it anyway? [y/N]: 
+[Keys::WizardPlanTitle] A new generation will hold:
+[Keys::WizardPlanStrong]   models/routes.toml   chat · plan · execute   anthropic   claude-mock-b
+[Keys::WizardPlanSmall]                        triage · summarize      anthropic   claude-mock-a
+[Keys::WizardPlanEnable]   models/providers.toml   local enabled (the whole file is replaced; it holds only the factory's)
+[Keys::WizardPlanRestart] LISA restarts once to use the new routes; conversations in progress are resumed by LISA.
+[Keys::WizardConfirm] Continue? [Y/n]: 
+[Keys::WizardActivated] Generation 2 is active (change 0b6f2c1e); it passed its verification.
+[Keys::WizardDone] Done. Model usage: andromeda usage. Keys: andromeda keys list.
+[Keys::WizardEnded] Stopped: the keys stored stay (anthropic_api_key); no routes were written. Run andromeda setup again to choose the default model.
+[Keys::WizardCannotEnable] local cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite.
+[Keys::WizardCannotEnablePriced] local cannot be enabled here: models/providers.toml turns pricing on ([pricing]), and setup would replace that whole file.
+[Keys::WizardViewsDiffer] andromedad's providers (generation 3) and routes (generation 4) come from different generations: run andromeda setup again.
+[Keys::WizardMenu] 1) add a provider  2) change the default model  3) test every key  q) quit
+[Keys::WizardMenuPrompt] Choose: 
+[Keys::WizardCurrentProvider]   anthropic    key stored
+[Keys::WizardCurrentRoute]   route chat       → anthropic claude-mock-b
 [Keys::ProbeFailed auth_failed] openrouter ✘ authentication failed (HTTP 401): the key is invalid or revoked. Enter it again with `andromeda keys add openrouter`.
 [Keys::ProbeFailed auth_failed] openrouter ✘ authentication failed: the key is invalid or revoked. Enter it again with `andromeda keys add openrouter`.
 [Keys::ProbeFailed network] openrouter ✘ network error: could not resolve openrouter.ai. Check this machine's DNS and outbound network; the key itself was not checked.
@@ -219,8 +267,10 @@
 [Approvals::AskStats] This session was asked 3 times in the last 60 minutes, 1 denied.
 [Approvals::NotPending] This approval is no longer pending (it is expired); nothing was sent.
 [Approvals::NotThisDigest] The digest given is not this approval's; nothing was sent.
-[Approvals::DigestDiffers] The approval's digest does not match its actions as this CLI computes them; nothing was sent. Report this.
-[Approvals::CannotVerify] This CLI cannot check a change's digest yet, so it does not approve changes; approve it in the console. Denying works here.
+[Approvals::DigestDiffers] The approval's digest does not match what it binds as this CLI computes it; nothing was sent. Report this.
+[Approvals::CannotVerify] This CLI cannot check a digest of kind some_future_kind, so it does not approve this item. Denying works here.
+[Approvals::ChangeDiffers] andromedad's record of the change does not agree with the approval (preview.files: andromeda:tools/repo_digest/tool.toml); nothing was sent. Report this.
+[Approvals::ChangeNotAwaiting] The change is no longer awaiting approval (it is withdrawn); nothing was sent.
 [Approvals::Approved] Approved (once). Audit seq 48231.
 [Approvals::Approved] Approved (session).
 [Approvals::Denied] Denied. Audit seq 48232.
@@ -267,6 +317,10 @@
 [Exec::Ended] the executor lost its sandbox helper; the command's outcome is unknown
 [Exec::Ended] the command ended: rebooted (SIGTERM)
 [Exec::Ended] the command was killed by a signal
+[Doctor::ProbeUnreachable] andromedad does not answer (cannot connect to /srv/andromeda/andromedad.sock). The environment report is collected by andromedad, with its privileged helper's sandbox facts and the deployment's posture; `andromeda doctor` shows what can be checked without it.
+[Doctor::ProbeNotServed] this andromedad does not serve GET /v2/posture yet, so it has no environment report to show
+[Doctor::ProbeHidden] only the operator and the host see the environment report (its mount roots can name host users); you are the agent principal
+[Doctor::ProbeNotCollected] andromedad has no environment report yet: its posture stays pending until startup step 7 collects one
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · state volume schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad (version not reported) · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · andromedad is not reachable
@@ -314,7 +368,7 @@
 [Doctor::Egress] outbound network cooperative: the allowlist is not enforced by the kernel
 [Doctor::Egress] outbound network none: nothing controls outbound traffic
 [Doctor::LimitsDelegated] cgroup limits delegated
-[Doctor::LimitsNotDelegated] cgroups not delegated: limits fall back to rlimits
+[Doctor::LimitsNotDelegated] cgroups not delegated: per-execution cgroup limits and approval-origin check 2 are unavailable (limits fall back to rlimits). The default Docker container cannot delegate them; use the VM unit (Delegate=yes), or set [spawner] cgroup_base to a root-owned subtree with the cpu, memory and pids controllers
 [Doctor::Resources] CPU 2000m · memory 6.0 GiB (2000m and 5.5 GiB recommended)
 [Doctor::Resources] CPU unknown · memory unknown (2000m and 5.5 GiB recommended)
 [Doctor::PersonalDataHidden] no personal data visible to tools
@@ -415,6 +469,7 @@
 [Console::ChangeClassification] Classification (bound by the digest): {"direction":"neutral","executable":true,"ring":"ring2"}
 [Console::ChangeEffects] Effects: {"restarts":["lisa"]}
 [Console::ChangeWarning] Warning: {"code":"secret_missing","severity":"warning"}
+[Console::DiffsByDaemon] The files below are as andromedad draws them; the digest binds each file's content by its sha256.
 [Console::PasteCancelled]  A paste cancels the prompt: type the code
 [Console::NoCode]  No confirmation code could be made: nothing can be approved
 [Console::MesgFailed]  Other users can still write to this terminal (mesg n failed: Operation not permitted (os error 1))

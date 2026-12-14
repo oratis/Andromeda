@@ -680,10 +680,6 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::Removed { name } => format!("Deleted {name}."),
         KeysMsg::FileNotOwned => "The key file belongs to another user: it must be yours or root's."
             .to_owned(),
-        KeysMsg::SetupWizardLater => "The interactive wizard is not built yet (T10-5 part 2). Run \
-                                      `andromeda setup --non-interactive --provider <ID> --key-file \
-                                      <PATH|-> [--model <NAME>]`, or `andromeda keys add`."
-            .to_owned(),
         KeysMsg::SetupNeedsFlags => "setup --non-interactive needs --provider and --key-file."
             .to_owned(),
         KeysMsg::SetupStopped => "Andromeda is in emergency stop: nothing was written. Resume it \
@@ -732,6 +728,8 @@ fn keys(message: &KeysMsg) -> String {
             change,
             reasons,
             withdrawn,
+            stored,
+            enabling,
         } => {
             let state = if *withdrawn {
                 "it was withdrawn"
@@ -739,19 +737,70 @@ fn keys(message: &KeysMsg) -> String {
                 "it could not be withdrawn and waits for an approval, but approving it applies \
                  nothing"
             };
+            let why = enabling.as_ref().map_or_else(String::new, |provider| {
+                format!(
+                    " Enabling {provider} is a Ring 1 loosening, which T02 lets through without \
+                     asking only under full principal separation."
+                )
+            });
+            let kept = if *stored {
+                "The key is stored; the routes are unchanged."
+            } else {
+                "The routes are unchanged."
+            };
             format!(
                 "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
-                 does not give a change yet: {state}. The key is stored; the routes are unchanged."
+                 does not give a change yet: {state}.{why} {kept}"
             )
         }
-        KeysMsg::SetupRefused { change, reasons } => format!(
-            "andromedad refused change {change} ({reasons}): the key is stored; the routes are \
-             unchanged."
-        ),
-        KeysMsg::SetupRolledBack { change, reason } => format!(
-            "Change {change} was rolled back: the new generation failed its verification \
-             ({reason}). The key is stored; the routes are as they were."
-        ),
+        KeysMsg::SetupRefused {
+            change,
+            reasons,
+            stored,
+        } => {
+            let kept = if *stored {
+                "the key is stored; the routes are unchanged."
+            } else {
+                "the routes are unchanged."
+            };
+            format!("andromedad refused change {change} ({reasons}): {kept}")
+        }
+        KeysMsg::SetupRolledBack {
+            change,
+            reason,
+            stored,
+        } => {
+            let kept = if *stored {
+                "The key is stored; the routes are as they were."
+            } else {
+                "The routes are as they were."
+            };
+            format!(
+                "Change {change} was rolled back: the new generation failed its verification \
+                 ({reason}). {kept}"
+            )
+        }
+        KeysMsg::SetupProvidersNotFactory {
+            change,
+            withdrawn,
+            stored,
+        } => {
+            let state = if *withdrawn {
+                "The change was withdrawn".to_owned()
+            } else {
+                format!(
+                    "The change could not be withdrawn: it stays approved and unapplied (POST \
+                     /v2/changes/{change}/withdraw withdraws it)"
+                )
+            };
+            let kept = if *stored { " The key is stored." } else { "" };
+            format!(
+                "Enabling the provider replaces the whole of models/providers.toml, and the \
+                 preview of change {change} would remove settings from it, not only comments (or could not be read): \
+                 setup does not replace a file that holds more than the factory's. {state}; \
+                 nothing was applied.{kept}"
+            )
+        }
         KeysMsg::SetupSuperseded { change } => format!(
             "Another generation was activated while change {change} waited: it was not applied. \
              Run the command again."
@@ -771,6 +820,98 @@ fn keys(message: &KeysMsg) -> String {
             "Change {change} was submitted, but what became of it is not known ({why}): \
              `andromeda doctor` shows the current generation."
         ),
+        KeysMsg::SetupNeedsTerminal => "setup asks its questions on a terminal; in a script use setup --non-interactive.".to_owned(),
+        KeysMsg::WizardTitle { version, first } => if *first { format!("Andromeda {version} · first configuration") } else { format!("Andromeda {version} · configuration") },
+        KeysMsg::WizardIdentity { principal, uid } => match uid { Some(uid) => format!("Identity   {principal} (uid {uid})"), None => format!("Identity   {principal}") },
+        KeysMsg::WizardPostureNote { config } => format!("           setup does not change the posture. To tighten it to personal: set [posture] force_kind in {config}, then restart andromedad."),
+        KeysMsg::WizardState { keys, routed } => format!("Now       {}, {}.", if *keys == 0 { "no key stored".to_owned() } else { format!("{keys} provider(s) with a key") }, if *routed { "a default model is set" } else { "no default model" }),
+        KeysMsg::WizardStep { step, total } => format!("Step {step} of {total}  {}", match step { 1 => "choose providers (andromeda keys add adds more later)", 2 => "enter the keys", 3 => "choose the default model", _ => "confirm" }),
+        KeysMsg::WizardProviderRow {
+            index,
+            display,
+            id,
+            enabled,
+            menu,
+        } => {
+            let hint = match (enabled, menu) {
+                (true, _) => "",
+                (false, false) => "   not enabled; enabled in step 4 if it becomes the default provider",
+                (false, true) => {
+                    "   not enabled; storing a key does not enable it (2 makes it the default and \
+                     enables it)"
+                }
+            };
+            format!("  {index}) {display:<24} {id}{hint}")
+        }
+        KeysMsg::WizardEnableNeedsApproval { separation } => format!(
+            "With principal separation {separation}, enabling a provider needs an approval, which \
+             setup cannot give yet: a change that enables one is withdrawn (exit 5)."
+        ),
+        KeysMsg::WizardKeepsKey { name } => format!("{name} is kept as it is."),
+        KeysMsg::WizardKeyNotDeleted { name } => {
+            format!("andromedad did not delete {name}: it is still stored.")
+        }
+        KeysMsg::WizardChooseProviders => "Numbers, several separated by commas: ".to_owned(),
+        KeysMsg::WizardBadChoice => "Not one of the choices; try again.".to_owned(),
+        KeysMsg::WizardNoKeyNeeded { provider } => format!("{provider} needs no key."),
+        KeysMsg::WizardRetryOptions { provider } => format!(
+            "  r) type it again   k) keep it and go on (check later with andromeda keys test \
+             {provider})   s) delete this key and skip the provider"
+        ),
+        KeysMsg::WizardRetryPrompt => "Choose [r]: ".to_owned(),
+        KeysMsg::WizardNoKeyedProvider => "No chosen provider has a key: there is no default model to choose.".to_owned(),
+        KeysMsg::WizardDefaultProvider { names } => format!(
+            "Default provider  {}",
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| format!("{}) {n}", i + 1))
+                .collect::<Vec<_>>()
+                .join("   ")
+        ),
+        KeysMsg::WizardDefaultPrompt => "Choose [1]: ".to_owned(),
+        KeysMsg::WizardModelListTitle { provider, count, page, pages } => if *pages > 1 { format!("{provider}'s models (from the provider, {count}), page {page} of {pages} (n next, p previous):") } else { format!("{provider}'s models (from the provider, {count}):") },
+        KeysMsg::WizardModelRow { index, model, recommended } => format!("  {index}) {model}{}", if *recommended { "      ← the release's recommendation" } else { "" }),
+        KeysMsg::WizardModelHint => "  m) type a model id      / type a keyword to filter".to_owned(),
+        KeysMsg::WizardModelListUnavailable { provider } => format!("{provider} gave no model list: type the model id."),
+        KeysMsg::WizardStrongPrompt { default } => match default { Some(d) => format!("Chat, planning and execution (strong tier) [{d}]: "), None => "Chat, planning and execution (strong tier): ".to_owned() },
+        KeysMsg::WizardSmallPrompt => "Small background work (small tier: triage, classification, summaries; Enter = the same as above): ".to_owned(),
+        KeysMsg::WizardManualPrompt => "Model id: ".to_owned(),
+        KeysMsg::WizardUnroutable { provider, prefix } => format!("LISA cannot route this model to {provider} (it recognises the provider by the {prefix} prefix). Choose another model."),
+        KeysMsg::WizardNotListed { provider, model } => format!("{model} is not in the model list {provider} returned; use it anyway? [y/N]: "),
+        KeysMsg::WizardPlanTitle => "A new generation will hold:".to_owned(),
+        KeysMsg::WizardPlanStrong { provider, model } => {
+            format!("  models/routes.toml   chat · plan · execute   {provider}   {model}")
+        }
+        KeysMsg::WizardPlanSmall { provider, model } => {
+            format!("                       triage · summarize      {provider}   {model}")
+        }
+        KeysMsg::WizardPlanEnable { provider } => {
+            format!(
+                "  models/providers.toml   {provider} enabled (the whole file is replaced; it \
+                 holds only the factory's)"
+            )
+        }
+        KeysMsg::WizardPlanRestart => "LISA restarts once to use the new routes; conversations in \
+                                       progress are resumed by LISA."
+            .to_owned(),
+        KeysMsg::WizardConfirm => "Continue? [Y/n]: ".to_owned(),
+        KeysMsg::WizardActivated { generation, change } => format!("Generation {} is active (change {change}); it passed its verification.", generation.map_or_else(|| "?".to_owned(), |g| g.to_string())),
+        KeysMsg::WizardDone => "Done. Model usage: andromeda usage. Keys: andromeda keys list.".to_owned(),
+        KeysMsg::WizardEnded { stored } => if stored.is_empty() { "Stopped: nothing was stored and no routes were written. Run andromeda setup again to continue.".to_owned() } else { format!("Stopped: the keys stored stay ({}); no routes were written. Run andromeda setup again to choose the default model.", stored.join(", ")) },
+        KeysMsg::WizardCannotEnablePriced { provider } => format!(
+            "{provider} cannot be enabled here: models/providers.toml turns pricing on \
+             ([pricing]), and setup would replace that whole file."
+        ),
+        KeysMsg::WizardViewsDiffer { providers, routes } => format!(
+            "andromedad's providers (generation {providers}) and routes (generation {routes}) come \
+             from different generations: run andromeda setup again."
+        ),
+        KeysMsg::WizardCannotEnable { provider } => format!("{provider} cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite."),
+        KeysMsg::WizardMenuPrompt => "Choose: ".to_owned(),
+        KeysMsg::WizardMenu => "1) add a provider  2) change the default model  3) test every key  q) quit".to_owned(),
+        KeysMsg::WizardCurrentProvider { id, key, enabled } => format!("  {id:<12} {}{}", if *key { "key stored" } else { "no key" }, if *enabled { "" } else { " · not enabled" }),
+        KeysMsg::WizardCurrentRoute { purpose, provider, model } => format!("  route {purpose:<10} → {provider} {model}"),
         KeysMsg::SetupUnclear {
             field,
             change,
@@ -1033,13 +1174,20 @@ fn approvals(message: &ApprovalsMsg) -> String {
         ApprovalsMsg::NotThisDigest => {
             "The digest given is not this approval's; nothing was sent.".to_owned()
         }
-        ApprovalsMsg::DigestDiffers => "The approval's digest does not match its actions as \
-                                        this CLI computes them; nothing was sent. Report this."
+        ApprovalsMsg::DigestDiffers => "The approval's digest does not match what it binds as \
+                                        this CLI computes it; nothing was sent. Report this."
             .to_owned(),
-        ApprovalsMsg::CannotVerify => "This CLI cannot check a change's digest yet, so it does \
-                                       not approve changes; approve it in the console. Denying \
-                                       works here."
-            .to_owned(),
+        ApprovalsMsg::CannotVerify { kind } => format!(
+            "This CLI cannot check a digest of kind {kind}, so it does not approve this item. \
+             Denying works here."
+        ),
+        ApprovalsMsg::ChangeDiffers { what } => format!(
+            "andromedad's record of the change does not agree with the approval ({what}); nothing \
+             was sent. Report this."
+        ),
+        ApprovalsMsg::ChangeNotAwaiting { state } => {
+            format!("The change is no longer awaiting approval (it is {state}); nothing was sent.")
+        }
         ApprovalsMsg::Approved { scope, seq } => format!("Approved ({scope}).{}", seq_text(*seq)),
         ApprovalsMsg::Denied { seq } => format!("Denied.{}", seq_text(*seq)),
         ApprovalsMsg::Replaced => "The approval changed after it was shown (andromedad has \
@@ -1246,6 +1394,21 @@ fn doctor(message: &DoctorMsg) -> String {
             crate::client::API_VERSION
         ),
         DoctorMsg::NotServed => "this andromedad does not report it yet".to_owned(),
+        DoctorMsg::ProbeUnreachable { detail } => format!(
+            "andromedad does not answer ({detail}). The environment report is collected by \
+             andromedad, with its privileged helper's sandbox facts and the deployment's posture; \
+             `andromeda doctor` shows what can be checked without it."
+        ),
+        DoctorMsg::ProbeNotServed => "this andromedad does not serve GET /v2/posture yet, so it \
+                                      has no environment report to show"
+            .to_owned(),
+        DoctorMsg::ProbeHidden { principal } => format!(
+            "only the operator and the host see the environment report (its mount roots can name \
+             host users); you are the {principal} principal"
+        ),
+        DoctorMsg::ProbeNotCollected => "andromedad has no environment report yet: its posture \
+                                         stays pending until startup step 7 collects one"
+            .to_owned(),
         DoctorMsg::NotVisible { principal } => {
             format!("not shown to the {principal} principal")
         }
@@ -1296,9 +1459,14 @@ fn doctor(message: &DoctorMsg) -> String {
             other => format!("outbound network {other}: nothing controls outbound traffic"),
         },
         DoctorMsg::LimitsDelegated => "cgroup limits delegated".to_owned(),
-        DoctorMsg::LimitsNotDelegated => {
-            "cgroups not delegated: limits fall back to rlimits".to_owned()
-        }
+        DoctorMsg::LimitsNotDelegated => "cgroups not delegated: per-execution cgroup limits \
+                                          and approval-origin check 2 are unavailable (limits \
+                                          fall back to rlimits). The default Docker container \
+                                          cannot delegate them; use the VM unit \
+                                          (Delegate=yes), or set [spawner] cgroup_base to a \
+                                          root-owned subtree with the cpu, memory and pids \
+                                          controllers"
+            .to_owned(),
         DoctorMsg::Resources {
             cpu_millis,
             memory_bytes,
@@ -2574,6 +2742,9 @@ fn console_act(message: &ConsoleMsg) -> String {
         }
         ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
         ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
+        ConsoleMsg::DiffsByDaemon => "The files below are as andromedad draws them; the digest \
+                                      binds each file's content by its sha256."
+            .to_owned(),
         ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
         ConsoleMsg::MesgFailed { error } => {
             format!(" Other users can still write to this terminal (mesg n failed: {error})")

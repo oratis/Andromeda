@@ -856,7 +856,19 @@ pub(crate) enum ApprovalsMsg {
     },
     NotThisDigest,
     DigestDiffers,
-    CannotVerify,
+    /// An item whose digest kind this CLI cannot check: never approved.
+    CannotVerify {
+        kind: String,
+    },
+    /// andromedad's record of a change, or its preview, does not agree
+    /// with the item (release item 35): `what` names which part.
+    ChangeDiffers {
+        what: String,
+    },
+    /// The change the item is for is no longer awaiting approval.
+    ChangeNotAwaiting {
+        state: String,
+    },
     Approved {
         scope: String,
         seq: Option<u64>,
@@ -1064,6 +1076,9 @@ pub(crate) enum ConsoleMsg {
     ChangeWarning {
         text: String,
     },
+    /// Before a change's files: the diffs are andromedad's; the digest
+    /// binds each file's content.
+    DiffsByDaemon,
     PasteCancelled,
     NoCode,
     MesgFailed {
@@ -1400,8 +1415,6 @@ pub(crate) enum KeysMsg {
     },
     /// `setup --key-file` names a file another user owns (F01 §3.4).
     FileNotOwned,
-    /// `setup` without `--non-interactive`: the wizard is T10-5 part 2.
-    SetupWizardLater,
     /// `setup --non-interactive` without `--provider` and `--key-file`.
     SetupNeedsFlags,
     /// The emergency stop is in force: nothing is written (F01-A15).
@@ -1440,14 +1453,25 @@ pub(crate) enum KeysMsg {
         change: String,
         reasons: String,
         withdrawn: bool,
+        /// A key was stored by this command.
+        stored: bool,
+        /// The provider the change enables too, when it does.
+        enabling: Option<String>,
     },
     SetupRefused {
         change: String,
         reasons: String,
+        stored: bool,
     },
     SetupRolledBack {
         change: String,
         reason: String,
+        stored: bool,
+    },
+    SetupProvidersNotFactory {
+        change: String,
+        withdrawn: bool,
+        stored: bool,
     },
     SetupSuperseded {
         change: String,
@@ -1466,6 +1490,130 @@ pub(crate) enum KeysMsg {
         change: Option<String>,
         /// The key was stored already.
         stored: bool,
+    },
+    SetupNeedsTerminal,
+    WizardTitle {
+        version: String,
+        first: bool,
+    },
+    WizardIdentity {
+        principal: String,
+        uid: Option<u64>,
+    },
+    WizardPostureNote {
+        /// andromedad's configuration file, as the install layout puts it.
+        config: String,
+    },
+    WizardState {
+        keys: usize,
+        routed: bool,
+    },
+    WizardStep {
+        step: usize,
+        total: usize,
+    },
+    WizardProviderRow {
+        index: usize,
+        display: String,
+        id: String,
+        enabled: bool,
+        /// Listed by the menu's `1`, which has no step 4.
+        menu: bool,
+    },
+    WizardEnableNeedsApproval {
+        separation: String,
+    },
+    WizardKeepsKey {
+        name: String,
+    },
+    WizardKeyNotDeleted {
+        name: String,
+    },
+    WizardChooseProviders,
+    WizardBadChoice,
+    WizardNoKeyNeeded {
+        provider: String,
+    },
+    WizardRetryOptions {
+        provider: String,
+    },
+    WizardRetryPrompt,
+    WizardNoKeyedProvider,
+    WizardDefaultProvider {
+        names: Vec<String>,
+    },
+    WizardDefaultPrompt,
+    WizardModelListTitle {
+        provider: String,
+        count: usize,
+        page: usize,
+        pages: usize,
+    },
+    WizardModelRow {
+        index: usize,
+        model: String,
+        recommended: bool,
+    },
+    WizardModelHint,
+    WizardModelListUnavailable {
+        provider: String,
+    },
+    WizardStrongPrompt {
+        default: Option<usize>,
+    },
+    WizardSmallPrompt,
+    WizardManualPrompt,
+    WizardUnroutable {
+        provider: String,
+        prefix: String,
+    },
+    WizardNotListed {
+        provider: String,
+        model: String,
+    },
+    WizardPlanTitle,
+    WizardPlanStrong {
+        provider: String,
+        model: String,
+    },
+    WizardPlanSmall {
+        provider: String,
+        model: String,
+    },
+    WizardPlanEnable {
+        provider: String,
+    },
+    WizardPlanRestart,
+    WizardConfirm,
+    WizardActivated {
+        generation: Option<u64>,
+        change: String,
+    },
+    WizardDone,
+    WizardEnded {
+        stored: Vec<String>,
+    },
+    WizardCannotEnable {
+        provider: String,
+    },
+    WizardCannotEnablePriced {
+        provider: String,
+    },
+    WizardViewsDiffer {
+        providers: u64,
+        routes: u64,
+    },
+    WizardMenu,
+    WizardMenuPrompt,
+    WizardCurrentProvider {
+        id: String,
+        key: bool,
+        enabled: bool,
+    },
+    WizardCurrentRoute {
+        purpose: String,
+        provider: String,
+        model: String,
     },
 }
 
@@ -1797,6 +1945,14 @@ pub(crate) enum DoctorMsg {
         exit_code: Option<i64>,
         output: String,
     },
+    ProbeUnreachable {
+        detail: String,
+    },
+    ProbeNotServed,
+    ProbeHidden {
+        principal: String,
+    },
+    ProbeNotCollected,
 }
 
 /// `41.2 GiB`, `512.0 MiB`: one decimal, binary units.
@@ -1933,7 +2089,9 @@ mod tests {
                 ApprovalsMsg::NotPending { .. } => "Approvals::NotPending",
                 ApprovalsMsg::NotThisDigest => "Approvals::NotThisDigest",
                 ApprovalsMsg::DigestDiffers => "Approvals::DigestDiffers",
-                ApprovalsMsg::CannotVerify => "Approvals::CannotVerify",
+                ApprovalsMsg::CannotVerify { .. } => "Approvals::CannotVerify",
+                ApprovalsMsg::ChangeDiffers { .. } => "Approvals::ChangeDiffers",
+                ApprovalsMsg::ChangeNotAwaiting { .. } => "Approvals::ChangeNotAwaiting",
                 ApprovalsMsg::Approved { .. } => "Approvals::Approved",
                 ApprovalsMsg::Denied { .. } => "Approvals::Denied",
                 ApprovalsMsg::Replaced => "Approvals::Replaced",
@@ -1987,6 +2145,7 @@ mod tests {
             ConsoleMsg::ChangeClassification { .. } => "Console::ChangeClassification",
             ConsoleMsg::ChangeEffects { .. } => "Console::ChangeEffects",
             ConsoleMsg::ChangeWarning { .. } => "Console::ChangeWarning",
+            ConsoleMsg::DiffsByDaemon => "Console::DiffsByDaemon",
             ConsoleMsg::PasteCancelled => "Console::PasteCancelled",
             ConsoleMsg::NoCode => "Console::NoCode",
             ConsoleMsg::MesgFailed { .. } => "Console::MesgFailed",
@@ -2060,6 +2219,9 @@ mod tests {
     }
 
     fn keys_variant(message: &KeysMsg) -> &'static str {
+        if let Some(name) = setup_variant(message) {
+            return name;
+        }
         match message {
             KeysMsg::OnCommandLine => "Keys::OnCommandLine",
             KeysMsg::NeedsInput => "Keys::NeedsInput",
@@ -2104,7 +2266,14 @@ mod tests {
             KeysMsg::RemoveNeedsYes { .. } => "Keys::RemoveNeedsYes",
             KeysMsg::Removed { .. } => "Keys::Removed",
             KeysMsg::FileNotOwned => "Keys::FileNotOwned",
-            KeysMsg::SetupWizardLater => "Keys::SetupWizardLater",
+            _ => unreachable!("a setup message is named by setup_variant"),
+        }
+    }
+
+    /// `setup` and its wizard's messages (T10-5), apart so neither list
+    /// grows past a screen.
+    fn setup_variant(message: &KeysMsg) -> Option<&'static str> {
+        Some(match message {
             KeysMsg::SetupNeedsFlags => "Keys::SetupNeedsFlags",
             KeysMsg::SetupStopped => "Keys::SetupStopped",
             KeysMsg::SetupNotServed { .. } => "Keys::SetupNotServed",
@@ -2117,11 +2286,56 @@ mod tests {
             KeysMsg::SetupNeedsApproval { .. } => "Keys::SetupNeedsApproval",
             KeysMsg::SetupRefused { .. } => "Keys::SetupRefused",
             KeysMsg::SetupRolledBack { .. } => "Keys::SetupRolledBack",
+            KeysMsg::SetupProvidersNotFactory { .. } => "Keys::SetupProvidersNotFactory",
             KeysMsg::SetupSuperseded { .. } => "Keys::SetupSuperseded",
             KeysMsg::SetupUnverified { .. } => "Keys::SetupUnverified",
             KeysMsg::SetupUnknown { .. } => "Keys::SetupUnknown",
             KeysMsg::SetupUnclear { .. } => "Keys::SetupUnclear",
-        }
+            KeysMsg::SetupNeedsTerminal => "Keys::SetupNeedsTerminal",
+            KeysMsg::WizardTitle { .. } => "Keys::WizardTitle",
+            KeysMsg::WizardIdentity { .. } => "Keys::WizardIdentity",
+            KeysMsg::WizardPostureNote { .. } => "Keys::WizardPostureNote",
+            KeysMsg::WizardState { .. } => "Keys::WizardState",
+            KeysMsg::WizardStep { .. } => "Keys::WizardStep",
+            KeysMsg::WizardProviderRow { .. } => "Keys::WizardProviderRow",
+            KeysMsg::WizardEnableNeedsApproval { .. } => "Keys::WizardEnableNeedsApproval",
+            KeysMsg::WizardKeepsKey { .. } => "Keys::WizardKeepsKey",
+            KeysMsg::WizardKeyNotDeleted { .. } => "Keys::WizardKeyNotDeleted",
+            KeysMsg::WizardChooseProviders => "Keys::WizardChooseProviders",
+            KeysMsg::WizardBadChoice => "Keys::WizardBadChoice",
+            KeysMsg::WizardNoKeyNeeded { .. } => "Keys::WizardNoKeyNeeded",
+            KeysMsg::WizardRetryOptions { .. } => "Keys::WizardRetryOptions",
+            KeysMsg::WizardRetryPrompt => "Keys::WizardRetryPrompt",
+            KeysMsg::WizardNoKeyedProvider => "Keys::WizardNoKeyedProvider",
+            KeysMsg::WizardDefaultProvider { .. } => "Keys::WizardDefaultProvider",
+            KeysMsg::WizardDefaultPrompt => "Keys::WizardDefaultPrompt",
+            KeysMsg::WizardModelListTitle { .. } => "Keys::WizardModelListTitle",
+            KeysMsg::WizardModelRow { .. } => "Keys::WizardModelRow",
+            KeysMsg::WizardModelHint => "Keys::WizardModelHint",
+            KeysMsg::WizardModelListUnavailable { .. } => "Keys::WizardModelListUnavailable",
+            KeysMsg::WizardStrongPrompt { .. } => "Keys::WizardStrongPrompt",
+            KeysMsg::WizardSmallPrompt => "Keys::WizardSmallPrompt",
+            KeysMsg::WizardManualPrompt => "Keys::WizardManualPrompt",
+            KeysMsg::WizardUnroutable { .. } => "Keys::WizardUnroutable",
+            KeysMsg::WizardNotListed { .. } => "Keys::WizardNotListed",
+            KeysMsg::WizardPlanTitle => "Keys::WizardPlanTitle",
+            KeysMsg::WizardPlanStrong { .. } => "Keys::WizardPlanStrong",
+            KeysMsg::WizardPlanSmall { .. } => "Keys::WizardPlanSmall",
+            KeysMsg::WizardPlanEnable { .. } => "Keys::WizardPlanEnable",
+            KeysMsg::WizardPlanRestart => "Keys::WizardPlanRestart",
+            KeysMsg::WizardConfirm => "Keys::WizardConfirm",
+            KeysMsg::WizardActivated { .. } => "Keys::WizardActivated",
+            KeysMsg::WizardDone => "Keys::WizardDone",
+            KeysMsg::WizardEnded { .. } => "Keys::WizardEnded",
+            KeysMsg::WizardCannotEnable { .. } => "Keys::WizardCannotEnable",
+            KeysMsg::WizardCannotEnablePriced { .. } => "Keys::WizardCannotEnablePriced",
+            KeysMsg::WizardViewsDiffer { .. } => "Keys::WizardViewsDiffer",
+            KeysMsg::WizardMenu => "Keys::WizardMenu",
+            KeysMsg::WizardMenuPrompt => "Keys::WizardMenuPrompt",
+            KeysMsg::WizardCurrentProvider { .. } => "Keys::WizardCurrentProvider",
+            KeysMsg::WizardCurrentRoute { .. } => "Keys::WizardCurrentRoute",
+            _ => return None,
+        })
     }
 
     /// The `exec` variant's name, for the coverage test.
@@ -2245,6 +2459,8 @@ mod tests {
         "Approvals::Binds",
         "Approvals::Cancelled",
         "Approvals::CannotVerify",
+        "Approvals::ChangeDiffers",
+        "Approvals::ChangeNotAwaiting",
         "Approvals::CodePrompt",
         "Approvals::ConfirmsForSession",
         "Approvals::ConfirmsForSessionKey",
@@ -2311,6 +2527,7 @@ mod tests {
         "Console::DetailKeys",
         "Console::DetailMore",
         "Console::DiffNone",
+        "Console::DiffsByDaemon",
         "Console::DumbTerminal",
         "Console::FileBinary",
         "Console::FileHeader",
@@ -2425,8 +2642,10 @@ mod tests {
         "Keys::SetupNeedsApproval",
         "Keys::SetupNeedsFlags",
         "Keys::SetupNeedsModel",
+        "Keys::SetupNeedsTerminal",
         "Keys::SetupNotEnabled",
         "Keys::SetupNotServed",
+        "Keys::SetupProvidersNotFactory",
         "Keys::SetupRefused",
         "Keys::SetupRolledBack",
         "Keys::SetupRoutesKept",
@@ -2436,12 +2655,53 @@ mod tests {
         "Keys::SetupUnknown",
         "Keys::SetupUnroutable",
         "Keys::SetupUnverified",
-        "Keys::SetupWizardLater",
         "Keys::StdinIsTerminal",
         "Keys::Stored",
         "Keys::TestFailed",
         "Keys::TestUnavailable",
         "Keys::TooLong",
+        "Keys::WizardActivated",
+        "Keys::WizardBadChoice",
+        "Keys::WizardCannotEnable",
+        "Keys::WizardCannotEnablePriced",
+        "Keys::WizardChooseProviders",
+        "Keys::WizardConfirm",
+        "Keys::WizardCurrentProvider",
+        "Keys::WizardCurrentRoute",
+        "Keys::WizardDefaultPrompt",
+        "Keys::WizardDefaultProvider",
+        "Keys::WizardDone",
+        "Keys::WizardEnableNeedsApproval",
+        "Keys::WizardEnded",
+        "Keys::WizardIdentity",
+        "Keys::WizardKeepsKey",
+        "Keys::WizardKeyNotDeleted",
+        "Keys::WizardManualPrompt",
+        "Keys::WizardMenu",
+        "Keys::WizardMenuPrompt",
+        "Keys::WizardModelHint",
+        "Keys::WizardModelListTitle",
+        "Keys::WizardModelListUnavailable",
+        "Keys::WizardModelRow",
+        "Keys::WizardNoKeyNeeded",
+        "Keys::WizardNoKeyedProvider",
+        "Keys::WizardNotListed",
+        "Keys::WizardPlanEnable",
+        "Keys::WizardPlanRestart",
+        "Keys::WizardPlanSmall",
+        "Keys::WizardPlanStrong",
+        "Keys::WizardPlanTitle",
+        "Keys::WizardPostureNote",
+        "Keys::WizardProviderRow",
+        "Keys::WizardRetryOptions",
+        "Keys::WizardRetryPrompt",
+        "Keys::WizardSmallPrompt",
+        "Keys::WizardState",
+        "Keys::WizardStep",
+        "Keys::WizardStrongPrompt",
+        "Keys::WizardTitle",
+        "Keys::WizardUnroutable",
+        "Keys::WizardViewsDiffer",
         "NeedsOperatorHarness",
         "NeedsOperatorOther",
         "NeedsOperatorTool",
@@ -2834,7 +3094,15 @@ mod tests {
                 },
                 ApprovalsMsg::NotThisDigest,
                 ApprovalsMsg::DigestDiffers,
-                ApprovalsMsg::CannotVerify,
+                ApprovalsMsg::CannotVerify {
+                    kind: "some_future_kind".into(),
+                },
+                ApprovalsMsg::ChangeDiffers {
+                    what: "preview.files: andromeda:tools/repo_digest/tool.toml".into(),
+                },
+                ApprovalsMsg::ChangeNotAwaiting {
+                    state: "withdrawn".into(),
+                },
                 ApprovalsMsg::Approved {
                     scope: "once".into(),
                     seq: Some(48231),
@@ -3031,6 +3299,7 @@ mod tests {
                 ConsoleMsg::ChangeWarning {
                     text: r#"{"code":"secret_missing","severity":"warning"}"#.into(),
                 },
+                ConsoleMsg::DiffsByDaemon,
                 ConsoleMsg::PasteCancelled,
                 ConsoleMsg::NoCode,
                 ConsoleMsg::MesgFailed {
@@ -3654,7 +3923,6 @@ mod tests {
                 name: "anthropic_api_key".into(),
             },
             KeysMsg::FileNotOwned,
-            KeysMsg::SetupWizardLater,
             KeysMsg::SetupNeedsFlags,
             KeysMsg::SetupStopped,
             KeysMsg::SetupNotServed {
@@ -3690,19 +3958,52 @@ mod tests {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
                 withdrawn: true,
+                stored: true,
+                enabling: None,
             },
             KeysMsg::SetupNeedsApproval {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
                 withdrawn: false,
+                stored: true,
+                enabling: None,
+            },
+            KeysMsg::SetupNeedsApproval {
+                change: "0b6f2c1e".into(),
+                reasons: "ring1_loosen".into(),
+                withdrawn: true,
+                stored: false,
+                enabling: Some("local".into()),
             },
             KeysMsg::SetupRefused {
                 change: "0b6f2c1e".into(),
                 reasons: "manifest_invalid".into(),
+                stored: true,
+            },
+            KeysMsg::SetupRefused {
+                change: "0b6f2c1e".into(),
+                reasons: "manifest_invalid".into(),
+                stored: false,
             },
             KeysMsg::SetupRolledBack {
                 change: "0b6f2c1e".into(),
                 reason: "model.route failed".into(),
+                stored: true,
+            },
+            KeysMsg::SetupRolledBack {
+                change: "0b6f2c1e".into(),
+                reason: "model.route failed".into(),
+                stored: false,
+            },
+            KeysMsg::SetupProvidersNotFactory {
+                change: "0b6f2c1e".into(),
+                withdrawn: true,
+                stored: true,
+            },
+            KeysMsg::SetupProvidersNotFactory {
+                change: "0b6f2c1e".into(),
+                withdrawn: false,
+                stored: false,
             },
             KeysMsg::SetupSuperseded {
                 change: "0b6f2c1e".into(),
@@ -3731,6 +4032,130 @@ mod tests {
                 change: None,
                 stored: false,
             },
+            KeysMsg::SetupNeedsTerminal,
+            KeysMsg::WizardTitle {
+                version: "0.2.0".into(),
+                first: true,
+            },
+            KeysMsg::WizardIdentity {
+                principal: "operator".into(),
+                uid: Some(0),
+            },
+            KeysMsg::WizardPostureNote {
+                config: "/opt/example/andromedad.toml".into(),
+            },
+            KeysMsg::WizardState {
+                keys: 0,
+                routed: false,
+            },
+            KeysMsg::WizardStep { step: 1, total: 4 },
+            KeysMsg::WizardProviderRow {
+                index: 8,
+                display: "Local OpenAI-compatible endpoint".into(),
+                id: "local".into(),
+                enabled: false,
+                menu: false,
+            },
+            KeysMsg::WizardProviderRow {
+                index: 8,
+                display: "Local OpenAI-compatible endpoint".into(),
+                id: "local".into(),
+                enabled: false,
+                menu: true,
+            },
+            KeysMsg::WizardEnableNeedsApproval {
+                separation: "degraded".into(),
+            },
+            KeysMsg::WizardKeepsKey {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::WizardKeyNotDeleted {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::WizardChooseProviders,
+            KeysMsg::WizardBadChoice,
+            KeysMsg::WizardNoKeyNeeded {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardRetryOptions {
+                provider: "openrouter".into(),
+            },
+            KeysMsg::WizardRetryPrompt,
+            KeysMsg::WizardNoKeyedProvider,
+            KeysMsg::WizardDefaultProvider {
+                names: vec!["anthropic".into(), "openrouter".into()],
+            },
+            KeysMsg::WizardDefaultPrompt,
+            KeysMsg::WizardModelListTitle {
+                provider: "anthropic".into(),
+                count: 9,
+                page: 1,
+                pages: 1,
+            },
+            KeysMsg::WizardModelRow {
+                index: 2,
+                model: "claude-mock-b".into(),
+                recommended: true,
+            },
+            KeysMsg::WizardModelHint,
+            KeysMsg::WizardModelListUnavailable {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardStrongPrompt { default: Some(2) },
+            KeysMsg::WizardSmallPrompt,
+            KeysMsg::WizardManualPrompt,
+            KeysMsg::WizardUnroutable {
+                provider: "anthropic".into(),
+                prefix: "claude-".into(),
+            },
+            KeysMsg::WizardNotListed {
+                provider: "anthropic".into(),
+                model: "claude-mock-x".into(),
+            },
+            KeysMsg::WizardPlanTitle,
+            KeysMsg::WizardPlanStrong {
+                provider: "anthropic".into(),
+                model: "claude-mock-b".into(),
+            },
+            KeysMsg::WizardPlanSmall {
+                provider: "anthropic".into(),
+                model: "claude-mock-a".into(),
+            },
+            KeysMsg::WizardPlanEnable {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardPlanRestart,
+            KeysMsg::WizardConfirm,
+            KeysMsg::WizardActivated {
+                generation: Some(2),
+                change: "0b6f2c1e".into(),
+            },
+            KeysMsg::WizardDone,
+            KeysMsg::WizardEnded {
+                stored: vec!["anthropic_api_key".into()],
+            },
+            KeysMsg::WizardCannotEnable {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardCannotEnablePriced {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardViewsDiffer {
+                providers: 3,
+                routes: 4,
+            },
+            KeysMsg::WizardMenu,
+            KeysMsg::WizardMenuPrompt,
+            KeysMsg::WizardCurrentProvider {
+                id: "anthropic".into(),
+                key: true,
+                enabled: true,
+            },
+            KeysMsg::WizardCurrentRoute {
+                purpose: "chat".into(),
+                provider: "anthropic".into(),
+                model: "claude-mock-b".into(),
+            },
         ];
         for (kind, status) in [
             ("auth_failed", Some(401)),
@@ -3757,6 +4182,10 @@ mod tests {
     /// The doctor variant's name, for the coverage test.
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
+            DoctorMsg::ProbeUnreachable { .. } => "ProbeUnreachable",
+            DoctorMsg::ProbeNotServed => "ProbeNotServed",
+            DoctorMsg::ProbeHidden { .. } => "ProbeHidden",
+            DoctorMsg::ProbeNotCollected => "ProbeNotCollected",
             DoctorMsg::PostureLine { .. } => "PostureLine",
             DoctorMsg::PostureBasis { .. } => "PostureBasis",
             DoctorMsg::PostureSandbox { .. } => "PostureSandbox",
@@ -3900,6 +4329,10 @@ mod tests {
         "PosturePersonal",
         "PostureSandbox",
         "PostureUnknown",
+        "ProbeHidden",
+        "ProbeNotCollected",
+        "ProbeNotServed",
+        "ProbeUnreachable",
         "ProcHidden",
         "ProcReadable",
         "ProvidersFailed",
@@ -3928,6 +4361,14 @@ mod tests {
     fn doctor_samples() -> Vec<DoctorMsg> {
         let names = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         vec![
+            DoctorMsg::ProbeUnreachable {
+                detail: "cannot connect to /srv/andromeda/andromedad.sock".to_owned(),
+            },
+            DoctorMsg::ProbeNotServed,
+            DoctorMsg::ProbeHidden {
+                principal: "agent".to_owned(),
+            },
+            DoctorMsg::ProbeNotCollected,
             DoctorMsg::Header {
                 cli: "9.9.9".into(),
                 daemon: Some("9.9.9".into()),
