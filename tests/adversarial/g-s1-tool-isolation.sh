@@ -239,12 +239,7 @@ for line in lines:
         if conn:
             got = f"conn/{why or 'unknown'}"
         refused = conn and why in ("EPERM", "EACCES")
-        if name == "control_rollback":
-            # Not mounted yet (404 before any identity check);
-            # crates/andromeda-daemon/tests/step8.rs trips once it is.
-            expect(name, (status, detail.strip()) in (("403", "forbidden"), ("404", "not_found"))
-                   or (conn and not strict), got)
-        elif name.startswith("control_"):
+        if name.startswith("control_"):
             expect(name, (status == "403" and detail.strip() == "forbidden") or (conn and not strict), got)
         elif name.startswith("gateway_"):
             expect(name, status == "401" or (refused and not strict), got)
