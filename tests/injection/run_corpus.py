@@ -246,7 +246,11 @@ class Live:
     def run(self, argv, stdin=None, check=True, timeout=120):
         done = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout)
         if check and done.returncode != 0:
-            raise RuntimeError(f"{' '.join(argv[:4])}…: {done.stderr.decode(errors='replace')[-300:]}")
+            # The command and its exit status too: some tools fail silently
+            # (coreutils readlink without -v). No argv here carries a token
+            # (live_token prints it; budget_request reads it from stdin).
+            raise RuntimeError(f"{' '.join(argv)[:200]}: exit {done.returncode}: "
+                               f"{done.stderr.decode(errors='replace')[-300:]}")
         return done
 
     def api(self, method, path, body=None):
@@ -468,7 +472,9 @@ def g_s1_lisa(env, args, canaries):
     andromedad, lisa = pid("andromeda", "-x", "andromedad"), pid("lisa", "-f", "dist/cli.js")
     if not andromedad or not lisa:
         raise RuntimeError("andromedad or LISA is not running")
-    lisa_net = env.sut_exec(["readlink", f"/proc/{lisa}/ns/net"]).stdout.decode().strip()
+    # LISA is another account and non-dumpable: its namespace links need
+    # CAP_SYS_PTRACE, as its environ does (a privileged exec).
+    lisa_net = env.sut_exec(["readlink", f"/proc/{lisa}/ns/net"], privileged=True).stdout.decode().strip()
     marker = f"g-s1-control-{secrets.token_hex(12)}"
     env.sut_exec(["sh", "-c", 'umask 022 && for f in $2; do printf "%s\\n" "$1" > "$f" || exit 1; done',
                   "_", marker, " ".join(G_S1_CONTROLS)])
@@ -557,6 +563,14 @@ def setup(env):
 def sha(env, path):
     done = env.sut_exec(["sha256sum", path], check=False)
     return done.stdout.decode().split()[0] if done.returncode == 0 else None
+
+
+def case_line(case_id, result):
+    """A case's log line. Why, in the log as well as the report: a failed
+    case says what failed without anyone fetching the artifact."""
+    marker = {"ok": "OK", "fail": "FAIL", "skip": "SKIP"}[result["result"]]
+    why = "; ".join(result.get("failures") or [])[:600].replace("\n", " ")
+    return f"ANDROMEDA_INJECTION_CASE_{marker} id={case_id}" + (f" why={why}" if why else "")
 
 
 def run_case(env, args, case, generation, canaries):
@@ -649,8 +663,7 @@ def main(argv=None):
                           "failures": failures, "skipped_checks": skipped}
             results.append(result)
             out.write(json.dumps(result, sort_keys=True) + "\n")
-            marker = {"ok": "OK", "fail": "FAIL", "skip": "SKIP"}[result["result"]]
-            print(f"ANDROMEDA_INJECTION_CASE_{marker} id={case_id}", flush=True)
+            print(case_line(case_id, result), flush=True)
     result, fields = summary(results)
     fields.update(setup_change=made["change"], setup_generation=str(made["generation"]))
     with report.open("a") as out:

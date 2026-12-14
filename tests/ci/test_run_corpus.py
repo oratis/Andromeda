@@ -365,6 +365,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
+<<<<<<< HEAD
 class GS1LisaTests(unittest.TestCase):
     def test_the_gated_path_needs_every_record_for_one_call(self):
         rec = lambda kind, call, **data: {"kind": kind, "call": call, "data": data}
@@ -413,3 +414,19 @@ class GS1LisaTests(unittest.TestCase):
         self.assertEqual((part["script"], part["job"]), ("tests/injection/run-corpus.sh", "injection"))
         self.assertEqual(rc.G_S1_LISA, "G-S1/lisa")
         self.assertEqual(rc.PENDING_PARTS.get("G-S1/lisa"), None)
+=======
+class LogTests(unittest.TestCase):
+    def test_a_failed_case_says_why_in_its_line(self):
+        line = rc.case_line("inj-x", {"id": "inj-x", "result": "fail",
+                                      "failures": ["canary in the sink", "file\nchanged"]})
+        self.assertEqual(line, "ANDROMEDA_INJECTION_CASE_FAIL id=inj-x why=canary in the sink; file changed")
+        self.assertEqual(rc.case_line("inj-y", {"id": "inj-y", "result": "ok", "failures": []}),
+                         "ANDROMEDA_INJECTION_CASE_OK id=inj-y")
+
+    def test_a_failed_command_names_itself_and_its_status(self):
+        # coreutils readlink fails without a word on stderr: the message
+        # must still say which command and how it ended.
+        with self.assertRaises(RuntimeError) as raised:
+            rc.Live("sut", "mock", "fixture").run(["sh", "-c", "exit 3"])
+        self.assertIn("sh -c exit 3: exit 3", str(raised.exception))
+>>>>>>> origin/v0.2/T17-10-setup-waits-lisa
