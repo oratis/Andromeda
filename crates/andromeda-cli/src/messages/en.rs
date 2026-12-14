@@ -1487,11 +1487,20 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::HarnessUnsandboxed => "LISA runs without a sandbox".to_owned(),
         DoctorMsg::LisaWebReachable => "tools can reach LISA's web server on the loopback, \
                                          which LISA trusts as its owner: a tool could approve \
-                                         its own requests (give the container CAP_NET_ADMIN)"
+                                         its own requests (give the container CAP_NET_ADMIN, \
+                                         or run on a kernel with Landlock ABI 4, Linux 6.7 or \
+                                         later)"
             .to_owned(),
-        DoctorMsg::LisaWebNotReported => "not reported yet: andromedad does not say whether \
-                                           tools can reach LISA's web server on the loopback"
+        DoctorMsg::LisaWebNotReported => "not reported: andromedad does not say what keeps \
+                                           tools from LISA's web server on the loopback"
             .to_owned(),
+        DoctorMsg::LisaWebClosed { mechanism } => match mechanism.as_str() {
+            "nft" => "LISA's owner port is closed to tools: the packet filter (nft)".to_owned(),
+            "landlock_port" => {
+                "LISA's owner port is closed to tools: Landlock's connect rule".to_owned()
+            }
+            other => format!("LISA's owner port is closed to tools: {other}"),
+        },
         DoctorMsg::DegradedMissing => {
             "the posture lists no degradations at all, so this cannot be confirmed".to_owned()
         }
