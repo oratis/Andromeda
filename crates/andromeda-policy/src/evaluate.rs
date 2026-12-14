@@ -70,6 +70,27 @@ pub struct ChangeFacts<'a> {
     pub content_digest: &'a str,
     pub base_generation: GenerationId,
     pub classification: &'a ChangeClassification,
+    /// Whether the change removes the base generation's default (`chat`)
+    /// model route, as T08's V5 found (release item 46). Not part of the
+    /// classification, so neither the core type nor the change digest
+    /// changes. Anything but [`RouteRemoval::No`] asks (§4.10 row 8).
+    pub removes_default_route: RouteRemoval,
+}
+
+/// What T08's V5 found about the base generation's default (`chat`) model
+/// route ([`ChangeFacts::removes_default_route`]). A generation without one
+/// skips `model.route`, so LISA could switch off its own chat with no
+/// approval and no rollback: removing it asks (`removes_default_route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteRemoval {
+    /// The change keeps it, leaves the model files alone, or the base has
+    /// none.
+    No,
+    /// The change removes it.
+    Yes,
+    /// V5 could not tell (the base's model files do not compile): asked
+    /// about as if it did, never taken as `No` (ADR 0007).
+    Unknown,
 }
 
 /// Everything the trust kernel knows about this call, none of it from the harness.
@@ -696,8 +717,15 @@ impl<'a> Evaluator<'a> {
         c: &andromeda_core::ChangeClassification,
         out: &mut Outcome<'_>,
     ) -> Option<ConfirmationPolicy> {
+        // A change without the store's facts was denied above
+        // (`classification_mismatch`); what it removes is then unknown.
+        let removes_default_route = self
+            .ctx
+            .change
+            .map_or(RouteRemoval::Unknown, |f| f.removes_default_route);
         let rows = change_rows(
             c,
+            removes_default_route,
             self.ctx.principal,
             self.ctx.posture.principal_separation,
             self.ctx.taint.is_tainted(),
@@ -1586,7 +1614,9 @@ pub enum ChangeRule {
 }
 
 /// T02 §4.10 rows 1 and 3–9 for a change proposed by `principal` (row 2,
-/// grant coverage, belongs to `evaluate`'s coverage check). Row 1 comes
+/// grant coverage, belongs to `evaluate`'s coverage check), with what V5
+/// found about the base's default route (row 8 asks unless it is
+/// [`RouteRemoval::No`]). Row 1 comes
 /// first, so nothing this returns allows a Ring 0 change (#277 review:
 /// row 3 used to come first, and only `evaluate`'s risk floor denied the
 /// operator's Ring 0 change). `evaluate` uses it for every
@@ -1595,6 +1625,7 @@ pub enum ChangeRule {
 #[must_use]
 pub fn change_rows(
     c: &andromeda_core::ChangeClassification,
+    removes_default_route: RouteRemoval,
     principal: Principal,
     separation: andromeda_core::PrincipalSeparation,
     tainted: bool,
@@ -1669,6 +1700,16 @@ pub fn change_rows(
                 !c.packages.is_empty(),
                 ReasonCode::AddsPackage,
                 "the change adds packages",
+            ),
+            (
+                removes_default_route == RouteRemoval::Yes,
+                ReasonCode::RemovesDefaultRoute,
+                "the change removes the default (chat) model route",
+            ),
+            (
+                removes_default_route == RouteRemoval::Unknown,
+                ReasonCode::RemovesDefaultRoute,
+                "the change may remove the default (chat) model route: it could not be told",
             ),
         ] {
             if on {

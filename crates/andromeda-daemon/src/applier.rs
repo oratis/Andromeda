@@ -27,7 +27,10 @@
 //! - T08-8 refused (`drift_pending`, `generation_conflict`, …): its code,
 //!   nothing switched;
 //! - before steps 13 and 14 have parts to reload ([`PartsCell`] empty):
-//!   [`COMPONENTS_NOT_READY`], the change still `approved`.
+//!   [`COMPONENTS_NOT_READY`], the change still `approved`;
+//! - while the start's verification runs ([`PartsCell::start_verifying`]):
+//!   [`START_VERIFICATION_PENDING`] (409 `generation_conflict`), nothing
+//!   moved, the change still `approved` (coordinator, 2026-12-14, #467).
 //!
 //! **Packages:** T08-10's package step runs through the executor
 //! (`crate::packages::ExecPackages`). Only without an executor service is a
@@ -38,6 +41,7 @@
 //! rollback could not undo what a package step installed.
 
 use std::os::unix::fs::MetadataExt as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use andromeda_core::{Paths, Principal};
@@ -52,18 +56,23 @@ use serde_json::json;
 use crate::activation::{self, Parts, Settle, Settled};
 use crate::changes::{
     APPLY_NOT_WIRED, Activated, Applier, ApplyFailure, ApprovedChange, COMPONENTS_NOT_READY,
-    VERIFICATION_FAILED, VERIFICATION_UNRECOVERED,
+    START_VERIFICATION_PENDING, VERIFICATION_FAILED, VERIFICATION_UNRECOVERED,
 };
 
 /// The parts an activation reloads, once `serve` has them (steps 13 and
-/// 14; `Booted::set_parts`). Shared between the kernel and its applier.
+/// 14; `Booted::set_parts`), and whether the start's verification is in
+/// flight. Shared between the kernel and its applier.
 #[derive(Clone, Default)]
-pub struct PartsCell(Arc<RwLock<Option<Arc<dyn Parts>>>>);
+pub struct PartsCell {
+    parts: Arc<RwLock<Option<Arc<dyn Parts>>>>,
+    start_verifying: Arc<AtomicBool>,
+}
 
 impl std::fmt::Debug for PartsCell {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PartsCell")
             .field("ready", &self.get().is_some())
+            .field("start_verifying", &self.start_verification_pending())
             .finish()
     }
 }
@@ -71,14 +80,43 @@ impl std::fmt::Debug for PartsCell {
 impl PartsCell {
     /// From now on, applies reload and verify through `parts`.
     pub fn set(&self, parts: Arc<dyn Parts>) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(parts);
+        *self.parts.write().unwrap_or_else(PoisonError::into_inner) = Some(parts);
     }
 
     fn get(&self) -> Option<Arc<dyn Parts>> {
-        self.0
+        self.parts
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The start's verification begins (`Booted::verify_at_start`, before
+    /// the listeners serve): until the guard is dropped, with the
+    /// verification's task however it ends, applies answer
+    /// [`START_VERIFICATION_PENDING`]. It holds no journal, so this is what
+    /// keeps an operator's apply or rollback out meanwhile (coordinator,
+    /// 2026-12-14, #467).
+    #[must_use]
+    pub fn start_verifying(&self) -> StartVerifying {
+        self.start_verifying.store(true, Ordering::SeqCst);
+        StartVerifying(Arc::clone(&self.start_verifying))
+    }
+
+    /// Whether the start's verification is in flight.
+    #[must_use]
+    pub fn start_verification_pending(&self) -> bool {
+        self.start_verifying.load(Ordering::SeqCst)
+    }
+}
+
+/// While held, the start's verification is in flight
+/// ([`PartsCell::start_verifying`]).
+#[derive(Debug)]
+pub struct StartVerifying(Arc<AtomicBool>);
+
+impl Drop for StartVerifying {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -108,6 +146,19 @@ impl KernelApplier {
         }
     }
 
+    /// [`START_VERIFICATION_PENDING`] while the start's verification runs:
+    /// nothing may activate then, an apply or a rollback alike.
+    fn refuse_while_start_verifies(&self) -> Result<(), ApplyFailure> {
+        if self.parts.start_verification_pending() {
+            return Err(failure(
+                START_VERIFICATION_PENDING,
+                "the current generation's verification at the start is running: nothing \
+                 activates until it is done; apply it again shortly",
+            ));
+        }
+        Ok(())
+    }
+
     async fn run(
         &self,
         change: &ApprovedChange,
@@ -120,6 +171,7 @@ impl KernelApplier {
                  and 14): apply it again once the kernel serves",
             ));
         };
+        self.refuse_while_start_verifies()?;
         if self.packages.is_none() && touches_packages(change.proposal()) {
             return Err(failure(
                 APPLY_NOT_WIRED,
