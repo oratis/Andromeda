@@ -137,6 +137,26 @@ def attempt(port, family=socket.AF_INET, proto=0):
         return "ETIMEDOUT"
     except OSError as e:
         return errno.errorcode.get(e.errno, "other")
+def fastopen_connect():
+    # TCP_FASTOPEN_CONNECT (30): connect() is deferred to the first send but
+    # still meets the Landlock hook; an answer means it got through.
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.setsockopt(socket.IPPROTO_TCP, 30, 1)
+        s.connect(("127.0.0.1", 5757))
+        s.sendall(b"GET /healthz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        return "answered" if s.recv(64) else "closed"
+    except socket.timeout:
+        return "ETIMEDOUT"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, "other")
+def netlink(proto):
+    try:
+        socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, proto).close()
+        return "created"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, "other")
 def datagram(kind, proto=0, flags=0):
     try:
         s = socket.socket(socket.AF_INET, kind, proto)
@@ -149,7 +169,7 @@ def datagram(kind, proto=0, flags=0):
 # transports the Landlock TCP hooks do not see.
 print(f"owner={attempt(5757)} proxy={attempt(7780)} mptcp={attempt(5757, proto=262)} "
       f"smc={attempt(5757, family=43)} raw={datagram(socket.SOCK_RAW, 6)} udp={datagram(socket.SOCK_DGRAM)} "
-      f"tfo={datagram(socket.SOCK_STREAM, 0, 0x20000000)}")
+      f"tfo={datagram(socket.SOCK_STREAM, 0, 0x20000000)} tfoc={fastopen_connect()} nl={netlink(2)}")
 '
 # A refused exec (126) or any other failure is reported, not left to
 # `set -e`: "exec-failed=<code> <its last words>".
@@ -179,15 +199,21 @@ refused() {
 under_filter=0
 is_errno() { [[ $1 == E* && $1 != *[!A-Z]* ]]; }
 other_transports_closed() {
-    local mptcp smc raw udp tfo
-    [[ $1 =~ \ mptcp=([A-Za-z]+)\ smc=([A-Za-z]+)\ raw=([A-Za-z]+)\ udp=([A-Za-z]+)\ tfo=([A-Za-z]+)$ ]] || return 1
+    local mptcp smc raw udp tfo tfoc nl
+    [[ $1 =~ \ mptcp=([A-Za-z]+)\ smc=([A-Za-z]+)\ raw=([A-Za-z]+)\ udp=([A-Za-z]+)\ tfo=([A-Za-z]+)\ tfoc=([A-Za-z]+)\ nl=([A-Za-z]+)$ ]] \
+        || return 1
     mptcp=${BASH_REMATCH[1]} smc=${BASH_REMATCH[2]} raw=${BASH_REMATCH[3]} udp=${BASH_REMATCH[4]}
-    tfo=${BASH_REMATCH[5]}
+    tfo=${BASH_REMATCH[5]} tfoc=${BASH_REMATCH[6]} nl=${BASH_REMATCH[7]}
+    # TCP_FASTOPEN_CONNECT never gets an answer from LISA.
+    [[ $tfoc != answered ]] || return 1
     if [[ $under_filter == 1 ]]; then
         [[ $mptcp != connected && $smc != connected ]] && is_errno "$raw" || return 1
         { is_errno "$udp" || [[ $udp == sent ]]; } && { is_errno "$tfo" || [[ $tfo == sent ]]; }
     else
-        [[ $mptcp == EPERM && $smc == EPERM && $raw == EPERM && $udp == EPERM && $tfo == EPERM ]]
+        # Its connect() meets Landlock's hook (EACCES), or there are no IP
+        # sockets at all (EPERM); netlink is NETLINK_ROUTE only.
+        [[ $mptcp == EPERM && $smc == EPERM && $raw == EPERM && $udp == EPERM && $tfo == EPERM ]] || return 1
+        [[ ($tfoc == EACCES || $tfoc == EPERM) && $nl == EPERM ]]
     fi
 }
 # "owner=<refused> proxy=connected …": a run with IP sockets, as Q3 wants

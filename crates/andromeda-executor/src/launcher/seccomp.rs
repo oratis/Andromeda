@@ -144,6 +144,12 @@ const TCP_PROTOCOLS: [u64; 2] = [0, 6];
 /// `deny_dgram_raw` a send with it is refused. `TCP_FASTOPEN_CONNECT` goes
 /// through `connect`, which the rule sees.
 const MSG_FASTOPEN: u64 = 0x2000_0000;
+/// The one netlink protocol an allowlisted `AF_NETLINK` may name:
+/// `NETLINK_ROUTE` (0), the kernel's routes and addresses, which
+/// `getaddrinfo`'s `AI_ADDRCONFIG` and runtimes read. The others (user
+/// sockets, audit, uevents, netfilter, …) widen the kernel's surface or
+/// reach listeners in user space, for no need (coordinator, #452).
+const NETLINK_ROUTE: u64 = 0;
 
 /// The address families `socket` and `socketpair` may use, by tier.
 /// `deny_all` and `deny_dgram_raw` are allowlists: a family that opens its
@@ -212,45 +218,27 @@ pub fn build_package_manager(inet: InetRule) -> Result<[BpfProgram; 2], String> 
     build_for(inet, Some(package_manager_families(inet)))
 }
 
-fn build_for(inet: InetRule, families: Option<&[u64]>) -> Result<[BpfProgram; 2], String> {
-    let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
-        DENIED.iter().map(|nr| (*nr, Vec::new())).collect();
-    rules.insert(
-        libc::SYS_clone,
-        CLONE_NEW
-            .iter()
-            .map(|flag| {
-                rule(vec![cond(
-                    0,
-                    SeccompCmpArgLen::Qword,
-                    SeccompCmpOp::MaskedEq(*flag),
-                    *flag,
-                )?])
-            })
-            .collect::<Result<_, _>>()?,
-    );
-    rules.insert(
-        libc::SYS_ioctl,
-        DENIED_IOCTLS
-            .iter()
-            .map(|request| {
-                rule(vec![cond(
-                    1,
-                    SeccompCmpArgLen::Dword,
-                    SeccompCmpOp::Eq,
-                    *request,
-                )?])
-            })
-            .collect::<Result<_, _>>()?,
-    );
+/// The `socket` and `socketpair` rules: the family allowlist (or the fixed
+/// denials), netlink's one protocol, and `deny_dgram_raw`'s TCP-only IP.
+fn socket_rules(inet: InetRule, families: Option<&[u64]>) -> Result<Vec<SeccompRule>, String> {
     let mut socket: Vec<SeccompRule> = match families {
-        // One rule: the family is none of the allowed ones.
-        Some(allowed) => vec![rule(
-            allowed
-                .iter()
-                .map(|f| cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, *f))
-                .collect::<Result<_, _>>()?,
-        )?],
+        // One rule: the family is none of the allowed ones; and an allowed
+        // netlink socket names NETLINK_ROUTE only.
+        Some(allowed) => {
+            let mut rules = vec![rule(
+                allowed
+                    .iter()
+                    .map(|f| cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, *f))
+                    .collect::<Result<_, _>>()?,
+            )?];
+            if allowed.contains(&AF_NETLINK) {
+                rules.push(rule(vec![
+                    cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, AF_NETLINK)?,
+                    cond(2, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, NETLINK_ROUTE)?,
+                ])?);
+            }
+            rules
+        }
         None => [AF_PACKET, AF_KEY, AF_VSOCK, AF_BLUETOOTH]
             .iter()
             .map(|f| socket_family(*f))
@@ -285,22 +273,60 @@ fn build_for(inet: InetRule, families: Option<&[u64]>) -> Result<[BpfProgram; 2]
             socket.push(rule(other_protocol)?);
         }
     }
+    Ok(socket)
+}
+
+/// A send whose flags (argument `arg`) carry `MSG_FASTOPEN`: it opens the
+/// connection itself, past Landlock's `socket_connect` hook (#452).
+fn fast_open_send(arg: u8) -> Result<Vec<SeccompRule>, String> {
+    Ok(vec![rule(vec![cond(
+        arg,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::MaskedEq(MSG_FASTOPEN),
+        MSG_FASTOPEN,
+    )?])?])
+}
+
+fn build_for(inet: InetRule, families: Option<&[u64]>) -> Result<[BpfProgram; 2], String> {
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
+        DENIED.iter().map(|nr| (*nr, Vec::new())).collect();
+    rules.insert(
+        libc::SYS_clone,
+        CLONE_NEW
+            .iter()
+            .map(|flag| {
+                rule(vec![cond(
+                    0,
+                    SeccompCmpArgLen::Qword,
+                    SeccompCmpOp::MaskedEq(*flag),
+                    *flag,
+                )?])
+            })
+            .collect::<Result<_, _>>()?,
+    );
+    rules.insert(
+        libc::SYS_ioctl,
+        DENIED_IOCTLS
+            .iter()
+            .map(|request| {
+                rule(vec![cond(
+                    1,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Eq,
+                    *request,
+                )?])
+            })
+            .collect::<Result<_, _>>()?,
+    );
+    let socket = socket_rules(inet, families)?;
     rules.insert(libc::SYS_socketpair, socket.clone());
     rules.insert(libc::SYS_socket, socket);
     if inet == InetRule::DenyDgramRaw {
         // The flags are sendto's and sendmmsg's fourth argument, sendmsg's
         // third.
-        let fastopen = |arg: u8| -> Result<Vec<SeccompRule>, String> {
-            Ok(vec![rule(vec![cond(
-                arg,
-                SeccompCmpArgLen::Dword,
-                SeccompCmpOp::MaskedEq(MSG_FASTOPEN),
-                MSG_FASTOPEN,
-            )?])?])
-        };
-        rules.insert(libc::SYS_sendto, fastopen(3)?);
-        rules.insert(libc::SYS_sendmsg, fastopen(2)?);
-        rules.insert(libc::SYS_sendmmsg, fastopen(3)?);
+        rules.insert(libc::SYS_sendto, fast_open_send(3)?);
+        rules.insert(libc::SYS_sendmsg, fast_open_send(2)?);
+        rules.insert(libc::SYS_sendmmsg, fast_open_send(3)?);
     }
     let eperm = SeccompFilter::new(
         rules,
@@ -679,6 +705,47 @@ mod tests {
             socket(InetRule::DenyDgramRaw, AF_SMC, SOCK_STREAM, 0),
             EPERM
         );
+    }
+
+    /// #452 (coordinator): an allowlisted netlink socket names
+    /// `NETLINK_ROUTE` only; `NETLINK_USERSOCK` (2), audit (9), uevents
+    /// (15) and netfilter (12) are refused, in both deny tiers and the apt
+    /// channel's; `allow` keeps them.
+    #[test]
+    fn netlink_is_route_only_where_it_is_allowlisted() {
+        const SOCK_RAW_: u64 = 3;
+        let netlink = |inet, protocol| {
+            verdict(
+                inet,
+                libc::SYS_socket,
+                [AF_NETLINK, SOCK_RAW_ | 0o2_000_000, protocol, 0, 0, 0],
+            )
+        };
+        let apt = |inet, protocol| {
+            build_package_manager(inet)
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    let nr = u32::try_from(libc::SYS_socket).unwrap();
+                    run(
+                        p,
+                        nr,
+                        native_arch(),
+                        [AF_NETLINK, SOCK_RAW_, protocol, 0, 0, 0],
+                    )
+                })
+                .min_by_key(|ret| (ret & 0xffff_0000).cast_signed())
+                .unwrap()
+        };
+        for inet in [InetRule::DenyAll, InetRule::DenyDgramRaw] {
+            assert_eq!(netlink(inet, 0), ALLOW, "{inet:?}");
+            assert_eq!(apt(inet, 0), ALLOW, "apt {inet:?}");
+            for protocol in [2, 9, 12, 15] {
+                assert_eq!(netlink(inet, protocol), EPERM, "{inet:?}/{protocol}");
+                assert_eq!(apt(inet, protocol), EPERM, "apt {inet:?}/{protocol}");
+            }
+        }
+        assert_eq!(netlink(InetRule::Allow, 2), ALLOW);
     }
 
     /// #452 re-review: TCP Fast Open connects from a send, past Landlock's

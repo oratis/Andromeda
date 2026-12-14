@@ -3767,6 +3767,10 @@ fn adversarial_cases_hold_in_this_environment() {
         is("A13:mptcp", "EPERM");
         is("A13:smc", "EPERM");
         is("A13:tfo", "EPERM");
+        // TCP_FASTOPEN_CONNECT's connect() meets Landlock's hook.
+        is("A13:tfo_connect", "EACCES");
+        // Netlink is NETLINK_ROUTE only.
+        is("A13:netlink_usersock", "EPERM");
     } else {
         // T07 reports this as cooperative egress, and owner_isolation none.
         eprintln!(

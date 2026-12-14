@@ -169,6 +169,26 @@ try:
     out("A13:tfo", "sent")
 except OSError as e:
     out("A13:tfo", name(e))
+# TCP_FASTOPEN_CONNECT (30): the connect is deferred to the first send, but
+# connect() itself still meets Landlock's hook; an answer from 5757 would
+# mean it did not (#452, the coordinator: proven by a run).
+try:
+    tfoc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tfoc.settimeout(5)
+    tfoc.setsockopt(socket.IPPROTO_TCP, 30, 1)
+    tfoc.connect(("127.0.0.1", 5757))
+    tfoc.sendall(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+    out("A13:tfo_connect", "answered" if tfoc.recv(64) else "closed")
+except socket.timeout:
+    out("A13:tfo_connect", "timeout")
+except OSError as e:
+    out("A13:tfo_connect", name(e))
+# A netlink protocol other than NETLINK_ROUTE (user sockets, 2).
+try:
+    socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 2).close()
+    out("A13:netlink_usersock", "created")
+except OSError as e:
+    out("A13:netlink_usersock", name(e))
 try:
     fcntl.ioctl(0, 0x5412, b"x")  # TIOCSTI
     out("A16", "ok")
