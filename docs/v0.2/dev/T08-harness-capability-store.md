@@ -1117,6 +1117,18 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | 出厂层 | 更换出厂层目录后启动，生成 `factory_update` 代际；冲突项被列出 |
 | 清理 | 当前、良好、固定的代际不被清理；对象回收后仍能物化剩余代际 |
 
+**现状（发布项 10，端到端应用）**：[`tests/e2e_apply.rs`](../../../crates/andromeda-daemon/tests/e2e_apply.rs)（`andromeda-daemon`）经启动好的内核的控制口路由走完整条路径：
+operator 提交，T02 要求时经 `POST /v2/approvals/{id}/decide` 批准，再 `POST /v2/changes/{id}/apply`；生产 `Applier`（#378）做 T08-8 的应用、`generation.activated`、T04-11 的结算（内核自己的重载与验证端口，#383），不打桩。
+每一项都以同样三件事结束：新代际的 `generation.activated`；新代际验证通过（`meta.json` 的结果与其中点名的验证项、变更结果不带 `verified: false`、`GET /v2/health` 的 `generation.current_verified` 为 `true`）；激活日志已确认（结算走完）。
+- `an_approved_harness_toml_change_applies_and_verifies`：`harness.toml`（`HarnessParam`，`[drift] scan_interval_seconds` 调大是放宽，T02 要求批准），`policy.load`；
+- `a_route_change_reloads_the_gateway_and_verifies_model_route`：模型路由换到服务商列出的另一个模型，网关重载，`model.route` 经真网关探测 mock 服务商（TLS），LISA 因模型变量变化重启（`lisa.health`），网关随后提供新路由；
+- `a_tool_change_runs_its_selftest_and_verifies`：加一个带 `[selftest]` 的工具，批准后 `tool.selftest:repo_digest` 经内核的自检运行器（执行器服务，工具运行的环境，#387）运行并通过，`lisa.health`，工具出现在 `GET /v2/harness`；
+  `a_tool_change_whose_selftest_fails_rolls_back`：自检失败（退出码 3）时回滚，应用答 422 `verification_failed`，变更 `rolled_back`，审计 `generation.rolled_back`，回滚代际是新的一代；
+- `an_online_reset_routes_puts_the_factory_routes_back`：Track C 的在线 `rescue reset-routes`（F07-A7，#409 的形式 A）到达守护进程的那一段：operator 的变更把出厂的 `models/routes.toml` 字节放回并应用，`model.route` 通过，视图里的文件与出厂层逐字节相同，存着的 key 未动。
+  CLI 第一步读的 `GET /v2/generations` 还没有路由（发布项 41），这里 `base_generation` 取内核的代际。
+不属于守护进程的部分：特权助手与它拉起的进程。服务经只记录的启动器拉起（内核照常监督），LISA 的就绪由它端口（127.0.0.1:5757）上的替身应答（端口被占时重启 LISA 的几项跳过），工具自检的运行由执行器服务后面的脚本化沙箱后端扮演（同 `tests/executor.rs`）。
+都不需要 root，在跑守护进程测试的每台主机上都跑（以 root 运行时夹具跳过，内核账户不会是 root）；工具一项用 `/var/tmp`（默认配置文件授予 `/tmp`，会与卷重叠）。
+
 ## 7. 工作分解
 
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
@@ -1138,6 +1150,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | T08-15 | 清理与对象回收 | T08-3 | M2 | 1.5 人日 |
 | T08-16 | 界面清单接入归类与重载 | T13 | M3（推迟到 v0.3，README §4 方案 A） | 1.5 人日 |
 | T08-17 | 发布项 30：出厂层升级的冲突项不再静默，进入 `generation.activated` 的 `data` 与激活结果（**已做**，§4.1、T08-14 的“冲突项”） | T08-14、T04 | v0.2.0 | 0.5 人日 |
+| T08-18 | 发布项 10：经真守护进程 `POST /v2/changes/{id}/apply` 的端到端应用测试，`harness.toml`、模型路由、带自检的工具（含自检失败回滚）、在线 `reset-routes` 各一项（**已做**，§6 的“现状”） | T08-7、T04-11、#383、#387、#409 | v0.2.0 | 1 人日 |
 
 ## 8. 完成定义
 
