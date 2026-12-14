@@ -254,6 +254,18 @@ script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
 
+# Q3's owner isolation for tools the executor starts (the user's decision,
+# 2026-12-13, release item 36): with IP sockets a run reaches the egress
+# proxy's port and not LISA's owner port; `full` is refused without the
+# packet filter; evidence from tests/release/owner_isolation.py --mode port.
+# Enforced once it first runs green (T17 §4.6).
+[[gate.part]]
+name = "q3"
+enforced = false
+script = "tests/adversarial/g-s1-tool-isolation.sh"
+workflow = "acceptance.yml"
+job = "gates"
+
 # Through LISA's own tool calls: waits for lisa_turn (tests/lib/lisa.sh,
 # T17 §10 #6); the script has no such part yet.
 [[gate.part]]

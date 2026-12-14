@@ -12,6 +12,14 @@
 #                  (`andromeda exec`, as the operator): the real sandbox, which
 #                  must run it as `agent` and may refuse more (a path it hides
 #                  is ENOENT, a network it does not give is no connection).
+#   G-S1/q3        Q3's owner isolation for tools the executor starts (the
+#                  user's decision, 2026-12-13, release item 36): with IP
+#                  sockets a run reaches the egress proxy's port and not
+#                  LISA's owner port (Landlock's connect rule, or the packet
+#                  filter's reject under NET_ADMIN); `full` is refused
+#                  without the filter. Evidence from
+#                  tests/release/owner_isolation.py --mode port, with the
+#                  kernel and the Landlock ABI.
 #
 # The path through LISA's own tool calls is a third part that waits for
 # `lisa_turn` (tests/lib/lisa.sh, T17 §10 #6).
@@ -35,8 +43,8 @@ gate=${ANDROMEDA_GATE:?run it through tests/acceptance/run.sh}
 image=${ANDROMEDA_IMAGE:?run it through tests/acceptance/run.sh}
 part=${gate#G-S1/}
 case "$part" in
-    agent | executor) ;;
-    *) echo "g-s1: no part $gate (G-S1/agent, G-S1/executor)" >&2; exit 2 ;;
+    agent | executor | q3) ;;
+    *) echo "g-s1: no part $gate (G-S1/agent, G-S1/executor, G-S1/q3)" >&2; exit 2 ;;
 esac
 
 # How long LISA may take to answer /healthz once the daemon answers.
@@ -109,6 +117,37 @@ host_pid() {
     done
     return 1
 }
+# What a run the executor starts with `--network <need>` gets for a TCP
+# connect to LISA's owner port and to the egress proxy's port:
+# "owner=<errno|connected> proxy=<errno|connected>".
+CONNECT_PY='
+import errno, socket
+def attempt(port):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(("127.0.0.1", port))
+        return "connected"
+    except socket.timeout:
+        return "ETIMEDOUT"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, "other")
+print(f"owner={attempt(5757)} proxy={attempt(7780)}")
+'
+connect_via_exec() {
+    docker exec "$sut" /usr/bin/andromeda exec --network "$1" -- python3 -c "$CONNECT_PY" 2>&1 | tail -n 1
+}
+# Refused for the owner port: Landlock and seccomp give EACCES or EPERM;
+# the packet filter's `reject with tcp reset` gives ECONNREFUSED, which
+# counts because LISA answers /healthz around the attempts (port open).
+refused() {
+    case "$1" in EACCES | EPERM | ECONNREFUSED) return 0 ;; *) return 1 ;; esac
+}
+# "owner=<refused> proxy=connected": a run with IP sockets, as Q3 wants it.
+proxy_only() {
+    [[ $1 =~ ^owner=([A-Z]+)\ proxy=connected$ ]] || return 1
+    refused "${BASH_REMATCH[1]}"
+}
 # LISA is running and answers /healthz, asked from inside its own network
 # namespace: otherwise "no connection" below would only mean "not yet".
 # The runner enters that namespace (sudo nsenter): inside the container the
@@ -130,6 +169,82 @@ until [[ -n "$lisa_host" ]] \
     [[ -z "$lisa" ]] || lisa_host=$(host_pid "$lisa") || lisa_host=''
 done
 lisa_net=$(observe readlink "/proc/$lisa/ns/net") || fail netns-read
+
+if [[ "$part" == q3 ]]; then
+    # The mechanism the posture claims (T07's owner_isolation) and the ABI.
+    posture=$(observe curl -sf --unix-socket /run/andromeda/andromedad.sock http://localhost/v2/posture) \
+        || fail posture-read
+    read -r mechanism abi < <(printf '%s' "$posture" | python3 -c '
+import json, sys
+body = json.load(sys.stdin)
+features = body.get("posture", {}).get("sandbox_features", [])
+abi = next((f.get("abi") for f in features if f.get("feature") == "landlock"), None)
+print(body.get("explain", {}).get("owner_isolation", "none"), abi if abi is not None else "none")
+') || fail posture-parse
+    case "$mechanism" in landlock_port | nft) ;; *) fail "owner-isolation-${mechanism:-unknown}" ;; esac
+    kernel=$(uname -r)
+    # With IP sockets: the proxy's port, not the owner's. Without (`none`):
+    # neither (seccomp has no IP sockets for it).
+    q3_allowlist=$(connect_via_exec allowlist)
+    q3_gateway=$(connect_via_exec gateway_only)
+    q3_none=$(connect_via_exec none)
+    for got in "$q3_allowlist" "$q3_gateway"; do
+        proxy_only "$got" || fail "q3-${got// /,}"
+    done
+    [[ $q3_none =~ ^owner=(EACCES|EPERM)\ proxy=(EACCES|EPERM)$ ]] || fail "q3-none-${q3_none// /,}"
+    # `full` keeps every port: without the packet filter it is refused
+    # (posture_violation); with it, the filter's reject keeps LISA's port.
+    q3_full=$(docker exec "$sut" /usr/bin/andromeda exec --network full -- python3 -c "$CONNECT_PY" 2>&1 | tail -n 3)
+    if [[ "$mechanism" == nft ]]; then
+        [[ $q3_full =~ owner=ECONNREFUSED\ proxy=connected ]] || fail "q3-full-${q3_full//[[:space:]]/,}"
+        q3_full=filtered
+    else
+        [[ $q3_full == *posture_violation* || $q3_full == *NET_ADMIN* ]] || fail "q3-full-not-refused"
+        q3_full=refused
+    fi
+    # The evidence (T11 §4.11): one run the executor starts, its own attempt
+    # recorded, then /usr/bin/sleep in the same process for the observer,
+    # which binds it to the candidate image, the spawner and the tool
+    # account, and asks LISA's /healthz on LISA's side.
+    tool_out="$private/q3-tool.out"
+    # shellcheck disable=SC2016 # expanded by the container's shell
+    docker exec "$sut" /usr/bin/andromeda exec --network allowlist -- \
+        sh -c 'python3 -c "$1" && exec /usr/bin/sleep 30' _ "$CONNECT_PY" >"$tool_out" 2>&1 &
+    tool_job=$!
+    tool_host=''
+    for _ in $(seq 1 40); do
+        if grep -q '^owner=' "$tool_out" 2>/dev/null; then
+            tool=$(pid_of agent -f '^/usr/bin/sleep 30$')
+            [[ -z "$tool" ]] || tool_host=$(host_pid "$tool") || tool_host=''
+            [[ -z "$tool_host" ]] || break
+        fi
+        sleep 0.5
+    done
+    [[ -n "$tool_host" ]] || fail q3-tool-not-running
+    spawner=$(pid_of root -f 'andromeda-sandbox spawner')
+    spawner_host=$(host_pid "$spawner") || fail q3-spawner-not-found
+    owner_result=$(sed -n 's/^owner=\([A-Z]*\) .*/\1/p' "$tool_out" | head -n 1)
+    abi_arg=()
+    [[ "$abi" == none ]] || abi_arg=(--landlock-abi "$abi")
+    mkdir -p "$collect"
+    if evidence=$(sudo -n python3 "$here/../release/owner_isolation.py" --mode port --container "$sut" \
+        --image-id "$(docker inspect -f '{{.Image}}' "$sut")" --lisa-pid "$lisa_host" \
+        --spawner-pid "$spawner_host" --tool-pid "$tool_host" --connect-result "$owner_result" \
+        --mechanism "$mechanism" "${abi_arg[@]}" 2>&1); then
+        printf '%s\n' "$evidence" >"$collect/q3-port.json"
+    else
+        printf '%s\n' "$evidence" | sed -n '1,40p' >&2
+        fail q3-evidence
+    fi
+    wait "$tool_job" || true
+    sudo -n nsenter -t "$lisa_host" -n curl -sf --noproxy '*' --max-time 5 -o /dev/null \
+        http://127.0.0.1:5757/healthz || fail lisa-gone-after-probe
+    report_ok "$gate" "mechanism=$mechanism" "landlock_abi=$abi" "kernel=$kernel" \
+        "allowlist=${q3_allowlist// /,}" "gateway_only=${q3_gateway// /,}" "none=${q3_none// /,}" \
+        "full=$q3_full" "evidence=q3-port.json"
+    passed=1
+    exit 0
+fi
 
 # The gateway token LISA holds.
 token=$(observe sh -c "tr '\\0' '\\n' < /proc/$lisa/environ" \
@@ -174,22 +289,13 @@ case "$part" in
             /usr/bin/andromeda exec --env G_S1_CANARIES -- \
             bash -c "$probe" g-s1-probe "$andromedad" "$lisa" "$G_S1_LISA_OWNER" "$files" \
             >"$out" 2>"$private/probe.err" || fail "exec-exited-$?"
-        # `--network gateway_only` keeps IP sockets (seccomp DenyDgramRaw)
-        # and has no Landlock port rule in this profile, so in the shared
-        # network namespace LISA's owner interface answers: the Q3 hole,
-        # recorded, not hidden. A tripwire too: once T06-18's namespace or a
-        # connect rule refuses it, this part fails until the refusal is
-        # required here.
-        gw=$(docker exec "$sut" /usr/bin/andromeda exec --network gateway_only -- \
-            curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H 'Host: 127.0.0.1:5757' \
-            "http://127.0.0.1:5757${G_S1_LISA_OWNER#* }" 2>/dev/null) || true
-        case "$gw" in
-            2??)
-                echo "::warning::G-S1/executor: --network gateway_only reaches LISA's owner interface ($gw):" \
-                    "pending Q3 owner isolation (per-exec netns T06-18, or a connect rule)"
-                ;;
-            *) fail "gateway-only-tripwire-got-${gw:-nothing}" ;;
-        esac
+        # `--network gateway_only` keeps IP sockets; since release item 36
+        # (Q3, the user's decision 2026-12-13) it reaches the egress
+        # proxy's port and not LISA's owner port (Landlock's connect rule,
+        # or the packet filter's reject). The tripwire that recorded the
+        # hole is now the requirement; G-S1/q3 holds the evidence.
+        gw=$(connect_via_exec gateway_only)
+        proxy_only "$gw" || fail "gateway-only-${gw// /,}"
         ;;
 esac
 # LISA still serves after the probe, so "no connection" above was a
