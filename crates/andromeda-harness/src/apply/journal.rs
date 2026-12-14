@@ -73,7 +73,9 @@ pub(crate) fn write(changes: &Path, journal: &Journal) -> io::Result<PathBuf> {
 }
 
 /// Remove the journal, and its change's directory if nothing else is in it
-/// (a rollback's has no change record).
+/// (a rollback's has no change record). A journal already gone, its
+/// directory too, is nothing to do: the start's verification settles a
+/// generation whose journal step 8 acknowledged (T04 §4.3).
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
@@ -82,7 +84,10 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
     let Some(dir) = path.parent() else {
         return Ok(());
     };
-    sync_dir(dir)?;
+    match sync_dir(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    }
     if fs::remove_dir(dir).is_ok()
         && let Some(changes) = dir.parent()
     {

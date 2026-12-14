@@ -832,6 +832,8 @@ impl State {
                 }
             }
         }
+        #[cfg(feature = "fault-injection")]
+        self.power_cut(crate::fault::CrashPoint::W2);
         crash_point!(W2);
         let records = assigned.len();
         self.stats
@@ -858,6 +860,22 @@ impl State {
                     assigned,
                     durable: false,
                 }));
+            }
+        }
+    }
+
+    /// Armed for a power loss at `point` (`fault::arm_power_loss`): every
+    /// log back to its last synced head, before the crash point aborts.
+    #[cfg(feature = "fault-injection")]
+    fn power_cut(&mut self, point: crate::fault::CrashPoint) {
+        if !crate::fault::power_loss_at(point) {
+            return;
+        }
+        for (id, log) in &mut self.logs {
+            if let Some(head) = self.synced.get(id)
+                && log.head() != head
+            {
+                let _ = log.truncate_to(head);
             }
         }
     }

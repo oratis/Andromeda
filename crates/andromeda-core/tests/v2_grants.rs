@@ -353,3 +353,36 @@ fn package_scope_rejects_ambiguous_inputs_and_canonicalizes_operation_order() {
         assert!(serde_json::from_value::<Resource>(value).is_err());
     }
 }
+
+/// T03-17 (#398 architecture review): `Grant.budget` is boxed in memory and
+/// its wire is what `Option<Budget>` gave: the field is always written, as
+/// `null` for none (the struct never skipped it); `null` and a missing
+/// field read as none; a budget round-trips byte for byte.
+#[test]
+fn a_boxed_grant_budget_keeps_the_wire_of_option_budget() {
+    let with: Grant =
+        serde_json::from_value(wire(json!({"type": "secret", "name": "api_key"}))).unwrap();
+    assert_eq!(with.budget.as_deref().and_then(|b| b.uses), Some(1));
+    let mut none = with.clone();
+    none.budget = None;
+    for (grant, field) in [
+        (&with, r#""budget":{"uses":1,"#),
+        (&none, r#""budget":null,"#),
+    ] {
+        let text = serde_json::to_string(grant).unwrap();
+        assert!(text.contains(field), "{text}");
+        let back: Grant = serde_json::from_str(&text).unwrap();
+        assert_eq!(&back, grant);
+        assert_eq!(serde_json::to_string(&back).unwrap(), text);
+    }
+    let mut missing = serde_json::to_value(&with).unwrap();
+    missing.as_object_mut().unwrap().remove("budget");
+    let back: Grant = serde_json::from_value(missing).unwrap();
+    assert_eq!(back, none);
+    // The box is transparent to serde either way.
+    let budget = with.budget.as_deref().unwrap().clone();
+    assert_eq!(
+        serde_json::to_value(Some(Box::new(budget.clone()))).unwrap(),
+        serde_json::to_value(Some(budget)).unwrap()
+    );
+}
