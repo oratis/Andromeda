@@ -2426,7 +2426,17 @@ impl Booted {
             broker: self.approvals.clone(),
             owns: {
                 let sessions = self.session_service.clone();
-                Arc::new(move |id| sessions.as_ref().is_some_and(|s| s.harness_owns(id)))
+                Arc::new(
+                    move |id| -> andromeda_runtime::sessions::PortFuture<'static, bool> {
+                        let sessions = sessions.clone();
+                        Box::pin(async move {
+                            match sessions {
+                                Some(s) => s.harness_owns(id).await,
+                                None => false,
+                            }
+                        })
+                    },
+                )
             },
             stopped: Arc::clone(&self.stopped),
             agents: vec![self.accounts.harness, self.accounts.tool],
