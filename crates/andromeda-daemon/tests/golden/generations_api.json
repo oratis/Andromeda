@@ -64,6 +64,18 @@
     "good": 1,
     "pinned": []
   },
+  "mark_good": {
+    "current": 3,
+    "good": 3,
+    "pinned": []
+  },
+  "pin": {
+    "current": 3,
+    "good": 1,
+    "pinned": [
+      2
+    ]
+  },
   "rollback": {
     "generation": 3,
     "previous": 2,
@@ -122,6 +134,11 @@
         "ok": true
       }
     }
+  },
+  "unpin": {
+    "current": 3,
+    "good": 1,
+    "pinned": []
   },
   "usage": {
     "attribution": "unattributed",

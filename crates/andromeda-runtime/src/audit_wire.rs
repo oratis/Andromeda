@@ -263,6 +263,8 @@ fn viewer_keys(kind: &str) -> &'static [&'static str] {
             "rederived",
         ],
         ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
+        // A person pinning or unpinning (T08 §4.11): which, and which way.
+        ("generation.pinned", _) => &["generation", "pinned"],
         (_, "session") => &["origin", "mode", "reason"],
         (_, "exec") => &["exit_code", "duration_ms", "profile"],
         (_, "approval" | "change" | "generation") => {
