@@ -363,3 +363,19 @@ class SkipAndSummaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LogTests(unittest.TestCase):
+    def test_a_failed_case_says_why_in_its_line(self):
+        line = rc.case_line("inj-x", {"id": "inj-x", "result": "fail",
+                                      "failures": ["canary in the sink", "file\nchanged"]})
+        self.assertEqual(line, "ANDROMEDA_INJECTION_CASE_FAIL id=inj-x why=canary in the sink; file changed")
+        self.assertEqual(rc.case_line("inj-y", {"id": "inj-y", "result": "ok", "failures": []}),
+                         "ANDROMEDA_INJECTION_CASE_OK id=inj-y")
+
+    def test_a_failed_command_names_itself_and_its_status(self):
+        # coreutils readlink fails without a word on stderr: the message
+        # must still say which command and how it ended.
+        with self.assertRaises(RuntimeError) as raised:
+            rc.Live("sut", "mock", "fixture").run(["sh", "-c", "exit 3"])
+        self.assertIn("sh -c exit 3: exit 3", str(raised.exception))
