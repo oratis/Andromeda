@@ -294,8 +294,10 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert!(health["posture"]["degraded_count"].is_u64(), "{health}");
     assert_eq!(health["audit"]["writable"], true);
     assert!(health["audit"]["tail_seq"].as_u64().unwrap() >= 1);
-    let (status, missing) = get(&socket, "/v2/sessions").await;
-    assert_eq!(status, 404, "{missing}");
+    // Release item 42 serves the session list, to the operator and the
+    // host only (T03 §10 item 4): the kernel's own account is refused.
+    let (status, refused) = get(&socket, "/v2/sessions").await;
+    assert_eq!(status, 403, "{refused}");
     // T04-5: the v0.1 task API is mounted, for operator and harness only.
     let (status, refused) = get(&socket, "/v1/tasks").await;
     assert_eq!(status, 403, "{refused}");

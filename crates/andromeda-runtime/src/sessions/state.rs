@@ -45,6 +45,11 @@ const OLDER_HASHES: u64 = 10;
 pub struct CallEntry {
     pub tool: String,
     pub request_digest: String,
+    /// The harness's `input_digest` (the hook's digest of the tool input):
+    /// an outcome reported by `match` finds its call by it (T03 §4.8).
+    /// Empty in a checkpoint written before it was kept.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub input_digest: String,
     pub decision: Decision,
     pub at: DateTime<Utc>,
     /// Boxed, as `execute`: most entries have neither, and each is larger
@@ -96,6 +101,7 @@ impl CallEntry {
         Self {
             tool: call.tool.clone(),
             request_digest: call.request_digest.clone(),
+            input_digest: call.input_digest.clone(),
             decision: call.decision.clone(),
             at,
             outcome: None,
@@ -404,6 +410,22 @@ impl RecentCalls {
     /// Every call in memory, newest first: the window and the pinned calls.
     pub fn all(&self) -> impl Iterator<Item = &CallEntry> {
         self.newest(usize::MAX)
+    }
+
+    /// The call an outcome reported by `match` is for (T03 §4.8): the
+    /// oldest allowed call in memory with this `tool` and `input_digest`
+    /// that has no outcome yet, in the order the calls were decided (the
+    /// order of the hooks). Only calls in memory are matched.
+    #[must_use]
+    pub fn oldest_unreported(&self, tool: &str, input_digest: &str) -> Option<CallId> {
+        self.order.iter().copied().find(|c| {
+            self.entries.get(c).is_some_and(|e| {
+                e.decision.effect == Effect::Allow
+                    && e.outcome.is_none()
+                    && e.tool == tool
+                    && e.input_digest == input_digest
+            })
+        })
     }
 
     fn put(&mut self, call: CallId, entry: CallEntry) {
