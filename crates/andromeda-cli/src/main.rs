@@ -155,6 +155,12 @@ enum Command {
         #[command(subcommand)]
         command: Option<cmd::rescue::RescueCommand>,
     },
+    /// Export the state volume to an archive, or import one into an empty
+    /// volume (root, andromedad stopped).
+    State {
+        #[command(subcommand)]
+        command: cmd::state::StateCommand,
+    },
     /// Run a command as `agent` through the executor; its output and exit
     /// code pass through.
     Exec(cmd::exec::ExecArgs),
@@ -653,6 +659,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Audit { command } => cmd::audit::run(&context, &command),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Rescue { command } => cmd::rescue::run(&context, command.as_ref()),
+        Command::State { command } => cmd::state::run(&context, &command),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(
             &context,

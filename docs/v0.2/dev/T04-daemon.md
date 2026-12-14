@@ -297,7 +297,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - **第 2 步**：`accounts::resolve` 与 `check_own_uid`，同 `--check`，另加“自己是 `kernel` 账户且不是 root”。
 - **第 3 步**：首次启动时建卷根（0755）与 `kernel/`（0700）；以 `O_NOFOLLOW` 打开 `kernel/.lock`（0600）并取独占锁，取到后把本进程 pid 写进去；
   取不到时 `instance_running`（75）的说明带持锁者的 pid。之后做与 `--check` 相同的属主与权限检查（锁文件也在其中）。
-- **第 4 步**：T03 `ensure_volume`，错误码取 `MigrationError::code`。
+- **第 4 步**：T03 `ensure_volume`，错误码取 `MigrationError::code`。`state import` 的暂存目录（`$ANDROMEDA_HOME/.import-*`）存在时以 `import_pending`（65）拒绝，
+  修法是以 root 停机重跑 `andromeda state import`（T10-18）；`tests/boot.rs` 的 `a_bad_volume_is_refused_at_the_step_that_finds_it` 覆盖。
 - **第 5 步**：内核签名密钥是 `kernel/keys/signing.key`：64 个小写十六进制字符加换行，0600，原子写入（临时文件、fsync、rename、fsync 目录）。
   只在卷刚初始化、或 `keys/` 整个不存在（`factory-reset --level all`、状态导入：F07 §4.4 规定密钥永不导出）时生成（种子 = SHA-256(4 个 v4 UUID)，即工作区现有的 CSPRNG）；
   新的 `keys/` 先在 `kernel/.keys.<uuid>.tmp/` 里写好密钥再整个改名到位，所以中途被打断的首次启动不会留下一个没有密钥的 `keys/`（下次启动会清掉残留的临时目录）；

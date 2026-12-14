@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 
 use super::{
     ApprovalsMsg, AuditMsg, BasisSignal, Code, ConsoleMsg, ConsoleState, DoctorMsg, ExecEnd,
-    ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
+    ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, StateMsg, StateResumed,
+    Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -314,6 +315,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
+        Msg::State(message) => state(message),
     }
 }
 
@@ -1780,6 +1782,9 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RestoreOnline => "restore-backup works only with andromedad stopped (direct \
                                      mode): stop it, then run it again."
             .to_owned(),
+        RescueMsg::ResetImportPending { staging } => format!(
+            "an import was cut short ({staging}); a reset now could clear what it already put in place: run `sudo andromeda state import --resume` first"
+        ),
         RescueMsg::RestoreFailed { code, error } => format!(
             "The restore did not finish ({code}): {error}. A refused restore changes nothing; \
              one that stopped part way resumes when you run the same command again."
@@ -2153,6 +2158,167 @@ fn gib(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss, reason = "a display value, one decimal")]
     let gib = bytes as f64 / f64::from(1u32 << 30);
     format!("{gib:.1} GiB")
+}
+
+/// A class of files left out of an export (`EXPORT.json`'s names).
+fn excluded_class(class: &str) -> &str {
+    match class {
+        "lisa_secret_store" => "LISA's secret store",
+        "lisa_pairing" => "LISA's pairing",
+        "lisa_accounts" => "LISA's accounts",
+        "lisa_push" => "LISA's push registrations",
+        "lisa_tokens" => "LISA's connector tokens",
+        "lisa_fleet" => "LISA's fleet identity",
+        "lisa_config" => "LISA's config.env",
+        "lisa_sessions" => "LISA's sessions",
+        "audit_quarantine" => "the audit quarantine",
+        "scratch" => "locks and interrupted writes",
+        "ledger_folded" => "folded ledger files",
+        "link" => "links in LISA's files and the workspace",
+        other => other,
+    }
+}
+
+fn lisa_class(class: &str) -> &str {
+    match class {
+        "pairing" => "pairing",
+        "devices" => "devices",
+        "warden_store" => "the Warden store",
+        "accounts" => "accounts",
+        "memory" => "memory",
+        "sessions" => "sessions",
+        "other_credentials" => "other credentials",
+        "warden_rules" => "the Warden rules",
+        "settings" => "settings",
+        "plugins" => "andromedad's plugin and system skills",
+        "other" => "other files",
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn state(message: &StateMsg) -> String {
+    let count = |n: Option<u64>| n.map_or_else(|| "none".to_owned(), |n| n.to_string());
+    match message {
+        StateMsg::NeedsRoot => "state export and state import need root: run them with sudo".to_owned(),
+        StateMsg::Held { pid } => format!(
+            "kernel/.lock is held by {pid}: andromedad, rescue or another state command is running; stop it first"
+        ),
+        StateMsg::NeverStarted { home } => {
+            format!("andromedad has never started on {home}: there is no state to export")
+        }
+        StateMsg::Locked { home, created: false } => {
+            format!("andromedad is not running; the state volume's lock is held ({home})")
+        }
+        StateMsg::Locked { home, created: true } => format!(
+            "andromedad never started on {home}: kernel/ and its lock were made, the kernel account's"
+        ),
+        StateMsg::OutputExists { path } => {
+            format!("{path} exists; give a new path (an export never overwrites a file)")
+        }
+        StateMsg::OutputInVolume { path } => {
+            format!("{path} is on the state volume itself; write the export elsewhere")
+        }
+        StateMsg::StdoutTerminal => {
+            "refusing to write archive contents to a terminal: give a path, or redirect stdout".to_owned()
+        }
+        StateMsg::StdoutJson => "--json cannot go with `-`: the archive itself goes to stdout".to_owned(),
+        StateMsg::ArchiveMissing { path } => format!("{path} does not exist"),
+        StateMsg::Exported { generations, current, audit, sessions, workspace } => format!(
+            "Exported: {generations} generations (current {}) · {} · LISA's home{}{}",
+            count(*current),
+            audit.map_or_else(|| "audit log left out".to_owned(), |n| format!("audit {n} records")),
+            if *sessions { " with its sessions" } else { "" },
+            if *workspace { " · the workspace" } else { "" },
+        ),
+        StateMsg::LeftOut { workspace } => format!(
+            "Not exported: secrets, the kernel's signing key, sessions, pending approvals and changes, {}logs",
+            if *workspace { "" } else { "the workspace, " }
+        ),
+        StateMsg::Excluded { counts } => format!(
+            "Left out: {}",
+            counts
+                .iter()
+                .map(|(class, n)| format!("{} {n}", excluded_class(class)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+        StateMsg::Written { path, bytes, sha256 } => {
+            format!("Written to {path}: {bytes} bytes, sha256 {sha256}")
+        }
+        StateMsg::WrittenStdout { bytes, sha256 } => {
+            format!("Written to stdout: {bytes} bytes, sha256 {sha256}")
+        }
+        StateMsg::Posture { posture: Some(posture) } => format!(
+            "The source's posture was {posture}; it is only recorded: andromedad determines the posture where the archive is imported"
+        ),
+        StateMsg::Posture { posture: None } => "No posture was recorded on the source".to_owned(),
+        StateMsg::WorkspaceNotice => {
+            "The workspace is exported as it is: it can hold anything, credentials included".to_owned()
+        }
+        StateMsg::Unaudited { error } => format!(
+            "the audit record could not be written ({error}); with --without-audit it went to logs/rescue.log"
+        ),
+        StateMsg::AuditRefused { error } => format!(
+            "the audit record cannot be written: {error}; nothing was done (--without-audit writes it to logs/rescue.log instead)"
+        ),
+        StateMsg::Refused { error } => format!("refused: {error}"),
+        StateMsg::Verify { error } => format!("verification failed: {error}"),
+        StateMsg::Version { error } => format!("not an archive this release can import: {error}"),
+        StateMsg::Target { error } => format!("this volume cannot take an import: {error}"),
+        StateMsg::Pending { error } | StateMsg::Io { error } => error.clone(),
+        StateMsg::Resumed { what, staging } => match what {
+            StateResumed::RolledBack => {
+                format!("an interrupted import that had not gone live was removed ({staging})")
+            }
+            StateResumed::Finished => format!("an interrupted import was finished ({staging})"),
+            StateResumed::Cleaned => format!("a finished import's leftovers were removed ({staging})"),
+        },
+        StateMsg::Verified { export_id, created_at, version, generations, current, audit } => format!(
+            "Verified: export {export_id} of {created_at} by andromeda {version} · {generations} generations (current {}) · audit {} records",
+            count(*current),
+            count(*audit)
+        ),
+        StateMsg::Replaces { never_started: false } => {
+            "Importing replaces this volume's generations, usage, tasks and LISA's home; its audit log is kept".to_owned()
+        }
+        StateMsg::Replaces { never_started: true } => {
+            "Importing gives this volume its state; it has none yet".to_owned()
+        }
+        StateMsg::Prompt => "Type `import` to go on: ".to_owned(),
+        StateMsg::NeedsYes => {
+            "importing needs a confirmation: run it on a terminal, or give --yes".to_owned()
+        }
+        StateMsg::NeedsYesStdin => {
+            "with the archive on stdin there is no terminal to ask on: add --yes".to_owned()
+        }
+        StateMsg::Cancelled => "not imported; the staged copy was removed".to_owned(),
+        StateMsg::Imported { current } => format!(
+            "Imported. Generation {} is current and marked pending review: it was approved on another machine",
+            count(*current)
+        ),
+        StateMsg::AuditArchive { path } => format!("The archive's audit log is kept apart in {path}"),
+        StateMsg::ReenterKeys { names } => format!("Keys to enter again: {names} (andromeda keys add)"),
+        StateMsg::NewSigningKey => "andromedad makes a new signing key at its next start".to_owned(),
+        StateMsg::LisaInUse { classes } => format!(
+            "the target's lisa/ is in use ({}); it must hold only what `sudo andromeda rescue factory-reset --level lisa` leaves (--yes does not override this)",
+            classes
+                .iter()
+                .map(|(class, n)| format!("{} {n}", lisa_class(class)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+        StateMsg::UnknownGroup { group } => format!(
+            "[accounts] workspace_group names {group}, which is no group on this host"
+        ),
+        StateMsg::NothingToResume => "no import was cut short: nothing to resume".to_owned(),
+        StateMsg::FinishedEarlier { staging } => format!(
+            "an earlier import ({staging}) was finished and is now the volume's; this archive was not imported"
+        ),
+        StateMsg::ResumeFirst { staging } => format!(
+            "an import was cut short ({staging}): run `sudo andromeda state import --resume` first, which finishes or rolls it back"
+        ),
+    }
 }
 
 fn console(message: &ConsoleMsg) -> String {

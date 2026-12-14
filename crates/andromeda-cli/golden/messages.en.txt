@@ -632,6 +632,7 @@
 [Rescue::Restored] Restored: schema 2 → 1 (1 steps undone; what they created is kept in kernel/migrations/undone/).
 [Rescue::RestoreNext] Start with an image that supports schema 1: a newer image migrates again.
 [Rescue::RestoreOnline] restore-backup works only with andromedad stopped (direct mode): stop it, then run it again.
+[Rescue::ResetImportPending] an import was cut short (/tmp/t/home/.import-5e0c); a reset now could clear what it already put in place: run `sudo andromeda state import --resume` first
 [Rescue::RestoreFailed] The restore did not finish (restore_refused): backup/1/sessions.json does not match its manifest. A refused restore changes nothing; one that stopped part way resumes when you run the same command again.
 [Rescue::PermsRefusedLeft] 2 entries were left as they are (listed above). Look at them and remove them by hand if they do not belong, then run fix-perms again: andromedad's startup step 3 refuses links and special files, and a file with other names is not the kernel's alone.
 [Rescue::SafeModeUnknown] andromedad's health answer does not say whether it is in safe mode, so nothing was changed: see `andromeda rescue status`, or stop andromedad and run `andromeda rescue clear-safe-mode` in direct mode.
@@ -664,3 +665,50 @@
 [Rescue::NextStep] Rescue does not start andromedad: restart the container (or let andromeda-init start it again); on a VM, `systemctl start andromedad`.
 [Rescue::Online] andromedad degraded · generation 17 · emergency stop no · safe mode yes · audit tail #48231
 [Rescue::Online] andromedad stopped · generation unknown · emergency stop unknown · safe mode unknown · audit tail unknown
+[State::NeedsRoot] state export and state import need root: run them with sudo
+[State::Held] kernel/.lock is held by pid 812: andromedad, rescue or another state command is running; stop it first
+[State::NeverStarted] andromedad has never started on /tmp/t/home: there is no state to export
+[State::Locked] andromedad is not running; the state volume's lock is held (/tmp/t/home)
+[State::Locked] andromedad never started on /tmp/t/home: kernel/ and its lock were made, the kernel account's
+[State::OutputExists] /backup/a.tar exists; give a new path (an export never overwrites a file)
+[State::OutputInVolume] /tmp/t/home/a.tar is on the state volume itself; write the export elsewhere
+[State::StdoutJson] --json cannot go with `-`: the archive itself goes to stdout
+[State::StdoutTerminal] refusing to write archive contents to a terminal: give a path, or redirect stdout
+[State::ArchiveMissing] /backup/a.tar does not exist
+[State::Exported] Exported: 17 generations (current 17) · audit 48240 records · LISA's home
+[State::Exported] Exported: 2 generations (current none) · audit log left out · LISA's home with its sessions · the workspace
+[State::LeftOut] Not exported: secrets, the kernel's signing key, sessions, pending approvals and changes, the workspace, logs
+[State::LeftOut] Not exported: secrets, the kernel's signing key, sessions, pending approvals and changes, logs
+[State::Excluded] Left out: LISA's secret store 12 · LISA's sessions 2 · locks and interrupted writes 1 · links in LISA's files and the workspace 3
+[State::Written] Written to /backup/a.tar: 88213504 bytes, sha256 4be19c
+[State::WrittenStdout] Written to stdout: 1024 bytes, sha256 4be19c
+[State::Posture] The source's posture was disposable; it is only recorded: andromedad determines the posture where the archive is imported
+[State::Posture] No posture was recorded on the source
+[State::WorkspaceNotice] The workspace is exported as it is: it can hold anything, credentials included
+[State::Unaudited] the audit record could not be written (disk full); with --without-audit it went to logs/rescue.log
+[State::AuditRefused] the audit record cannot be written: disk full; nothing was done (--without-audit writes it to logs/rescue.log instead)
+[State::Refused] refused: lisa/x is a Symlink
+[State::Verify] verification failed: the tree digest is 1; EXPORT.json says 2
+[State::Version] not an archive this release can import: export format 2 (this release reads 1)
+[State::Target] this volume cannot take an import: the target volume has usage records
+[State::Pending] a volume migration is in progress
+[State::Io] No space left on device
+[State::Resumed] an interrupted import that had not gone live was removed (.import-5e0c)
+[State::Resumed] an interrupted import was finished (.import-5e0c)
+[State::Resumed] a finished import's leftovers were removed (.import-5e0c.done)
+[State::Verified] Verified: export 5e0c of 2026-12-03T16:00:00Z by andromeda 0.2.0 · 17 generations (current 17) · audit 48240 records
+[State::Replaces] Importing replaces this volume's generations, usage, tasks and LISA's home; its audit log is kept
+[State::Replaces] Importing gives this volume its state; it has none yet
+[State::Prompt] Type `import` to go on: 
+[State::NeedsYes] importing needs a confirmation: run it on a terminal, or give --yes
+[State::NeedsYesStdin] with the archive on stdin there is no terminal to ask on: add --yes
+[State::Cancelled] not imported; the staged copy was removed
+[State::Imported] Imported. Generation 17 is current and marked pending review: it was approved on another machine
+[State::AuditArchive] The archive's audit log is kept apart in kernel/audit/imported/5e0c
+[State::ReenterKeys] Keys to enter again: anthropic_api_key, openrouter_api_key (andromeda keys add)
+[State::NewSigningKey] andromedad makes a new signing key at its next start
+[State::LisaInUse] the target's lisa/ is in use (devices 1 · the Warden store 4 · the Warden rules 1 · memory 12 · settings 1 · andromedad's plugin and system skills 2); it must hold only what `sudo andromeda rescue factory-reset --level lisa` leaves (--yes does not override this)
+[State::UnknownGroup] [accounts] workspace_group names andromeda-ws, which is no group on this host
+[State::NothingToResume] no import was cut short: nothing to resume
+[State::FinishedEarlier] an earlier import (.import-5e0c) was finished and is now the volume's; this archive was not imported
+[State::ResumeFirst] an import was cut short (/tmp/t/home/.import-5e0c): run `sudo andromeda state import --resume` first, which finishes or rolls it back

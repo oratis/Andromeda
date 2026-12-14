@@ -296,6 +296,144 @@ pub(crate) enum Msg {
     Doctor(DoctorMsg),
     /// `andromeda rescue` (T10 §4.8).
     Rescue(RescueMsg),
+    /// `andromeda state export|import` (T10 §4.6.9, F07 §5.3).
+    State(StateMsg),
+}
+
+/// What a rerun of `state import` found of an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateResumed {
+    RolledBack,
+    Finished,
+    Cleaned,
+}
+
+/// The lines of `andromeda state export|import`. Paths, errors and names
+/// from the volume or the archive are sanitized by the caller; credential
+/// paths are never shown, only counts per class (`excluded`, keyed by the
+/// `EXPORT.json` class names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StateMsg {
+    NeedsRoot,
+    Held {
+        pid: String,
+    },
+    NeverStarted {
+        home: String,
+    },
+    Locked {
+        home: String,
+        created: bool,
+    },
+    OutputExists {
+        path: String,
+    },
+    OutputInVolume {
+        path: String,
+    },
+    StdoutJson,
+    StdoutTerminal,
+    ArchiveMissing {
+        path: String,
+    },
+    Exported {
+        generations: u64,
+        current: Option<u64>,
+        audit: Option<u64>,
+        sessions: bool,
+        workspace: bool,
+    },
+    LeftOut {
+        workspace: bool,
+    },
+    Excluded {
+        counts: Vec<(String, u64)>,
+    },
+    Written {
+        path: String,
+        bytes: u64,
+        sha256: String,
+    },
+    WrittenStdout {
+        bytes: u64,
+        sha256: String,
+    },
+    Posture {
+        posture: Option<String>,
+    },
+    WorkspaceNotice,
+    Unaudited {
+        error: String,
+    },
+    AuditRefused {
+        error: String,
+    },
+    Refused {
+        error: String,
+    },
+    Verify {
+        error: String,
+    },
+    Version {
+        error: String,
+    },
+    Target {
+        error: String,
+    },
+    Pending {
+        error: String,
+    },
+    Io {
+        error: String,
+    },
+    Resumed {
+        what: StateResumed,
+        staging: String,
+    },
+    Verified {
+        export_id: String,
+        created_at: String,
+        version: String,
+        generations: u64,
+        current: Option<u64>,
+        audit: Option<u64>,
+    },
+    Replaces {
+        never_started: bool,
+    },
+    Prompt,
+    NeedsYes,
+    NeedsYesStdin,
+    Cancelled,
+    Imported {
+        current: Option<u64>,
+    },
+    AuditArchive {
+        path: String,
+    },
+    ReenterKeys {
+        names: String,
+    },
+    NewSigningKey,
+    /// The target's `lisa/` holds more than `rescue factory-reset --level
+    /// lisa` leaves: by class and count.
+    LisaInUse {
+        classes: Vec<(String, u64)>,
+    },
+    /// `[accounts] workspace_group` names no group.
+    UnknownGroup {
+        group: String,
+    },
+    /// `--resume` found no import cut short.
+    NothingToResume,
+    /// A rerun finished an earlier import: this archive was not imported.
+    FinishedEarlier {
+        staging: String,
+    },
+    /// An import was cut short: `state import --resume` first.
+    ResumeFirst {
+        staging: String,
+    },
 }
 
 /// What `rescue clear-*` clears.
@@ -392,6 +530,11 @@ pub(crate) enum RescueMsg {
     RestoreFailed {
         code: String,
         error: String,
+    },
+    /// A factory reset while an import was cut short (`state import
+    /// --resume` first).
+    ResetImportPending {
+        staging: String,
     },
     ResetEmpties {
         path: String,
@@ -1971,6 +2114,7 @@ mod tests {
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
             Msg::Rescue(_) => "Rescue",
+            Msg::State(_) => "State",
         }
     }
 
@@ -2584,6 +2728,7 @@ mod tests {
         "Rescue",
         "Ring0Immutable",
         "SocketMissing",
+        "State",
         "Stopped",
         "StreamInterrupted",
         "TimedOut",
@@ -3376,7 +3521,256 @@ mod tests {
             .map(Msg::Console),
         );
         samples.extend(rescue_samples().into_iter().map(Msg::Rescue));
+        samples.extend(state_samples().into_iter().map(Msg::State));
         samples
+    }
+
+    /// The state variant's name, for the coverage test.
+    fn state_variant(message: &StateMsg) -> &'static str {
+        match message {
+            StateMsg::NeedsRoot => "NeedsRoot",
+            StateMsg::Held { .. } => "Held",
+            StateMsg::NeverStarted { .. } => "NeverStarted",
+            StateMsg::Locked { .. } => "Locked",
+            StateMsg::OutputExists { .. } => "OutputExists",
+            StateMsg::OutputInVolume { .. } => "OutputInVolume",
+            StateMsg::StdoutJson => "StdoutJson",
+            StateMsg::StdoutTerminal => "StdoutTerminal",
+            StateMsg::ArchiveMissing { .. } => "ArchiveMissing",
+            StateMsg::Exported { .. } => "Exported",
+            StateMsg::LeftOut { .. } => "LeftOut",
+            StateMsg::Excluded { .. } => "Excluded",
+            StateMsg::Written { .. } => "Written",
+            StateMsg::WrittenStdout { .. } => "WrittenStdout",
+            StateMsg::Posture { .. } => "Posture",
+            StateMsg::WorkspaceNotice => "WorkspaceNotice",
+            StateMsg::Unaudited { .. } => "Unaudited",
+            StateMsg::AuditRefused { .. } => "AuditRefused",
+            StateMsg::Refused { .. } => "Refused",
+            StateMsg::Verify { .. } => "Verify",
+            StateMsg::Version { .. } => "Version",
+            StateMsg::Target { .. } => "Target",
+            StateMsg::Pending { .. } => "Pending",
+            StateMsg::Io { .. } => "Io",
+            StateMsg::Resumed { .. } => "Resumed",
+            StateMsg::Verified { .. } => "Verified",
+            StateMsg::Replaces { .. } => "Replaces",
+            StateMsg::Prompt => "Prompt",
+            StateMsg::NeedsYes => "NeedsYes",
+            StateMsg::NeedsYesStdin => "NeedsYesStdin",
+            StateMsg::Cancelled => "Cancelled",
+            StateMsg::Imported { .. } => "Imported",
+            StateMsg::AuditArchive { .. } => "AuditArchive",
+            StateMsg::ReenterKeys { .. } => "ReenterKeys",
+            StateMsg::NewSigningKey => "NewSigningKey",
+            StateMsg::LisaInUse { .. } => "LisaInUse",
+            StateMsg::UnknownGroup { .. } => "UnknownGroup",
+            StateMsg::NothingToResume => "NothingToResume",
+            StateMsg::FinishedEarlier { .. } => "FinishedEarlier",
+            StateMsg::ResumeFirst { .. } => "ResumeFirst",
+        }
+    }
+
+    const STATE_NAMES: &[&str] = &[
+        "NeedsRoot",
+        "Held",
+        "NeverStarted",
+        "Locked",
+        "OutputExists",
+        "OutputInVolume",
+        "StdoutJson",
+        "StdoutTerminal",
+        "ArchiveMissing",
+        "Exported",
+        "LeftOut",
+        "Excluded",
+        "Written",
+        "WrittenStdout",
+        "Posture",
+        "WorkspaceNotice",
+        "Unaudited",
+        "AuditRefused",
+        "Refused",
+        "Verify",
+        "Version",
+        "Target",
+        "Pending",
+        "Io",
+        "Resumed",
+        "Verified",
+        "Replaces",
+        "Prompt",
+        "NeedsYes",
+        "NeedsYesStdin",
+        "Cancelled",
+        "Imported",
+        "AuditArchive",
+        "ReenterKeys",
+        "NewSigningKey",
+        "LisaInUse",
+        "UnknownGroup",
+        "NothingToResume",
+        "FinishedEarlier",
+        "ResumeFirst",
+    ];
+
+    #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
+    fn state_samples() -> Vec<StateMsg> {
+        let text = |s: &str| s.to_owned();
+        vec![
+            StateMsg::NeedsRoot,
+            StateMsg::Held {
+                pid: text("pid 812"),
+            },
+            StateMsg::NeverStarted {
+                home: text("/tmp/t/home"),
+            },
+            StateMsg::Locked {
+                home: text("/tmp/t/home"),
+                created: false,
+            },
+            StateMsg::Locked {
+                home: text("/tmp/t/home"),
+                created: true,
+            },
+            StateMsg::OutputExists {
+                path: text("/backup/a.tar"),
+            },
+            StateMsg::OutputInVolume {
+                path: text("/tmp/t/home/a.tar"),
+            },
+            StateMsg::StdoutJson,
+            StateMsg::StdoutTerminal,
+            StateMsg::ArchiveMissing {
+                path: text("/backup/a.tar"),
+            },
+            StateMsg::Exported {
+                generations: 17,
+                current: Some(17),
+                audit: Some(48_240),
+                sessions: false,
+                workspace: false,
+            },
+            StateMsg::Exported {
+                generations: 2,
+                current: None,
+                audit: None,
+                sessions: true,
+                workspace: true,
+            },
+            StateMsg::LeftOut { workspace: false },
+            StateMsg::LeftOut { workspace: true },
+            StateMsg::Excluded {
+                counts: vec![
+                    (text("lisa_secret_store"), 12),
+                    (text("lisa_sessions"), 2),
+                    (text("scratch"), 1),
+                    (text("link"), 3),
+                ],
+            },
+            StateMsg::Written {
+                path: text("/backup/a.tar"),
+                bytes: 88_213_504,
+                sha256: text("4be19c"),
+            },
+            StateMsg::WrittenStdout {
+                bytes: 1024,
+                sha256: text("4be19c"),
+            },
+            StateMsg::Posture {
+                posture: Some(text("disposable")),
+            },
+            StateMsg::Posture { posture: None },
+            StateMsg::WorkspaceNotice,
+            StateMsg::Unaudited {
+                error: text("disk full"),
+            },
+            StateMsg::AuditRefused {
+                error: text("disk full"),
+            },
+            StateMsg::Refused {
+                error: text("lisa/x is a Symlink"),
+            },
+            StateMsg::Verify {
+                error: text("the tree digest is 1; EXPORT.json says 2"),
+            },
+            StateMsg::Version {
+                error: text("export format 2 (this release reads 1)"),
+            },
+            StateMsg::Target {
+                error: text("the target volume has usage records"),
+            },
+            StateMsg::Pending {
+                error: text("a volume migration is in progress"),
+            },
+            StateMsg::Io {
+                error: text("No space left on device"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::RolledBack,
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::Finished,
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::Cleaned,
+                staging: text(".import-5e0c.done"),
+            },
+            StateMsg::Verified {
+                export_id: text("5e0c"),
+                created_at: text("2026-12-03T16:00:00Z"),
+                version: text("0.2.0"),
+                generations: 17,
+                current: Some(17),
+                audit: Some(48_240),
+            },
+            StateMsg::Replaces {
+                never_started: false,
+            },
+            StateMsg::Replaces {
+                never_started: true,
+            },
+            StateMsg::Prompt,
+            StateMsg::NeedsYes,
+            StateMsg::NeedsYesStdin,
+            StateMsg::Cancelled,
+            StateMsg::Imported { current: Some(17) },
+            StateMsg::AuditArchive {
+                path: text("kernel/audit/imported/5e0c"),
+            },
+            StateMsg::ReenterKeys {
+                names: text("anthropic_api_key, openrouter_api_key"),
+            },
+            StateMsg::NewSigningKey,
+            StateMsg::LisaInUse {
+                classes: vec![
+                    (text("devices"), 1),
+                    (text("warden_store"), 4),
+                    (text("warden_rules"), 1),
+                    (text("memory"), 12),
+                    (text("settings"), 1),
+                    (text("plugins"), 2),
+                ],
+            },
+            StateMsg::UnknownGroup {
+                group: text("andromeda-ws"),
+            },
+            StateMsg::NothingToResume,
+            StateMsg::FinishedEarlier {
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::ResumeFirst {
+                staging: text("/tmp/t/home/.import-5e0c"),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_state_variant_has_a_sample() {
+        let sampled: BTreeSet<&str> = state_samples().iter().map(state_variant).collect();
+        assert_eq!(sampled, name_set(STATE_NAMES));
     }
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
@@ -4347,6 +4741,7 @@ mod tests {
     }
 
     /// The rescue variant's name, for the coverage test.
+    #[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
     fn rescue_variant(message: &RescueMsg) -> &'static str {
         match message {
             RescueMsg::NeedsRoot => "NeedsRoot",
@@ -4375,6 +4770,7 @@ mod tests {
             RescueMsg::Restored { .. } => "Restored",
             RescueMsg::RestoreNext { .. } => "RestoreNext",
             RescueMsg::RestoreOnline => "RestoreOnline",
+            RescueMsg::ResetImportPending { .. } => "ResetImportPending",
             RescueMsg::RestoreFailed { .. } => "RestoreFailed",
             RescueMsg::ResetEmpties { .. } => "ResetEmpties",
             RescueMsg::ResetKeeps { .. } => "ResetKeeps",
@@ -4517,6 +4913,7 @@ mod tests {
         "RestoreNeedsYes",
         "RestoreNext",
         "RestoreOnline",
+        "ResetImportPending",
         "RestorePrompt",
         "Restored",
         "RollbackAlready",
@@ -4797,6 +5194,9 @@ mod tests {
             },
             RescueMsg::RestoreNext { schema: 1 },
             RescueMsg::RestoreOnline,
+            RescueMsg::ResetImportPending {
+                staging: "/tmp/t/home/.import-5e0c".into(),
+            },
             RescueMsg::RestoreFailed {
                 code: text("restore_refused"),
                 error: text("backup/1/sessions.json does not match its manifest"),
@@ -4933,6 +5333,7 @@ mod tests {
                 Msg::Exec(exec) => format!("Exec::{}", exec_variant(exec)),
                 Msg::Doctor(doctor) => format!("Doctor::{}", doctor_variant(doctor)),
                 Msg::Rescue(rescue) => format!("Rescue::{}", rescue_variant(rescue)),
+                Msg::State(state) => format!("State::{}", state_variant(state)),
                 other => variant(other).to_owned(),
             };
             let _ = writeln!(text, "[{label}] {}", message.render(lang));

@@ -632,6 +632,7 @@
 [Rescue::Restored] 已还原：schema 2 → 1（撤销了 1 级；它们新建的文件留在 kernel/migrations/undone/）。
 [Rescue::RestoreNext] 请用支持 schema 1 的镜像启动：用更新的镜像启动会再次迁移。
 [Rescue::RestoreOnline] restore-backup 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。
+[Rescue::ResetImportPending] 有一次导入中断了（/tmp/t/home/.import-5e0c）；现在重置可能清掉它已放好的内容：请先运行 `sudo andromeda state import --resume`
 [Rescue::RestoreFailed] 还原没有完成（restore_refused）：backup/1/sessions.json does not match its manifest。被拒绝的还原什么都没改；做到一半停下的，再运行同一条命令即从停下处继续。
 [Rescue::PermsRefusedLeft] 有 2 项保持原样（见上）。请逐项查看，不该在的手工删除，再运行一次 fix-perms：andromedad 启动第 3 步会拒绝链接与特殊文件，而有别的名字的文件不只属于内核。
 [Rescue::SafeModeUnknown] andromedad 的健康状态没有说是否处于安全模式，所以什么都没改：请看 `andromeda rescue status`，或停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。
@@ -664,3 +665,50 @@
 [Rescue::NextStep] rescue 不负责拉起 andromedad：重启容器（或让 andromeda-init 重新拉起）；VM 上运行 `systemctl start andromedad`。
 [Rescue::Online] andromedad degraded · 代际 17 · 紧急停止 否 · 安全模式 是 · 审计尾 #48231
 [Rescue::Online] andromedad stopped · 代际 未知 · 紧急停止 未知 · 安全模式 未知 · 审计尾 未知
+[State::NeedsRoot] state export 与 state import 需要 root：请用 sudo 运行
+[State::Held] kernel/.lock 被 pid 812 持有：andromedad、rescue 或另一条 state 命令正在运行；请先停掉它
+[State::NeverStarted] andromedad 从未在 /tmp/t/home 上启动过：没有可导出的状态
+[State::Locked] andromedad 未运行，已取得状态卷锁（/tmp/t/home）
+[State::Locked] andromedad 从未在 /tmp/t/home 上启动过：已建好 kernel/ 与它的锁，属主为内核账户
+[State::OutputExists] /backup/a.tar 已存在；请给一个新路径（导出从不覆盖文件）
+[State::OutputInVolume] /tmp/t/home/a.tar 在状态卷上；请把导出写到别处
+[State::StdoutJson] --json 不能与 `-` 同用：导出包本身写到 stdout
+[State::StdoutTerminal] 拒绝把导出包的内容写到终端：请给一个路径，或把 stdout 重定向
+[State::ArchiveMissing] /backup/a.tar 不存在
+[State::Exported] 导出：代际 17 个（当前 17）· 审计 48240 条 · LISA 的目录
+[State::Exported] 导出：代际 2 个（当前 无）· 审计日志未包含 · LISA 的目录（含会话） · 工作区
+[State::LeftOut] 不含：密钥、内核签名密钥、会话、待确认事项与变更、工作区、日志
+[State::LeftOut] 不含：密钥、内核签名密钥、会话、待确认事项与变更、日志
+[State::Excluded] 略去：LISA 的密钥库 12 个 · LISA 的会话 2 个 · 锁与中断的写入 1 个 · LISA 文件与工作区里的链接 3 个
+[State::Written] 已写入 /backup/a.tar：88213504 字节，sha256 4be19c
+[State::WrittenStdout] 已写到 stdout：1024 字节，sha256 4be19c
+[State::Posture] 源机器的姿态是 disposable；只作记录：导入处的姿态由 andromedad 在那里判定
+[State::Posture] 源机器没有记录过姿态
+[State::WorkspaceNotice] 工作区原样导出：里面可能有任何东西，包括凭据
+[State::Unaudited] 审计记录写不进去（disk full）；因为给了 --without-audit，已改写到 logs/rescue.log
+[State::AuditRefused] 审计记录写不进去：disk full；什么都没做（--without-audit 会改写到 logs/rescue.log）
+[State::Refused] 拒绝：lisa/x is a Symlink
+[State::Verify] 校验未通过：the tree digest is 1; EXPORT.json says 2
+[State::Version] 不是本版本能导入的导出包：export format 2 (this release reads 1)
+[State::Target] 这个卷不能接受导入：the target volume has usage records
+[State::Pending] 有未完成的操作：a volume migration is in progress
+[State::Io] 读写失败：No space left on device
+[State::Resumed] 已删除一次尚未生效、被中断的导入（.import-5e0c）
+[State::Resumed] 已完成一次被中断的导入（.import-5e0c）
+[State::Resumed] 已清理一次完成的导入留下的文件（.import-5e0c.done）
+[State::Verified] 校验通过：导出 5e0c（2026-12-03T16:00:00Z，andromeda 0.2.0）· 代际 17 个（当前 17）· 审计 48240 条
+[State::Replaces] 导入会替换这个卷的代际、用量、任务与 LISA 的目录；审计日志保留
+[State::Replaces] 导入会给这个卷建立状态；它还没有任何状态
+[State::Prompt] 输入 `import` 继续：
+[State::NeedsYes] 导入需要确认：请在终端上运行，或加 --yes
+[State::NeedsYesStdin] 导出包来自 stdin 时没有终端可以确认：请加 --yes
+[State::Cancelled] 未导入；暂存的副本已删除
+[State::Imported] 已导入。当前代际 17 已标为“待复核”：它是在另一台机器上批准的
+[State::AuditArchive] 导出包里的审计日志单独放在 kernel/audit/imported/5e0c
+[State::ReenterKeys] 需要重新录入的密钥：anthropic_api_key, openrouter_api_key（andromeda keys add）
+[State::NewSigningKey] andromedad 下次启动时生成新的签名密钥
+[State::LisaInUse] 目标卷的 lisa/ 正在使用（设备 1 · Warden 存储 4 · Warden 规则 1 · 记忆 12 · 设置 1 · andromedad 的插件与系统技能 2）；它只能有 `sudo andromeda rescue factory-reset --level lisa` 留下的内容（--yes 不能越过这一条）
+[State::UnknownGroup] [accounts] workspace_group 指定的 andromeda-ws 在本机不是一个组
+[State::NothingToResume] 没有中断的导入：无需继续
+[State::FinishedEarlier] 之前的一次导入（.import-5e0c）已完成，现在卷上就是它；这个导出包没有导入
+[State::ResumeFirst] 有一次导入中断了（/tmp/t/home/.import-5e0c）：请先运行 `sudo andromeda state import --resume`，它会完成或撤销那次导入
