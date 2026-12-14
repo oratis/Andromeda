@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use andromeda_core::audit::previous_line_hash;
-use andromeda_core::{CallId, Paths, Principal, SessionId, TaintState};
+use andromeda_core::{
+    CallId, GenerationId, Paths, PermissionMode, Principal, SessionId, SessionOrigin, TaintState,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -225,6 +227,37 @@ pub struct IndexEntry {
     /// The sidecar blocks startup recovery rewrote: a mismatched one is
     /// audited (`session.index_rebuilt`) when the session service starts.
     pub rewritten: super::callindex::Rewritten,
+    /// What `GET /v2/sessions` shows of it, kept current after every
+    /// record, so the list loads no session.
+    pub summary: SessionSummary,
+}
+
+/// What `GET /v2/sessions` shows of an open session beyond the index's own
+/// fields (T03 §10 item 4), from its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub origin: SessionOrigin,
+    pub created_at: DateTime<Utc>,
+    pub mode: PermissionMode,
+    pub tainted: bool,
+    /// The generation of its envelope.
+    pub generation: GenerationId,
+    /// Closed in memory (a close that failed after its record): not listed.
+    pub closed: bool,
+}
+
+impl SessionSummary {
+    #[must_use]
+    pub fn of(state: &SessionState) -> Self {
+        Self {
+            origin: state.origin.clone(),
+            created_at: state.created_at,
+            mode: state.envelope.mode,
+            tainted: state.taint.is_tainted(),
+            generation: state.envelope.generation,
+            closed: state.closed.is_some(),
+        }
+    }
 }
 
 /// One directory in `closed/`.
@@ -1242,6 +1275,7 @@ impl SessionDirs {
             active_at: state.active_at,
             calls,
             rewritten,
+            summary: SessionSummary::of(&state),
         }))
     }
 

@@ -1035,7 +1035,7 @@ pub enum SessionError {
 ```
 
 匹配到的是该会话里工具名与 `input_digest` 都相同、**已放行、还没有结果的调用中最早的一个**（按放行的先后，即钩子的先后，先进先出），之后与按 `call` 上报相同；
-响应里的 `call` 是匹配到的调用。只在内存里的调用中找（最近 32 个调用加钉住的，§4.7.2；授权时把 `input_digest` 记在每个调用的内存状态里），不读日志：
+响应里的 `call` 是匹配到的调用。只在内存里的调用中找（最近 32 个调用加钉住的，§4.7.2；授权时把 `input_digest` 的 32 字节记在每个调用的内存状态里，检查点里是十六进制），不读日志：
 钩子在工具结束后立即上报，离开窗口的调用实际不会还等着结果。**没有匹配**：404 `not_found`（`details.reason = "no_match"`），会话里什么都不记，
 另写一条没有 `call` 的 `call.outcome` 审计、带 `matched: false`（§4.4.1，同步）。本版之前写的检查点里的调用没有记 `input_digest`，从检查点恢复的这些调用匹配不到。
 错误：400（`finished_at < started_at`、超限、`call` 与 `match` 不是恰好一个）；404（会话或调用不存在、会话不属于调用方，或 `match` 没有匹配）；409。
@@ -1075,6 +1075,7 @@ T11 §4.5.4 与 §12 第 18 条的语义（发布项 42 第二部分，协调方
 可认领的是**最近 120 秒内放行、没被认领过、执行器没启动过、也没有结果的调用**：
 
 - 内核在每次放行时把调用登记进内存里的认领表（只存会话、调用、时间与匹配用的摘要：工具名与 `input_digest`，`Execute` 动作的 argv 即 `program` 加 `args`，与 `cwd`，`cwd` 按路径组成部分比较）；
+  `exec` 形态只认领垫片的工具（LISA 的 `bash`，`SHIM_TOOL`）的调用：为别的工具放行的 `Execute`（如 MCP 服务器的 `andromeda_exec`）只能由那个工具自己的形态认领（#468 评审）；
   表有上限（`CLAIMABLE_CALLS = 256`，跨会话，满了先丢最早的）、按时间淘汰（`CLAIM_WINDOW_SECONDS = 120`，到 120 秒即不可认领），会话关闭（任何原因）时它的调用全部移出；重启后表是空的，垫片与 MCP 服务器照常自授权。
 - `session` 只认领该会话里的调用；`lisa_session_hint` 是硬过滤条件，只认领 `client_ref` 等于 `lisa:<hint>` 的会话里的调用。
 - 匹配到的调用中取最早放行的一个，**单次有效**：先移出表，再在会话锁内核对它仍可认领（会话打开、已放行、`exec` 形态时带 `Execute`、未启动、无结果），不可认领就丢掉、试下一个。
@@ -1090,14 +1091,17 @@ T11 §4.5.4 与 §12 第 18 条的语义（发布项 42 第二部分，协调方
 
 #### `GET /v2/sessions`（operator、host）
 
-打开的会话（已关闭的不列），按创建时间先后，不分页（打开的会话至多 `limits.max_sessions = 64` 个）；viewer 403（端点表）。响应 200：
+打开的会话（已关闭的不列），按创建时间先后，不分页（打开的会话至多 `limits.max_sessions = 64` 个）；viewer 403（端点表），会话服务本身也只认 operator 与 host。
+列表取自内存里的会话索引（每条记录之后更新，启动恢复时从日志算出），**不载入任何会话**：被逐出内存的会话照样列出，也仍在内存之外（#468 评审）。响应 200：
 
 ```json
 {"sessions":[{"id":"7c3e…","origin":{"origin":"interactive"},"created_at":"…","mode":"auto","tainted":false,"parent":null,"generation":17,"expires_at":"…"}]}
 ```
 
 `origin` 为 T01 `SessionOrigin`（形状同 `GET /v2/sessions/{id}`），`tainted` 为污点非空（有来源或 `dropped > 0`），`generation` 是信封的代际。没有查询参数（带了为 400）。
-测试 `the_list_shows_the_open_sessions`（operator 与 host 得到同一列表；关闭的不在；内核建的也在；八个键；先后顺序）。见 §10 第 4 条。
+测试 `the_list_shows_the_open_sessions`（operator 与 host 得到同一列表；关闭的不在；内核建的也在；八个键；先后顺序）、
+运行时的 `the_list_reads_the_index_and_loads_nothing`（逐出的会话列出且仍未载入、带逐出前的污点；重启后未载入任何会话时列表相同；关闭的不列；harness、kernel、viewer 为 `Forbidden`）。
+认领的两种应答、按 `match` 上报的请求体与应答、列表的形状锁在 `session_endpoints.ndjson`（`the_session_endpoints_answer_in_their_golden_shapes`）。见 §10 第 4 条。
 
 #### `GET /v2/audit`（operator、host、harness 仅自己的会话、viewer 脱敏）
 

@@ -626,11 +626,13 @@ fn gate_outcome(tool: &str, input_digest: &str) -> String {
 }
 
 /// T03 §4.8: an outcome by `match` is the oldest allowed call with that
-/// tool and input digest that has no outcome yet (the order of the hooks);
-/// once none is left it is 404, nothing is recorded, and `call.outcome`
+/// tool and input digest that has no outcome yet (the order of the hooks;
+/// another input digest of the same tool matches nothing); once none is
+/// left it is 404, nothing is recorded, and `call.outcome`
 /// is audited with `matched: false` and no call. A body with both `call`
 /// and `match`, or neither, is 400.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // the matches, the misses and what each left behind
 async fn outcomes_by_match_take_the_oldest_unreported_call() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
@@ -656,6 +658,16 @@ async fn outcomes_by_match_take_the_oldest_unreported_call() {
     .await;
     assert_eq!(other["effect"], "allow", "{other}");
     let digest = "f".repeat(64);
+    // The same tool with another input digest matches nothing.
+    let (status, other_input) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &outcomes,
+        &gate_outcome("think", &"a".repeat(64)),
+    )
+    .await;
+    assert_eq!(status, 404, "another input: {other_input}");
     for want in [&first, &second] {
         let (status, ack) = call(
             &router,
@@ -696,10 +708,17 @@ async fn outcomes_by_match_take_the_oldest_unreported_call() {
         .iter()
         .filter(|r| r["data"]["matched"] == json!(false))
         .collect();
-    assert_eq!(unmatched.len(), 1, "{audit}");
-    assert_eq!(unmatched[0]["call"], Value::Null);
-    assert_eq!(unmatched[0]["data"]["tool"], "think");
-    assert_eq!(unmatched[0]["data"]["input_digest"], json!(digest));
+    assert_eq!(unmatched.len(), 2, "{audit}");
+    let mut digests: Vec<&str> = unmatched
+        .iter()
+        .map(|r| r["data"]["input_digest"].as_str().unwrap())
+        .collect();
+    digests.sort_unstable();
+    assert_eq!(digests, ["a".repeat(64), digest.clone()], "{audit}");
+    for record in unmatched {
+        assert_eq!(record["call"], Value::Null);
+        assert_eq!(record["data"]["tool"], "think");
+    }
     assert_eq!(
         records.iter().filter(|r| !r["call"].is_null()).count(),
         2,
@@ -734,7 +753,8 @@ async fn outcomes_by_match_take_the_oldest_unreported_call() {
 }
 
 /// `run_tests`'s execute with `args` in `cwd`, decided until allowed: the
-/// posture asks about an execute, and the operator approves it.
+/// posture asks about an execute, and the operator approves it. The tool
+/// is LISA's `bash` unless `tool` names another (its input digest `b…`).
 async fn allowed_exec(
     f: &Fixture,
     router: &axum::Router,
@@ -743,9 +763,25 @@ async fn allowed_exec(
     args: &[&str],
     cwd: &str,
 ) -> Value {
+    allowed_exec_as(f, router, id, c, args, cwd, None).await
+}
+
+async fn allowed_exec_as(
+    f: &Fixture,
+    router: &axum::Router,
+    id: &str,
+    c: &str,
+    args: &[&str],
+    cwd: &str,
+    tool: Option<&str>,
+) -> Value {
     let mut body: Value = serde_json::from_str(&run_tests(c)).unwrap();
     body["actions"][0]["args"] = json!(args);
     body["actions"][0]["cwd"] = json!(cwd);
+    if let Some(tool) = tool {
+        body["tool"] = json!(tool);
+        body["input_digest"] = json!("b".repeat(64));
+    }
     let authorize = format!("/v2/sessions/{id}/authorize");
     let (_, mut decided) = call(router, harness(f), "POST", &authorize, &body.to_string()).await;
     if decided["effect"] == "ask" {
@@ -794,9 +830,12 @@ async fn claim(f: &Fixture, router: &axum::Router, body: String) -> (u16, Value)
 /// T03 §4.8 `claim`, as the shim sends it: its argv and cwd take the
 /// allowed execute (with its `action` and `client_ref`), once; the same
 /// argv in another directory names the session with `call: null` and takes
-/// nothing; `session` and `lisa_session_hint` filter; once the session is
-/// closed, neither form answers.
+/// nothing; `session` and `lisa_session_hint` filter; an execute allowed
+/// for another tool (the MCP server's `andromeda_exec`) is not the shim's
+/// to claim (#468 review), only that tool's own form takes it; once the
+/// session is closed, neither form answers.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one session's claims, in the order the shim meets them
 async fn the_shims_claim_takes_the_allowed_execute_once() {
     let f = fixture!();
     let mut kernel = f.boot().await.unwrap();
@@ -871,6 +910,31 @@ async fn the_shims_claim_takes_the_allowed_execute_once() {
         again["error"], "not_found",
         "the MCP server retries on this code"
     );
+
+    // The same kind of execute, allowed for the MCP server's tool.
+    let mcp_exec = new_call();
+    let mcp_action = allowed_exec_as(
+        &f,
+        &router,
+        &id,
+        &mcp_exec,
+        &["check"],
+        "/workspace",
+        Some("mcp__andromeda__andromeda_exec"),
+    )
+    .await;
+    let (status, refused) = claim(shim_claim(
+        &["cargo", "check"],
+        "/workspace",
+        None,
+        Some(&id),
+    ))
+    .await;
+    assert_eq!(status, 404, "not the shim's: {refused}");
+    let (status, claimed) = claim(mcp_claim("andromeda_exec", &"b".repeat(64), Some(&id))).await;
+    assert_eq!(status, 200, "{claimed}");
+    assert_eq!(claimed["call"], json!(mcp_exec), "{claimed}");
+    assert_eq!(claimed["action"], mcp_action);
 
     // Closing the session ends its claims: not even another directory's
     // answer names it then.

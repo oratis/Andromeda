@@ -40,7 +40,7 @@ use super::record::{
 };
 use super::state::{CallEntry, ClosedInfo, RECENT_CALLS, SessionState, merge_taint};
 use super::store::{
-    IndexEntry, RefLink, SessionDirs, SessionStoreError, log_id, op, op_after_audit,
+    IndexEntry, RefLink, SessionDirs, SessionStoreError, SessionSummary, log_id, op, op_after_audit,
 };
 use crate::audit::{AuditError, AuditEvent, AuditLog};
 use crate::usage::{
@@ -351,6 +351,21 @@ pub enum OutcomeCall {
         tool: String,
         input_digest: String,
     },
+}
+
+/// One open session in `GET /v2/sessions` (T03 §10 item 4), in this
+/// field order on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListedSession {
+    pub id: SessionId,
+    pub origin: SessionOrigin,
+    pub created_at: DateTime<Utc>,
+    pub mode: PermissionMode,
+    pub tainted: bool,
+    pub parent: Option<SessionId>,
+    /// The generation of its envelope.
+    pub generation: GenerationId,
+    pub expires_at: DateTime<Utc>,
 }
 
 /// `POST /v2/sessions/{id}/outcomes` (T03 §4.8).
@@ -1121,6 +1136,7 @@ impl SessionService {
             // acknowledged may be gone): the next lookup builds one.
             Some(l) => {
                 let (state, _) = i.dirs.read_open(id)?;
+                self.touch(&state);
                 *l = Live { state, epoch };
                 return Ok(());
             }
@@ -1346,11 +1362,13 @@ impl SessionService {
 
     /// Copy a session's last activity and its envelope's end to the index
     /// the idle close and `maintain`'s expiry read: a re-issue (T03 §4.9.3)
-    /// may end the envelope earlier, never later.
+    /// may end the envelope earlier, never later. Also what the list shows
+    /// ([`SessionSummary`]).
     fn touch(&self, state: &SessionState) {
         if let Some(e) = self.open().sessions.get_mut(&state.id) {
             e.index.active_at = state.active_at;
             e.index.expires_at = state.envelope.expires_at;
+            e.index.summary = SessionSummary::of(state);
         }
     }
 
@@ -1769,6 +1787,7 @@ impl SessionService {
             active_at: state.active_at,
             calls: None,
             rewritten: super::callindex::Rewritten::default(),
+            summary: SessionSummary::of(&state),
         };
         let view = self.view(&state, 20, None);
         let live = Live {
@@ -1959,28 +1978,34 @@ impl SessionService {
     }
 
     /// `GET /v2/sessions` (T03 §10 item 4): every open session, oldest
-    /// first. Operator and host only; unpaginated, as at most
-    /// `max_sessions` are open.
+    /// first, from the index in memory: nothing is loaded, so an evicted
+    /// session stays evicted. Operator and host only, as the endpoint
+    /// table says; unpaginated, as at most `max_sessions` are open.
     ///
     /// # Errors
-    /// `Forbidden`, storage failures.
-    pub async fn list(&self, by: Principal) -> Result<Vec<FullView>, SessionError> {
-        if !matches!(
-            by,
-            Principal::Operator | Principal::Host | Principal::Kernel
-        ) {
+    /// `Forbidden`.
+    pub fn list(&self, by: Principal) -> Result<Vec<ListedSession>, SessionError> {
+        if !matches!(by, Principal::Operator | Principal::Host) {
             return Err(SessionError::Forbidden);
         }
-        let mut open = Vec::new();
-        for id in self.open_sessions() {
-            match self.get(by, id, 0).await {
-                Ok(SessionView::Full(view)) if view.closed.is_none() => open.push(*view),
-                // Closed meanwhile, or closed as corrupt when loaded.
-                Ok(_) | Err(SessionError::NotFound(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        open.sort_by_key(|v| (v.created_at, v.id));
+        let mut open: Vec<ListedSession> = self
+            .open()
+            .sessions
+            .values()
+            .map(|e| &e.index)
+            .filter(|i| !i.summary.closed)
+            .map(|i| ListedSession {
+                id: i.id,
+                origin: i.summary.origin.clone(),
+                created_at: i.summary.created_at,
+                mode: i.summary.mode,
+                tainted: i.summary.tainted,
+                parent: i.parent,
+                generation: i.summary.generation,
+                expires_at: i.expires_at,
+            })
+            .collect();
+        open.sort_by_key(|s| (s.created_at, s.id));
         Ok(open)
     }
 
@@ -2043,8 +2068,8 @@ impl SessionService {
     }
 
     /// The answer for claiming `call` of `session`, when it may still be
-    /// claimed: the session open, the call allowed (with an `Execute` when
-    /// `exec`), not started by the executor and not reported.
+    /// claimed: the session open, the call allowed (when `exec`, the shim's
+    /// with an `Execute`), not started by the executor and not reported.
     async fn claimable(
         &self,
         session: SessionId,
@@ -2073,7 +2098,7 @@ impl SessionService {
                 && c.consumed_by.is_none()
                 && c.executed_at.is_none()
                 && c.outcome.is_none()
-                && (!exec || c.execute.is_some())
+                && (!exec || (c.execute.is_some() && c.tool == super::claims::SHIM_TOOL))
         }) else {
             return Ok(None);
         };
@@ -3761,12 +3786,14 @@ impl SessionService {
             event.data["approval"] = serde_json::json!(a);
         }
         // An allowed call may be claimed by the hooked tool that runs it
-        // (T03 §4.8 `claim`).
+        // (T03 §4.8 `claim`): by its tool and input digest; by its argv and
+        // directory only when it is the shim's (`bash`).
         let claim_keys = (verdict.effect == Effect::Allow).then(|| {
             (
                 super::claims::tool_key(&req.tool, &req.input_digest),
                 execute
                     .as_ref()
+                    .filter(|_| req.tool == super::claims::SHIM_TOOL)
                     .and_then(|e| super::claims::action_key(&e.action)),
             )
         });

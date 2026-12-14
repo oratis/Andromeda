@@ -15,8 +15,8 @@
 
 use andromeda_core::{CallRequest, SessionId};
 use andromeda_runtime::sessions::wire::{
-    self, ClaimBody, CloseBody, CloseResponse, CreateBody, OutcomeBody, SessionList,
-    SessionListEntry, SessionQuery, SessionResponse, TaintBody, WireError,
+    self, ClaimBody, CloseBody, CloseResponse, CreateBody, OutcomeBody, SessionList, SessionQuery,
+    SessionResponse, TaintBody, WireError,
 };
 use andromeda_runtime::sessions::{ClaimRequest, OutcomeReport, SessionError, SessionService};
 use axum::Json;
@@ -124,9 +124,8 @@ pub async fn list(
         if let Some(q) = query.filter(|q| !q.is_empty()) {
             return Err(bad_request(format!("unknown query {q:?}")));
         }
-        let open = svc.list(caller.principal).await.map_err(|e| failed(&e))?;
         let list = SessionList {
-            sessions: open.iter().map(SessionListEntry::from).collect(),
+            sessions: svc.list(caller.principal).map_err(|e| failed(&e))?,
         };
         Ok::<_, Response>(ok(StatusCode::OK, &list))
     };

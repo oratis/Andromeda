@@ -24,10 +24,10 @@ pub use record::{
 };
 pub use service::{
     AuthorizedCall, COLD_READS, ChangeJudgement, CloseAck, CreateSession, Created,
-    EXEC_OUTCOME_GRACE_SECONDS, ExecLookup, FullView, GRANTS_CHANGED, MaintainFailure,
-    MaintainReport, ModelCallGrant, OutcomeAck, OutcomeCall, OutcomeReport, RecentCallView,
-    SessionConfig, SessionError, SessionService, SessionView, StoreError, TaintAck, TaintInput,
-    TaintView, request_digest,
+    EXEC_OUTCOME_GRACE_SECONDS, ExecLookup, FullView, GRANTS_CHANGED, ListedSession,
+    MaintainFailure, MaintainReport, ModelCallGrant, OutcomeAck, OutcomeCall, OutcomeReport,
+    RecentCallView, SessionConfig, SessionError, SessionService, SessionView, StoreError, TaintAck,
+    TaintInput, TaintView, request_digest,
 };
 pub use state::{
     CallEntry, CallTrail, ClosedInfo, OLDER_CAPACITY, PINNED_CALLS, Pin, RECENT_CALLS, RecentCalls,
@@ -35,8 +35,8 @@ pub use state::{
 };
 pub use store::{
     BrokenLogCode, BrokenSession, ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink,
-    SessionCache, SessionDirs, SessionStoreError, SessionsVerifyReport, children_of, log_id, op,
-    op_after_audit, verify_session_logs,
+    SessionCache, SessionDirs, SessionStoreError, SessionSummary, SessionsVerifyReport,
+    children_of, log_id, op, op_after_audit, verify_session_logs,
 };
 pub use store::{KernelKeyError, SIGNING_KEY_FILE, kernel_keyring};
 #[cfg(feature = "fault-injection")]

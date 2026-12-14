@@ -23,6 +23,12 @@ pub const CLAIM_WINDOW_SECONDS: i64 = 120;
 /// forgotten (it can no longer be claimed).
 pub const CLAIMABLE_CALLS: usize = 256;
 
+/// The tool whose calls the shim's exec-form claim may take: LISA's
+/// `bash`, which the shim runs (T11 §4.5.4). An `Execute` allowed for any
+/// other tool (the MCP server's `andromeda_exec`, say) is claimed by that
+/// tool's own form only, never by an argv and a directory.
+pub const SHIM_TOOL: &str = "bash";
+
 /// What a claim matches (T03 §4.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimMatch {
