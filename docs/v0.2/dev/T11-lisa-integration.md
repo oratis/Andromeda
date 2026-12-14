@@ -480,7 +480,12 @@ gate 捕获所有默认会终止进程、又能被捕获的信号（见 §4.5.2 
 - `POST /v2/sessions` 按 `client_ref`（T03 §4.8 已有字段）幂等：已存在且仍打开 → 200 返回该会话；信封过期时~~为同一 `SessionId` 重签~~在这一次调用里由内核关闭并建继任会话（201），污点全部继承（T03 §4.8，见 §12 第 3 条的说明）。
 - `POST /v2/sessions/claim`（harness）：`{"match":{"tool":"<名>","input_digest":"<hex>"}}` 或 `{"match":{"exec":{"argv":[…],"cwd":"…"}},"lisa_session_hint":"…"}`
   （T11-9 评审后补充：可选 `"session":"<SessionId>"`，给出时只在该会话内认领；响应另带已授权的 `action`，见 §12 第 18 条）
-  → `{"session":"…","call":"…"|null,"client_ref":"…"}`；只认领 120 s 内放行、未认领、未执行的调用，单次有效；argv 相同而 cwd 不同时返回 `call: null`；没有则 404。
+  → 200，两种形状（#468，`andromeda-runtime` 的 `Claimed`）：
+  - 认领到：`{"session":"<SessionId>","call":"<CallId>","client_ref":"lisa:…"|null,"action":<动作>|null}`。`action` 是放行时存下的 `Execute` 的动作（T02 的 `Action`），一字不差，垫片原样交给执行器；
+    exec 形态的认领只认带 `Execute` 的调用，所以总有 `action`；没有 `Execute` 的调用（如 MCP 工具）为 `null`。
+  - argv 相同而 cwd 不同：`{"session":"<SessionId>","call":null,"client_ref":…,"action":null}`，只说出会话，**什么都不认领**（那次调用仍可认领）。
+
+  只认领 120 s 内放行、未认领、未执行、未上报的调用，单次有效；没有可认领的调用时 404。
 - outcomes 支持以 `{"match":{"tool":…,"input_digest":…}}` 代替 `call`（Post 钩子拿不到 Pre 生成的 `call`），匹配该会话里工具名与 `input_digest` 都相同、已放行、还没有结果的调用中**最早的一个**
   （按放行的先后，即钩子的先后，先进先出；协调方裁定，T03 §4.8）；没有可匹配的调用时 404 `no_match`。同一工具以相同输入连着调用两次时，两个 Post 依次对上两次放行，不会都记到后一次上。taint 的去重 T03 已有。
 
