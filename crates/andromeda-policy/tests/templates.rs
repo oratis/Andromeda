@@ -73,6 +73,7 @@ fn request<'a>(
         posture,
         parent: None,
         model_routes: routes,
+        tools: &[],
         replaces: None,
         now: now(),
     }
@@ -591,6 +592,7 @@ fn child_after(
                 depth: 0,
             }),
             model_routes: routes,
+            tools: &[],
             replaces: None,
             now: now(),
         },
@@ -921,6 +923,345 @@ fn a_child_borrows_at_most_half_of_what_its_parent_has_left() {
     assert_eq!(child.grants[0].allocated_from, None);
 }
 
+// ---- T02-15: the generation's tools in the envelope (T02 §4.5) ----
+
+const TOOL: &str = "/vol/harness/tools/weather/bin/run";
+const NET_TOOL: &str = "/vol/harness/tools/fetcher/fetch";
+
+fn tool(
+    program: &str,
+    network: andromeda_core::NetworkNeed,
+    secrets: bool,
+) -> andromeda_policy::ToolExec {
+    andromeda_policy::ToolExec {
+        name: program.split('/').nth(4).unwrap().to_owned(),
+        program: program.into(),
+        network,
+        requires_secrets: secrets,
+    }
+}
+
+fn tools() -> Vec<andromeda_policy::ToolExec> {
+    use andromeda_core::NetworkNeed;
+    vec![
+        tool(TOOL, NetworkNeed::None, false),
+        tool(NET_TOOL, NetworkNeed::Allowlist, false),
+        tool("/vol/harness/tools/vault/run", NetworkNeed::None, true),
+    ]
+}
+
+/// The spec for `origin` × `kind` with `tools`.
+fn with_tools(
+    origin: &SessionOrigin,
+    kind: PostureKind,
+    tools: &[andromeda_policy::ToolExec],
+) -> andromeda_policy::EnvelopeSpec {
+    let p = posture(kind);
+    envelope_spec(
+        &rules(BUILTIN, TEMPLATES),
+        &EnvelopeRequest {
+            tools,
+            ..request(origin, &p, &[])
+        },
+    )
+    .unwrap()
+}
+
+/// What `tools` added to the spec: the grants past the template's own.
+fn added(origin: &SessionOrigin, kind: PostureKind) -> Vec<andromeda_policy::GrantSpec> {
+    let base = with_tools(origin, kind, &[]).grants;
+    let all = with_tools(origin, kind, &tools()).grants;
+    assert_eq!(
+        all[..base.len()],
+        base[..],
+        "the template's grants come first, unchanged"
+    );
+    all[base.len()..].to_vec()
+}
+
+fn signed_grant(resource: &Resource) -> Grant {
+    serde_json::from_value(json!({
+        "id": SESSION, "issued_to": "harness", "session": SESSION,
+        "issued_at": "2026-01-01T00:00:00Z", "expires_at": null, "confirmation": "never",
+        "budget": null, "source": {"from":"generation", "generation":1},
+        "signature": {"key_id":"0102030405060708", "sig":"ab".repeat(64)},
+        "resource": resource,
+    }))
+    .unwrap()
+}
+
+fn runs(grant: &Grant, program: &str, network: &str) -> bool {
+    let action: andromeda_core::Action = serde_json::from_value(json!({
+        "kind":"execute","program":program,"args":[],"env":{"mode":"minimal"},
+        "cwd":"/workspace/src","network":network,"write_roots":[],
+        "limits":{"wall_seconds":30,"output_bytes":8192}}))
+    .unwrap();
+    grant.covers(&action) == andromeda_core::Coverage::Covered
+}
+
+/// T02 §4.5: an exposed command tool gets one `Exec` grant for exactly its
+/// program (no prefix, no sibling, no `..` way round), in the workspace, at
+/// its network level, with the template grant's confirmation; a tool that
+/// needs secrets gets none.
+#[test]
+fn a_tool_grant_covers_exactly_its_program() {
+    use andromeda_core::{NetworkNeed, ProgramSelector};
+    let added = added(&SessionOrigin::Interactive, PostureKind::Disposable);
+    assert_eq!(added.len(), 2, "the secrets tool gets none: {added:?}");
+    let resources: Vec<&Resource> = added.iter().map(|g| &g.resource).collect();
+    assert_eq!(
+        resources,
+        [
+            &Resource::Exec {
+                programs: ProgramSelector::List(vec![TOOL.into()]),
+                cwd_roots: vec!["/workspace".into()],
+                network: NetworkNeed::None,
+            },
+            &Resource::Exec {
+                programs: ProgramSelector::List(vec![NET_TOOL.into()]),
+                cwd_roots: vec!["/workspace".into()],
+                network: NetworkNeed::Allowlist,
+            },
+        ]
+    );
+    assert!(
+        added
+            .iter()
+            .all(|g| g.confirmation == ConfirmationPolicy::Never)
+    );
+    let weather = signed_grant(&added[0].resource);
+    assert!(runs(&weather, TOOL, "none"));
+    for other in [
+        "/vol/harness/tools/weather/bin/ru",
+        "/vol/harness/tools/weather/bin/run2",
+        "/vol/harness/tools/weather/bin/other",
+        "/vol/harness/tools/x/../weather/bin/run",
+        "/vol/harness/tools/weather/bin",
+        "/vol/harness/tools/weather/bin/run/x",
+    ] {
+        assert!(!runs(&weather, other, "none"), "{other}");
+    }
+    assert!(
+        !runs(&weather, TOOL, "allowlist"),
+        "not above its network level"
+    );
+}
+
+/// T02 §4.5: no tool grant where the template grants no `Exec` (channel ×
+/// personal), nor where its `Exec` is below the tool's network level
+/// (interactive × personal: `gateway_only` under `allowlist`).
+#[test]
+fn no_tool_grant_beyond_what_the_template_grants() {
+    use andromeda_core::ProgramSelector;
+    let channel = SessionOrigin::Channel {
+        name: "telegram".parse().unwrap(),
+    };
+    assert_eq!(added(&channel, PostureKind::Personal), []);
+    let personal = added(&SessionOrigin::Interactive, PostureKind::Personal);
+    let programs: Vec<&ProgramSelector> = personal
+        .iter()
+        .filter_map(|g| match &g.resource {
+            Resource::Exec { programs, .. } => Some(programs),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        programs,
+        [&ProgramSelector::List(vec![TOOL.into()])],
+        "the network tool gets none here"
+    );
+}
+
+/// T02 §4.5: nothing but `Exec` is ever added for a tool: no `Files`,
+/// `Network` or `Secret` grant, under any template.
+#[test]
+fn tools_add_nothing_but_exec() {
+    for origin in [
+        SessionOrigin::Interactive,
+        SessionOrigin::Heartbeat,
+        SessionOrigin::Channel {
+            name: "telegram".parse().unwrap(),
+        },
+    ] {
+        for kind in [PostureKind::Disposable, PostureKind::Personal] {
+            for g in added(&origin, kind) {
+                assert!(
+                    matches!(g.resource, Resource::Exec { .. }),
+                    "{origin:?} {kind:?}: {g:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The interactive × disposable template with its `exec_workspace` set
+/// replaced by `exec` (the grant set's TOML body).
+fn interactive_with_exec(exec: &str) -> andromeda_policy::EnvelopeSpec {
+    let old = "[grant_set.exec_workspace]\nresources = [{type=\"exec\", programs=\"any\", cwd_roots=[\"${workspace}\", \"/tmp\"], network=\"allowlist\"}]\n";
+    assert!(TEMPLATES.contains(old));
+    let templates = TEMPLATES.replace(old, &format!("[grant_set.exec_workspace]\n{exec}\n"));
+    let p = posture(PostureKind::Disposable);
+    let tools = tools();
+    envelope_spec(
+        &rules(BUILTIN, &templates),
+        &EnvelopeRequest {
+            tools: &tools,
+            ..request(&SessionOrigin::Interactive, &p, &[])
+        },
+    )
+    .unwrap()
+}
+
+fn tool_grants(spec: &andromeda_policy::EnvelopeSpec) -> Vec<&andromeda_policy::GrantSpec> {
+    spec.grants
+        .iter()
+        .filter(|g| {
+            matches!(&g.resource, Resource::Exec { programs: andromeda_core::ProgramSelector::List(l), .. }
+                if l.iter().any(|p| p.starts_with("/vol/harness/tools/")))
+        })
+        .collect()
+}
+
+/// T02 §4.5 (corrected by the T02 owner, #382): the template's `Exec`
+/// grant must have the workspace inside its `cwd_roots` (not only `/tmp`),
+/// but its `programs` need not name the tool: under a template that lists
+/// only `/usr/bin/git` each tool gets one grant for exactly its own path,
+/// which covers neither `/usr/bin/curl` nor a sibling of that path. The
+/// tool grant takes the template grant's confirmation.
+#[test]
+fn a_tool_grant_stays_inside_the_templates_exec_grant() {
+    let tmp_only = interactive_with_exec(
+        r#"resources = [{type="exec", programs="any", cwd_roots=["/tmp"], network="allowlist"}]"#,
+    );
+    assert_eq!(
+        tool_grants(&tmp_only),
+        Vec::<&andromeda_policy::GrantSpec>::new()
+    );
+    let git_only = interactive_with_exec(
+        r#"resources = [{type="exec", programs={list=["/usr/bin/git"]}, cwd_roots=["${workspace}"], network="allowlist"}]"#,
+    );
+    let granted = tool_grants(&git_only);
+    let programs: Vec<&andromeda_core::ProgramSelector> = granted
+        .iter()
+        .filter_map(|g| match &g.resource {
+            Resource::Exec { programs, .. } => Some(programs),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        programs,
+        [
+            &andromeda_core::ProgramSelector::List(vec![TOOL.into()]),
+            &andromeda_core::ProgramSelector::List(vec![NET_TOOL.into()]),
+        ],
+        "exactly the tools' own paths, not the template's list"
+    );
+    for g in &granted {
+        let g = signed_grant(&g.resource);
+        for other in [
+            "/usr/bin/curl",
+            "/usr/bin/git",
+            "/vol/harness/tools/weather/bin/other",
+            "/vol/harness/tools/fetcher/other",
+        ] {
+            assert!(!runs(&g, other, "none"), "{other}");
+        }
+    }
+    let always = interactive_with_exec(
+        "resources = [{type=\"exec\", programs=\"any\", cwd_roots=[\"${workspace}\"], network=\"allowlist\"}]\nconfirmation = \"always\"",
+    );
+    let granted = tool_grants(&always);
+    assert_eq!(granted.len(), 2);
+    assert!(
+        granted
+            .iter()
+            .all(|g| g.confirmation == ConfirmationPolicy::Always),
+        "{granted:?}"
+    );
+}
+
+/// #386 review: a tool grant carries no budget, so it is never made under a
+/// budgeted template `Exec` grant (it would outlast that budget); an
+/// unbudgeted one gives it. A subagent of a session under the budgeted
+/// template gains none either: a child copies its parent's grants and never
+/// looks at the tools.
+#[test]
+fn no_tool_grant_under_a_budgeted_exec_grant_nor_in_a_subagent() {
+    let budgeted_set = r#"resources = [{type="exec", programs="any", cwd_roots=["${workspace}"], network="allowlist"}]
+budget = { uses = 20 }"#;
+    let budgeted = interactive_with_exec(budgeted_set);
+    assert_eq!(
+        tool_grants(&budgeted),
+        Vec::<&andromeda_policy::GrantSpec>::new()
+    );
+    assert!(
+        budgeted
+            .grants
+            .iter()
+            .any(|g| matches!(g.resource, Resource::Exec { .. })
+                && g.budget.as_ref().is_some_and(|b| b.uses == Some(20))),
+        "the template's own grant keeps its budget"
+    );
+    let unbudgeted = interactive_with_exec(
+        r#"resources = [{type="exec", programs="any", cwd_roots=["${workspace}"], network="allowlist"}]"#,
+    );
+    assert_eq!(tool_grants(&unbudgeted).len(), 2);
+
+    let p = posture(PostureKind::Disposable);
+    let parent = issue_from_spec(&budgeted, &SessionOrigin::Interactive, &p);
+    let old = "[grant_set.exec_workspace]\nresources = [{type=\"exec\", programs=\"any\", cwd_roots=[\"${workspace}\", \"/tmp\"], network=\"allowlist\"}]\n";
+    let rules = rules(
+        BUILTIN,
+        &TEMPLATES.replace(
+            old,
+            &format!("[grant_set.exec_workspace]\n{budgeted_set}\n"),
+        ),
+    );
+    let tools = tools();
+    let (usage, grant_usage, cap) = (Usage::default(), BTreeMap::new(), Budget::default());
+    let child_of = |rules: &RuleSet, parent: &Envelope| {
+        envelope_spec(
+            rules,
+            &EnvelopeRequest {
+                origin: &SessionOrigin::Subagent {
+                    parent: parent.session,
+                },
+                parent: Some(ParentFacts {
+                    envelope: parent,
+                    usage: &usage,
+                    grant_usage: &grant_usage,
+                    template_budget: &cap,
+                    generation: andromeda_core::GenerationId::new(1).unwrap(),
+                    depth: 0,
+                }),
+                tools: &tools,
+                ..request(&SessionOrigin::Interactive, &p, &[])
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        tool_grants(&child_of(&rules, &parent)),
+        Vec::<&andromeda_policy::GrantSpec>::new()
+    );
+    // A child copies its parent's grants and never looks at the tools: a
+    // parent issued without any (the unbudgeted template, no tools then)
+    // gives a child without any, whatever tools its request carries.
+    let bare = issue_from_spec(
+        &with_tools(&SessionOrigin::Interactive, PostureKind::Disposable, &[]),
+        &SessionOrigin::Interactive,
+        &p,
+    );
+    assert_eq!(
+        tool_grants(&child_of(&rules_of_default(), &bare)),
+        Vec::<&andromeda_policy::GrantSpec>::new()
+    );
+}
+
+fn rules_of_default() -> RuleSet {
+    rules(BUILTIN, TEMPLATES)
+}
+
 /// T03 §4.9.3: a re-issue names, for each grant, the replaced envelope's
 /// `Generation` grant for the same resource it continues (each at most
 /// once; a person's or the operator's grant is carried as signed, never
@@ -1118,6 +1459,7 @@ fn a_subagents_reissue_keeps_what_it_was_lent() {
                     depth: 0,
                 }),
                 model_routes: &routes,
+                tools: &[],
                 replaces: Some(old),
                 now: now(),
             },
