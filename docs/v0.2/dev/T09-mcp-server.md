@@ -545,6 +545,8 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
 
 - `tools/list` 的全文锁定在 `crates/andromeda-mcp/golden/tools-list.json`（两个协议版本的应答逐字节相同）；改描述或 schema 要以 `UPDATE_GOLDEN=1` 重写并经评审。
   `initialize` 两个版本的应答已由 T09-2 的 `exact_output_lines_are_locked` 逐行锁定。
+- LISA 见到的握手锁定在 `crates/andromeda-mcp/golden/lisa-handshake.json`（`the_handshake_lisa_gets_is_locked`）：讲的版本、`initialize` 应答（各版本只有 `protocolVersion` 不同）、每个版本下 `andromeda_posture` 对 harness 的结果与对 operator 的拒绝。
+  T11 §6 的兼容检查（`integrations/lisa/conformance/upgrade/mcp.mjs`）把它与 `tools-list.json` 回放给固定的 LISA 自己的 MCP 客户端。
 - 每个工具成功与出错时的 `TEXT` 锁定在 `golden/query-results.txt`（5 个查询工具，26 种情形）与 `golden/exec-results.txt`（3 个执行工具，20 种情形）。
   围栏的随机 id 换成 `<id1>`、`<id2>`，开合标记仍看得出配对；运行中与流中断的进程（没有 `exit` 事件，时长按时钟算）的 `duration_ms` 记作 `<elapsed>`（后者 #258 复审后）。
   守护进程的自由文本与命令输出里放了配置中的令牌，两份 golden 都不含它的原文；探测的错误文字和一次命令的 stdout 里各有一次关闭围栏的企图，标记被中和。
@@ -567,7 +569,8 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
 - 提到其他工具的文字只提到提供的工具（协调会话 2026-12-06 的决定，见 §4.4.4）：工具描述写作 `{andromeda_x|有它时的文字|没有时的文字}`，`tools/list` 用 `refer` 按本服务器提供的工具展开；
   提示（`hint`）按同一集合生成。`golden/references.m1.txt` 锁定 M1（现在提供的工具，没有任何 `andromeda_change_*`）下全部描述与会提到工具的提示，`references.m2.txt` 锁定本文 §4.5.1 全部工具都提供时的样子；
   另一个测试读三份 golden（`tools-list.json` 与两份结果文字），其中出现的每个工具名都必须已经提供。列表摘要的单复数也改了：`3 pending approvals; only the newest is listed`，一条时为 `1 pending approval`。
-- 尚未：与真实 LISA 客户端的一致性测试（需要固定版本 LISA 的 `node_modules`，随 T11-2）。协议、集成与其余安全项已有 T09-2 至 T09-5 的测试
+- 与真实 LISA 客户端的一致性（§6 的一致性行），部分完成：T11 §6 的 `mcp.mjs` 用固定的 LISA 自己的 MCP 客户端（`connectMcpServers`）对着回放上面两份 golden 的替身做握手、列出全部工具（名字、描述、schema、annotations 逐个核对）、
+  调用一个工具（`andromeda_posture` 的结果与拒绝，F7 不加围栏）。**尚未**：逐个调用每个工具，以及对着真实的 `mcp serve` 进程（而不是回放）做这一切，待镜像里的 lisa-compat 能跑 CLI 时补上。协议、集成与其余安全项已有 T09-2 至 T09-5 的测试
   （`exact_output_lines_are_locked`、`tokens_never_leave_the_server`、`approval_secrets_are_filtered_from_details`、会话确定的 `session_unresolved` 各例）。
   T09-6、T09-7 的工具落地时，把各自成功与出错的 `TEXT` 加进 golden。
 - 现状（T09-6，[`change/mod.rs`](../../../crates/andromeda-mcp/src/change/mod.rs)）：§4.5.2 的九个工具已提供，排在总表的位置（执行与查询之前），一致性测试改为对照 M1 与 M2 的全部行。

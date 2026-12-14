@@ -457,7 +457,7 @@ impl World {
     async fn outcome(&mut self, made: usize) -> Result<(), TestCaseError> {
         let (session, call) = (self.calls[made].session, self.calls[made].req.call);
         let report = OutcomeReport {
-            call,
+            call: andromeda_runtime::sessions::OutcomeCall::Id(call),
             status: andromeda_core::OutcomeStatus::Succeeded,
             started_at: None,
             finished_at: None,

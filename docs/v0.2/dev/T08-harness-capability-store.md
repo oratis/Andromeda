@@ -635,6 +635,12 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
 - **V5**：
   - `harness.toml`、`packages.toml`、`tools/<name>/tool.toml` 用本模块的解析器；`entry.argv`、`selftest.argv` 各自合计不超过 core 的 `MAX_ARGV_BYTES`；`packages.toml` 至多 1024 项。
   - `models/*`、`policy/*.toml`、`services/*.toml` 任一文件变化时，整层交给接缝检查。
+  - **去掉默认路由**（发布项 46）：`models/*` 变化后新代际没有默认（`chat`）路由、而基础代际有，给警告 `removes_default_route`（路径 `models/routes.toml`）：变更仍然有效，但新代际上 `model.route` 不适用（§4.8），LISA 在重新设置路由之前没有默认模型。
+    接缝的 `ModelFacts::default_route` 说出编译出的路由有没有 `chat`。码是常量 `andromeda_harness::change::REMOVES_DEFAULT_ROUTE`。
+    **它是 T02 的询问原因**（协调方 2026-12-14 裁定）：守护进程把校验报告交给 `ChangeJudge::judge`（类型里就要求），按这个常量设 `ChangeFacts.removes_default_route`，T02 §4.10 第 8 行以原因码 `removes_default_route` 询问。
+    基础代际的模型文件编译不过时比较不了，给警告 `default_route_unknown`（常量 `DEFAULT_ROUTE_UNKNOWN`，同一路径），T02 按判断不了处理、同样询问（ADR 0007）。测试 `a_base_that_does_not_compile_cannot_tell_and_says_so`。
+    测试 `tests/validate.rs` 的 `removing_the_default_route_is_warned_of`（基础没有路由时不警告；删去 `chat`、只留别的用途、删掉整个文件都警告；换一个模型不警告）、
+    守护进程 `tests/change_routes.rs` 的 `dropping_the_default_route_is_warned_of`（经 T05 自己的注册表）。
   - `schedules/*.toml`、`ui/**/*.toml` 先查 TOML 语法（`ui/` 的其余规则属 T08-16）。
   - LISA 域：`mcp.json` 与插件的 `.mcp.json` 必须是服务器表；带 `url` 的服务器必须能唯一读出主机，HTTP 类却没有 `url` 的拒绝。`channels.json` 的每个通道必须能说出所到的主机。`heartbeat.json` 必须有 `tasks` 数组。三者的 `${VAR}` 不得引用网关令牌变量、`LISA_WEB_TOKEN` 与 `ANDROMEDA_*`（T11 §4.12）。
   - **URL 的主机**（`url_host`）：协议只能是 `http`、`https`、`ws`、`wss` 且后接 `//`，端口只能是数字，主机须通过 `HostPattern::exact`（字母、数字、`-`、`.` 或 IP 地址）。所以带用户信息、反斜杠、百分号、空白或控制字符的读不出主机，一律拒绝（不同解析器会读出不同主机，例如 WHATWG 会去掉换行）；`https:host` 这类省略 `//` 的写法也拒绝。读不准的主机不猜。
@@ -693,7 +699,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 ### 4.8 应用、激活与验证
 
-`POST /v2/changes/{id}/apply`，请求体 `{"expected_digest":"…"}`；harness 调用时另带 `"session"`（T08-7 把它记进 `change.applied`；T09 的 `andromeda_change_apply` 发送它），operator 省略。全程持有 `generations/.lock`。
+`POST /v2/changes/{id}/apply`，请求体 `{"expected_digest":"…"}`；harness 调用时另带 `"session"`（T08-7 把它记进 `change.applied`；T09 的 `andromeda_change_apply` 发送它），operator 省略。T08-8 的 `apply` 全程持有 `generations/.lock`；之后的验证（第 8、9 步）只在读与记录时持有，重载与检查期间放开（§4.8“锁”，发布项 45）。
 
 | 步 | 动作 | 失败时 |
 |---|---|---|
@@ -730,7 +736,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | `policy.load` | 规则或参数变了 | 规则可解析，且内置规则未被遮蔽 |
 | `tool.selftest:<name>` | 该工具变了且声明了自检 | 退出码 0，在时限内 |
 | `service.ready:<name>` | 该服务新增或变了 | 就绪探针通过 |
-| `model.route` | 路由或服务商变了，且对应密钥已录入 | 对默认路由的连通性探测成功 |
+| `model.route` | 路由或服务商变了，且对应密钥已录入；没有默认（`chat`）路由时也排上，但**不适用**：不跑，记为通过并写明 `skipped: "no_default_route"`（发布项 46） | 对默认路由的连通性探测成功；有默认路由而探测不成功仍是失败 |
 | `lisa.health` | `lisa` 被重启了 | LISA 的健康端点在时限内返回成功 |
 | `packages.present` | 软件包变了 | 新增的包可被查询到 |
 
@@ -782,8 +788,20 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   顺序：策略、网关、服务（先停、再重启、后启动）、调度器、工具列表、界面面板、渠道，最后 `lisa`（它读的东西都已重载）。策略重载报告 `[loop]` 变了、或网关报告 LISA 的启动参数变了，也重启 `lisa`。
 - **验证**（`checks`）只跑与本次变更有关的，顺序同上表：改变的工具中声明了自检的才跑 `tool.selftest`；新增或改变的服务才跑 `service.ready`（删除的不跑；部署的 profile 不运行的、或以 0 退出表示不适用的，端口算通过）；
   路由或服务商变了、且默认路由的密钥已录入才跑 `model.route`（只改预算不探测）；第 8 步要重启 `lisa` 就跑 `lisa.health`，重启失败也跑。
+  **不适用的检查**（发布项 46，协调方 2026-12-14 裁定）：排上的检查对这一代不适用时，端口说出原因（`CheckPorts::skipped`），检查不跑，`meta.json` 的 `verify.checks` 里记为 `{"name","ok":true,"ms":0,"skipped":<原因>}`，明说而不是悄悄略过（ADR 0007）。
+  目前只有一种：新代际没有默认（`chat`）路由时 `model.route` 为 `no_default_route`，在第 8 步重载网关之后判断。
+  `reload.gateway` 失败或没来得及开始时，网关里还是上一代的路由，探测与跳过都说不出这一代的真话：`model.route` 记为没有运行的失败（`GATEWAY_NOT_RELOADED`，#466 审查），不探测也不跳过（测试 `model_route_is_not_run_when_the_gateway_did_not_reload`、`a_failed_reload_fails_the_verification`）。出厂状态在用户设置路由之前就没有默认路由，原先 `model.route` 在这里失败，回滚到它（或任何没有路由的代际）就永远验证不过，第一次失败的变更会让系统卡住等人。
+  去掉了路由不再由验证发现，改在校验时说：基础代际有默认路由、变更后没有，V5 给警告 `removes_default_route`（见 V5），批准的人在详情里看得到；有默认路由而它不通，`model.route` 照旧失败。
+  `skipped` 只在有原因时写出，没有这个键的旧记录照常读取（`VerifyCheck::skipped` 缺省为空）。
+  测试 `tests/reload.rs`（守护进程）的 `a_check_that_does_not_apply_is_recorded_not_run`、`tests/gateway.rs` 的 `a_generation_without_a_default_route_verifies_with_model_route_skipped`（出厂的路由、内核自己的端口、整个第 8、9 步）与 `model_route_probes_the_default_route`（有路由时不跳过，不通的路由失败），
+  `tests/reload.rs`（harness）的 `the_verify_record_is_golden`（`skipped` 的线上形状与没有它的旧记录）。
 - **时限**：第 8、9 步共用一个期限，`verify.total_timeout_seconds` 从开始算；`lisa.health` 另受 `lisa_health_timeout_seconds` 限制。期限已到时，后面的重载与检查**不再启动**，记为“未运行”的失败
-  （启动了再丢弃的重启可能停下了部件却没有再起来）；在途被截断的端口须让部件保持在旧或新代际之一。整个过程持有 `generations/.lock`（`reload_and_verify` 要求传入 `StoreLock`）。
+  （启动了再丢弃的重启可能停下了部件却没有再起来）；在途被截断的端口须让部件保持在旧或新代际之一。
+- **锁**（发布项 45，协调方 2026-12-14，修订“第 8、9 步持锁”）：`andromedad` 的 `activation::verify_with` 持 `generations/.lock` 读验证所需的事实与存储的最新代际号，**重载与检查期间放开锁**，再取锁记录结果：重启的 `lisa` 的预检 P4（漂移扫描）自己要拿这把锁，持锁跑 `restart_lisa` 与 `lisa.health` 会让 LISA 的启动等到健康检查超时（死锁），变更随之回滚。
+  **运行中**（激活之后的 `settle`）放开期间别的激活进不来：激活的日志要到结果记下才确认，T08-8 的 `apply`、T08-11 的 `rollback` 与漂移收编在有未完成日志时都拒绝；
+  **启动时的验证**没有日志（第 8 步已确认；出厂层更新本来就没有），所以它在途时（从持锁复核当前代际到 `settle` 收尾的回滚为止）内核的 applier 拒绝应用与回滚：409 `generation_conflict`，`details.reason: "start_verification_pending"`，什么都没动、变更仍是 `approved`，客户端重试（协调方 2026-12-14，#467）。下面的复查是兜底。
+  **失败后的回滚**不是从切换阶段一直持锁到删日志：T08-11 的 `rollback_if_current` 持锁核对当前代际、写回滚的代际并切换（留下回滚自己的日志），然后放开；回滚自己的验证与激活一样放开锁跑重载与检查，靠回滚的日志挡住别的激活，持锁记下结果后才确认日志。失败的激活的日志确认之后、回滚拿到锁之前没有日志，运行中别的激活可能抢先，所以回滚在锁下核对，不是当前就什么都不改（`Settled::Superseded`，T04 §4.6 调用处第 4 步）；启动时由上面的拒绝挡住。P4 只放回受保护的漂移（`scan`、`revert`、`remove_unnamed` 容忍“把 `current` 切过去、只等验证”的那份日志，见 §4.9），不产生代际。
+  记录前再查一次（持锁）：`current` 与开始验证时相同、开始验证以后没有写过新代际、那一代仍没有结果（开始验证时就已被别的激活取代的，照旧记下失败、不回滚，#340 评审）；有一项不成立就什么都不记（失败项 `verify.superseded`，记日志，也在变更的结果里），日志留着，下次启动按常规路径验证那时的 `current`；其中 `current` 变了的算**被取代**（`Settled::Superseded`、启动时 `AtStart::FactoryUpdateSuperseded`）：不回滚、内核上下文不改成这一代，那次让 `current` 变了的激活自己收尾；不是失败，不算人要处理的事项：启动时只记日志，变更记录的 `result` 保持 `verified: false` 并加 `reason: "superseded_at_start"`。开始时的存储状态读不出来时也什么都不记（`verify.read`，ADR 0007）。测试：`tests/e2e_apply.rs` 的 `while_an_activation_is_verified_the_lock_is_free_and_nothing_else_activates`、`a_store_that_moved_during_verification_gets_no_result`（LISA 的预检是真的）。
 - **记录**：`meta.json` 的 `verify` 记每项检查（名称、是否通过、毫秒；golden `tests/golden/verify_result.json`），失败的重载也记一项 `reload.<部件>`（“记入验证结果”），所以重载失败同样回滚；成功的重载不记。失败的原因随变更的 `rolled_back` 记录（`Verification.failures`）。
 - **待接线**：各端口的实现随各部件（T02 规则重载、T05 网关、T04 监督器与调度器、T09、T13），在 `/v2/changes/{id}/apply`（T08-7 第二部分与 T08-8）里调用；`Activation` 由 T08-8 的 `Affected` 填
   （#243 合并后可直接包一层 `Affected`，工具变化改用它按路径的 `effective_content`，出厂层更新后也有确切结果）。
@@ -873,6 +891,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - T08-8 的应用、恢复与 `lisa_mismatches` 用同一条规则：代际删除 `mcp.json` 时写回占位内容，不删文件，`lisa` 因此没有空档在根目录里抢建它。
   - 出厂的 `system-skills/` 目录不存在，是安装坏了，不是没有系统技能：扫描、回退、救援的 `tracked_lisa_paths` 与 `clear_untracked_lisa` 都以 `system_skills_missing` 拒绝，从不据此删除 `skills/andromeda-*`（ADR 0007，#370 复审）。运行中扫描出错由 T04-11 升级为 `drift.reverted{failed}`，P4 随之拒绝启动 LISA（`drift_unreverted`）。
 - **`scan`**：持锁、只读，与上述期望比对，返回 `Drift { free, protected, view, unnamed, truncated }`。
+  有未完成的应用日志时拒绝（`RecoveryPending`），**只有一种例外**：唯一的那份日志处在 `Switched` 阶段、`to` 就是 `current`，即激活已切过去（第 7 步在第 6 步对齐 LISA 域之后写 `Switched`）、只等验证；这时磁盘上的跟踪内容就是 `current` 的，`scan`、`revert`、`remove_unnamed` 照常（发布项 45：验证期间重启的 `lisa` 的 P4）。`adopt` 与 `repair_view` 仍要求没有日志；第 7 步之前崩溃留下的日志（`to` 不是 `current`）仍先 `recover`。
   - 只看根目录下 T11 跟踪的五项（三个根文件、`skills/`、`plugins/`），逐项用 T11 的表归类。全程经以 `O_NOFOLLOW` 打开的目录句柄，不跟随任何链接。
   - **自由**：`skills/<slug>/SKILL.md` 是只有一个名字、不超过 2 MiB 的普通文件或不存在，且内容与清单不同（含新建与删除）。新建的、大小不同的不读，只有可能相同的才读来比对。
   - **受保护**：其余受跟踪内容与期望不同、是新建的或被删了；内核写的文件属主、权限位不对；超过 2 MiB 的技能正文（收编不了，留着会让磁盘与代际永远对不上，回滚与回退一直 `drift_pending`）。
@@ -1119,6 +1138,18 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | 出厂层 | 更换出厂层目录后启动，生成 `factory_update` 代际；冲突项被列出 |
 | 清理 | 当前、良好、固定的代际不被清理；对象回收后仍能物化剩余代际 |
 
+**现状（发布项 10，端到端应用）**：[`tests/e2e_apply.rs`](../../../crates/andromeda-daemon/tests/e2e_apply.rs)（`andromeda-daemon`）经启动好的内核的控制口路由走完整条路径：
+operator 提交，T02 要求时经 `POST /v2/approvals/{id}/decide` 批准，再 `POST /v2/changes/{id}/apply`；生产 `Applier`（#378）做 T08-8 的应用、`generation.activated`、T04-11 的结算（内核自己的重载与验证端口，#383），不打桩。
+每一项都以同样三件事结束：新代际的 `generation.activated`；新代际验证通过（`meta.json` 的结果与其中点名的验证项、变更结果不带 `verified: false`、`GET /v2/health` 的 `generation.current_verified` 为 `true`）；激活日志已确认（结算走完）。
+- `an_approved_harness_toml_change_applies_and_verifies`：`harness.toml`（`HarnessParam`，`[drift] scan_interval_seconds` 调大是放宽，T02 要求批准），`policy.load`；
+- `a_route_change_reloads_the_gateway_and_verifies_model_route`：模型路由换到服务商列出的另一个模型，网关重载，`model.route` 经真网关探测 mock 服务商（TLS），LISA 因模型变量变化重启（`lisa.health`），网关随后提供新路由；
+- `a_tool_change_runs_its_selftest_and_verifies`：加一个带 `[selftest]` 的工具，批准后 `tool.selftest:repo_digest` 经内核的自检运行器（执行器服务，工具运行的环境，#387）运行并通过，`lisa.health`，工具出现在 `GET /v2/harness`；
+  `a_tool_change_whose_selftest_fails_rolls_back`：自检失败（退出码 3）时回滚，应用答 422 `verification_failed`，变更 `rolled_back`，审计 `generation.rolled_back`，回滚代际是新的一代；
+- `an_online_reset_routes_puts_the_factory_routes_back`：Track C 的在线 `rescue reset-routes`（F07-A7，#409 的形式 A）到达守护进程的那一段：operator 的变更把出厂的 `models/routes.toml` 字节放回并应用，`model.route` 通过，视图里的文件与出厂层逐字节相同，存着的 key 未动。
+  CLI 第一步读的 `GET /v2/generations` 还没有路由（发布项 41），这里 `base_generation` 取内核的代际。
+不属于守护进程的部分：特权助手与它拉起的进程。服务经只记录的启动器拉起（内核照常监督），LISA 的就绪由它端口（127.0.0.1:5757）上的替身应答（端口被占时重启 LISA 的几项跳过），工具自检的运行由执行器服务后面的脚本化沙箱后端扮演（同 `tests/executor.rs`）。
+都不需要 root，在跑守护进程测试的每台主机上都跑（以 root 运行时夹具跳过，内核账户不会是 root）；工具一项用 `/var/tmp`（默认配置文件授予 `/tmp`，会与卷重叠）。
+
 ## 7. 工作分解
 
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
@@ -1140,6 +1171,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | T08-15 | 清理与对象回收 | T08-3 | M2 | 1.5 人日 |
 | T08-16 | 界面清单接入归类与重载 | T13 | M3（推迟到 v0.3，README §4 方案 A） | 1.5 人日 |
 | T08-17 | 发布项 30：出厂层升级的冲突项不再静默，进入 `generation.activated` 的 `data` 与激活结果（**已做**，§4.1、T08-14 的“冲突项”） | T08-14、T04 | v0.2.0 | 0.5 人日 |
+| T08-18 | 发布项 10：经真守护进程 `POST /v2/changes/{id}/apply` 的端到端应用测试，`harness.toml`、模型路由、带自检的工具（含自检失败回滚）、在线 `reset-routes` 各一项（**已做**，§6 的“现状”） | T08-7、T04-11、#383、#387、#409 | v0.2.0 | 1 人日 |
 
 ## 8. 完成定义
 
