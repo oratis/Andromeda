@@ -33,6 +33,8 @@ andromeda-harness.workspace = true
 andromeda-mcp.workspace = true
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
+# `andromeda state export|import` (T10-18): the volume's archive.
+andromeda-state.workspace = true
 chrono.workspace = true
 # `string`: the completions rebuild the command without its hidden entry
 # points, with names that are not `'static` (no extra crate).
@@ -45,7 +47,7 @@ clap_complete = "=4.6.12"
 # `thread`: rescue's direct mode becomes the kernel account (T10-17).
 rustix = { version = "1.1.6", features = ["fs", "process", "termios", "thread"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 # Wipes the buffers that hold a key in `keys add` (T10-5); already in the
 # lockfile (andromeda-core, andromedad).
 zeroize = "1.9.0"
@@ -74,8 +76,6 @@ crossterm = { version = "=0.29.0", optional = true }
 # for small, bounded requests.
 
 [dev-dependencies]
-# The console's change digest is checked against the harness's own (T08 §4.5).
-andromeda-harness.workspace = true
 # The connected-mode tests run taskd's real router on a real loopback socket,
 # so they exercise the bytes this client puts on the wire (the Authorization
 # header included) rather than a stub that could agree with a wrong client.
@@ -89,12 +89,19 @@ andromeda-lisa.workspace = true
 # with `fault-injection` (T03-12). Test builds only: the shipped CLI keeps
 # the plain dependency above.
 andromeda-runtime = { workspace = true, features = ["fault-injection"] }
+# `state import`'s tests cut an import short as a crash would
+# (`go_live_interrupted`); a feature, no new package.
+andromeda-state = { workspace = true, features = ["fault-injection"] }
 axum.workspace = true
 # A pseudo-terminal for the `keys add` echo test (T10-5) and `exec`'s
 # exit-time input flush (T10-8); `thread`: a test thread sets
 # `no_new_privs` to start the CLI as a hardened shell would (F04 §6.2.2).
 # `net`: tests make a socket file that is bound but never listens.
 rustix = { version = "1.1.6", features = ["fs", "net", "process", "pty", "termios", "thread"] }
+# `setup`'s wizard test builds the preview andromedad would show from the
+# real factory `models/providers.toml`, with the diff T08's preview uses
+# (#435 re-review). Already in the lockfile (andromeda-harness).
+similar.workspace = true
 tempfile = "3.20.0"
 tokio.workspace = true
 

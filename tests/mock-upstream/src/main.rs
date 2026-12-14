@@ -43,6 +43,7 @@ async fn main() -> ExitCode {
         let keys_text = std::fs::read_to_string(&args.expected_keys)
             .map_err(|e| format!("{}: {e}", args.expected_keys.display()))?;
         let mock = Mock::new(scenarios, Mock::parse_keys(&keys_text)?);
+        mock.reload_from(args.scenarios.clone());
         let providers = tokio::net::TcpListener::bind(args.listen)
             .await
             .map_err(|e| e.to_string())?;

@@ -126,9 +126,7 @@ pub(crate) fn submit(client: &Client, body: &Value) -> Result<(Value, Submitted)
     let submitted = match change["state"].as_str() {
         Some("approved") => Submitted::Approved { id, digest },
         Some("awaiting_approval") => {
-            let withdrawn = client
-                .send(Method::Post, &format!("/v2/changes/{id}/withdraw"), None)
-                .is_ok_and(|w| w["change"]["state"] == "withdrawn");
+            let withdrawn = withdraw(client, &id);
             Submitted::NeedsApproval {
                 id,
                 reasons: reasons(change).join(", "),
@@ -165,6 +163,14 @@ pub(crate) fn submit(client: &Client, body: &Value) -> Result<(Value, Submitted)
         },
     };
     Ok((proposed, submitted))
+}
+
+/// `POST /v2/changes/{id}/withdraw`: whether andromedad says the change
+/// is withdrawn now.
+pub(crate) fn withdraw(client: &Client, id: &str) -> bool {
+    client
+        .send(Method::Post, &format!("/v2/changes/{id}/withdraw"), None)
+        .is_ok_and(|answer| answer["change"]["state"] == "withdrawn")
 }
 
 /// `POST /v2/changes/{id}/apply` for an approved change (it does not go

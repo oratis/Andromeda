@@ -290,12 +290,152 @@ pub(crate) enum Msg {
     Approvals(ApprovalsMsg),
     /// `andromeda audit tail|query` (T10 §4.6.5).
     Audit(AuditMsg),
+    /// `andromeda usage` and `harness describe` (T10 §4.6.4, §4.6.5).
+    View(ViewMsg),
     /// `andromeda exec` (T10 §4.6.7).
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
     Doctor(DoctorMsg),
     /// `andromeda rescue` (T10 §4.8).
     Rescue(RescueMsg),
+    /// `andromeda state export|import` (T10 §4.6.9, F07 §5.3).
+    State(StateMsg),
+}
+
+/// What a rerun of `state import` found of an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateResumed {
+    RolledBack,
+    Finished,
+    Cleaned,
+}
+
+/// The lines of `andromeda state export|import`. Paths, errors and names
+/// from the volume or the archive are sanitized by the caller; credential
+/// paths are never shown, only counts per class (`excluded`, keyed by the
+/// `EXPORT.json` class names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StateMsg {
+    NeedsRoot,
+    Held {
+        pid: String,
+    },
+    NeverStarted {
+        home: String,
+    },
+    Locked {
+        home: String,
+        created: bool,
+    },
+    OutputExists {
+        path: String,
+    },
+    OutputInVolume {
+        path: String,
+    },
+    StdoutJson,
+    StdoutTerminal,
+    ArchiveMissing {
+        path: String,
+    },
+    Exported {
+        generations: u64,
+        current: Option<u64>,
+        audit: Option<u64>,
+        sessions: bool,
+        workspace: bool,
+    },
+    LeftOut {
+        workspace: bool,
+    },
+    Excluded {
+        counts: Vec<(String, u64)>,
+    },
+    Written {
+        path: String,
+        bytes: u64,
+        sha256: String,
+    },
+    WrittenStdout {
+        bytes: u64,
+        sha256: String,
+    },
+    Posture {
+        posture: Option<String>,
+    },
+    WorkspaceNotice,
+    Unaudited {
+        error: String,
+    },
+    AuditRefused {
+        error: String,
+    },
+    Refused {
+        error: String,
+    },
+    Verify {
+        error: String,
+    },
+    Version {
+        error: String,
+    },
+    Target {
+        error: String,
+    },
+    Pending {
+        error: String,
+    },
+    Io {
+        error: String,
+    },
+    Resumed {
+        what: StateResumed,
+        staging: String,
+    },
+    Verified {
+        export_id: String,
+        created_at: String,
+        version: String,
+        generations: u64,
+        current: Option<u64>,
+        audit: Option<u64>,
+    },
+    Replaces {
+        never_started: bool,
+    },
+    Prompt,
+    NeedsYes,
+    NeedsYesStdin,
+    Cancelled,
+    Imported {
+        current: Option<u64>,
+    },
+    AuditArchive {
+        path: String,
+    },
+    ReenterKeys {
+        names: String,
+    },
+    NewSigningKey,
+    /// The target's `lisa/` holds more than `rescue factory-reset --level
+    /// lisa` leaves: by class and count.
+    LisaInUse {
+        classes: Vec<(String, u64)>,
+    },
+    /// `[accounts] workspace_group` names no group.
+    UnknownGroup {
+        group: String,
+    },
+    /// `--resume` found no import cut short.
+    NothingToResume,
+    /// A rerun finished an earlier import: this archive was not imported.
+    FinishedEarlier {
+        staging: String,
+    },
+    /// An import was cut short: `state import --resume` first.
+    ResumeFirst {
+        staging: String,
+    },
 }
 
 /// What `rescue clear-*` clears.
@@ -392,6 +532,11 @@ pub(crate) enum RescueMsg {
     RestoreFailed {
         code: String,
         error: String,
+    },
+    /// A factory reset while an import was cut short (`state import
+    /// --resume` first).
+    ResetImportPending {
+        staging: String,
     },
     ResetEmpties {
         path: String,
@@ -630,6 +775,64 @@ pub(crate) enum RescueMsg {
     },
 }
 
+/// The lines of `andromeda usage` and `harness describe`. Every text from
+/// the daemon is sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ViewMsg {
+    /// The window's start, the session attribution, pricing on or off.
+    UsageHeader {
+        since: String,
+        attribution: String,
+        pricing: bool,
+    },
+    /// The budgets' header, tab-separated.
+    BudgetsHeader,
+    BudgetToday,
+    BudgetMonth,
+    BudgetUnattributedToday,
+    BudgetOriginToday {
+        origin: String,
+    },
+    BudgetSession {
+        id: String,
+    },
+    BudgetOther {
+        scope: String,
+        key: String,
+    },
+    /// The dimension a budget ran out of.
+    Exhausted {
+        dimension: String,
+    },
+    /// The title over the rows: by provider, model, session or day.
+    RowsTitle {
+        by: String,
+    },
+    /// The rows' header, tab-separated; the first column follows `by`.
+    RowsHeader {
+        by: String,
+    },
+    /// The totals row's name.
+    Total,
+    /// No requests in the window.
+    NoRows,
+    /// When the budgets reset.
+    Resets {
+        list: String,
+    },
+    /// `harness describe`'s header, tab-separated.
+    HarnessHeader,
+    /// `--component` names one the generation does not have.
+    NoComponent {
+        name: String,
+        known: String,
+    },
+    /// The generation described.
+    Generation {
+        generation: u64,
+    },
+}
+
 /// The lines of `andromeda approvals` (T10 §4.6.3, F04). Every text that
 /// came from the daemon or the harness is sanitized by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -713,7 +916,19 @@ pub(crate) enum ApprovalsMsg {
     },
     NotThisDigest,
     DigestDiffers,
-    CannotVerify,
+    /// An item whose digest kind this CLI cannot check: never approved.
+    CannotVerify {
+        kind: String,
+    },
+    /// andromedad's record of a change, or its preview, does not agree
+    /// with the item (release item 35): `what` names which part.
+    ChangeDiffers {
+        what: String,
+    },
+    /// The change the item is for is no longer awaiting approval.
+    ChangeNotAwaiting {
+        state: String,
+    },
     Approved {
         scope: String,
         seq: Option<u64>,
@@ -759,6 +974,159 @@ pub(crate) enum AuditMsg {
     ScanLimitHit,
     /// `tail -f`: andromedad did not answer; the next try is after this.
     Reconnecting { seconds: u64 },
+    /// `audit verify`: how many records were checked, from which to which
+    /// sequence number, and whether the chain starts at a pruning anchor.
+    VerifyRecords {
+        records: u64,
+        first_seq: Option<u64>,
+        last_seq: Option<u64>,
+        anchored: bool,
+        /// The `audit.pruned` record that confirms the anchor.
+        confirmed_by: Option<u64>,
+    },
+    /// The F06 §3.5 checks; `None` when not run (over the whole export).
+    VerifyChecks {
+        seq_continuous: Option<bool>,
+        chain_intact: Option<bool>,
+        tail: Option<bool>,
+    },
+    /// One problem; hashes already shortened by the caller.
+    VerifyProblem {
+        problem: ChainProblem,
+        seq: Option<u64>,
+        line: Option<u64>,
+        expected: Option<String>,
+        actual: Option<String>,
+    },
+    /// Problems found beyond those listed.
+    VerifyMore { count: u64 },
+    /// Warning: records earlier than the one before them.
+    TimeWentBack { count: u64 },
+    /// Warning: records of kinds this CLI does not know.
+    UnknownKinds { count: u64 },
+    /// The chain's tail, to keep off the machine (F06 §3.5).
+    VerifyTail { seq: u64, hash: String },
+    /// The chain verified.
+    VerifyPassed,
+    /// No problem, but no record either: nothing was checked.
+    VerifyNothing,
+    /// An export across a quarantine: how to verify each side.
+    QuarantineHint {
+        after_seq: Option<u64>,
+        resume_seq: Option<u64>,
+        /// `--from-seq` for the first side: its first record, when the
+        /// chain starts after pruned ones (its anchor's `audit.pruned`
+        /// record lies past the skip).
+        first_from: Option<u64>,
+    },
+    /// andromedad's tail kept moving: not compared.
+    TailMoving,
+    /// The exit-8 error: the chain did not verify.
+    VerifyFailed { problems: u64 },
+    /// andromedad's health has no audit tail: not compared.
+    TailUnknown,
+    /// `--from-seq` after `--to-seq`.
+    FromAfterTo,
+    /// `--file` could not be read.
+    FileUnreadable { error: String },
+    /// `audit export` (NDJSON) is written.
+    ExportedRecords {
+        records: u64,
+        first_seq: Option<u64>,
+        last_seq: Option<u64>,
+        path: String,
+    },
+    /// `audit export --format csv` is written.
+    ExportedBytes { bytes: u64, path: String },
+    /// `audit export --kind`: a selection, whose chain cannot be checked.
+    ExportSelection,
+    /// `audit export`: the target exists already.
+    ExportExists { path: String },
+    /// `audit export`: writing failed.
+    ExportWriteFailed { error: String },
+    /// `audit export`: what andromedad sent is incomplete or altered.
+    ExportIncomplete { problem: ChainProblem },
+    /// After a failed export: the partial file is gone.
+    PartialRemoved,
+    /// `audit export -` with stdout on a terminal.
+    ExportToTerminal,
+}
+
+/// What `audit verify` can find wrong (F06 §3.5, plus what an export can
+/// get wrong). The code is the `--json` `problems[].code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ChainProblem {
+    /// The first line is not an export header of version 1.
+    BadHeader,
+    /// The export is a selection (`kinds`): its chain cannot be checked.
+    NotVerifiable,
+    /// The header names another first record than the one that follows.
+    HeaderMismatch,
+    /// A line is not an `AuditRecord` v1.
+    ParseError,
+    SeqDuplicate,
+    SeqGap,
+    ChainBroken,
+    /// The end line never came.
+    Incomplete,
+    /// The end line disagrees with what was read.
+    EndMismatch,
+    /// Lines after the end line.
+    TrailingData,
+    /// The chain's end is not andromedad's tail (online only).
+    TailMismatch,
+    /// A start past seq 1 that no `audit.pruned` record confirms (online,
+    /// the whole log; F06 §3.5).
+    AnchorUnconfirmed,
+    /// The export crosses a quarantine: its sequence skips, and the chain
+    /// past the skip is not checked.
+    QuarantineCrossed,
+}
+
+impl ChainProblem {
+    /// A problem of the export rather than of the chain in it: what is
+    /// read is not a whole, verifiable export.
+    pub(crate) fn of_export(self) -> bool {
+        matches!(
+            self,
+            Self::BadHeader
+                | Self::NotVerifiable
+                | Self::Incomplete
+                | Self::EndMismatch
+                | Self::TrailingData
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 13] = [
+        Self::BadHeader,
+        Self::NotVerifiable,
+        Self::HeaderMismatch,
+        Self::ParseError,
+        Self::SeqDuplicate,
+        Self::SeqGap,
+        Self::ChainBroken,
+        Self::Incomplete,
+        Self::EndMismatch,
+        Self::TrailingData,
+        Self::TailMismatch,
+        Self::AnchorUnconfirmed,
+        Self::QuarantineCrossed,
+    ];
+}
+
+/// `48239` as `48,239`.
+pub(crate) fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -921,6 +1289,9 @@ pub(crate) enum ConsoleMsg {
     ChangeWarning {
         text: String,
     },
+    /// Before a change's files: the diffs are andromedad's; the digest
+    /// binds each file's content.
+    DiffsByDaemon,
     PasteCancelled,
     NoCode,
     MesgFailed {
@@ -1257,8 +1628,6 @@ pub(crate) enum KeysMsg {
     },
     /// `setup --key-file` names a file another user owns (F01 §3.4).
     FileNotOwned,
-    /// `setup` without `--non-interactive`: the wizard is T10-5 part 2.
-    SetupWizardLater,
     /// `setup --non-interactive` without `--provider` and `--key-file`.
     SetupNeedsFlags,
     /// The emergency stop is in force: nothing is written (F01-A15).
@@ -1297,14 +1666,25 @@ pub(crate) enum KeysMsg {
         change: String,
         reasons: String,
         withdrawn: bool,
+        /// A key was stored by this command.
+        stored: bool,
+        /// The provider the change enables too, when it does.
+        enabling: Option<String>,
     },
     SetupRefused {
         change: String,
         reasons: String,
+        stored: bool,
     },
     SetupRolledBack {
         change: String,
         reason: String,
+        stored: bool,
+    },
+    SetupProvidersNotFactory {
+        change: String,
+        withdrawn: bool,
+        stored: bool,
     },
     SetupSuperseded {
         change: String,
@@ -1323,6 +1703,130 @@ pub(crate) enum KeysMsg {
         change: Option<String>,
         /// The key was stored already.
         stored: bool,
+    },
+    SetupNeedsTerminal,
+    WizardTitle {
+        version: String,
+        first: bool,
+    },
+    WizardIdentity {
+        principal: String,
+        uid: Option<u64>,
+    },
+    WizardPostureNote {
+        /// andromedad's configuration file, as the install layout puts it.
+        config: String,
+    },
+    WizardState {
+        keys: usize,
+        routed: bool,
+    },
+    WizardStep {
+        step: usize,
+        total: usize,
+    },
+    WizardProviderRow {
+        index: usize,
+        display: String,
+        id: String,
+        enabled: bool,
+        /// Listed by the menu's `1`, which has no step 4.
+        menu: bool,
+    },
+    WizardEnableNeedsApproval {
+        separation: String,
+    },
+    WizardKeepsKey {
+        name: String,
+    },
+    WizardKeyNotDeleted {
+        name: String,
+    },
+    WizardChooseProviders,
+    WizardBadChoice,
+    WizardNoKeyNeeded {
+        provider: String,
+    },
+    WizardRetryOptions {
+        provider: String,
+    },
+    WizardRetryPrompt,
+    WizardNoKeyedProvider,
+    WizardDefaultProvider {
+        names: Vec<String>,
+    },
+    WizardDefaultPrompt,
+    WizardModelListTitle {
+        provider: String,
+        count: usize,
+        page: usize,
+        pages: usize,
+    },
+    WizardModelRow {
+        index: usize,
+        model: String,
+        recommended: bool,
+    },
+    WizardModelHint,
+    WizardModelListUnavailable {
+        provider: String,
+    },
+    WizardStrongPrompt {
+        default: Option<usize>,
+    },
+    WizardSmallPrompt,
+    WizardManualPrompt,
+    WizardUnroutable {
+        provider: String,
+        prefix: String,
+    },
+    WizardNotListed {
+        provider: String,
+        model: String,
+    },
+    WizardPlanTitle,
+    WizardPlanStrong {
+        provider: String,
+        model: String,
+    },
+    WizardPlanSmall {
+        provider: String,
+        model: String,
+    },
+    WizardPlanEnable {
+        provider: String,
+    },
+    WizardPlanRestart,
+    WizardConfirm,
+    WizardActivated {
+        generation: Option<u64>,
+        change: String,
+    },
+    WizardDone,
+    WizardEnded {
+        stored: Vec<String>,
+    },
+    WizardCannotEnable {
+        provider: String,
+    },
+    WizardCannotEnablePriced {
+        provider: String,
+    },
+    WizardViewsDiffer {
+        providers: u64,
+        routes: u64,
+    },
+    WizardMenu,
+    WizardMenuPrompt,
+    WizardCurrentProvider {
+        id: String,
+        key: bool,
+        enabled: bool,
+    },
+    WizardCurrentRoute {
+        purpose: String,
+        provider: String,
+        model: String,
     },
 }
 
@@ -1654,6 +2158,14 @@ pub(crate) enum DoctorMsg {
         exit_code: Option<i64>,
         output: String,
     },
+    ProbeUnreachable {
+        detail: String,
+    },
+    ProbeNotServed,
+    ProbeHidden {
+        principal: String,
+    },
+    ProbeNotCollected,
 }
 
 /// `41.2 GiB`, `512.0 MiB`: one decimal, binary units.
@@ -1761,6 +2273,25 @@ mod tests {
                 OpsMsg::ResumeIncomplete { .. } => "Ops::ResumeIncomplete",
                 OpsMsg::BadService => "Ops::BadService",
             },
+            Msg::View(view) => match view {
+                ViewMsg::UsageHeader { .. } => "View::UsageHeader",
+                ViewMsg::BudgetsHeader => "View::BudgetsHeader",
+                ViewMsg::BudgetToday => "View::BudgetToday",
+                ViewMsg::BudgetMonth => "View::BudgetMonth",
+                ViewMsg::BudgetUnattributedToday => "View::BudgetUnattributedToday",
+                ViewMsg::BudgetOriginToday { .. } => "View::BudgetOriginToday",
+                ViewMsg::BudgetSession { .. } => "View::BudgetSession",
+                ViewMsg::BudgetOther { .. } => "View::BudgetOther",
+                ViewMsg::Exhausted { .. } => "View::Exhausted",
+                ViewMsg::RowsTitle { .. } => "View::RowsTitle",
+                ViewMsg::RowsHeader { .. } => "View::RowsHeader",
+                ViewMsg::Total => "View::Total",
+                ViewMsg::NoRows => "View::NoRows",
+                ViewMsg::Resets { .. } => "View::Resets",
+                ViewMsg::HarnessHeader => "View::HarnessHeader",
+                ViewMsg::NoComponent { .. } => "View::NoComponent",
+                ViewMsg::Generation { .. } => "View::Generation",
+            },
             Msg::Approvals(approvals) => match approvals {
                 ApprovalsMsg::BadId => "Approvals::BadId",
                 ApprovalsMsg::NoSuchItem => "Approvals::NoSuchItem",
@@ -1790,7 +2321,9 @@ mod tests {
                 ApprovalsMsg::NotPending { .. } => "Approvals::NotPending",
                 ApprovalsMsg::NotThisDigest => "Approvals::NotThisDigest",
                 ApprovalsMsg::DigestDiffers => "Approvals::DigestDiffers",
-                ApprovalsMsg::CannotVerify => "Approvals::CannotVerify",
+                ApprovalsMsg::CannotVerify { .. } => "Approvals::CannotVerify",
+                ApprovalsMsg::ChangeDiffers { .. } => "Approvals::ChangeDiffers",
+                ApprovalsMsg::ChangeNotAwaiting { .. } => "Approvals::ChangeNotAwaiting",
                 ApprovalsMsg::Approved { .. } => "Approvals::Approved",
                 ApprovalsMsg::Denied { .. } => "Approvals::Denied",
                 ApprovalsMsg::Replaced => "Approvals::Replaced",
@@ -1809,10 +2342,34 @@ mod tests {
                 AuditMsg::More { .. } => "Audit::More",
                 AuditMsg::ScanLimitHit => "Audit::ScanLimitHit",
                 AuditMsg::Reconnecting { .. } => "Audit::Reconnecting",
+                AuditMsg::VerifyRecords { .. } => "Audit::VerifyRecords",
+                AuditMsg::VerifyChecks { .. } => "Audit::VerifyChecks",
+                AuditMsg::VerifyProblem { .. } => "Audit::VerifyProblem",
+                AuditMsg::VerifyMore { .. } => "Audit::VerifyMore",
+                AuditMsg::TimeWentBack { .. } => "Audit::TimeWentBack",
+                AuditMsg::UnknownKinds { .. } => "Audit::UnknownKinds",
+                AuditMsg::VerifyTail { .. } => "Audit::VerifyTail",
+                AuditMsg::VerifyPassed => "Audit::VerifyPassed",
+                AuditMsg::VerifyNothing => "Audit::VerifyNothing",
+                AuditMsg::QuarantineHint { .. } => "Audit::QuarantineHint",
+                AuditMsg::TailMoving => "Audit::TailMoving",
+                AuditMsg::VerifyFailed { .. } => "Audit::VerifyFailed",
+                AuditMsg::TailUnknown => "Audit::TailUnknown",
+                AuditMsg::FromAfterTo => "Audit::FromAfterTo",
+                AuditMsg::FileUnreadable { .. } => "Audit::FileUnreadable",
+                AuditMsg::ExportedRecords { .. } => "Audit::ExportedRecords",
+                AuditMsg::ExportedBytes { .. } => "Audit::ExportedBytes",
+                AuditMsg::ExportSelection => "Audit::ExportSelection",
+                AuditMsg::ExportExists { .. } => "Audit::ExportExists",
+                AuditMsg::ExportWriteFailed { .. } => "Audit::ExportWriteFailed",
+                AuditMsg::ExportIncomplete { .. } => "Audit::ExportIncomplete",
+                AuditMsg::PartialRemoved => "Audit::PartialRemoved",
+                AuditMsg::ExportToTerminal => "Audit::ExportToTerminal",
             },
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
             Msg::Rescue(_) => "Rescue",
+            Msg::State(_) => "State",
         }
     }
 
@@ -1843,6 +2400,7 @@ mod tests {
             ConsoleMsg::ChangeClassification { .. } => "Console::ChangeClassification",
             ConsoleMsg::ChangeEffects { .. } => "Console::ChangeEffects",
             ConsoleMsg::ChangeWarning { .. } => "Console::ChangeWarning",
+            ConsoleMsg::DiffsByDaemon => "Console::DiffsByDaemon",
             ConsoleMsg::PasteCancelled => "Console::PasteCancelled",
             ConsoleMsg::NoCode => "Console::NoCode",
             ConsoleMsg::MesgFailed { .. } => "Console::MesgFailed",
@@ -1916,6 +2474,9 @@ mod tests {
     }
 
     fn keys_variant(message: &KeysMsg) -> &'static str {
+        if let Some(name) = setup_variant(message) {
+            return name;
+        }
         match message {
             KeysMsg::OnCommandLine => "Keys::OnCommandLine",
             KeysMsg::NeedsInput => "Keys::NeedsInput",
@@ -1960,7 +2521,14 @@ mod tests {
             KeysMsg::RemoveNeedsYes { .. } => "Keys::RemoveNeedsYes",
             KeysMsg::Removed { .. } => "Keys::Removed",
             KeysMsg::FileNotOwned => "Keys::FileNotOwned",
-            KeysMsg::SetupWizardLater => "Keys::SetupWizardLater",
+            _ => unreachable!("a setup message is named by setup_variant"),
+        }
+    }
+
+    /// `setup` and its wizard's messages (T10-5), apart so neither list
+    /// grows past a screen.
+    fn setup_variant(message: &KeysMsg) -> Option<&'static str> {
+        Some(match message {
             KeysMsg::SetupNeedsFlags => "Keys::SetupNeedsFlags",
             KeysMsg::SetupStopped => "Keys::SetupStopped",
             KeysMsg::SetupNotServed { .. } => "Keys::SetupNotServed",
@@ -1973,11 +2541,56 @@ mod tests {
             KeysMsg::SetupNeedsApproval { .. } => "Keys::SetupNeedsApproval",
             KeysMsg::SetupRefused { .. } => "Keys::SetupRefused",
             KeysMsg::SetupRolledBack { .. } => "Keys::SetupRolledBack",
+            KeysMsg::SetupProvidersNotFactory { .. } => "Keys::SetupProvidersNotFactory",
             KeysMsg::SetupSuperseded { .. } => "Keys::SetupSuperseded",
             KeysMsg::SetupUnverified { .. } => "Keys::SetupUnverified",
             KeysMsg::SetupUnknown { .. } => "Keys::SetupUnknown",
             KeysMsg::SetupUnclear { .. } => "Keys::SetupUnclear",
-        }
+            KeysMsg::SetupNeedsTerminal => "Keys::SetupNeedsTerminal",
+            KeysMsg::WizardTitle { .. } => "Keys::WizardTitle",
+            KeysMsg::WizardIdentity { .. } => "Keys::WizardIdentity",
+            KeysMsg::WizardPostureNote { .. } => "Keys::WizardPostureNote",
+            KeysMsg::WizardState { .. } => "Keys::WizardState",
+            KeysMsg::WizardStep { .. } => "Keys::WizardStep",
+            KeysMsg::WizardProviderRow { .. } => "Keys::WizardProviderRow",
+            KeysMsg::WizardEnableNeedsApproval { .. } => "Keys::WizardEnableNeedsApproval",
+            KeysMsg::WizardKeepsKey { .. } => "Keys::WizardKeepsKey",
+            KeysMsg::WizardKeyNotDeleted { .. } => "Keys::WizardKeyNotDeleted",
+            KeysMsg::WizardChooseProviders => "Keys::WizardChooseProviders",
+            KeysMsg::WizardBadChoice => "Keys::WizardBadChoice",
+            KeysMsg::WizardNoKeyNeeded { .. } => "Keys::WizardNoKeyNeeded",
+            KeysMsg::WizardRetryOptions { .. } => "Keys::WizardRetryOptions",
+            KeysMsg::WizardRetryPrompt => "Keys::WizardRetryPrompt",
+            KeysMsg::WizardNoKeyedProvider => "Keys::WizardNoKeyedProvider",
+            KeysMsg::WizardDefaultProvider { .. } => "Keys::WizardDefaultProvider",
+            KeysMsg::WizardDefaultPrompt => "Keys::WizardDefaultPrompt",
+            KeysMsg::WizardModelListTitle { .. } => "Keys::WizardModelListTitle",
+            KeysMsg::WizardModelRow { .. } => "Keys::WizardModelRow",
+            KeysMsg::WizardModelHint => "Keys::WizardModelHint",
+            KeysMsg::WizardModelListUnavailable { .. } => "Keys::WizardModelListUnavailable",
+            KeysMsg::WizardStrongPrompt { .. } => "Keys::WizardStrongPrompt",
+            KeysMsg::WizardSmallPrompt => "Keys::WizardSmallPrompt",
+            KeysMsg::WizardManualPrompt => "Keys::WizardManualPrompt",
+            KeysMsg::WizardUnroutable { .. } => "Keys::WizardUnroutable",
+            KeysMsg::WizardNotListed { .. } => "Keys::WizardNotListed",
+            KeysMsg::WizardPlanTitle => "Keys::WizardPlanTitle",
+            KeysMsg::WizardPlanStrong { .. } => "Keys::WizardPlanStrong",
+            KeysMsg::WizardPlanSmall { .. } => "Keys::WizardPlanSmall",
+            KeysMsg::WizardPlanEnable { .. } => "Keys::WizardPlanEnable",
+            KeysMsg::WizardPlanRestart => "Keys::WizardPlanRestart",
+            KeysMsg::WizardConfirm => "Keys::WizardConfirm",
+            KeysMsg::WizardActivated { .. } => "Keys::WizardActivated",
+            KeysMsg::WizardDone => "Keys::WizardDone",
+            KeysMsg::WizardEnded { .. } => "Keys::WizardEnded",
+            KeysMsg::WizardCannotEnable { .. } => "Keys::WizardCannotEnable",
+            KeysMsg::WizardCannotEnablePriced { .. } => "Keys::WizardCannotEnablePriced",
+            KeysMsg::WizardViewsDiffer { .. } => "Keys::WizardViewsDiffer",
+            KeysMsg::WizardMenu => "Keys::WizardMenu",
+            KeysMsg::WizardMenuPrompt => "Keys::WizardMenuPrompt",
+            KeysMsg::WizardCurrentProvider { .. } => "Keys::WizardCurrentProvider",
+            KeysMsg::WizardCurrentRoute { .. } => "Keys::WizardCurrentRoute",
+            _ => return None,
+        })
     }
 
     /// The `exec` variant's name, for the coverage test.
@@ -2101,6 +2714,8 @@ mod tests {
         "Approvals::Binds",
         "Approvals::Cancelled",
         "Approvals::CannotVerify",
+        "Approvals::ChangeDiffers",
+        "Approvals::ChangeNotAwaiting",
         "Approvals::CodePrompt",
         "Approvals::ConfirmsForSession",
         "Approvals::ConfirmsForSessionKey",
@@ -2132,10 +2747,33 @@ mod tests {
         "Approvals::Untrusted",
         "Approvals::WatchHeader",
         "Approvals::Yes",
+        "Audit::ExportExists",
+        "Audit::ExportIncomplete",
+        "Audit::ExportSelection",
+        "Audit::ExportToTerminal",
+        "Audit::ExportWriteFailed",
+        "Audit::ExportedBytes",
+        "Audit::ExportedRecords",
+        "Audit::FileUnreadable",
+        "Audit::FromAfterTo",
         "Audit::More",
         "Audit::NoRecords",
+        "Audit::PartialRemoved",
+        "Audit::QuarantineHint",
         "Audit::Reconnecting",
         "Audit::ScanLimitHit",
+        "Audit::TailMoving",
+        "Audit::TailUnknown",
+        "Audit::TimeWentBack",
+        "Audit::UnknownKinds",
+        "Audit::VerifyChecks",
+        "Audit::VerifyFailed",
+        "Audit::VerifyMore",
+        "Audit::VerifyNothing",
+        "Audit::VerifyPassed",
+        "Audit::VerifyProblem",
+        "Audit::VerifyRecords",
+        "Audit::VerifyTail",
         "ClosedWithoutAnswer",
         "Code",
         "ConnectFailed",
@@ -2167,6 +2805,7 @@ mod tests {
         "Console::DetailKeys",
         "Console::DetailMore",
         "Console::DiffNone",
+        "Console::DiffsByDaemon",
         "Console::DumbTerminal",
         "Console::FileBinary",
         "Console::FileHeader",
@@ -2281,8 +2920,10 @@ mod tests {
         "Keys::SetupNeedsApproval",
         "Keys::SetupNeedsFlags",
         "Keys::SetupNeedsModel",
+        "Keys::SetupNeedsTerminal",
         "Keys::SetupNotEnabled",
         "Keys::SetupNotServed",
+        "Keys::SetupProvidersNotFactory",
         "Keys::SetupRefused",
         "Keys::SetupRolledBack",
         "Keys::SetupRoutesKept",
@@ -2292,12 +2933,53 @@ mod tests {
         "Keys::SetupUnknown",
         "Keys::SetupUnroutable",
         "Keys::SetupUnverified",
-        "Keys::SetupWizardLater",
         "Keys::StdinIsTerminal",
         "Keys::Stored",
         "Keys::TestFailed",
         "Keys::TestUnavailable",
         "Keys::TooLong",
+        "Keys::WizardActivated",
+        "Keys::WizardBadChoice",
+        "Keys::WizardCannotEnable",
+        "Keys::WizardCannotEnablePriced",
+        "Keys::WizardChooseProviders",
+        "Keys::WizardConfirm",
+        "Keys::WizardCurrentProvider",
+        "Keys::WizardCurrentRoute",
+        "Keys::WizardDefaultPrompt",
+        "Keys::WizardDefaultProvider",
+        "Keys::WizardDone",
+        "Keys::WizardEnableNeedsApproval",
+        "Keys::WizardEnded",
+        "Keys::WizardIdentity",
+        "Keys::WizardKeepsKey",
+        "Keys::WizardKeyNotDeleted",
+        "Keys::WizardManualPrompt",
+        "Keys::WizardMenu",
+        "Keys::WizardMenuPrompt",
+        "Keys::WizardModelHint",
+        "Keys::WizardModelListTitle",
+        "Keys::WizardModelListUnavailable",
+        "Keys::WizardModelRow",
+        "Keys::WizardNoKeyNeeded",
+        "Keys::WizardNoKeyedProvider",
+        "Keys::WizardNotListed",
+        "Keys::WizardPlanEnable",
+        "Keys::WizardPlanRestart",
+        "Keys::WizardPlanSmall",
+        "Keys::WizardPlanStrong",
+        "Keys::WizardPlanTitle",
+        "Keys::WizardPostureNote",
+        "Keys::WizardProviderRow",
+        "Keys::WizardRetryOptions",
+        "Keys::WizardRetryPrompt",
+        "Keys::WizardSmallPrompt",
+        "Keys::WizardState",
+        "Keys::WizardStep",
+        "Keys::WizardStrongPrompt",
+        "Keys::WizardTitle",
+        "Keys::WizardUnroutable",
+        "Keys::WizardViewsDiffer",
         "NeedsOperatorHarness",
         "NeedsOperatorOther",
         "NeedsOperatorTool",
@@ -2324,6 +3006,7 @@ mod tests {
         "Rescue",
         "Ring0Immutable",
         "SocketMissing",
+        "State",
         "Stopped",
         "StreamInterrupted",
         "TimedOut",
@@ -2335,6 +3018,23 @@ mod tests {
         "VersionDaemonMismatch",
         "VersionDaemonRefused",
         "VersionDaemonUnreachable",
+        "View::BudgetMonth",
+        "View::BudgetOriginToday",
+        "View::BudgetOther",
+        "View::BudgetSession",
+        "View::BudgetToday",
+        "View::BudgetUnattributedToday",
+        "View::BudgetsHeader",
+        "View::Exhausted",
+        "View::Generation",
+        "View::HarnessHeader",
+        "View::NoComponent",
+        "View::NoRows",
+        "View::Resets",
+        "View::RowsHeader",
+        "View::RowsTitle",
+        "View::Total",
+        "View::UsageHeader",
         "WhoamiLine",
     ];
 
@@ -2689,7 +3389,15 @@ mod tests {
                 },
                 ApprovalsMsg::NotThisDigest,
                 ApprovalsMsg::DigestDiffers,
-                ApprovalsMsg::CannotVerify,
+                ApprovalsMsg::CannotVerify {
+                    kind: "some_future_kind".into(),
+                },
+                ApprovalsMsg::ChangeDiffers {
+                    what: "preview.files: andromeda:tools/repo_digest/tool.toml".into(),
+                },
+                ApprovalsMsg::ChangeNotAwaiting {
+                    state: "withdrawn".into(),
+                },
                 ApprovalsMsg::Approved {
                     scope: "once".into(),
                     seq: Some(48231),
@@ -2746,10 +3454,183 @@ mod tests {
                 },
                 AuditMsg::ScanLimitHit,
                 AuditMsg::Reconnecting { seconds: 5 },
+                AuditMsg::VerifyRecords {
+                    records: 48_239,
+                    first_seq: Some(1),
+                    last_seq: Some(48_239),
+                    anchored: false,
+                    confirmed_by: None,
+                },
+                AuditMsg::VerifyRecords {
+                    records: 3,
+                    first_seq: Some(1001),
+                    last_seq: Some(1003),
+                    anchored: true,
+                    confirmed_by: Some(1002),
+                },
+                AuditMsg::VerifyRecords {
+                    records: 3,
+                    first_seq: Some(1001),
+                    last_seq: Some(1003),
+                    anchored: true,
+                    confirmed_by: None,
+                },
+                AuditMsg::VerifyRecords {
+                    records: 0,
+                    first_seq: None,
+                    last_seq: None,
+                    anchored: false,
+                    confirmed_by: None,
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: Some(true),
+                    chain_intact: Some(true),
+                    tail: Some(true),
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: Some(false),
+                    chain_intact: Some(false),
+                    tail: None,
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: Some(true),
+                    chain_intact: Some(true),
+                    tail: Some(false),
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: None,
+                    chain_intact: None,
+                    tail: None,
+                },
+                AuditMsg::VerifyProblem {
+                    problem: ChainProblem::Incomplete,
+                    seq: None,
+                    line: None,
+                    expected: None,
+                    actual: None,
+                },
+                AuditMsg::VerifyMore { count: 12 },
+                AuditMsg::TimeWentBack { count: 2 },
+                AuditMsg::UnknownKinds { count: 1 },
+                AuditMsg::VerifyTail {
+                    seq: 48_239,
+                    hash: "4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a".into(),
+                },
+                AuditMsg::VerifyPassed,
+                AuditMsg::VerifyNothing,
+                AuditMsg::QuarantineHint {
+                    after_seq: Some(40_000),
+                    resume_seq: Some(40_100),
+                    first_from: None,
+                },
+                AuditMsg::QuarantineHint {
+                    after_seq: Some(40_000),
+                    resume_seq: Some(40_100),
+                    first_from: Some(1_002),
+                },
+                AuditMsg::QuarantineHint {
+                    after_seq: None,
+                    resume_seq: None,
+                    first_from: None,
+                },
+                AuditMsg::TailMoving,
+                AuditMsg::VerifyFailed { problems: 1 },
+                AuditMsg::TailUnknown,
+                AuditMsg::FromAfterTo,
+                AuditMsg::FileUnreadable {
+                    error: "No such file or directory (os error 2)".into(),
+                },
+                AuditMsg::ExportedRecords {
+                    records: 48_239,
+                    first_seq: Some(1),
+                    last_seq: Some(48_239),
+                    path: "/safe/place.ndjson".into(),
+                },
+                AuditMsg::ExportedRecords {
+                    records: 0,
+                    first_seq: None,
+                    last_seq: None,
+                    path: "/safe/place.ndjson".into(),
+                },
+                AuditMsg::ExportedBytes {
+                    bytes: 1_048_576,
+                    path: "/safe/place.csv".into(),
+                },
+                AuditMsg::ExportSelection,
+                AuditMsg::ExportExists {
+                    path: "/safe/place.ndjson".into(),
+                },
+                AuditMsg::ExportWriteFailed {
+                    error: "No space left on device (os error 28)".into(),
+                },
+                AuditMsg::ExportIncomplete {
+                    problem: ChainProblem::EndMismatch,
+                },
+                AuditMsg::PartialRemoved,
+                AuditMsg::ExportToTerminal,
             ]
             .into_iter()
             .map(Msg::Audit),
         );
+        samples.extend(ChainProblem::ALL.into_iter().map(|problem| {
+            Msg::Audit(AuditMsg::VerifyProblem {
+                problem,
+                seq: Some(31_877),
+                line: Some(31_878),
+                expected: Some("4e0a5c2e9b1d…".into()),
+                actual: Some("77c2d1f0a3b5…".into()),
+            })
+        }));
+        let mut views = vec![
+            ViewMsg::UsageHeader {
+                since: "2026-12-03 00:00 UTC".into(),
+                attribution: "unattributed".into(),
+                pricing: false,
+            },
+            ViewMsg::UsageHeader {
+                since: "2026-12-03 00:00 UTC".into(),
+                attribution: "session".into(),
+                pricing: true,
+            },
+            ViewMsg::UsageHeader {
+                since: "2026-12-03 00:00 UTC".into(),
+                attribution: "per_hook".into(),
+                pricing: false,
+            },
+            ViewMsg::BudgetsHeader,
+            ViewMsg::BudgetToday,
+            ViewMsg::BudgetMonth,
+            ViewMsg::BudgetUnattributedToday,
+            ViewMsg::BudgetOriginToday {
+                origin: "heartbeat".into(),
+            },
+            ViewMsg::BudgetSession {
+                id: "7979a783".into(),
+            },
+            ViewMsg::BudgetOther {
+                scope: "run".into(),
+                key: "r1".into(),
+            },
+            ViewMsg::Exhausted {
+                dimension: "tokens_out".into(),
+            },
+            ViewMsg::Total,
+            ViewMsg::NoRows,
+            ViewMsg::Resets {
+                list: "today 2026-12-04 00:00 UTC".into(),
+            },
+            ViewMsg::HarnessHeader,
+            ViewMsg::NoComponent {
+                name: "tool".into(),
+                known: "tools, skills".into(),
+            },
+            ViewMsg::Generation { generation: 17 },
+        ];
+        for by in ["provider", "model", "session", "day", "week"] {
+            views.push(ViewMsg::RowsTitle { by: by.into() });
+            views.push(ViewMsg::RowsHeader { by: by.into() });
+        }
+        samples.extend(views.into_iter().map(Msg::View));
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
         samples.extend(
@@ -2886,6 +3767,7 @@ mod tests {
                 ConsoleMsg::ChangeWarning {
                     text: r#"{"code":"secret_missing","severity":"warning"}"#.into(),
                 },
+                ConsoleMsg::DiffsByDaemon,
                 ConsoleMsg::PasteCancelled,
                 ConsoleMsg::NoCode,
                 ConsoleMsg::MesgFailed {
@@ -3107,7 +3989,256 @@ mod tests {
             .map(Msg::Console),
         );
         samples.extend(rescue_samples().into_iter().map(Msg::Rescue));
+        samples.extend(state_samples().into_iter().map(Msg::State));
         samples
+    }
+
+    /// The state variant's name, for the coverage test.
+    fn state_variant(message: &StateMsg) -> &'static str {
+        match message {
+            StateMsg::NeedsRoot => "NeedsRoot",
+            StateMsg::Held { .. } => "Held",
+            StateMsg::NeverStarted { .. } => "NeverStarted",
+            StateMsg::Locked { .. } => "Locked",
+            StateMsg::OutputExists { .. } => "OutputExists",
+            StateMsg::OutputInVolume { .. } => "OutputInVolume",
+            StateMsg::StdoutJson => "StdoutJson",
+            StateMsg::StdoutTerminal => "StdoutTerminal",
+            StateMsg::ArchiveMissing { .. } => "ArchiveMissing",
+            StateMsg::Exported { .. } => "Exported",
+            StateMsg::LeftOut { .. } => "LeftOut",
+            StateMsg::Excluded { .. } => "Excluded",
+            StateMsg::Written { .. } => "Written",
+            StateMsg::WrittenStdout { .. } => "WrittenStdout",
+            StateMsg::Posture { .. } => "Posture",
+            StateMsg::WorkspaceNotice => "WorkspaceNotice",
+            StateMsg::Unaudited { .. } => "Unaudited",
+            StateMsg::AuditRefused { .. } => "AuditRefused",
+            StateMsg::Refused { .. } => "Refused",
+            StateMsg::Verify { .. } => "Verify",
+            StateMsg::Version { .. } => "Version",
+            StateMsg::Target { .. } => "Target",
+            StateMsg::Pending { .. } => "Pending",
+            StateMsg::Io { .. } => "Io",
+            StateMsg::Resumed { .. } => "Resumed",
+            StateMsg::Verified { .. } => "Verified",
+            StateMsg::Replaces { .. } => "Replaces",
+            StateMsg::Prompt => "Prompt",
+            StateMsg::NeedsYes => "NeedsYes",
+            StateMsg::NeedsYesStdin => "NeedsYesStdin",
+            StateMsg::Cancelled => "Cancelled",
+            StateMsg::Imported { .. } => "Imported",
+            StateMsg::AuditArchive { .. } => "AuditArchive",
+            StateMsg::ReenterKeys { .. } => "ReenterKeys",
+            StateMsg::NewSigningKey => "NewSigningKey",
+            StateMsg::LisaInUse { .. } => "LisaInUse",
+            StateMsg::UnknownGroup { .. } => "UnknownGroup",
+            StateMsg::NothingToResume => "NothingToResume",
+            StateMsg::FinishedEarlier { .. } => "FinishedEarlier",
+            StateMsg::ResumeFirst { .. } => "ResumeFirst",
+        }
+    }
+
+    const STATE_NAMES: &[&str] = &[
+        "NeedsRoot",
+        "Held",
+        "NeverStarted",
+        "Locked",
+        "OutputExists",
+        "OutputInVolume",
+        "StdoutJson",
+        "StdoutTerminal",
+        "ArchiveMissing",
+        "Exported",
+        "LeftOut",
+        "Excluded",
+        "Written",
+        "WrittenStdout",
+        "Posture",
+        "WorkspaceNotice",
+        "Unaudited",
+        "AuditRefused",
+        "Refused",
+        "Verify",
+        "Version",
+        "Target",
+        "Pending",
+        "Io",
+        "Resumed",
+        "Verified",
+        "Replaces",
+        "Prompt",
+        "NeedsYes",
+        "NeedsYesStdin",
+        "Cancelled",
+        "Imported",
+        "AuditArchive",
+        "ReenterKeys",
+        "NewSigningKey",
+        "LisaInUse",
+        "UnknownGroup",
+        "NothingToResume",
+        "FinishedEarlier",
+        "ResumeFirst",
+    ];
+
+    #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
+    fn state_samples() -> Vec<StateMsg> {
+        let text = |s: &str| s.to_owned();
+        vec![
+            StateMsg::NeedsRoot,
+            StateMsg::Held {
+                pid: text("pid 812"),
+            },
+            StateMsg::NeverStarted {
+                home: text("/tmp/t/home"),
+            },
+            StateMsg::Locked {
+                home: text("/tmp/t/home"),
+                created: false,
+            },
+            StateMsg::Locked {
+                home: text("/tmp/t/home"),
+                created: true,
+            },
+            StateMsg::OutputExists {
+                path: text("/backup/a.tar"),
+            },
+            StateMsg::OutputInVolume {
+                path: text("/tmp/t/home/a.tar"),
+            },
+            StateMsg::StdoutJson,
+            StateMsg::StdoutTerminal,
+            StateMsg::ArchiveMissing {
+                path: text("/backup/a.tar"),
+            },
+            StateMsg::Exported {
+                generations: 17,
+                current: Some(17),
+                audit: Some(48_240),
+                sessions: false,
+                workspace: false,
+            },
+            StateMsg::Exported {
+                generations: 2,
+                current: None,
+                audit: None,
+                sessions: true,
+                workspace: true,
+            },
+            StateMsg::LeftOut { workspace: false },
+            StateMsg::LeftOut { workspace: true },
+            StateMsg::Excluded {
+                counts: vec![
+                    (text("lisa_secret_store"), 12),
+                    (text("lisa_sessions"), 2),
+                    (text("scratch"), 1),
+                    (text("link"), 3),
+                ],
+            },
+            StateMsg::Written {
+                path: text("/backup/a.tar"),
+                bytes: 88_213_504,
+                sha256: text("4be19c"),
+            },
+            StateMsg::WrittenStdout {
+                bytes: 1024,
+                sha256: text("4be19c"),
+            },
+            StateMsg::Posture {
+                posture: Some(text("disposable")),
+            },
+            StateMsg::Posture { posture: None },
+            StateMsg::WorkspaceNotice,
+            StateMsg::Unaudited {
+                error: text("disk full"),
+            },
+            StateMsg::AuditRefused {
+                error: text("disk full"),
+            },
+            StateMsg::Refused {
+                error: text("lisa/x is a Symlink"),
+            },
+            StateMsg::Verify {
+                error: text("the tree digest is 1; EXPORT.json says 2"),
+            },
+            StateMsg::Version {
+                error: text("export format 2 (this release reads 1)"),
+            },
+            StateMsg::Target {
+                error: text("the target volume has usage records"),
+            },
+            StateMsg::Pending {
+                error: text("a volume migration is in progress"),
+            },
+            StateMsg::Io {
+                error: text("No space left on device"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::RolledBack,
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::Finished,
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::Cleaned,
+                staging: text(".import-5e0c.done"),
+            },
+            StateMsg::Verified {
+                export_id: text("5e0c"),
+                created_at: text("2026-12-03T16:00:00Z"),
+                version: text("0.2.0"),
+                generations: 17,
+                current: Some(17),
+                audit: Some(48_240),
+            },
+            StateMsg::Replaces {
+                never_started: false,
+            },
+            StateMsg::Replaces {
+                never_started: true,
+            },
+            StateMsg::Prompt,
+            StateMsg::NeedsYes,
+            StateMsg::NeedsYesStdin,
+            StateMsg::Cancelled,
+            StateMsg::Imported { current: Some(17) },
+            StateMsg::AuditArchive {
+                path: text("kernel/audit/imported/5e0c"),
+            },
+            StateMsg::ReenterKeys {
+                names: text("anthropic_api_key, openrouter_api_key"),
+            },
+            StateMsg::NewSigningKey,
+            StateMsg::LisaInUse {
+                classes: vec![
+                    (text("devices"), 1),
+                    (text("warden_store"), 4),
+                    (text("warden_rules"), 1),
+                    (text("memory"), 12),
+                    (text("settings"), 1),
+                    (text("plugins"), 2),
+                ],
+            },
+            StateMsg::UnknownGroup {
+                group: text("andromeda-ws"),
+            },
+            StateMsg::NothingToResume,
+            StateMsg::FinishedEarlier {
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::ResumeFirst {
+                staging: text("/tmp/t/home/.import-5e0c"),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_state_variant_has_a_sample() {
+        let sampled: BTreeSet<&str> = state_samples().iter().map(state_variant).collect();
+        assert_eq!(sampled, name_set(STATE_NAMES));
     }
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
@@ -3260,7 +4391,6 @@ mod tests {
                 name: "anthropic_api_key".into(),
             },
             KeysMsg::FileNotOwned,
-            KeysMsg::SetupWizardLater,
             KeysMsg::SetupNeedsFlags,
             KeysMsg::SetupStopped,
             KeysMsg::SetupNotServed {
@@ -3296,19 +4426,52 @@ mod tests {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
                 withdrawn: true,
+                stored: true,
+                enabling: None,
             },
             KeysMsg::SetupNeedsApproval {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
                 withdrawn: false,
+                stored: true,
+                enabling: None,
+            },
+            KeysMsg::SetupNeedsApproval {
+                change: "0b6f2c1e".into(),
+                reasons: "ring1_loosen".into(),
+                withdrawn: true,
+                stored: false,
+                enabling: Some("local".into()),
             },
             KeysMsg::SetupRefused {
                 change: "0b6f2c1e".into(),
                 reasons: "manifest_invalid".into(),
+                stored: true,
+            },
+            KeysMsg::SetupRefused {
+                change: "0b6f2c1e".into(),
+                reasons: "manifest_invalid".into(),
+                stored: false,
             },
             KeysMsg::SetupRolledBack {
                 change: "0b6f2c1e".into(),
                 reason: "model.route failed".into(),
+                stored: true,
+            },
+            KeysMsg::SetupRolledBack {
+                change: "0b6f2c1e".into(),
+                reason: "model.route failed".into(),
+                stored: false,
+            },
+            KeysMsg::SetupProvidersNotFactory {
+                change: "0b6f2c1e".into(),
+                withdrawn: true,
+                stored: true,
+            },
+            KeysMsg::SetupProvidersNotFactory {
+                change: "0b6f2c1e".into(),
+                withdrawn: false,
+                stored: false,
             },
             KeysMsg::SetupSuperseded {
                 change: "0b6f2c1e".into(),
@@ -3337,6 +4500,130 @@ mod tests {
                 change: None,
                 stored: false,
             },
+            KeysMsg::SetupNeedsTerminal,
+            KeysMsg::WizardTitle {
+                version: "0.2.0".into(),
+                first: true,
+            },
+            KeysMsg::WizardIdentity {
+                principal: "operator".into(),
+                uid: Some(0),
+            },
+            KeysMsg::WizardPostureNote {
+                config: "/opt/example/andromedad.toml".into(),
+            },
+            KeysMsg::WizardState {
+                keys: 0,
+                routed: false,
+            },
+            KeysMsg::WizardStep { step: 1, total: 4 },
+            KeysMsg::WizardProviderRow {
+                index: 8,
+                display: "Local OpenAI-compatible endpoint".into(),
+                id: "local".into(),
+                enabled: false,
+                menu: false,
+            },
+            KeysMsg::WizardProviderRow {
+                index: 8,
+                display: "Local OpenAI-compatible endpoint".into(),
+                id: "local".into(),
+                enabled: false,
+                menu: true,
+            },
+            KeysMsg::WizardEnableNeedsApproval {
+                separation: "degraded".into(),
+            },
+            KeysMsg::WizardKeepsKey {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::WizardKeyNotDeleted {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::WizardChooseProviders,
+            KeysMsg::WizardBadChoice,
+            KeysMsg::WizardNoKeyNeeded {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardRetryOptions {
+                provider: "openrouter".into(),
+            },
+            KeysMsg::WizardRetryPrompt,
+            KeysMsg::WizardNoKeyedProvider,
+            KeysMsg::WizardDefaultProvider {
+                names: vec!["anthropic".into(), "openrouter".into()],
+            },
+            KeysMsg::WizardDefaultPrompt,
+            KeysMsg::WizardModelListTitle {
+                provider: "anthropic".into(),
+                count: 9,
+                page: 1,
+                pages: 1,
+            },
+            KeysMsg::WizardModelRow {
+                index: 2,
+                model: "claude-mock-b".into(),
+                recommended: true,
+            },
+            KeysMsg::WizardModelHint,
+            KeysMsg::WizardModelListUnavailable {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardStrongPrompt { default: Some(2) },
+            KeysMsg::WizardSmallPrompt,
+            KeysMsg::WizardManualPrompt,
+            KeysMsg::WizardUnroutable {
+                provider: "anthropic".into(),
+                prefix: "claude-".into(),
+            },
+            KeysMsg::WizardNotListed {
+                provider: "anthropic".into(),
+                model: "claude-mock-x".into(),
+            },
+            KeysMsg::WizardPlanTitle,
+            KeysMsg::WizardPlanStrong {
+                provider: "anthropic".into(),
+                model: "claude-mock-b".into(),
+            },
+            KeysMsg::WizardPlanSmall {
+                provider: "anthropic".into(),
+                model: "claude-mock-a".into(),
+            },
+            KeysMsg::WizardPlanEnable {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardPlanRestart,
+            KeysMsg::WizardConfirm,
+            KeysMsg::WizardActivated {
+                generation: Some(2),
+                change: "0b6f2c1e".into(),
+            },
+            KeysMsg::WizardDone,
+            KeysMsg::WizardEnded {
+                stored: vec!["anthropic_api_key".into()],
+            },
+            KeysMsg::WizardCannotEnable {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardCannotEnablePriced {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardViewsDiffer {
+                providers: 3,
+                routes: 4,
+            },
+            KeysMsg::WizardMenu,
+            KeysMsg::WizardMenuPrompt,
+            KeysMsg::WizardCurrentProvider {
+                id: "anthropic".into(),
+                key: true,
+                enabled: true,
+            },
+            KeysMsg::WizardCurrentRoute {
+                purpose: "chat".into(),
+                provider: "anthropic".into(),
+                model: "claude-mock-b".into(),
+            },
         ];
         for (kind, status) in [
             ("auth_failed", Some(401)),
@@ -3363,6 +4650,10 @@ mod tests {
     /// The doctor variant's name, for the coverage test.
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
+            DoctorMsg::ProbeUnreachable { .. } => "ProbeUnreachable",
+            DoctorMsg::ProbeNotServed => "ProbeNotServed",
+            DoctorMsg::ProbeHidden { .. } => "ProbeHidden",
+            DoctorMsg::ProbeNotCollected => "ProbeNotCollected",
             DoctorMsg::PostureLine { .. } => "PostureLine",
             DoctorMsg::PostureBasis { .. } => "PostureBasis",
             DoctorMsg::PostureSandbox { .. } => "PostureSandbox",
@@ -3506,6 +4797,10 @@ mod tests {
         "PosturePersonal",
         "PostureSandbox",
         "PostureUnknown",
+        "ProbeHidden",
+        "ProbeNotCollected",
+        "ProbeNotServed",
+        "ProbeUnreachable",
         "ProcHidden",
         "ProcReadable",
         "ProvidersFailed",
@@ -3534,6 +4829,14 @@ mod tests {
     fn doctor_samples() -> Vec<DoctorMsg> {
         let names = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         vec![
+            DoctorMsg::ProbeUnreachable {
+                detail: "cannot connect to /srv/andromeda/andromedad.sock".to_owned(),
+            },
+            DoctorMsg::ProbeNotServed,
+            DoctorMsg::ProbeHidden {
+                principal: "agent".to_owned(),
+            },
+            DoctorMsg::ProbeNotCollected,
             DoctorMsg::Header {
                 cli: "9.9.9".into(),
                 daemon: Some("9.9.9".into()),
@@ -3906,6 +5209,7 @@ mod tests {
     }
 
     /// The rescue variant's name, for the coverage test.
+    #[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
     fn rescue_variant(message: &RescueMsg) -> &'static str {
         match message {
             RescueMsg::NeedsRoot => "NeedsRoot",
@@ -3934,6 +5238,7 @@ mod tests {
             RescueMsg::Restored { .. } => "Restored",
             RescueMsg::RestoreNext { .. } => "RestoreNext",
             RescueMsg::RestoreOnline => "RestoreOnline",
+            RescueMsg::ResetImportPending { .. } => "ResetImportPending",
             RescueMsg::RestoreFailed { .. } => "RestoreFailed",
             RescueMsg::ResetEmpties { .. } => "ResetEmpties",
             RescueMsg::ResetKeeps { .. } => "ResetKeeps",
@@ -4076,6 +5381,7 @@ mod tests {
         "RestoreNeedsYes",
         "RestoreNext",
         "RestoreOnline",
+        "ResetImportPending",
         "RestorePrompt",
         "Restored",
         "RollbackAlready",
@@ -4356,6 +5662,9 @@ mod tests {
             },
             RescueMsg::RestoreNext { schema: 1 },
             RescueMsg::RestoreOnline,
+            RescueMsg::ResetImportPending {
+                staging: "/tmp/t/home/.import-5e0c".into(),
+            },
             RescueMsg::RestoreFailed {
                 code: text("restore_refused"),
                 error: text("backup/1/sessions.json does not match its manifest"),
@@ -4492,6 +5801,7 @@ mod tests {
                 Msg::Exec(exec) => format!("Exec::{}", exec_variant(exec)),
                 Msg::Doctor(doctor) => format!("Doctor::{}", doctor_variant(doctor)),
                 Msg::Rescue(rescue) => format!("Rescue::{}", rescue_variant(rescue)),
+                Msg::State(state) => format!("State::{}", state_variant(state)),
                 other => variant(other).to_owned(),
             };
             let _ = writeln!(text, "[{label}] {}", message.render(lang));
@@ -4770,7 +6080,7 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 2] = [("change", "T10-13"), ("usage", "T10-11")];
+    const PLANNED: [(&str, &str); 1] = [("change", "T10-13")];
 
     /// #179 review: every `andromeda <command>` a message tells the user to
     /// run (always in backticks) exists in the CLI, or is listed in
