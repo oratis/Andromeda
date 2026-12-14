@@ -1210,6 +1210,20 @@ fn whitelist(kind: &str) -> &'static [&'static str] {
         ("call.outcome", _) => &["status", "duration_ms"],
         ("model.request", _) => &["provider", "model", "status", "tokens_in", "tokens_out"],
         ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
+        // The family's keys, the update's source and overlay, and the
+        // conflict counts; never `conflict_paths` or `overlay_dropped`.
+        ("generation.activated", _) => &[
+            "kind",
+            "decision",
+            "generation",
+            "ring",
+            "direction",
+            "source",
+            "overlay",
+            "conflicts",
+            "conflicts_unlisted",
+            "conflicts_exact",
+        ],
         (_, "session") => &["origin", "mode", "reason"],
         (_, "exec") => &["exit_code", "duration_ms", "profile"],
         (_, "approval" | "change" | "generation") => {
@@ -1245,6 +1259,14 @@ const KEYS: &[&str] = &[
     "generation",
     "ring",
     "direction",
+    "source",
+    "overlay",
+    "conflicts",
+    "conflicts_unlisted",
+    "conflicts_exact",
+    "conflict_paths",
+    "overlay_dropped",
+    "previous",
     "name",
     "uid",
     "peer_pid",
@@ -1322,21 +1344,31 @@ fn event() -> impl Strategy<Value = Event> {
         Principal::Host,
         Principal::Tool,
     ]);
-    (
-        proptest::sample::select(andromeda_runtime::audit::EVENT_KINDS),
-        principal,
-        any::<bool>(),
-        ".{0,64}",
-        data(),
-    )
-        .prop_map(|(kind, principal, session, summary, data)| Event {
+    // Every kind, and more often the ones with their own keys, so that
+    // each of their arms meets its keys and its hidden ones.
+    let kind = prop_oneof![
+        4 => proptest::sample::select(andromeda_runtime::audit::EVENT_KINDS),
+        1 => proptest::sample::select(OWN_KEYS),
+    ];
+    (kind, principal, any::<bool>(), ".{0,64}", data()).prop_map(
+        |(kind, principal, session, summary, data)| Event {
             kind,
             principal,
             session,
             summary,
             data,
-        })
+        },
+    )
 }
+
+/// The kinds with keys of their own in [`whitelist`].
+const OWN_KEYS: &[&str] = &[
+    "call.authorized",
+    "call.outcome",
+    "model.request",
+    "session.index_rebuilt",
+    "generation.activated",
+];
 
 /// What a record shows a viewer at most.
 const VIEWER_FIELDS: &[&str] = &[
