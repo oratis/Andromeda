@@ -814,10 +814,10 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   编译不过的不装进去、这一步失败。装进去之后也替换内核上下文的 `model_routes`（`BootContext::set_model_routes`，#383 评审）：此后签发的会话按新代际的模型授权，不再是启动时的；回滚重载旧代际时同样换回。`LisaTokens` 按网关当前的注册表构造 LISA 与每次运行的环境，并记下上一次给 LISA 启动的环境摘要：摘要变了才重启 `lisa`，LISA 还没启动过时不必重启（它下一次启动就拿新环境）。
   `model.route` 由网关的 `Prober` 以内核主体探测缺省（`chat`）路由的服务商，模型须在其列表里（`ProbeResult::route_ok`）；`route_key_stored` 看缺省路由的服务商是否不需要 key 或 key 已录入；没有缺省路由时也计划这项检查，让它报错失败，而不是被跳过（#383 评审，ADR 0007）。没有网关的 `KernelParts`（部分测试）对这两项写明缺网关。
 - **工具的端口**：`reload.tools` 没有东西要发：MCP 服务器（T09）是 LISA 的子进程，启动时读代际的工具（T09 §4.6；LISA 不处理 `list_changed`，T11 §12 第 10 条），而每个 `Tool` 变更都重启 `lisa`（`ReloadPlan`），这次重启就是它的重载。
-- **`tool.selftest`**（[`selftest.rs`](../../../crates/andromeda-daemon/src/selftest.rs)）：改变的工具声明了自检时，经内核自己的执行路径（`Booted.executor`，`ExecService::start` 以 `ExecOrigin::Kernel`，与 T08 的软件包步骤相同，`KernelParts::with_selftests`）运行，
+- **`tool.selftest`**（[`selftest.rs`](../../../crates/andromeda-daemon/src/selftest.rs)）：改变的工具声明了自检时，经内核自己的执行路径（`Booted.executor`，`ExecService::start` 以 `ExecOrigin::KernelTool`：内核的来源，同 T08 的软件包步骤，加上工具运行的环境，即私有、空、只读的 HOME，没有 user site，去掉 `TOOL_RUN_UNSET`，T06 §4.12.11，#402；`KernelParts::with_selftests`）运行，需要可写 HOME 的工具在工具变更时就自检失败，
   按工具被调用时的样子（T09 §4.6）：程序在新代际的工具目录里（视图解析一次，不跟着链接走）、`cwd` 为工作区、最小环境、`requires.files` 给出的写根、它的 profile 与内存和输出上限、自检的 `timeout_seconds` 作墙钟；
   退出码 0 才通过，其余结束方式（非零、超时、被杀）与起不来都失败并带上 stderr 的末尾。没有执行器时失败并说明，变更回滚。
-  **不联网**（#387 评审）：内核来源的执行带不了主机（`ExecOrigin::Kernel` 没有这一项），`allowlist` 只能得到 T06 的 `Live` 出网授权：今天网关一律拒绝（`live_grant_pending`），将来判定时又会比工具的 `requires.network` 宽。
+  **不联网**（#387 评审）：内核来源的执行带不了主机（`ExecOrigin::KernelTool` 与 `Kernel` 都没有这一项），`allowlist` 只能得到 T06 的 `Live` 出网授权：今天网关一律拒绝（`live_grant_pending`），将来判定时又会比工具的 `requires.network` 宽。
   所以自检一律离线运行，需要联网的自检会失败，直到执行器能带上主机（T06 后续）；它不会拿到清单之外的东西。
 - **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）。`packages.present` 经 T08-10 的包步骤查询（#380），只在没有执行器时回答未接线。
 - **生产用的 `Applier`**（T08-7 第二部分，#378，[`applier.rs`](../../../crates/andromeda-daemon/src/applier.rs)）：在 `apply` 与写下 `generation.activated` 之后调用 `settle`。`RolledBack` 转 `rolled_back`（`verification_failed`），`Superseded` 转 `superseded`（`generation_conflict`），`Unrecovered` 转 `applied` 未验证并让内核上下文指向这一代。
