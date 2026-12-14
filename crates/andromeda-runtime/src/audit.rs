@@ -81,6 +81,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "service.started",
     "service.exited",
     "service.restarted",
+    "service.restart_requested",
     "stop_all",
     "resume",
     "rescue.invoked",

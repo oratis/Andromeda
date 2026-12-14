@@ -65,6 +65,7 @@ codes! {
     AddsSecretRef => "adds_secret_ref", Ask;
     AddsPackage => "adds_package", Ask;
     EgressNotEnforced => "egress_not_enforced", Ask;
+    ToolProgramExposed => "tool_program_exposed", Ask;
     ApprovalPending => "approval_pending", Ask;
     ApprovalStale => "approval_stale", Ask;
     Approved => "approved", Allow;
@@ -88,6 +89,14 @@ impl ReasonCode {
                 | Self::InvalidAction
                 | Self::Ring0Immutable
         )
+    }
+
+    /// A detail for the person approving, not a ground for the effect: it
+    /// never decides, so it is never a rejected change's `result`
+    /// (`tool_program_exposed`, T02 §4.5).
+    #[must_use]
+    pub const fn detail(self) -> bool {
+        matches!(self, Self::ToolProgramExposed)
     }
 
     /// The wire reason with a human-readable message.

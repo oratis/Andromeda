@@ -338,6 +338,65 @@ pub struct Parts<'a> {
     pub egress: Option<andromeda_executor::EgressConfig>,
 }
 
+/// A generation tool's entry for its execution's egress (T06 §4.9.3,
+/// T02-15): T08's `tool_by_program` against the current generation, its
+/// manifest read from that generation's own sealed view. The hosts come
+/// from the manifest's `requires.network`, never from the call; `deny_host`
+/// and the forbidden ranges still apply at each connection.
+pub struct KernelTools {
+    paths: andromeda_core::Paths,
+}
+
+impl KernelTools {
+    #[must_use]
+    pub fn new(paths: andromeda_core::Paths) -> Self {
+        Self { paths }
+    }
+}
+
+impl andromeda_executor::ToolLookup for KernelTools {
+    /// In the generation the execution was authorized in (#402 review:
+    /// the store's current one may already be the next, during its
+    /// verification). Only a program under `harness/tools/` opens the store:
+    /// any other execution (`/usr/bin/git`) is not a tool, without I/O.
+    fn tool(
+        &self,
+        program: &std::path::Path,
+        generation: GenerationId,
+    ) -> Result<Option<andromeda_executor::ToolExec>, String> {
+        if !program.starts_with(self.paths.harness_view().join("tools")) {
+            return Ok(None);
+        }
+        let store = andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| e.to_string())?;
+        let layout = andromeda_harness::view::Layout::of(&self.paths);
+        let Some(facts) =
+            andromeda_harness::tool_exec::tool_by_program(&store, &layout, generation, program)
+                .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(andromeda_executor::ToolExec {
+            hosts: facts.network.iter().filter_map(allowlist_entry).collect(),
+            sealed_program: facts.sealed_program,
+            argv: facts.argv,
+            // T09's tool_call runs a tool in the workspace.
+            cwd: self.paths.workspace(),
+        }))
+    }
+}
+
+/// A host pattern in the egress allowlist's string form (T02 `egress`):
+/// `host`, or `.suffix` for any subdomain; no port (a manifest's
+/// `requires.network` names hosts only).
+fn allowlist_entry(pattern: &andromeda_core::HostPattern) -> Option<String> {
+    let wire = serde_json::to_value(pattern).ok()?;
+    wire.get("host")
+        .or_else(|| wire.get("suffix"))?
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Open the executor service over step 7's link (see the module). It
 /// settles what a previous instance left in its in-flight table
 /// (`exec.finished`, `orphaned`).
@@ -377,6 +436,10 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         tool_home: tool_home(paths),
         kernel_uid: parts.accounts.kernel,
         egress: parts.egress,
+        tools: Some(Arc::new(KernelTools::new(paths.clone()))),
+        // The system temporary directory: a tool's own run gets a private
+        // HOME there (#402).
+        tool_run_homes: std::env::temp_dir(),
     };
     let profiles = ProfileSet::from_texts(
         profile::builtin::FACTORY,
