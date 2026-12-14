@@ -371,6 +371,11 @@ pub(crate) enum StateMsg {
     Refused {
         error: String,
     },
+    /// The import is in place but its last step did not finish
+    /// (`StateError::Unfinished`): said as such, never as a refusal.
+    Unfinished {
+        error: String,
+    },
     Verify {
         error: String,
     },
@@ -3551,6 +3556,7 @@ mod tests {
             StateMsg::Unaudited { .. } => "Unaudited",
             StateMsg::AuditRefused { .. } => "AuditRefused",
             StateMsg::Refused { .. } => "Refused",
+            StateMsg::Unfinished { .. } => "Unfinished",
             StateMsg::Verify { .. } => "Verify",
             StateMsg::Version { .. } => "Version",
             StateMsg::Target { .. } => "Target",
@@ -3596,6 +3602,7 @@ mod tests {
         "Unaudited",
         "AuditRefused",
         "Refused",
+        "Unfinished",
         "Verify",
         "Version",
         "Target",
@@ -3696,6 +3703,13 @@ mod tests {
             },
             StateMsg::Refused {
                 error: text("lisa/x is a Symlink"),
+            },
+            StateMsg::Unfinished {
+                error: text(
+                    "the import is in place, but its leftovers in /var/lib/andromeda/.import-5e0c.done \
+                     could not be removed (busy); clear the cause, then run `sudo andromeda state \
+                     import --resume`",
+                ),
             },
             StateMsg::Verify {
                 error: text("the tree digest is 1; EXPORT.json says 2"),
