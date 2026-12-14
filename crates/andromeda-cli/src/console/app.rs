@@ -4,15 +4,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use andromeda_core::encoding::{canonical_json, hex};
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 use super::screens::{Audit, Feed, Fetch, Overlay, TabPrompt, Watch};
 use crate::cmd::approvals;
-use crate::failure::CliError;
 use crate::messages::{ApprovalsMsg, ConsoleMsg, ConsoleState, Msg};
 use crate::output::{Output, sanitize_line};
 
@@ -139,6 +136,10 @@ pub(crate) struct Detail {
     /// How many rows the body shows (set when drawn).
     pub(crate) height: usize,
     pub(crate) prompt: Option<Prompt>,
+    /// Why this item may not be approved here, when andromedad's record of
+    /// its change or the preview did not agree with it on opening
+    /// (`approvals::live_change`); denying stays possible.
+    pub(crate) unverified: Option<String>,
 }
 
 /// `line` cut into rows of at most `width` columns. Every character but
@@ -173,36 +174,11 @@ fn wrap_all(lines: &[String], width: usize) -> (Vec<String>, Vec<usize>) {
     (rows, starts)
 }
 
-/// The item's lines: `approvals show`'s, then for a change what its digest
-/// binds and what it would do, then each file (F04 §3.2, §5.1).
+/// The item's lines: `approvals show`'s, which for a change end with what
+/// its digest binds, what it would do and each file (F04 §3.2, §5.1), with
+/// where each file starts.
 fn body(output: Output, item: &Value, now: DateTime<Utc>) -> (Vec<String>, Vec<usize>) {
-    let render = |message: ConsoleMsg| output.render(&Msg::Console(message));
-    let mut lines = approvals::show_lines(output, item, now);
-    let mut files = Vec::new();
-    if item["digest_kind"] == "change" {
-        let details = &item["details"];
-        let json = |value: &Value| sanitize_line(&canonical_json::to_string(value));
-        lines.push(render(ConsoleMsg::ChangeBase {
-            proposer: json(&details["proposer"]),
-            base_generation: json(&details["base_generation"]),
-        }));
-        lines.push(render(ConsoleMsg::ChangeClassification {
-            text: json(&details["classification"]),
-        }));
-        lines.push(render(ConsoleMsg::ChangeEffects {
-            text: json(&details["effects"]),
-        }));
-        for warning in details["warnings"].as_array().into_iter().flatten() {
-            lines.push(render(ConsoleMsg::ChangeWarning {
-                text: json(warning),
-            }));
-        }
-        for file in details["files"].as_array().into_iter().flatten() {
-            files.push(lines.len());
-            lines.extend(file_lines(output, file));
-        }
-    }
-    (lines, files)
+    approvals::show_parts(output, item, now)
 }
 
 impl Detail {
@@ -222,6 +198,7 @@ impl Detail {
             top: 0,
             height: 1,
             prompt: None,
+            unverified: None,
         }
     }
 
@@ -313,67 +290,6 @@ impl Detail {
         self.top = 0;
         self.view();
     }
-}
-
-/// One file of a change (T08 §4.11's preview): a heading, then the diff,
-/// or a binary's size and digest.
-pub(crate) fn file_lines(output: Output, file: &Value) -> Vec<String> {
-    let render = |message: ConsoleMsg| output.render(&Msg::Console(message));
-    let text = |key: &str| file[key].as_str().map(sanitize_line).unwrap_or_default();
-    let mut lines = vec![render(ConsoleMsg::FileHeader {
-        name: format!("{}:{}", text("domain"), text("path")),
-        op: text("op"),
-        mode: text("mode"),
-    })];
-    if file["is_text"] == true {
-        lines.extend(
-            file["diff"]
-                .as_str()
-                .unwrap_or_default()
-                .lines()
-                .map(sanitize_line),
-        );
-        if file["truncated"] == true {
-            lines.push(render(ConsoleMsg::FileTruncated));
-        }
-    } else if file["op"] == "put" {
-        lines.push(render(ConsoleMsg::FileBinary {
-            size: file["size"].as_u64(),
-            sha256: text("sha256"),
-        }));
-    }
-    lines
-}
-
-/// The digest of a change (T08 §4.5) from the item's details, as the
-/// harness computes it (`Proposal::content_digest`): sha256 of the
-/// canonical JSON of the base generation, the proposer, the operations
-/// (op, domain, path, and a put's mode and sha256) and the
-/// classification. `None` when the details lack them.
-pub(crate) fn change_digest(details: &Value) -> Option<String> {
-    let operations: Vec<Value> = details["operations"]
-        .as_array()?
-        .iter()
-        .map(|op| match op["op"].as_str() {
-            Some("put") => json!({"op": "put", "domain": op["domain"], "path": op["path"],
-                                  "mode": op["mode"], "sha256": op["sha256"]}),
-            _ => json!({"op": op["op"], "domain": op["domain"], "path": op["path"]}),
-        })
-        .collect();
-    for key in ["base_generation", "proposer", "classification"] {
-        if details[key].is_null() {
-            return None;
-        }
-    }
-    let value = json!({
-        "base_generation": details["base_generation"],
-        "proposer": details["proposer"],
-        "operations": operations,
-        "classification": details["classification"],
-    });
-    Some(hex::encode(&Sha256::digest(
-        canonical_json::to_string(&value).as_bytes(),
-    )))
 }
 
 /// Which polling threads cannot reach andromedad; each clears only its
@@ -601,6 +517,15 @@ impl App {
     pub(crate) fn opened(&mut self, item: Value, now: DateTime<Utc>) {
         self.status = None;
         self.view = View::Detail(Box::new(Detail::new(self.output, item, now)));
+    }
+
+    /// The item opened, but its change did not check out against
+    /// andromedad's record or preview: shown, deniable, never approved.
+    pub(crate) fn opened_unverified(&mut self, item: Value, why: String, now: DateTime<Utc>) {
+        let mut detail = Detail::new(self.output, item, now);
+        detail.unverified = Some(why.clone());
+        self.view = View::Detail(Box::new(detail));
+        self.failed(why);
     }
 
     /// `GET /v2/approvals?state=all`'s answer: the latest handled items.
@@ -905,26 +830,19 @@ impl App {
     }
 
     /// The digest to send for the open item, checked here first as
-    /// `approvals approve` checks it (F04 §3.2 rule 5); a change's is
-    /// recomputed from its details. The error is the reason, to show.
-    fn verified(&self, item: &Value, approving: bool) -> Result<String, String> {
-        let reason = |refused: CliError| refused.message;
-        if approving && item["digest_kind"] == "change" {
-            let digest = approvals::checked(self.output, item, None, false).map_err(reason)?;
-            return if change_digest(&item["details"]).as_deref() == Some(digest.as_str()) {
-                Ok(digest)
-            } else {
-                Err(self
-                    .output
-                    .render(&Msg::Approvals(ApprovalsMsg::DigestDiffers)))
-            };
+    /// `approvals approve` checks it (F04 §3.2 rule 5; a change's from its
+    /// details with the harness's own function, and against andromedad's
+    /// record and preview when it was opened). The error is the reason.
+    fn verified(&self, detail: &Detail, approving: bool) -> Result<String, String> {
+        if approving && let Some(why) = &detail.unverified {
+            return Err(why.clone());
         }
-        approvals::checked(self.output, item, None, approving).map_err(reason)
+        approvals::checked(self.output, &detail.item, None, approving).map_err(|e| e.message)
     }
 
     /// The decision for the open item: approve with `scope`, or deny.
     fn decision(&mut self, detail: &Detail, scope: Option<&str>) -> Vec<Command> {
-        match self.verified(&detail.item, scope.is_some()) {
+        match self.verified(detail, scope.is_some()) {
             Ok(digest) => {
                 let body = match scope {
                     Some(scope) => json!({"decision": "approve", "digest": digest,
