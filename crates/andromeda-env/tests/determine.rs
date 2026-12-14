@@ -1465,6 +1465,21 @@ fn the_owner_port_is_isolated_by_the_filter_or_landlock_or_reported() {
             "{abi:?}: {found:?}"
         );
     }
+    // ABI 4 without seccomp: MPTCP or AF_SMC would go round the rule (#452
+    // review), so it is no isolation.
+    let mut no_seccomp = cooperative.clone();
+    no_seccomp
+        .sandbox
+        .as_mut()
+        .unwrap()
+        .features
+        .remove(&SandboxFeature::Seccomp);
+    let (owner, found) = codes(&no_seccomp);
+    assert_eq!(owner, OwnerIsolation::None);
+    assert!(
+        found.contains(&"lisa_web_loopback_trusted".to_owned()),
+        "{found:?}"
+    );
 }
 
 /// The constant follows the pinned LISA: v0.34.0 trusts the loopback (F15),

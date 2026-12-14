@@ -43,8 +43,8 @@ pub struct Explain {
 /// How LISA's owner port (5757) is kept from tools the executor starts (Q3,
 /// T11 §4.11; the user's decision, 2026-12-13): the packet filter's reject
 /// of the tool account (`nft`, `NET_ADMIN`), Landlock's connect rule that
-/// allows only the egress proxy's port (`landlock_port`, ABI ≥ 4, kernel
-/// 6.7+), or nothing (`none`). Not a network namespace, and nothing for a
+/// allows only the egress proxy's port with seccomp keeping IP sockets TCP
+/// only (`landlock_port`, ABI ≥ 4, kernel 6.7+), or nothing (`none`). Not a network namespace, and nothing for a
 /// process the executor did not start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,7 +58,12 @@ pub enum OwnerIsolation {
 fn owner_isolation(report: &EnvReport, features: &BTreeSet<SandboxFeature>) -> OwnerIsolation {
     match &report.sandbox {
         Some(s) if s.egress_filter => OwnerIsolation::Nft,
-        Some(_) if has_landlock(features).is_some_and(|abi| abi >= 4) => {
+        // The connect rule needs Landlock ABI 4; the TCP-only socket rule
+        // that keeps MPTCP and AF_SMC from going round it needs seccomp.
+        Some(_)
+            if has_landlock(features).is_some_and(|abi| abi >= 4)
+                && features.contains(&SandboxFeature::Seccomp) =>
+        {
             OwnerIsolation::LandlockPort
         }
         _ => OwnerIsolation::None,
