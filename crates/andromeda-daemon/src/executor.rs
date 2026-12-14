@@ -397,6 +397,93 @@ fn allowlist_entry(pattern: &andromeda_core::HostPattern) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The prefix of an instance's parent of tool-run HOMEs, in the system
+/// temporary directory.
+const TOOL_HOMES_PREFIX: &str = "andromeda-tool-homes-";
+
+/// The parent of this kernel's tool-run HOMEs (#402; release item 44), in
+/// the system temporary directory: kernel-owned and 0711 (the tool account
+/// passes through it to its HOME, and can neither list it nor make anything
+/// in it). Named after the state volume (`andromeda-tool-homes-` and a
+/// digest of `kernel/exec`), so no other kernel on the host (another
+/// volume, a test's) shares it and the executor's sweep of leftover HOMEs
+/// when it opens removes nothing of theirs: with one shared parent, a
+/// starting kernel removed another's live HOMEs. One volume has one kernel
+/// at a time (its lock), and restarts reuse the name, so what a killed
+/// kernel left is swept there. A name someone else made first (not a
+/// kernel-owned directory) is not used: a fresh random one is, recorded in
+/// `kernel/exec/tool-homes` and removed at the next start.
+fn tool_run_homes(
+    record_dir: &std::path::Path,
+    kernel_uid: u32,
+) -> Result<std::path::PathBuf, String> {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let tmp = std::env::temp_dir();
+    let ours = |dir: &std::path::Path| {
+        std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == kernel_uid)
+    };
+    let make = |dir: &std::path::Path| -> std::io::Result<()> {
+        std::fs::create_dir(dir)?;
+        // The mode after: `mkdir`'s goes through the umask.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711))
+    };
+    // A random parent an earlier start fell back to.
+    let record = record_dir.join("tool-homes");
+    if let Ok(previous) = std::fs::read_to_string(&record) {
+        let previous = std::path::PathBuf::from(previous.trim());
+        let named = previous.parent() == Some(tmp.as_path())
+            && previous
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(TOOL_HOMES_PREFIX));
+        if named && ours(&previous) {
+            for entry in std::fs::read_dir(&previous).into_iter().flatten().flatten() {
+                let _ = std::fs::remove_dir(entry.path());
+            }
+            let _ = std::fs::remove_dir(&previous);
+        }
+        let _ = std::fs::remove_file(&record);
+    }
+    let digest = Sha256::digest(record_dir.as_os_str().as_encoded_bytes());
+    let name = digest.iter().take(8).fold(String::new(), |mut name, b| {
+        use std::fmt::Write as _;
+        let _ = write!(name, "{b:02x}");
+        name
+    });
+    let dir = tmp.join(format!("{TOOL_HOMES_PREFIX}{name}"));
+    match make(&dir) {
+        Ok(()) => return Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && ours(&dir) => {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711))
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            return Ok(dir);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            tracing::warn!(dir = %dir.display(), "the tool-run HOMEs' parent is not the kernel's: a fresh one is used");
+        }
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    for _ in 0..8 {
+        let dir = tmp.join(format!(
+            "{TOOL_HOMES_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        match make(&dir) {
+            Ok(()) => {
+                std::fs::write(&record, format!("{}\n", dir.display()))
+                    .map_err(|e| format!("{}: {e}", record.display()))?;
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "no directory for tool-run HOMEs in {}",
+        tmp.display()
+    ))
+}
+
 /// Open the executor service over step 7's link (see the module). It
 /// settles what a previous instance left in its in-flight table
 /// (`exec.finished`, `orphaned`).
@@ -437,9 +524,9 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         kernel_uid: parts.accounts.kernel,
         egress: parts.egress,
         tools: Some(Arc::new(KernelTools::new(paths.clone()))),
-        // The system temporary directory: a tool's own run gets a private
-        // HOME there (#402).
-        tool_run_homes: std::env::temp_dir(),
+        // A tool's own run gets a private HOME under this instance's own
+        // parent in the system temporary directory (#402, release item 44).
+        tool_run_homes: tool_run_homes(&inflight_dir, parts.accounts.kernel)?,
     };
     let profiles = ProfileSet::from_texts(
         profile::builtin::FACTORY,
