@@ -46,7 +46,7 @@ pub use journal::{JOURNAL, Journal, PackageRun, Phase};
 pub use lisa::{Groups, LisaError};
 pub use rescue::{
     clear_untracked_lisa, recover_leaving_packages, reset_routes, rollback_leaving_packages,
-    tracked_lisa_paths,
+    tracked_lisa_paths, untracked_lisa,
 };
 
 use crate::change::{ChangeError, Operation, Proposal, classify_path};
