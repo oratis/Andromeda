@@ -1510,6 +1510,64 @@ fn the_fallback_at_start_goes_back_to_good_once() {
     assert_eq!(fallback(failing).unwrap(), Fallback::CurrentIsGood);
 }
 
+/// A gate that allows after moving `current` to `to` under the store's
+/// lock: another activation between the fallback's reads and its lock.
+struct Moving<'a> {
+    store: &'a GenerationStore,
+    to: GenerationId,
+}
+
+impl andromeda_harness::apply::FallbackGate for Moving<'_> {
+    fn auto_allowed(&self, _: &mut Proposal) -> bool {
+        let lock = self.store.lock().unwrap();
+        self.store.set_current(&lock, self.to).unwrap();
+        true
+    }
+}
+
+/// #467 review (Track B, 2026-12-14): the fallback decides about the
+/// `current` it read, so should another activation make another generation
+/// current before T08-11 takes the lock, it makes nothing:
+/// `generation_conflict`, no generation, no journal, `current` as the other
+/// activation left it.
+#[test]
+fn a_fallback_whose_current_moved_meanwhile_makes_nothing() {
+    use andromeda_harness::apply::{SafeMode, fallback_at_start};
+    let home = two_changes();
+    assert_eq!(home.current(), g(3));
+    let before = home.store.list().unwrap();
+    let moving = Moving {
+        store: &home.store,
+        to: g(2),
+    };
+    let err = fallback_at_start(
+        &home.store,
+        &home.layout,
+        Some(&SafeMode::default()),
+        Utc::now(),
+        &moving,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ApplyError::GenerationConflict {
+                base,
+                current: Some(now),
+            } if base == g(3) && now == g(2)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(home.store.list().unwrap(), before, "no generation made");
+    assert_eq!(home.current(), g(2));
+    let journals = fs::read_dir(&home.layout.changes).map_or(0, |entries| {
+        entries
+            .filter(|e| e.as_ref().unwrap().path().join(JOURNAL).exists())
+            .count()
+    });
+    assert_eq!(journals, 0, "no journal left");
+}
+
 /// #244 review, item 3 (owner's decision via the coordinator, 2026-12-06):
 /// the fallback never undoes what a person did, and never makes a change
 /// T02 would not let the system make unasked. It stays in safe mode for a
