@@ -997,9 +997,18 @@ mod tests {
         assert!(error.is_unreachable());
         assert!(error.to_string().contains("andromeda doctor"));
 
-        // A socket file with no listener: bind, then drop the listener.
+        // A socket file with no listener: bound, never listening, so the
+        // connect is refused even while a child another test thread forked
+        // still holds a copy of the descriptor (a listener bound and
+        // dropped would accept it until that child's exec).
         let stale = dir.path().join("stale.sock");
-        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        let socket = rustix::net::socket(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&socket, &rustix::net::SocketAddrUnix::new(&stale).unwrap()).unwrap();
         let error = Client::unix(&stale)
             .send(Method::Get, "/v2/health", None)
             .unwrap_err();
