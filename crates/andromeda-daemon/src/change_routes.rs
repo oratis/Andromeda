@@ -615,6 +615,7 @@ impl ModelRegistry for Models<'_> {
             hosts,
             secrets,
             warnings: findings.into_iter().map(|f| (f.code, f.message)).collect(),
+            default_route: models.routes().strong().is_some(),
         })
     }
 

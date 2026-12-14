@@ -235,6 +235,9 @@ pub struct Outcome {
     /// `None` when it passed; why it did not otherwise.
     pub failure: Option<String>,
     pub ms: u64,
+    /// The check does not apply to this generation, and why
+    /// ([`VerifyCheck::skipped`]): not run, and passed.
+    pub skipped: Option<String>,
 }
 
 /// What `meta.json` records: every outcome, and whether all passed. The
@@ -249,6 +252,7 @@ pub fn verify_result(outcomes: &[Outcome]) -> VerifyResult {
                 name: o.name.clone(),
                 ok: o.failure.is_none(),
                 ms: o.ms,
+                skipped: o.skipped.clone(),
             })
             .collect(),
     }

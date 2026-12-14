@@ -838,7 +838,8 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
     失败的变更已 `acknowledge` 之后、回滚自己的验证被崩溃打断时，启动时还不会再验证这次回滚：#345 把它列为第 8 步还缺的部分。
 - **网关的端口**（T05-14，Track C）：`reload.gateway` 由第 10 步的 `GatewayPorts`（`KernelParts::with_gateway`）把新代际的服务商、路由（出厂服务商加代际的 `models/`，按当前已录入的 key 编译，与第 10 步相同）与 `[budget]` 交给网关：新请求立即用上，在途请求在原代际上完成；
   编译不过的不装进去、这一步失败。装进去之后也替换内核上下文的 `model_routes`（`BootContext::set_model_routes`，#383 评审）：此后签发的会话按新代际的模型授权，不再是启动时的；回滚重载旧代际时同样换回。`LisaTokens` 按网关当前的注册表构造 LISA 与每次运行的环境，并记下上一次给 LISA 启动的环境摘要：摘要变了才重启 `lisa`，LISA 还没启动过时不必重启（它下一次启动就拿新环境）。
-  `model.route` 由网关的 `Prober` 以内核主体探测缺省（`chat`）路由的服务商，模型须在其列表里（`ProbeResult::route_ok`）；`route_key_stored` 看缺省路由的服务商是否不需要 key 或 key 已录入；没有缺省路由时也计划这项检查，让它报错失败，而不是被跳过（#383 评审，ADR 0007）。没有网关的 `KernelParts`（部分测试）对这两项写明缺网关。
+  `model.route` 由网关的 `Prober` 以内核主体探测缺省（`chat`）路由的服务商，模型须在其列表里（`ProbeResult::route_ok`）；`route_key_stored` 看缺省路由的服务商是否不需要 key 或 key 已录入；没有缺省路由时也计划这项检查，但它不适用：内核的端口 `CheckPorts::skipped` 报 `no_default_route`，检查不跑，记为通过并写明跳过的原因，不是悄悄略过（发布项 46，T08 §4.8，ADR 0007；#383 评审时让它失败，于是没有路由的出厂状态永远验证不过）。
+  去掉基础代际默认路由的变更由校验警告（`removes_default_route`，T08 V5）。没有网关的 `KernelParts`（部分测试）对这两项写明缺网关。
 - **工具的端口**：`reload.tools` 没有东西要发：MCP 服务器（T09）是 LISA 的子进程，启动时读代际的工具（T09 §4.6；LISA 不处理 `list_changed`，T11 §12 第 10 条），而每个 `Tool` 变更都重启 `lisa`（`ReloadPlan`），这次重启就是它的重载。
 - **`tool.selftest`**（[`selftest.rs`](../../../crates/andromeda-daemon/src/selftest.rs)）：改变的工具声明了自检时，经内核自己的执行路径（`Booted.executor`，`ExecService::start` 以 `ExecOrigin::KernelTool`：内核的来源，同 T08 的软件包步骤，加上工具运行的环境，即私有、空、只读的 HOME，没有 user site，去掉 `TOOL_RUN_UNSET`，T06 §4.12.11，#402；`KernelParts::with_selftests`）运行，需要可写 HOME 的工具在工具变更时就自检失败，
   按工具被调用时的样子（T09 §4.6）：程序在新代际的工具目录里（视图解析一次，不跟着链接走）、`cwd` 为工作区、最小环境、`requires.files` 给出的写根、它的 profile 与内存和输出上限、自检的 `timeout_seconds` 作墙钟；

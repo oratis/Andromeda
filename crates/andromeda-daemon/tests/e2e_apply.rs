@@ -523,6 +523,15 @@ async fn an_approved_harness_toml_change_applies_and_verifies() {
 /// The mock lists `gpt-mock-<scenario>` for each of its scenarios, so
 /// `gpt-mock-smoke` and `gpt-mock-usage_omitted` both answer `model.route`.
 async fn mock_provider(f: &Fixture) -> Arc<andromeda_mock_upstream::Mock> {
+    mock_provider_with(f, &routes("gpt-mock-smoke")).await
+}
+
+/// [`mock_provider`] with `factory_routes` as the factory's
+/// `models/routes.toml` (so generation 1's).
+async fn mock_provider_with(
+    f: &Fixture,
+    factory_routes: &str,
+) -> Arc<andromeda_mock_upstream::Mock> {
     use andromeda_gateway::{FileBackend, SecretSource, SecretStore, SecretValue};
     use andromeda_mock_upstream::{Mock, scenario, serve, tls, upstream};
     let key = "sk-openai-provider-key-for-item-10";
@@ -559,7 +568,7 @@ async fn mock_provider(f: &Fixture) -> Arc<andromeda_mock_upstream::Mock> {
     .unwrap();
     let models = f.dir.path().join("lib/defaults/harness/models");
     std::fs::create_dir_all(&models).unwrap();
-    std::fs::write(models.join("routes.toml"), routes("gpt-mock-smoke")).unwrap();
+    std::fs::write(models.join("routes.toml"), factory_routes).unwrap();
     // A first start lays out the volume (generation 1 on these routes);
     // then the key, as `andromeda keys add` stores it, while no kernel runs.
     f.boot().await.unwrap().stop("test").await;
@@ -1040,6 +1049,120 @@ async fn an_online_reset_routes_puts_the_factory_routes_back() {
             &key_before["updated_at"],
             &key_before["set_by"]
         ),
+        "the key is untouched"
+    );
+    k.booted.stop("test").await;
+}
+
+/// Release item 46 end to end (#466 review): case 4 with the factory as it
+/// ships, which routes no default (`chat`) model until a user sets one. A
+/// change first gives the generation a default route on the mock provider;
+/// the reset then puts the factory's routeless `models/routes.toml` back.
+/// - The change carries V5's `removes_default_route` warning.
+/// - Its activation verifies: `model.route` is recorded passed with
+///   `skipped: "no_default_route"`, and the provider is not asked.
+/// - The gateway serves no default model, the view's file is the factory's
+///   bytes, and the stored key is untouched.
+/// Before item 46, `model.route` failed here, and the reset was rolled back.
+#[tokio::test]
+async fn an_online_reset_routes_to_the_routeless_factory_skips_model_route() {
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let shipped = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../andromeda-harness/defaults/models/routes.toml"),
+    )
+    .unwrap();
+    let mock = mock_provider_with(&f, &shipped).await;
+    let mut k = kernel(f).await;
+    k.serve_parts();
+    k.lisa_up().await;
+    assert_eq!(
+        served(&k),
+        None,
+        "the shipped factory routes no default model"
+    );
+    let routed = k
+        .submit(
+            "a default model",
+            vec![put("models/routes.toml", &routes("gpt-mock-smoke"), "0644")],
+        )
+        .await;
+    if routed["state"] == "awaiting_approval" {
+        k.approve(&routed).await;
+    }
+    let (status, answer) = k.apply(&routed).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(served(&k).as_deref(), Some("gpt-mock-smoke"));
+    let key_before = stored_key(&k).await;
+
+    let factory =
+        std::fs::read(k.booted.paths.defaults_harness().join("models/routes.toml")).unwrap();
+    assert_eq!(factory, shipped.as_bytes());
+    let before = k.generation();
+    let reset = k
+        .submit(
+            "rescue reset-routes: the factory's models/routes.toml",
+            vec![
+                json!({"op": "put", "domain": "andromeda", "path": "models/routes.toml",
+                        "mode": "0644", "content_b64": b64(&factory)}),
+            ],
+        )
+        .await;
+    let findings = reset["validation"]["findings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        findings.iter().any(
+            |f| f["code"] == andromeda_harness::change::REMOVES_DEFAULT_ROUTE
+                && f["severity"] == "warning"
+        ),
+        "{reset}"
+    );
+    // Release item 47 makes such a change ask a person (the online CLI then
+    // withdraws it); approved here, the daemon's path is the same.
+    if reset["state"] == "awaiting_approval" {
+        k.approve(&reset).await;
+    }
+    let asked = mock.requests().len();
+    let (status, answer) = k.apply(&reset).await;
+    assert_eq!(status, 200, "{answer}");
+    settled(&k, &reset, &answer, before + 1, &["model.route"]).await;
+    let meta: Meta = k
+        .store()
+        .meta(GenerationId::new(before + 1).unwrap())
+        .unwrap();
+    let route = meta
+        .verify
+        .expect("a verification result")
+        .checks
+        .into_iter()
+        .find(|c| c.name == "model.route")
+        .expect("model.route is recorded, not left out");
+    assert!(route.ok);
+    assert_eq!(route.skipped.as_deref(), Some("no_default_route"));
+    assert_eq!(
+        mock.requests().len(),
+        asked,
+        "nothing to probe: the provider is not asked"
+    );
+    assert_eq!(
+        std::fs::read(k.booted.paths.harness_view().join("models/routes.toml")).unwrap(),
+        factory,
+        "the factory's bytes"
+    );
+    assert_eq!(
+        served(&k),
+        None,
+        "no default model until a route is set again"
+    );
+    let key_after = stored_key(&k).await;
+    assert_eq!(
+        (&key_after["created_at"], &key_after["updated_at"]),
+        (&key_before["created_at"], &key_before["updated_at"]),
         "the key is untouched"
     );
     k.booted.stop("test").await;

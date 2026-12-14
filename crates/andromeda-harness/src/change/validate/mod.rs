@@ -112,6 +112,13 @@ pub struct ModelsText<'a> {
     pub routes: Option<&'a str>,
 }
 
+/// V5's warning code when a change leaves the generation without the
+/// default (`chat`) route its base has (release item 46). T02's
+/// `ChangeFacts.removes_default_route` is set from a finding with this code,
+/// so the change asks a person (coordinator, 2026-12-14): match on this
+/// constant, never a copy of the string.
+pub const REMOVES_DEFAULT_ROUTE: &str = "removes_default_route";
+
 /// What a compiled model configuration declares.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelFacts {
@@ -121,6 +128,11 @@ pub struct ModelFacts {
     pub secrets: Vec<SecretName>,
     /// T05's warnings, `(code, message)`.
     pub warnings: Vec<(String, String)>,
+    /// The routes name a default (`chat`) model. A change whose base has
+    /// one and whose result has none is warned of (`removes_default_route`,
+    /// release item 46): `model.route` does not apply without one, so the
+    /// verification would not notice.
+    pub default_route: bool,
 }
 
 /// T05's model registry (`models/providers.toml`, `models/routes.toml`).
@@ -792,6 +804,27 @@ impl Check<'_, '_, '_> {
                 .map_err(|m| invalid(Andromeda, "models", m))?;
             for (code, message) in facts.warnings {
                 self.warn(&code, Some("models"), message);
+            }
+            // Release item 46: a generation without a default route skips
+            // `model.route`, so removing the base's is said here, where the
+            // approver sees it. A base that does not compile has nothing to
+            // compare.
+            if !facts.default_route {
+                let base = ModelsOwned::of(self.old)?;
+                if self
+                    .v
+                    .models
+                    .compile(base.text())
+                    .is_ok_and(|base| base.default_route)
+                {
+                    self.warn(
+                        REMOVES_DEFAULT_ROUTE,
+                        Some("models/routes.toml"),
+                        "the change removes the default (chat) model route the current \
+                         generation has: model.route will not apply to the new generation, \
+                         and LISA will have no default model until a route is set again",
+                    );
+                }
             }
         }
         if self.touched(Andromeda, is_policy) {

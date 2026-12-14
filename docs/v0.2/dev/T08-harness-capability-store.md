@@ -633,6 +633,9 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
 - **V5**：
   - `harness.toml`、`packages.toml`、`tools/<name>/tool.toml` 用本模块的解析器；`entry.argv`、`selftest.argv` 各自合计不超过 core 的 `MAX_ARGV_BYTES`；`packages.toml` 至多 1024 项。
   - `models/*`、`policy/*.toml`、`services/*.toml` 任一文件变化时，整层交给接缝检查。
+  - **去掉默认路由**（发布项 46）：`models/*` 变化后新代际没有默认（`chat`）路由、而基础代际有（基础编译不过时不比较），给警告 `removes_default_route`（路径 `models/routes.toml`）：变更仍然有效，但新代际上 `model.route` 不适用（§4.8），LISA 在重新设置路由之前没有默认模型。
+    接缝的 `ModelFacts::default_route` 说出编译出的路由有没有 `chat`。码是常量 `andromeda_harness::change::REMOVES_DEFAULT_ROUTE`：T02 的 `ChangeFacts.removes_default_route` 按这个码设置，使这样的变更要求批准（协调方 2026-12-14 裁定，Track A 的后续）。测试 `tests/validate.rs` 的 `removing_the_default_route_is_warned_of`（基础没有路由时不警告；删去 `chat`、只留别的用途、删掉整个文件都警告；换一个模型不警告）、
+    守护进程 `tests/change_routes.rs` 的 `dropping_the_default_route_is_warned_of`（经 T05 自己的注册表）。
   - `schedules/*.toml`、`ui/**/*.toml` 先查 TOML 语法（`ui/` 的其余规则属 T08-16）。
   - LISA 域：`mcp.json` 与插件的 `.mcp.json` 必须是服务器表；带 `url` 的服务器必须能唯一读出主机，HTTP 类却没有 `url` 的拒绝。`channels.json` 的每个通道必须能说出所到的主机。`heartbeat.json` 必须有 `tasks` 数组。三者的 `${VAR}` 不得引用网关令牌变量、`LISA_WEB_TOKEN` 与 `ANDROMEDA_*`（T11 §4.12）。
   - **URL 的主机**（`url_host`）：协议只能是 `http`、`https`、`ws`、`wss` 且后接 `//`，端口只能是数字，主机须通过 `HostPattern::exact`（字母、数字、`-`、`.` 或 IP 地址）。所以带用户信息、反斜杠、百分号、空白或控制字符的读不出主机，一律拒绝（不同解析器会读出不同主机，例如 WHATWG 会去掉换行）；`https:host` 这类省略 `//` 的写法也拒绝。读不准的主机不猜。
@@ -728,7 +731,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | `policy.load` | 规则或参数变了 | 规则可解析，且内置规则未被遮蔽 |
 | `tool.selftest:<name>` | 该工具变了且声明了自检 | 退出码 0，在时限内 |
 | `service.ready:<name>` | 该服务新增或变了 | 就绪探针通过 |
-| `model.route` | 路由或服务商变了，且对应密钥已录入 | 对默认路由的连通性探测成功 |
+| `model.route` | 路由或服务商变了，且对应密钥已录入；没有默认（`chat`）路由时也排上，但**不适用**：不跑，记为通过并写明 `skipped: "no_default_route"`（发布项 46） | 对默认路由的连通性探测成功；有默认路由而探测不成功仍是失败 |
 | `lisa.health` | `lisa` 被重启了 | LISA 的健康端点在时限内返回成功 |
 | `packages.present` | 软件包变了 | 新增的包可被查询到 |
 
@@ -780,6 +783,13 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   顺序：策略、网关、服务（先停、再重启、后启动）、调度器、工具列表、界面面板、渠道，最后 `lisa`（它读的东西都已重载）。策略重载报告 `[loop]` 变了、或网关报告 LISA 的启动参数变了，也重启 `lisa`。
 - **验证**（`checks`）只跑与本次变更有关的，顺序同上表：改变的工具中声明了自检的才跑 `tool.selftest`；新增或改变的服务才跑 `service.ready`（删除的不跑；部署的 profile 不运行的、或以 0 退出表示不适用的，端口算通过）；
   路由或服务商变了、且默认路由的密钥已录入才跑 `model.route`（只改预算不探测）；第 8 步要重启 `lisa` 就跑 `lisa.health`，重启失败也跑。
+  **不适用的检查**（发布项 46，协调方 2026-12-14 裁定）：排上的检查对这一代不适用时，端口说出原因（`CheckPorts::skipped`），检查不跑，`meta.json` 的 `verify.checks` 里记为 `{"name","ok":true,"ms":0,"skipped":<原因>}`，明说而不是悄悄略过（ADR 0007）。
+  目前只有一种：新代际没有默认（`chat`）路由时 `model.route` 为 `no_default_route`，在第 8 步重载网关之后判断。
+  `reload.gateway` 失败或没来得及开始时，网关里还是上一代的路由，探测与跳过都说不出这一代的真话：`model.route` 记为没有运行的失败（`GATEWAY_NOT_RELOADED`，#466 审查），不探测也不跳过（测试 `model_route_is_not_run_when_the_gateway_did_not_reload`、`a_failed_reload_fails_the_verification`）。出厂状态在用户设置路由之前就没有默认路由，原先 `model.route` 在这里失败，回滚到它（或任何没有路由的代际）就永远验证不过，第一次失败的变更会让系统卡住等人。
+  去掉了路由不再由验证发现，改在校验时说：基础代际有默认路由、变更后没有，V5 给警告 `removes_default_route`（见 V5），批准的人在详情里看得到；有默认路由而它不通，`model.route` 照旧失败。
+  `skipped` 只在有原因时写出，没有这个键的旧记录照常读取（`VerifyCheck::skipped` 缺省为空）。
+  测试 `tests/reload.rs`（守护进程）的 `a_check_that_does_not_apply_is_recorded_not_run`、`tests/gateway.rs` 的 `a_generation_without_a_default_route_verifies_with_model_route_skipped`（出厂的路由、内核自己的端口、整个第 8、9 步）与 `model_route_probes_the_default_route`（有路由时不跳过，不通的路由失败），
+  `tests/reload.rs`（harness）的 `the_verify_record_is_golden`（`skipped` 的线上形状与没有它的旧记录）。
 - **时限**：第 8、9 步共用一个期限，`verify.total_timeout_seconds` 从开始算；`lisa.health` 另受 `lisa_health_timeout_seconds` 限制。期限已到时，后面的重载与检查**不再启动**，记为“未运行”的失败
   （启动了再丢弃的重启可能停下了部件却没有再起来）；在途被截断的端口须让部件保持在旧或新代际之一。
 - **锁**（发布项 45，协调方 2026-12-14，修订“第 8、9 步持锁”）：`andromedad` 的 `activation::verify_with` 持 `generations/.lock` 读验证所需的事实与存储的最新代际号，**重载与检查期间放开锁**，再取锁记录结果：重启的 `lisa` 的预检 P4（漂移扫描）自己要拿这把锁，持锁跑 `restart_lisa` 与 `lisa.health` 会让 LISA 的启动等到健康检查超时（死锁），变更随之回滚。

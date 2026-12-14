@@ -5264,6 +5264,7 @@ fn next_generation(f: &Fixture, kernel: &Booted, n: u64, verify: Option<bool>) {
                 name: "policy.load".into(),
                 ok,
                 ms: 3,
+                skipped: None,
             }],
         });
         store.update_meta(&lock, &meta).unwrap();
@@ -5367,6 +5368,7 @@ fn generation_from(
                 name: "policy.load".into(),
                 ok,
                 ms: 3,
+                skipped: None,
             }],
         }),
         factory_conflicts: Vec::new(),
@@ -5475,6 +5477,7 @@ async fn the_generation_object_is_reread_after_its_ttl() {
             name: "policy.load".into(),
             ok: false,
             ms: 3,
+            skipped: None,
         }],
     });
     store.update_meta(&lock, &meta).unwrap();
