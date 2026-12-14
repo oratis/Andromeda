@@ -241,6 +241,7 @@ impl EnvelopeIssuer for Issuer {
                     depth: p.depth,
                 }),
                 model_routes: &req.ctx.model_routes,
+                tools: &[],
                 replaces: req.replaces,
                 now: req.now,
             },

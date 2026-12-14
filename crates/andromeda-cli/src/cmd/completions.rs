@@ -38,7 +38,8 @@ fn write(generator: impl Generator, command: &mut clap::Command, script: &mut Ve
 
 /// `command` without its hidden subcommands, at every level, which
 /// `clap_complete` would offer in all three shells (`gate`, `lisa-shim`,
-/// the archived `migration` and `hardware check|diagnose|keygen|sign`).
+/// the archived `migration` and `hardware`, whose report is now
+/// `doctor --probe`).
 /// Everything else is kept as it is: every argument (hidden ones too, so no
 /// conflict or group refers to one that is gone; the generators leave
 /// hidden arguments out themselves), the groups, the aliases, and the
@@ -133,7 +134,7 @@ mod tests {
         for path in [
             "andromeda gate",
             "andromeda lisa-shim",
-            "andromeda hardware keygen",
+            "andromeda hardware",
         ] {
             assert!(before.hidden.contains(path), "{path}");
         }

@@ -3,6 +3,7 @@
 
 pub(crate) mod approvals;
 pub(crate) mod audit;
+mod chain;
 pub(crate) mod completions;
 pub(crate) mod control;
 pub(crate) mod doctor;
@@ -12,6 +13,8 @@ pub(crate) mod keys;
 pub(crate) mod opchange;
 pub(crate) mod rescue;
 pub(crate) mod setup;
+pub(crate) mod state;
+pub(crate) mod usage;
 
 use std::path::PathBuf;
 
