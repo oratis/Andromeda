@@ -172,7 +172,13 @@ impl RunHome {
         // tool unable to enter its HOME, #402 review).
         std::fs::create_dir(&path)?;
         let home = Self(path);
-        std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(0o555))?;
+        // Through a handle on the directory just made (`fchmod`), not by
+        // name: a `chmod` by path that meets the name removed under it
+        // fails (ENOENT, or EINVAL on macOS as seen once under load,
+        // release item 44). Nothing else may remove it: the parent is this
+        // kernel's own (andromedad's `tool_run_homes`), which only the
+        // kernel can write.
+        std::fs::File::open(&home.0)?.set_permissions(std::fs::Permissions::from_mode(0o555))?;
         Ok(home)
     }
 }
