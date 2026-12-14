@@ -9,15 +9,26 @@
 #
 # Format: <crate> <version series: the major, or 0.<minor> below 1.0>  # reason
 aho-corasick  1     # regex-automata's perf-literal-multisubstring feature, not enabled
+approx        0.5   # palette's approx feature, behind ratatui's palette feature, not enabled (the console)
 base64ct      1     # spki, behind ed25519's pkcs8 feature, not enabled
 const-oid     0.10  # der, behind ed25519's pkcs8 feature, not enabled
 der           0.8   # pkcs8 and spki, behind ed25519's pkcs8 feature, not enabled
+deranged      0.5   # time, behind ratatui-widgets' calendar feature, not enabled; rcgen's only in mock-upstream (tests)
 equivalent    1     # indexmap, behind toml's preserve_order feature, not enabled
 hashbrown     0.17  # indexmap, behind toml's preserve_order feature, not enabled
 indexmap      2     # toml's preserve_order feature, not enabled
+libm          0.2   # num-traits' libm feature and palette, behind ratatui's palette feature, not enabled
+num-conv      0.2   # time, behind ratatui-widgets' calendar feature, not enabled; rcgen's only in mock-upstream (tests)
+num_threads   0.1   # time's local-offset feature, behind ratatui-widgets' calendar feature, not enabled
+palette       0.7   # ratatui's and ratatui-core's palette feature, not enabled (the console)
+palette_math  0.7   # palette, behind ratatui's palette feature, not enabled
 pkcs8         0.11  # ed25519's pkcs8 feature, not enabled
+portable-atomic 1   # kasuari's (ratatui's layout) and once_cell's, bytes', futures' portable-atomic features, not enabled
+powerfmt      0.2   # time, behind ratatui-widgets' calendar feature, not enabled; rcgen's only in mock-upstream (tests)
 rand_core     0.10  # getrandom's sys_rng feature, enabled only by rand 0.10 through proptest, a dev-dependency (T02-8)
 spki          0.8   # pkcs8, behind ed25519's pkcs8 feature, not enabled
+time          0.3   # ratatui-widgets' calendar and tracing-subscriber's time features, not enabled; rcgen's only in mock-upstream (tests)
+time-core     0.1   # time, behind ratatui-widgets' calendar feature, not enabled; rcgen's only in mock-upstream (tests)
 toml_writer   1     # toml's display feature, not enabled (parse only)
 try-lock      0.2   # hyper's client feature, enabled only by andromeda-gateway, which no image binary links yet
 want          0.3   # hyper's client feature, enabled only by andromeda-gateway, which no image binary links yet

@@ -42,6 +42,7 @@ mod online;
 mod perms;
 mod reset;
 mod restore;
+mod routes;
 mod store;
 
 use std::path::{Path, PathBuf};
@@ -83,7 +84,7 @@ pub(crate) enum RescueCommand {
     /// §4.10). In direct mode no package step runs and nothing verifies it.
     Rollback(Rollback),
     /// A new generation whose model providers and routes are the factory's
-    /// (F07 §3.1; direct mode only).
+    /// (F07 §3.1): directly, or online through a change andromedad applies.
     ResetRoutes(Audited),
 }
 
@@ -300,9 +301,7 @@ fn online_step(context: &Context, command: &RescueCommand) -> Result<(), CliErro
             reset::online(context, args.level)
         }
         RescueCommand::Rollback(args) => reset::online_rollback(context, args.to.target(output)?),
-        RescueCommand::ResetRoutes(_) => {
-            Err(failed(output, exit::CONFLICT, RescueMsg::ResetRoutesOnline))
-        }
+        RescueCommand::ResetRoutes(_) => routes::online(context),
         // andromedad holds the lock; the chain is read only.
         RescueCommand::AuditVerify => {
             let volume = volume(output)?;

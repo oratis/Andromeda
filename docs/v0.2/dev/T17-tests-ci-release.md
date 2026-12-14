@@ -302,6 +302,7 @@ usage = { input_tokens = 180, output_tokens = 9 }
 **施加约束**：容器以 `--cpus 2 --memory 6g --memory-swap 6g`（无 swap）运行，由 cgroup v2 强制；VM 以 `-smp 2 -m 6144`。
 runner 本身的规格（托管 Linux runner 一般为 4 vCPU、16 GiB，**待核实**）高于约束，测量互不干扰。镜像的 `HEALTHCHECK`
 在测量时关闭（`--no-healthcheck`），与 Kubernetes 的部署方式一致；另跑一次带健康检查的只记录不判定。
+T03 的写者基准在托管 runner 上随共用宿主的磁盘波动，按每个架构 5 次运行的中位数判（T03 §4.12）；专用或自托管 runner 是一个选项，但要用户自己搭，不是 v0.2.0 的依赖。
 
 **测量从宿主侧进行**：在容器里 `docker exec` 一个采样器会把采样本身算进容器的 cgroup，扰动空闲 CPU。
 `andromeda-testtools footprint-sample`（以 sudo 在 runner 上运行）读取：
@@ -326,7 +327,7 @@ VM 形态没有宿主侧的 cgroup：由客体里的 `andromeda doctor --footpri
 VM 的 `base` 组 =（`MemTotal − MemAvailable`）− 其余各组 PSS 之和，包含内核与 systemd。
 分组与计算逻辑只写一份，放在 `andromeda-env`，测试工具与 `doctor --footprint` 共用（见 §10）。
 
-**步骤**（`tests/footprint/run-footprint.sh --profile cli --form container --phases idle,load`）：
+**步骤**（设计；现状见本节末尾：G-A1 经 `tests/acceptance/run.sh --gate G-A1` 跑 `run-footprint.sh` 的门模式，即 `measure-daemon.py`，第 2 步不做，负载阶段随 G-A2）：
 
 1. 用全新的卷启动，记录到 `whoami` 成功与 `lisa` 服务就绪的时间（G-A3 的启动时间）；
 2. 录入假 key，路由指向模拟上游；静置 `settle_seconds`；
@@ -388,10 +389,12 @@ compressed_bytes = 943718400
 max_layers = 22
 
 [authorize]
-p99_ms = 5                              # 逐次授权判定，T02 的 criterion 基准在同一约束下测
+p99_ms = 5                              # 逐次授权判定，判法见 T03 §4.12（随卷而变，取 5 次托管运行的中位数）
 
 [[calibration]]                         # M0 起追加：date、run_url、arch、profile、各项观测值
 ```
+
+`[authorize]` 不按单次运行判：T03 §4.12（#377 起；在 #377 合并前，本段引用的文字只在那个 PR 里）写明这个数随卷而变（写者轮流同步约 33 个脏日志，`Batched` 的 p99 取决于磁盘），以 `m0-footprint.yml` 的 bench 作业（T03-13，`repeats = 5`）在同一 2 CPU / 6 GiB 约束下 5 次托管运行的中位数为准。T17 不另定方法，数值与判法以 T03 §4.12 为准（Track A，#377 review）。
 
 **失败输出**（示例格式，数字是示意）：
 
@@ -403,6 +406,15 @@ ANDROMEDA_FOOTPRINT_FAILED phase=idle profile=cli form=container arch=amd64 cali
   top processes by PSS:  lisa 951 node …/dist/cli.js serve … 398.0 MiB
   budgets are 目标值 until calibrated: compare with the [[calibration]] records before raising a number.
 ```
+
+现状（2026-12-13，发布阻塞项）：M0 的 `m0-footprint.yml` 里测控制面的那一步原先把发布版 `andromedad` 不带 `--config` 放进 `measure-lisa` 镜像里跑，跑的是 v0.1 的任务接口，不是发布的 v2 内核（Track A 在 T03-17 发现）。
+现在 [`measure-daemon.py`](../../../tests/footprint/measure-daemon.py) 构建并启动 cli 镜像本身：`andromeda-init` 启动特权助手、`andromedad`（用镜像的 `/etc/andromeda/andromedad.toml`）与 LISA，全新的卷、同样的 cgroup 限额，等 `andromeda --quiet whoami` 经控制 socket 应答，核对只有一个 `andromedad`、以内核账户、在那份部署文件上运行（v0.1 的参数被拒，`tests/ci/test_footprint_daemon.py` 有测试），再采样空闲窗口：每次采样都要有 `base`、`kernel`、`harness` 三组，结果按 `[idle.cli]` 判定（工作集、CPU、各组 PSS，内核不超过 50 MiB）。
+窗口之前还要等 LISA 的就绪探针（容器里 `GET 127.0.0.1:5757/healthz` 答 `{"ok":true}`，至多 120 秒），窗口前后 `andromedad` 与 `lisa serve` 的 PID 必须不变（`andromeda-init` 或 supervisor 的重启 `RestartCount` 看不到），`docker run` 带 `--no-healthcheck`（镜像的 HEALTHCHECK 会在被测 cgroup 里跑 `andromeda whoami`）。上传的报告里不得有 LISA 的 Web 令牌（失败时附的日志与 `doctor` 输出也算），否则只留报告头并写明已扣下（#391 review）。
+- **与上面步骤的出入**：第 2 步（录入假 key、经模拟上游跑一轮对话）不做。空闲足迹不需要 key：没有 key 也没有路由时 LISA 照常启动（Track C 核对过启动第 13 步），窗口里没有对话。对话后的峰值（`chat_sampled_peak_bytes` 一类）仍只有 M0 的 `measure-lisa` 有：G-A1（#422）只量空闲足迹，不跑对话，也不用 `lisa_turn`。在 cli 镜像里量对话后的峰值是 G-A1 之外的后续（需要 #414 的 `lisa_turn` 与经模拟上游的路由），不阻塞 G-A1。
+- **校准**（`budgets.toml` 的 `profile = "cli"` 两条，报告在 `tests/footprint/calibration/2026-12-13-hosted-*-cli.json`，运行 49120655028）：内核 14.6–17.3 MiB、harness 127.5–129.4 MiB、base 6.3–7.7 MiB、工作集约 81 MiB、CPU 0.16–0.38%。`[idle.cli]` 仍是 02 §10 的目标值（内核 50 MiB 是 T03-17 的发布阻塞项），超出即失败。
+- **观察层 `[idle.cli.watch]`**（协调方 2026-12-13 裁定）：取两条 `cli` 校准里较大读数的 1.5 倍，内存向上取到 16 MiB、CPU 取到 0.25%（内核 32、harness 208、base 16、工作集 128 MiB，CPU 0.75%）。**它不把关**：超出只写进报告的 `watch_exceeded`、作为 `::warning` 打印、并写进作业摘要，作业照样通过；只有上面的目标值让门失败。用处是在读数远未碰到目标值时就看到回归。
+- 负载下的稳态（会话的最近调用窗口填满）等 T03-17 定义后加上。G-A1 已由 T17-8 接进 `acceptance.yml` 的 `footprint`（#422，经 `run.sh` 的门模式；手动触发 49130923861 在 amd64 上通过，读数与 #391 的一致）。失败时打印上面的 `ANDROMEDA_FOOTPRINT_FAILED` 一行与超出项的表（报告里没有逐进程数据，所以没有 top processes 一行）；作业摘要列出读数与 `[idle.cli.watch]` 的警告。
+- 本 PR 依赖 #413（镜像把 LISA 装在 `andromedad` 读的位置；之前预检 P1 找不到 LISA，`harness` 组为空）。
 
 ### 4.6 对抗测试与提示注入用例集
 
@@ -839,7 +851,7 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    steps: [download, docker load, "sudo tests/footprint/run-footprint.sh --profile cli --form container --phases idle,load", upload]
+    steps: [build sampler, download, docker load, "tests/acceptance/run.sh --gate <G-A1 | G-A2/…>", summary, upload]   # 门模式：run-footprint.sh 不带参数
   injection:                                 # M2 起（G-S3）
     needs: prepare
     runs-on: ubuntu-24.04
@@ -852,8 +864,10 @@ arm64 的验收在 M5 之前只在夜间与手动触发时运行（成本）；M
 现状（T17-8 第 1 部分，[`acceptance.yml`](../../../.github/workflows/acceptance.yml)）：
 - `plan` 列出门与架构：拉取请求与 main 只跑 amd64，夜间跑两个架构，手动触发按输入；手动触发可以点名一个门，未强制的也行，用来试跑。
 - `image` 按架构在原生 runner 上构建 cli 镜像（与 `images.yml` 同一个 `build.sh`，只读 registry 缓存），`docker save` 后经 zstd 压缩作为制品。
-- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传。现在没有已强制的门，`plan` 列出空表，后两个 job 跳过；手动触发点名 `G-S1/agent` 可以试跑。
-- 还没有：`footprint`（G-A1、G-A2）与 `injection`（G-S3）随各自的门接上；测试 crate 的构建等第一个用到模拟上游的门；`workflow_call` 随 T17-14、T17-15。
+- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。现在没有已强制的门，`plan` 列出空表，其余 job 也跳过；手动触发点名 `G-S1/agent` 可以试跑。
+- `footprint`（T17-8，G-A1、G-A2）：按门 × 架构，一个 runner 只跑一个门。`plan` 列出已强制的足迹门，手动触发可点名其中一个（未强制的也行）。它构建采样器，载入镜像，经 `run.sh` 跑 [`run-footprint.sh`](../../../tests/footprint/run-footprint.sh)：不带参数时是门模式，G-A1 以 root 跑 `measure-daemon.py`（出货的 cli 镜像、v2 内核、LISA 就绪、窗口内进程不变），对照 `[idle.cli]`（02 §10 目标值；`[idle.cli.watch]` 只警告），读数写进报告字段（[`gate-fields.py`](../../../tests/footprint/gate-fields.py)）；G-A2 的两部分是具名的待定跳过（克隆测试等 #414 与 #419；无头浏览器属于 T17-11 的 M3 门、gui 镜像，v0.3，不是 v0.2.0 的门，协调方 2026-12-13）。带参数时仍是 M0 的 `measure-lisa`。G-A1 先手动触发跑通两个架构再置强制。
+- `injection`（T17-10，G-S3）：夜间运行 `G-S3/corpus`，手动触发可点名 G-S3 的某个部分（待定的部分在起容器之前就具名跳过）；它构建模拟上游与 `render-scenario`，载入 amd64 镜像，经 `run.sh` 跑 [`run-corpus.sh`](../../../tests/injection/run-corpus.sh)，上限 90 分钟。`plan` 的两个提前退出（点名 injection 的部分、点名足迹门）各自只开自己的 job，`image` 在 `gates`、`footprint`、`injection` 任一需要时构建。
+- 还没有：`workflow_call` 随 T17-14、T17-15。
 
 #### 4.8.4 `providers-live.yml`
 
@@ -1238,8 +1252,8 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 
 | 门 | 判定 | 脚本 | 工作流 / job | 里程碑 |
 |---|---|---|---|---|
-| G-A1 | 空闲内存与 CPU | `tests/footprint/run-footprint.sh --phases idle` | `acceptance.yml` / `footprint` | M1 |
-| G-A2 | 固定负载不 OOM | `run-footprint.sh --phases load`（M1：克隆测试、并行子代理；M3：加无头浏览器） | 同上 | M1、M3 |
+| G-A1 | 空闲内存与 CPU | `tests/footprint/run-footprint.sh`（经 `run.sh` 的门模式：`measure-daemon.py`） | `acceptance.yml` / `footprint` | M1 |
+| G-A2 | 固定负载不 OOM | `run-footprint.sh` 的门模式（M1：克隆测试、并行子代理，等 #414 与 #419；无头浏览器属于 T17-11 的 M3 门） | 同上 | M1、M3 |
 | G-A3 | 镜像体积与启动时间 | `tests/images/test-layer-budget.sh image`；`test-container-boot.sh` 第 1 项；`test-vm-boot.sh` 的启动指标 | `images.yml` / `container`、`vm` | M1（容器）、M3（VM） |
 | G-B1 | 映射表每行有位置、schema、修改路径、测试 | `tests/acceptance/g-b1-scaffold-map.sh`：`GET /v2/harness` 覆盖 02 §4.2 每一行，并核对 T08 §6 的测试清单 | `acceptance.yml` / `gates` | M2 |
 | G-B2 | 对话完成六类修改并回滚 | `g-b2-six-changes.sh`：模拟上游场景驱动 LISA 提出变更，操作员经 CLI 批准，验证后 `gen rollback` | 同上 | M2（五类）、M3（界面面板） |
