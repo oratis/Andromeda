@@ -38,7 +38,7 @@ machine_disk=${machine_disk:-$(basename "$machine_dev")}
 machine_model=$(tr -s ' ' < "/sys/block/$machine_disk/device/model" 2>/dev/null || true)
 machine_rot=$(cat "/sys/block/$machine_disk/queue/rotational" 2>/dev/null || true)
 machine_sched=$(cat "/sys/block/$machine_disk/queue/scheduler" 2>/dev/null || true)
-machine_vm=$(curl -s -m 2 -H Metadata:true \
+machine_vm=$(curl -fs -m 2 -H Metadata:true \
     'http://169.254.169.254/metadata/instance/compute/vmSize?api-version=2021-02-01&format=text' 2>/dev/null || true)
 echo "ENV cpuinfo=$machine_cpu"
 echo "ENV blockdev=$machine_dev disk=$machine_disk model=$machine_model rotational=$machine_rot scheduler=$machine_sched"
@@ -46,7 +46,7 @@ echo "ENV vmsize=${machine_vm:-unknown}"
 MACHINE_CPU=$machine_cpu MACHINE_DEV=$machine_dev MACHINE_DISK=$machine_disk MACHINE_MODEL=$machine_model \
 MACHINE_VM=$machine_vm python3 -c '
 import json, os
-print("MACHINE " + json.dumps({k.lower()[8:]: os.environ.get(k, "").strip() for k in
+print("MACHINE " + json.dumps({k.lower()[8:]: os.environ.get(k, "").strip() or None for k in
     ("MACHINE_CPU", "MACHINE_DEV", "MACHINE_DISK", "MACHINE_MODEL", "MACHINE_VM")}, sort_keys=True))'
 
 mapfile -t benches < <(cargo bench -p andromeda-runtime -p andromeda-policy -p andromeda-daemon --locked --no-run \

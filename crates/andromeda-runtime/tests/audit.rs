@@ -318,49 +318,58 @@ async fn concurrent_appends_rotate_once_per_crossing() {
     );
 }
 
-/// T03-18: 16 concurrent `Sync` appends share the writer's `fdatasync`.
-/// An append that crosses no threshold takes no lock and asks the writer
-/// nothing, so appends reach the writer together; before, each waited for
-/// the one before it (`after_append` took the rotation lock and asked the
-/// writer for its heads every time), one record per sync.
+/// T03-18: concurrent `Sync` appends share the writer's `fdatasync`, and an
+/// append that crosses no threshold asks the writer nothing. The writer is
+/// held while 16 submitters each append, so all 16 queue: one batch, one
+/// sync. Each append then returns without the rotation lock or a `heads()`
+/// round trip (`Stats::heads` stays 0); before, every append asked for the
+/// heads under the lock, and the next append of each submitter waited its
+/// turn behind them (one record per sync under load). Deterministic: it does
+/// not depend on how fast the volume syncs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// The guard pauses the writer's own OS thread, not a task of this runtime.
+#[allow(clippy::await_holding_lock)]
 async fn concurrent_sync_appends_share_fsyncs() {
     use std::sync::atomic::Ordering::SeqCst;
     let dir = tempfile::tempdir().unwrap();
     let (audit, writer, _) = start(dir.path(), &settings());
     let stats = writer.stats();
-    let (records0, syncs0) = (stats.records.load(SeqCst), stats.syncs.load(SeqCst));
+    let before = |s: &andromeda_runtime::writer::Stats| {
+        (
+            s.records.load(SeqCst),
+            s.syncs.load(SeqCst),
+            s.heads.load(SeqCst),
+        )
+    };
+    let (records0, syncs0, heads0) = before(stats);
+    let paused = writer.faults().pause.lock().unwrap();
     let mut tasks = Vec::new();
     for t in 0..16 {
         let audit = audit.clone();
         tasks.push(tokio::spawn(async move {
-            for i in 0..40 {
-                audit
-                    .append(
-                        event("service.started", t * 100 + i),
-                        Durability::Sync,
-                        now(),
-                    )
-                    .await
-                    .unwrap();
-            }
+            audit
+                .append(event("service.started", t), Durability::Sync, now())
+                .await
+                .unwrap()
         }));
     }
+    // Every submission queued behind the held writer.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(paused);
     for task in tasks {
         task.await.unwrap();
     }
-    let records = stats.records.load(SeqCst) - records0;
-    let syncs = stats.syncs.load(SeqCst) - syncs0;
-    assert_eq!(records, 640);
-    #[allow(clippy::cast_precision_loss)] // small counts
-    let per_sync = records as f64 / syncs.max(1) as f64;
-    assert!(
-        per_sync >= 2.0,
-        "{records} records in {syncs} syncs: {per_sync:.2} per sync"
+    let (records, syncs, heads) = before(stats);
+    assert_eq!(records - records0, 16);
+    assert_eq!(syncs - syncs0, 1, "one sync for the 16");
+    assert_eq!(
+        heads - heads0,
+        0,
+        "no append crossed a threshold, none asked the writer"
     );
     audit.settle().await.unwrap();
     writer.shutdown().unwrap();
-    assert_eq!(verify_all(dir.path()).unwrap().last_seq, 640);
+    assert_eq!(verify_all(dir.path()).unwrap().last_seq, 16);
 }
 
 #[tokio::test]

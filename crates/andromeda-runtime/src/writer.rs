@@ -200,6 +200,9 @@ pub struct Stats {
     pub batches: AtomicU64,
     pub syncs: AtomicU64,
     pub records: AtomicU64,
+    /// `heads()` answered: the audit log asks only when an append crosses a
+    /// threshold (T03-18).
+    pub heads: AtomicU64,
 }
 
 type AckSender = oneshot::Sender<Result<Ack, WriterError>>;
@@ -708,6 +711,7 @@ impl State {
                 let _ = reply.send(result);
             }
             Command::Heads(reply) => {
+                self.stats.heads.fetch_add(1, Ordering::Relaxed);
                 let _ = reply.send(
                     self.logs
                         .iter()

@@ -1166,16 +1166,19 @@ impl AuditLog {
         let every = self.settings.head_every_records;
         let count = self.due.since_head.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(offset) = offset {
-            let opened =
-                DateTime::from_timestamp_millis(self.due.opened_at_ms.load(Ordering::Acquire))
-                    .unwrap_or(now);
-            let age = now
-                .signed_duration_since(opened)
-                .to_std()
-                .unwrap_or_default();
+            // An open time that cannot be represented is not "age 0": the
+            // full check decides (#449 review).
+            let age = DateTime::from_timestamp_millis(
+                self.due.opened_at_ms.load(Ordering::Acquire),
+            )
+            .map(|opened| {
+                now.signed_duration_since(opened)
+                    .to_std()
+                    .unwrap_or_default()
+            });
             let crossed = count >= every
                 || offset >= self.settings.segment_max_bytes
-                || age >= self.settings.segment_max_age;
+                || age.is_none_or(|age| age >= self.settings.segment_max_age);
             if !crossed {
                 return Ok(());
             }
