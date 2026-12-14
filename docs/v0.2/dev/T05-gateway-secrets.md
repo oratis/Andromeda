@@ -426,6 +426,8 @@ cache_write_usd_micros_per_mtok = 1250000
   `pricing.enabled` 打开只在 `unpriced = "allow"` 时收紧。
 
 **现状（T05-14，[`reload.rs`](../../../crates/andromeda-gateway/src/reload.rs)）**：`reload(gateway, metering, deploy, running_digest, models, budgets) -> ReloadOutcome { lisa_env, lisa_env_changed }` 代替 §4.1 的 `Gateway::reload` 方法，因为监听器与 `Metering` 是两个对象。
+- 内核接线（T04-11 的 `reload.gateway` 与 `model.route`，[`andromeda-daemon/src/gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayPorts`）：激活时编译新代际的 `models/` 与 `[budget]` 后调用 `reload`，`running_digest` 是 `LisaTokens` 记下的上一次给 LISA 启动的环境摘要；
+  LISA 与每次运行的环境按网关当前的注册表（`Gateway::models()`）构造。`model.route` 用 `Prober` 以 `Principal::Kernel` 探测缺省路由（测试 `reload_gateway_installs_the_next_generations_models`、`model_route_probes_the_default_route`）。
 - 新请求立即用上新的注册表、路由与预算，在途请求在它开始时的代际上完成（端到端测试 `a_reload_applies_to_new_requests_only`）。
 - `lisa_env_changed` 按 `LisaModelEnv` 的摘要比较，T04 只在它为真时重启 `lisa`。
 - 探测缓存不用清：缓存键里有结果所用的那一代注册表（条目持有它的 `Arc`），新代际查不到旧代际的结果，跨重载仍在运行的探测写入的也只是旧代际的键（#213 评审后，去掉了 `Prober::forget()`）；
