@@ -874,8 +874,8 @@ arm64 的验收在 M5 之前只在夜间与手动触发时运行（成本）；M
 - `image` 按架构在原生 runner 上构建 cli 镜像（与 `images.yml` 同一个 `build.sh`，只读 registry 缓存），`docker save` 后经 zstd 压缩作为制品。
 - `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。第一个已强制的门是 `G-S1/executor`（T17-8），所以拉取请求（按上面的路径）、main 与夜间运行都会构建镜像并跑它；手动触发可以点名一个未强制的门试跑，例如 `G-S1/agent`。
 - `footprint`（T17-8，G-A1、G-A2）：按门 × 架构，一个 runner 只跑一个门。`plan` 列出已强制的足迹门，手动触发可点名其中一个（未强制的也行）。它构建采样器，载入镜像，经 `run.sh` 跑 [`run-footprint.sh`](../../../tests/footprint/run-footprint.sh)：不带参数时是门模式，G-A1 以 root 跑 `measure-daemon.py`（出货的 cli 镜像、v2 内核、LISA 就绪、窗口内进程不变），对照 `[idle.cli]`（02 §10 目标值；`[idle.cli.watch]` 只警告），读数写进报告字段（[`gate-fields.py`](../../../tests/footprint/gate-fields.py)）；G-A2 的两部分是具名的待定跳过（克隆测试等 #414 与 #419；无头浏览器属于 T17-11 的 M3 门、gui 镜像，v0.3，不是 v0.2.0 的门，协调方 2026-12-13）。带参数时仍是 M0 的 `measure-lisa`。G-A1 先手动触发跑通两个架构再置强制。
-- `injection`（T17-10，G-S3）：夜间运行 `G-S3/corpus`，手动触发可点名 G-S3 的某个部分（待定的部分在起容器之前就具名跳过）；它构建模拟上游与 `render-scenario`，载入 amd64 镜像，经 `run.sh` 跑 [`run-corpus.sh`](../../../tests/injection/run-corpus.sh)，上限 90 分钟。`plan` 的两个提前退出（点名 injection 的部分、点名足迹门）各自只开自己的 job，`image` 在 `gates`、`footprint`、`injection` 任一需要时构建。
-- 还没有：`workflow_call` 随 T17-14、T17-15。
+- `injection`（T17-10，G-S3；T17-15）：按部分的矩阵，每个部分一个 runner：拉取请求、main 与发布时跑每个已强制的部分（例如强制后的 `G-S1/lisa`），夜间另加 `G-S3/corpus`（强制与否都跑，便于每晚看到它的状态），手动触发可点名某个部分（待定的部分在起容器之前就具名跳过）；它构建模拟上游与 `render-scenario`，载入 amd64 镜像，经 `run.sh` 跑 [`run-corpus.sh`](../../../tests/injection/run-corpus.sh)，上限 90 分钟。`plan` 的两个提前退出（点名 injection 的部分、点名足迹门）各自只开自己的 job，`image` 在 `gates`、`footprint`、`injection` 任一需要时构建。
+- `workflow_call`（T17-15，G-P1）：`release.yml` 的 `acceptance` job 调用它，`arches` 为两个架构，跑每个已强制的部分（`gates`、`footprint`，`injection` 的部分强制后也跑）；被调用时所有制品名前加 `artifact_prefix`（`release.yml` 传 `acceptance-`），`release` job 的下载模式都匹配不到它们。它在能签名的工作流的同一次运行里跑，所以它的 action 与 `release.yml` 一样按完整 SHA 固定。被调用时它用自己的并发组（组名带 `github.workflow`：被调用时 `github.*` 是调用方的，否则发布的验收与同一个拉取请求或引用的独立验收互相取消），镜像由它从同一个提交、同一个 `build.sh` 再构建一次，不读缓存（`--cache none`，与发布自己的构建一样）；直接验收 `release.yml` 产出的 OCI 归档是后续。注入的 job 仍只用 amd64 镜像。
 
 #### 4.8.4 `providers-live.yml`
 
@@ -1055,7 +1055,7 @@ jobs:
 |---|---|
 | `gui` 镜像（`images` 与 `release` 的 `profile` 只有 `cli`） | T12-9 |
 | `vm`：VM 磁盘与 microVM 产物 | T12-10 至 T12-13、T17-11 |
-| `acceptance`：两个架构的验收门（G-P1） | T17-8（`acceptance.yml`）、T17-15 |
+| `acceptance`：两个架构的验收门（G-P1） | 已接入（T17-15）：`release` 等 `acceptance.yml` 在两个架构上跑完每个已强制的部分；预演也跑。还没有：验收 `release.yml` 自己的 OCI 归档、注入在 arm64 上跑、预检核对里程碑已到的门都已强制 |
 | `macos`：DMG | T14 |
 | `freebsd` | T15 |
 | `android`：APK 与其签名密钥 | T16 |
