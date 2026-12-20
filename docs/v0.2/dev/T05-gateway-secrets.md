@@ -1164,7 +1164,7 @@ T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(
 没有 `chat` 路由的代际（出厂状态在设置路由之前就是这样）上它**不适用**，不是失败：不探测，验证结果里记为 `skipped: "no_default_route"`（发布项 46，T08 §4.8；`ModelGateway::routes_a_default_model`）。
 变更去掉基础代际已有的默认路由时，校验给警告 `removes_default_route`（T08 V5，接缝的 `ModelFacts::default_route`）；有默认路由而探测不成功仍然失败。
 
-**现状（T05-12，[`probe/`](../../../crates/andromeda-gateway/src/probe/mod.rs)）**：`Prober::handle(models, body, caller, now)` 实现本端点；`andromedad` 还没有路由它（按角色 harness、operator、host 的路由随网关接入，Track A），`handle` 本身不检查角色。
+**现状（T05-12，[`probe/`](../../../crates/andromeda-gateway/src/probe/mod.rs)）**：`Prober::handle(models, body, caller, now)` 实现本端点，`handle` 本身不检查角色；`andromedad` 按端点表（harness、operator、host，紧急停止时 503）路由它，与 `model.route` 共用一个 `Prober`（T04 §4.3 第 10 步的“模型端点”）。
 `Prober::probe(models, provider, model, caller, now)` 供进程内调用（T08 的 `model.route` 验证项以 `Principal::Kernel` 调用），判定用 `ProbeResult::route_ok()`。与上文的出入与补充（#210 评审后）：
 
 - **经 `Metering` 走普通请求的路径**：探测是一个由网关自己构造的请求，经 `Metering::probe` 发出，走同样的 TLS、地址过滤与上游许可，并照常写 `model.request` 审计（`token_label: "probe"`）。
@@ -1172,9 +1172,11 @@ T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(
   - **审计主体是调用方**：`model.request` 的主体取探测的调用方（operator、host、harness 或进程内的 kernel），不再一律写 harness。
   - **G11（路由准入）只对 operator、host 与 kernel 跳过**：`keys add`（operator）与 T08 的验证项探测的正是还没有路由的模型；harness 发起的探测与它的请求一样经过路由准入（不在路由与 `allow` 里的模型回 403 `model_not_routed`，什么都不发）。
     #210 复审后写成白名单（`meter::probe_admits_as_route`）：tool、viewer 等其他调用者同样要过路由准入；5 秒缓存的键用同一个判断，跳过准入的结果不会给要过准入的调用者。
+    `models` 探测的列表请求本身不带模型，所以对要过路由准入的调用者，列表请求带上被探测的模型（`prepared.model`），G11 照对 `chat` 探测那样判定：不在路由里的回 403 `model_not_routed`，什么都不发，记在调用者名下，结果里没有 `model_listed`，也不写 key 的 `last_probe`。
+    在这之前列表探测绕过了 G11，harness 问任何模型名都会得到 `model_listed`（协调方转来的 a7 发现，测试 `a_harness_list_probe_is_route_admitted_by_its_model`；去掉列表请求里的模型或让 harness 共用一份列表缓存时它失败）。
   - 它的标签是新增的 `TokenLabel::Probe`。`TokenStore::issue` 拒绝签发这个标签的令牌（对抗测试 `no_token_is_issued_as_a_probe`），所以没有客户端能把自己的请求冒充成探测。
 - **时限 15 秒**涵盖整个探测，包括在 G13 排队。
-- **缓存**：键是（编译出的注册表、服务商、模型、key 的 `updated_at`、是否经过路由准入）：换 key 或换代际都是新的探测。`models` 探测的键里不含模型：一次列表供所有模型判定 `model_listed`。
+- **缓存**：键是（编译出的注册表、服务商、模型、key 的 `updated_at`、是否经过路由准入）：换 key 或换代际都是新的探测。`models` 探测的键里不含模型：一次列表供所有模型判定 `model_listed`；只对跳过路由准入的调用者如此，要过准入的调用者按模型分开缓存，为一个模型取到的列表不会回答另一个模型。
   过期条目在插入时清掉，至多 64 条，满了淘汰最旧的；模型名至多 256 字节（否则 400）。没有 single-flight：同时到达的两个相同探测各发一次。
 - **列表不全时不下结论**：Anthropic 与 OpenAI 族的 `has_more: true`、Gemini 的非空 `nextPageToken`、读不全的正文（超过 4 MiB 或中途断开）、不是列表的正文，`model_listed` 都为 `null`，`models_sample` 为 `null`；
   `ok` 仍按服务商的状态。所以模型不在第一页时不会被判成“未列出”，T08 的路由检查不会因此误判。
@@ -1209,7 +1211,12 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 `limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
 
 **现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
-**`andromedad` 还没有路由它们**（按角色路由并给出代际号随网关接入，Track A）；`/v2/usage` 需要 `Metering`，#203 合入之后才可以接（#201 的约定）。与上文的出入与补充（#212 评审后）：
+`andromedad` 路由了前两个（T04 §4.3 第 10 步的“模型端点”：注册表、路由与 `Finding` 是网关最后装上的，代际号是内核上下文的生效代际，每次激活结算都前进；`degraded` 恒为 `null`，`viewer` 因没有脱敏器得到 403）。
+`andromedad` 也路由了 `/v2/usage`（发布项 41，T04 §4.3 第 10 步）：响应体就是 `views::usage` 的，`viewer` 因没有脱敏器得到 403；**v0.2.0 不记录按会话的用量历史**：内核的账本适配器（`KernelLedger`）只有按服务商、模型的小时桶，没有会话。
+operator、host 按会话问（`by=session` 或 `session=`）答 400 `bad_request`，`details.reason` 为 `per_session_usage_not_recorded`（不是 503：账本没坏，只是没记；ADR 0007，协调方 2026-12-14）；harness 照旧先得到 403。
+由账本自己说：`UsageLedger::records_sessions`（没有默认，每个账本都要说明，#471 复审），`KernelLedger` 为 `false`，`views::usage` 据此直接回答、不去问账本。
+在账本里记下按会话的用量是 v0.2.x 的工作项。
+与上文的出入与补充（#212 评审后）：
 
 - **`/v2/models/providers`**：`last_probe` 取自密钥元数据（T05-12 写入），只在记录里的 `provider` 就是本服务商时显示（注册表不要求 secret 名唯一，别的服务商的探测不算）；不需要 key 的服务商 `secret_present` 为 `null`；`degraded` 由 `andromedad` 传入。
 - **`/v2/models/routes`**：

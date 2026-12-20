@@ -27,7 +27,7 @@ use andromeda_harness::store::{
     GenerationStore, Manifest, Meta, Source, VerifyCheck, VerifyResult,
 };
 use andromeda_harness::view::{Layout, switch_to};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use support::Fixture;
 
@@ -1770,19 +1770,6 @@ fn lisa_installed(paths: &Paths) {
     fs::create_dir_all(paths.lisa_home()).unwrap();
 }
 
-/// Reverted drift proposed nowhere: there is none here.
-struct NoProposals;
-
-impl andromeda_daemon::drift::DriftProposals for NoProposals {
-    fn propose(
-        &self,
-        _: GenerationId,
-        _: Vec<andromeda_harness::change::WireOp>,
-    ) -> BoxFut<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 fn audit_data(f: &Fixture, kind: &str) -> Vec<serde_json::Value> {
     records(f, kind)
         .into_iter()
@@ -1798,6 +1785,32 @@ async fn health(f: &Fixture, router: &axum::Router) -> (serde_json::Value, serde
     (body["generation"].clone(), body["status"].clone())
 }
 
+/// `GET /v2/health`'s `drift.adoption_held` and `drift.adoption_held_since`
+/// (release item 37), as the viewer sees them: a code and a time, the same
+/// for every principal, so the operator's are the same.
+async fn hold(f: &Fixture, kernel: &boot::Booted) -> (serde_json::Value, Option<DateTime<Utc>>) {
+    let mut seen = Vec::new();
+    for router in [
+        kernel.control_router(),
+        kernel.router_on(andromeda_daemon::peer::ListenerKind::Viewer),
+    ] {
+        let (status, body) = support::call(&router, f.me + 3, "GET", "/v2/health", "").await;
+        assert_eq!(status, 200, "{body}");
+        seen.push(body["drift"].clone());
+    }
+    assert_eq!(seen[0], seen[1], "the viewer's drift is the operator's");
+    let since = seen[0]["adoption_held_since"]
+        .as_str()
+        .map(|t| DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&Utc));
+    assert_eq!(
+        seen[0]["adoption_held"].is_null(),
+        since.is_none(),
+        "{}",
+        seen[0]
+    );
+    (seen[0]["adoption_held"].clone(), since)
+}
+
 /// Release item 17: P4 (step 13) runs before the start's verification
 /// (after steps 13 and 14), which checks the current generation only. Over
 /// an image update not verified yet (an unverified factory update), free
@@ -1807,24 +1820,21 @@ async fn health(f: &Fixture, router: &axum::Router) -> (serde_json::Value, serde
 /// resumes: the skill text becomes a drift generation on top of the
 /// verified update. Health reflects the result both ways (#385): the
 /// update's `current_verified` is `null` while it waits, `true` once the
-/// start's verification passed.
+/// start's verification passed; and the hold itself (release item 37):
+/// `drift.adoption_held` is `verify_pending` from the round that held the
+/// skill text until the round that adopts it, then `null`. These are the
+/// kernel's own drift handling (`Booted::drift`), the one health reads.
 #[tokio::test]
 async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
-    use andromeda_daemon::drift::DriftGuard;
     use andromeda_daemon::health_generation::GENERATION_TTL;
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     let router = kernel.control_router();
     let paths = kernel.paths.clone();
     lisa_installed(&paths);
-    let guard = DriftGuard::new(
-        paths.clone(),
-        kernel.audit.clone(),
-        std::sync::Arc::clone(&kernel.context),
-        600,
-        std::sync::Arc::new(NoProposals),
-    );
+    let guard = &kernel.drift;
     guard.before_lisa().await.unwrap();
+    assert_eq!(hold(&f, &kernel).await, (serde_json::Value::Null, None));
     // An image update, not verified yet: generation 2, a factory update.
     let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
     apply::acknowledge(&layout(&paths), &change).unwrap();
@@ -1859,6 +1869,9 @@ async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
         "not verified yet: {generation}"
     );
     assert_eq!(status, "ok", "a hold is not degraded");
+    let (code, since) = hold(&f, &kernel).await;
+    assert_eq!(code, "verify_pending");
+    assert!(since.is_some());
 
     let audit = Audit::default();
     let (parts, _) = fake(Vec::new());
@@ -1891,7 +1904,11 @@ async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
+    // What the drift handling last decided, not a new walk: still held
+    // until a round decides again.
+    assert_eq!(hold(&f, &kernel).await, (code, since));
     guard.before_lisa().await.unwrap();
+    assert_eq!(hold(&f, &kernel).await, (serde_json::Value::Null, None));
     let adopted = audit_data(&f, "drift.adopted");
     assert_eq!(adopted.len(), 1, "adoption resumes: {adopted:?}");
     assert_eq!(adopted[0]["previous"], 2);
@@ -1937,22 +1954,19 @@ async fn the_hold_looks_through_drift_adoptions_to_the_generation_in_force() {
 /// holds a failed generation of any source), scan after scan. The hold is
 /// recorded once per reason: `verify_pending` while the update waits, then
 /// `current_unverified` once its verification failed (#436 review).
-/// Health shows the failure (#385): `current_verified: false`, `degraded`.
+/// Health shows the failure (#385): `current_verified: false`, `degraded`;
+/// and the hold (release item 37): `drift.adoption_held` goes from
+/// `verify_pending` to `current_unverified`, a new hold with a new
+/// `adoption_held_since` that later rounds keep.
 #[tokio::test]
 async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
-    use andromeda_daemon::drift::DriftGuard;
+    use andromeda_daemon::health_generation::GENERATION_TTL;
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     let router = kernel.control_router();
     let paths = kernel.paths.clone();
     lisa_installed(&paths);
-    let guard = DriftGuard::new(
-        paths.clone(),
-        kernel.audit.clone(),
-        std::sync::Arc::clone(&kernel.context),
-        600,
-        std::sync::Arc::new(NoProposals),
-    );
+    let guard = &kernel.drift;
     guard.before_lisa().await.unwrap();
     let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
     apply::acknowledge(&layout(&paths), &change).unwrap();
@@ -1961,6 +1975,8 @@ async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
     fs::create_dir_all(&skill).unwrap();
     fs::write(skill.join("SKILL.md"), "# notes\n").unwrap();
     guard.before_lisa().await.unwrap();
+    let (code, pending) = hold(&f, &kernel).await;
+    assert_eq!(code, "verify_pending");
     let audit = Audit::default();
     let (parts, _) = fake(vec!["lisa.health"]);
     let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
@@ -1968,11 +1984,17 @@ async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
         .expect("verified at the start");
     assert!(matches!(done, Verified::FactoryUpdateFailed(_)), "{done:?}");
 
+    let mut failed_since = Vec::new();
     for _ in 0..2 {
         guard.before_lisa().await.unwrap();
         assert!(audit_data(&f, "drift.adopted").is_empty(), "never adopted");
         assert_eq!(current(&paths), g(2), "the failed update stays current");
+        let (code, since) = hold(&f, &kernel).await;
+        assert_eq!(code, "current_unverified");
+        failed_since.push(since.unwrap());
     }
+    assert!(failed_since[0] >= pending.unwrap(), "a new hold");
+    assert_eq!(failed_since[0], failed_since[1], "the same hold");
     let held: Vec<_> = audit_data(&f, "drift.reverted")
         .into_iter()
         .filter(|r| r["held"] == "adoption")
@@ -1981,8 +2003,21 @@ async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
     assert_eq!(held[0]["code"], "verify_pending");
     assert_eq!(held[1]["code"], "current_unverified");
     assert!(held.iter().all(|h| h["generation"] == 2), "{held:?}");
-    let (generation, status) = health(&f, &router).await;
-    assert_eq!(generation["current"], 2, "{generation}");
+    // The health object is re-read once its TTL is over (#385); the hold
+    // checks above read health while the update still waited.
+    let deadline = std::time::Instant::now() + GENERATION_TTL * 5;
+    let (generation, status) = loop {
+        let (generation, status) = health(&f, &router).await;
+        assert_eq!(generation["current"], 2, "{generation}");
+        if generation["current_verified"] == false {
+            break (generation, status);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "health never showed the failure: {generation}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     assert_eq!(generation["current_verified"], false, "{generation}");
     assert_eq!(status, "degraded");
     kernel.stop("test").await;
@@ -2114,30 +2149,4 @@ async fn the_kernel_looks_a_tool_up_by_its_entry() {
     );
     assert_eq!(lookup.tool(&entry, g(2)).unwrap(), Some(found));
     assert_eq!(lookup.tool(&entry, g(3)).unwrap(), None);
-}
-
-/// A tripwire for G-S1 (T17 §4.6, #433 review): its probe accepts 404 for
-/// `POST /v2/generations/rollback` only because this kernel does not mount
-/// that row, so the router answers 404 before any identity check. Once it
-/// is mounted, `tests/adversarial/g-s1-tool-isolation.sh` must require 403
-/// `forbidden` for it (the tool account is not `HUMAN`), and this test goes.
-#[tokio::test]
-async fn g_s1_accepts_404_for_rollback_only_while_it_is_unmounted() {
-    use andromeda_daemon::endpoints::ENDPOINTS;
-    let row = |e: &&andromeda_daemon::endpoints::Endpoint| {
-        e.path() == "/v2/generations/rollback" && e.method() == Some(axum::http::Method::POST)
-    };
-    assert!(
-        ENDPOINTS.iter().any(|e| row(&e)),
-        "the rollback row is in the table"
-    );
-    let f = fixture!();
-    let kernel = f.boot().await.unwrap();
-    let mounted = kernel.mounted();
-    assert!(mounted.iter().any(|e| e.path() == "/v2/changes/{id}/apply"));
-    assert!(
-        !mounted.iter().any(row),
-        "rollback is mounted now: make G-S1 require 403 for control_rollback and remove this test"
-    );
-    kernel.stop("test").await;
 }

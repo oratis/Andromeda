@@ -118,6 +118,11 @@ impl UsageLedger for Kept {
     {
         Ok(Vec::new())
     }
+
+    /// It keeps no rows at all, sessions included.
+    fn records_sessions(&self) -> bool {
+        false
+    }
 }
 
 /// The shipped registry, plus `extra`, pointed at the mock: `port` after
