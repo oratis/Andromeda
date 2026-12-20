@@ -426,6 +426,7 @@
 [Approvals::Approved] Approved (session).
 [Approvals::Denied] Denied. Audit seq 48232.
 [Approvals::Denied] Denied.
+[Approvals::Withdrawn] Cancelled a1b2c3d4: withdrawn without a decision, so whatever waited for it is refused and nothing was granted (audited as approval.cancelled).
 [Approvals::Replaced] The approval changed after it was shown (andromedad has another digest for it); look at it again.
 [Approvals::AgentSurface] andromedad refused: this terminal belongs to the agent's desktop (controlling tty /dev/pts/3 owned by agent). Decide from an operator's own terminal.
 [Approvals::AgentSurfaceNoNewPrivs] andromedad refused: this shell runs with no_new_privs, as every process the agent starts does, so no decision is taken from it (process 4242 runs with no_new_privs, as every spawn of the privileged helper does). Usual causes: a container started with --security-opt no-new-privileges (its docker exec shells inherit it), or a terminal launched from a systemd unit with NoNewPrivileges=. Approve from a shell without it.

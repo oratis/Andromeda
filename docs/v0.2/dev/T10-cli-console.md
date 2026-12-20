@@ -235,7 +235,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | `doctor` | `/v2/health`、`/v2/whoami`、`/v2/posture`、`/v2/services`、`/v2/models/providers` | 任意（内容随主体缩减） | M1 |
 | `whoami` | `GET /v2/whoami` | 任意 | M1 |
 | `console` | 下列各项的只读端点 + 决定类端点 | operator（`--viewer`：任意） | M2 |
-| `approvals list\|show\|approve\|deny` | `GET /v2/approvals`、`GET /v2/approvals/{id}`、`POST …/decide` | operator | M2 |
+| `approvals list\|show\|approve\|deny\|cancel` | `GET /v2/approvals`、`GET /v2/approvals/{id}`、`POST …/decide`、`POST …/cancel` | operator | M2 |
 | `gen list\|show\|diff\|rollback\|pin\|unpin\|mark-good` | `/v2/generations…` | 读：operator、harness；写：operator | M2 |
 | `harness describe` | `GET /v2/harness` | operator、harness | M1 |
 | `change list\|show\|withdraw\|propose\|preview\|apply` | `/v2/changes…` | operator | M2 |
@@ -580,9 +580,15 @@ andromeda approvals list [--state pending|approved|denied|expired|cancelled|all]
 andromeda approvals show <ID>
 andromeda approvals approve <ID> [--scope once|session] [--digest <HEX64>]
 andromeda approvals deny <ID> [--reason <TEXT>] [--digest <HEX64>]
+andromeda approvals cancel <ID>
 ```
 
 对象、状态机与请求体见 [F04](./F04-approvals.md)。CLI 侧的规则：
+
+- **`cancel` 不是决定**（协调方 2026-12-14，为 G-F2 补上）：`POST /v2/approvals/{id}/cancel`，请求体 `{}`，把一个还没决定的事项撤回。等待它的一方（钩子、变更）被拒绝，什么都不授予，andromedad 审计 `approval.cancelled`（原因 `abandoned`，主体是操作员）。
+  与 `deny` 的不同：`deny` 是一个决定，绑定事项的摘要（没有终端时要完整 ID 与 `--digest`），记入 `approval.decided` 与询问统计；`cancel` 只是撤回请求，不绑定摘要，所以有没有终端都接受完整 ID 或唯一的至少 8 个字符的前缀，也不要确认码，因为它什么都不授予。
+  先在 stderr 显示与 `show` 相同的详情，说明撤回的是什么；事项已不在待定状态时在本地就拒绝（退出 6），不发请求；andromedad 以 409 说它在这期间已被决定时同样退出 6 并给出状态。`--json` 原样输出应答。
+  测试 `tests/approvals.rs` 的 `cancel_withdraws_without_a_decision`。
 
 - **交互式批准**：先打印与 `show` 相同的详情，再要求输入一个 4 位确认码（CLI 本地从 `/dev/urandom` 取，字符集去掉易混字符）。
   确认码的作用是让“终端应答序列”或一次误触无法构成批准（F04 §6.2）。拒绝只需回车确认。
