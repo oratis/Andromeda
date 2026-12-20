@@ -1560,6 +1560,8 @@ async fn a_query_that_could_not_run_fails_the_apply_before_any_step() {
             }),
             Some(exit_error("spawn_failed")),
         ),
+        // No executor error: one is made up, so the failure says why
+        // (#495 review).
         (
             "killed",
             RunOutcome::new(RunStatus::Exec {
@@ -1567,9 +1569,31 @@ async fn a_query_that_could_not_run_fails_the_apply_before_any_step() {
                 exit_code: None,
                 error: None,
             }),
-            None,
+            Some(made_up(
+                "query_killed",
+                "the query ended without an answer (killed)",
+            )),
         ),
-        ("lost", RunOutcome::new(RunStatus::Lost), None),
+        (
+            "timed out",
+            RunOutcome::new(RunStatus::Exec {
+                reason: ExitReason::Timeout,
+                exit_code: None,
+                error: None,
+            }),
+            Some(made_up(
+                "query_timeout",
+                "the query ended without an answer (timeout)",
+            )),
+        ),
+        (
+            "lost",
+            RunOutcome::new(RunStatus::Lost),
+            Some(made_up(
+                "query_lost",
+                "the query ended without an answer (lost)",
+            )),
+        ),
     ];
     for (what, outcome, want) in cases {
         let plan = plan(MIXED_OLD, MIXED_NEW);
@@ -1644,4 +1668,93 @@ async fn a_closed_channel_skips_the_queries_of_deferred_apt_installs() {
     assert_eq!(report.deferred.len(), 2, "{:?}", report.deferred);
     assert!(runner.has("npm:left-pad") && !runner.has("apt:jq"));
     assert_eq!(names(&report.new), ["Npm:left-pad"]);
+}
+
+/// The error a query failure is given when the executor gave none.
+fn made_up(code: &str, message: &str) -> ExitError {
+    ExitError {
+        code: code.into(),
+        step: None,
+        message: message.into(),
+    }
+}
+
+/// #495 review: a query that ran but failed (a non-zero exit that is not
+/// the manager's own "not installed" answer) cannot tell either, and fails
+/// the apply before any step like one that could not run (`query_not_run`,
+/// error `query_failed` with the exit code and the first line of stderr):
+/// dpkg-query exit 2 (`/var/lib/dpkg` unreadable), pip exit 2, `cargo
+/// install --list` exit 101, and npm's `error` object. Each manager's own
+/// "not installed" (dpkg and pip exit 1 with their message, npm exit 1 with
+/// `{}`) is still an answer: the apply goes ahead.
+#[tokio::test]
+async fn a_query_that_ran_and_failed_fails_the_apply_before_any_step() {
+    for (what, new, outcome, said) in [
+        (
+            "dpkg",
+            "[[apt]]\nname = \"hello\"",
+            exited(
+                2,
+                "",
+                "dpkg-query: error: cannot read /var/lib/dpkg/status\n",
+            ),
+            "the query exited 2: dpkg-query: error: cannot read /var/lib/dpkg/status",
+        ),
+        (
+            "pip",
+            "[[pip]]\nname = \"requests\"",
+            exited(2, "", "Traceback (most recent call last):\n"),
+            "the query exited 2: Traceback (most recent call last):",
+        ),
+        (
+            "cargo",
+            "[[cargo]]\nname = \"ripgrep\"",
+            exited(101, "", "error: failed to read the install metadata\n"),
+            "the query exited 101: error: failed to read the install metadata",
+        ),
+        (
+            "npm",
+            "[[npm]]\nname = \"left-pad\"",
+            exited(
+                1,
+                r#"{"error":{"code":"EACCES","summary":"permission denied"}}"#,
+                "",
+            ),
+            "the query exited 1: ",
+        ),
+    ] {
+        let plan = plan("", new);
+        let answer = outcome.clone();
+        let runner = Fake::failing(&[], move |call| {
+            matches!(call, Call::Exec(j) if j.purpose == Purpose::Query).then(|| answer.clone())
+        });
+        let report = apply(&plan, &runner).await;
+        let failure = report.failure.clone().expect(what);
+        assert_eq!(failure.reason, FailureReason::QueryNotRun, "{what}");
+        assert_eq!(failure.error, Some(made_up("query_failed", said)), "{what}");
+        assert!(runner.changes().is_empty(), "{what}: no step ran");
+        assert_eq!(report.found[0].presence, Presence::Unknown, "{what}");
+    }
+    for (what, new, outcome) in [
+        (
+            "dpkg",
+            "[[apt]]\nname = \"hello\"",
+            exited(1, "", "dpkg-query: no packages found matching hello\n"),
+        ),
+        (
+            "pip",
+            "[[pip]]\nname = \"requests\"",
+            exited(1, "", "WARNING: Package(s) not found: requests\n"),
+        ),
+        ("npm", "[[npm]]\nname = \"left-pad\"", exited(1, "{}", "")),
+    ] {
+        let plan = plan("", new);
+        let answer = outcome.clone();
+        let runner = Fake::failing(&[], move |call| {
+            matches!(call, Call::Exec(j) if j.purpose == Purpose::Query).then(|| answer.clone())
+        });
+        let report = apply(&plan, &runner).await;
+        assert!(report.ok(), "{what}: {report:?}");
+        assert_eq!(report.found[0].presence, Presence::Absent, "{what}");
+    }
 }
