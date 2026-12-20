@@ -196,6 +196,7 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
         "generation": {"current": 3, "good": 3, "current_tainted": false, "current_verified": true},
         "approvals": {"pending": 0, "oldest_pending_age_seconds": null},
         "audit": {"writable": true}, "disk": {"home_free_bytes": 44_236_001_280u64},
+        "executor": {"open": true, "tool_home": null},
         "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
                   "checked_at": chrono::Utc::now().to_rfc3339(), "interval_seconds": 30,
                   "adoption_held": null, "adoption_held_since": null}});
@@ -275,6 +276,7 @@ fn status_of<'a>(checks: &'a [(String, String)], name: &str) -> &'a str {
 /// F06 §3.1: every check, each `pass` against a healthy andromedad (but
 /// `cli_path`, which is not /usr/bin here, and the terminal, absent).
 #[test]
+#[allow(clippy::too_many_lines)] // One line per check.
 fn a_healthy_system_passes_and_reports_json() {
     let server = serve(complete());
     let path = bin();
@@ -319,6 +321,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "audit",
             "disk",
             "drift",
+            "tool_home",
             "drift.adoption",
             "factory_update",
             "cli_path",
@@ -727,6 +730,57 @@ fn drift_failure_names_are_sanitized_and_fall_back_to_the_count() {
     }
 }
 
+/// Release item 57: a tool home the executor cannot use fails doctor
+/// (exit 8), naming why and the way out; `--json` says fail.
+#[test]
+fn a_missing_tool_home_fails() {
+    let mut routes = complete();
+    routes[0].2["executor"] = json!({"open": true, "tool_home": "missing"});
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("✘ tool_home "))
+        .unwrap_or_else(|| panic!("no failed tool_home in {stdout}"));
+    assert!(line.contains("is missing"), "{line}");
+    assert!(line.contains("503 tool_home_unavailable"), "{line}");
+    assert!(
+        line.contains("andromeda-init creates it, owned by agent, mode 0700"),
+        "{line}"
+    );
+    // #494 re-review: init runs at container start (andromeda-prepare.service
+    // in a VM), not with andromedad; the manual step runs as agent, not root.
+    assert!(line.contains("restart the container"), "{line}");
+    assert!(line.contains("andromeda-prepare.service"), "{line}");
+    assert!(line.contains("sudo -u agent mkdir -m 0700"), "{line}");
+    assert!(!line.contains("install -d"), "{line}");
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "tool_home"), "fail");
+}
+
+/// Today's main daemon sends `executor: {open: true}` with no `tool_home`
+/// (#494 review): an andromedad older than release item 57, a warning
+/// (doctor exits 0), never a skip the container boot test would reject.
+#[test]
+fn an_andromedad_without_the_tool_home_field_warns() {
+    let mut routes = complete();
+    routes[0].2["executor"] = json!({"open": true});
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout));
+    let stdout = text(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("! tool_home "))
+        .unwrap_or_else(|| panic!("no warned tool_home in {stdout}"));
+    assert!(line.contains("older than release item 57"), "{line}");
+}
+
 /// #245 review: a 401 from /v2/health is the caller's identity, explained
 /// as for any command (T10 §4.3); the daemon did answer. The JSON keeps
 /// every key, null.
@@ -768,6 +822,7 @@ fn every_daemon_string_is_sanitized() {
             "/v2/health" => {
                 body["drift"] = json!({"escalated": true, "since": evil, "unreverted": 1,
                     "truncated": 0, "checked_at": null, "interval_seconds": 30});
+                body["executor"] = json!({"open": true, "tool_home": evil});
             }
             "/v2/whoami" => body["principal"] = json!(evil),
             "/v2/posture" => {

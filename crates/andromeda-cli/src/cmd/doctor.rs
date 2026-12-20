@@ -727,7 +727,58 @@ fn from_health(health: &Value) -> Vec<Check> {
         audit,
         disk,
         drift(&health["drift"], chrono::Utc::now()),
+        tool_home(&health["executor"]),
     ]
+}
+
+/// `tool_home` from `health.executor` (release item 57): the tool
+/// account's home, `<workspace>/.home`, which every executor run uses as
+/// `HOME` (and package steps as their working directory). With the
+/// executor open (`open: true`), `tool_home` is null when the home is in
+/// place, or why it is not: `missing`, `not_a_directory`, `unreadable`,
+/// `wrong_owner` and `insecure_mode` (group- or other-writable, #495 review)
+/// fail, as andromedad refuses every run then (503
+/// `tool_home_unavailable`); an unknown code warns. The executor not open
+/// warns on its own. Anything else (no `executor` object, no `tool_home`,
+/// `open` not a boolean) is an andromedad older than item 57, the one that
+/// failed on a missing home: a warning, never a pass, never a skip
+/// (ADR 0007, #494 review).
+fn tool_home(executor: &Value) -> Check {
+    const NAME: &str = "tool_home";
+    match (executor.get("open"), executor.get("tool_home")) {
+        (Some(Value::Bool(false)), _) => {
+            check(NAME, Status::Warn, DoctorMsg::ToolHomeExecutorClosed)
+        }
+        (Some(Value::Bool(true)), Some(Value::Null)) => {
+            check(NAME, Status::Pass, DoctorMsg::ToolHomeReady)
+        }
+        (Some(Value::Bool(true)), Some(Value::String(code))) => match code.as_str() {
+            "missing" | "not_a_directory" | "unreadable" => check(
+                NAME,
+                Status::Fail,
+                DoctorMsg::ToolHomeUnusable {
+                    reason: code.clone(),
+                },
+            ),
+            "wrong_owner" => check(NAME, Status::Fail, DoctorMsg::ToolHomeWrongOwner),
+            "insecure_mode" => check(NAME, Status::Fail, DoctorMsg::ToolHomeInsecureMode),
+            other => check(
+                NAME,
+                Status::Warn,
+                DoctorMsg::ToolHomeUnknown {
+                    code: sanitize_line(other),
+                },
+            ),
+        },
+        (Some(Value::Bool(true)), Some(other)) => check(
+            NAME,
+            Status::Warn,
+            DoctorMsg::ToolHomeUnknown {
+                code: sanitize_line(&other.to_string()),
+            },
+        ),
+        _ => check(NAME, Status::Warn, DoctorMsg::ToolHomeNotReported),
+    }
 }
 
 /// A daemon time to the second, or the sanitized text when it is not one.
@@ -2279,6 +2330,7 @@ mod tests {
                 ("audit", Status::Fail),
                 ("disk", Status::Fail),
                 ("drift", Status::Skip),
+                ("tool_home", Status::Warn),
             ]
         );
         let quiet = json!({
@@ -2290,6 +2342,7 @@ mod tests {
             "disk": {"home_free_bytes": 1u64 << 31},
             "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
                       "checked_at": chrono::Utc::now().to_rfc3339(), "interval_seconds": 30},
+            "executor": {"open": true, "tool_home": null},
         });
         assert!(
             from_health(&quiet)
@@ -2308,10 +2361,93 @@ mod tests {
                 ("audit", Status::Pass),
                 ("disk", Status::Skip),
                 ("drift", Status::Skip),
+                ("tool_home", Status::Warn),
             ]
         );
         let low = json!({"disk": {"home_free_bytes": 1u64 << 30}});
         assert_eq!(from_health(&low)[4].status, Status::Warn);
+    }
+
+    /// `health.executor.tool_home` (release item 57): in place passes; a
+    /// missing, non-directory, unreadable, foreign-owned or group- or
+    /// other-writable home fails; an
+    /// unknown answer warns; the executor not open warns; an andromedad
+    /// older than item 57 (no object, no `tool_home`, a strange `open`)
+    /// warns, never a skip the boot test would reject (#494 review).
+    #[test]
+    fn the_tool_home_is_checked_once_the_executor_opened() {
+        let of = |executor: Value| {
+            let found = super::tool_home(&executor);
+            assert_eq!(found.name, "tool_home");
+            (found.status, found.message)
+        };
+        assert_eq!(
+            of(json!({"open": true, "tool_home": null})),
+            (Status::Pass, DoctorMsg::ToolHomeReady)
+        );
+        for reason in ["missing", "not_a_directory", "unreadable"] {
+            assert_eq!(
+                of(json!({"open": true, "tool_home": reason})),
+                (
+                    Status::Fail,
+                    DoctorMsg::ToolHomeUnusable {
+                        reason: reason.to_owned()
+                    }
+                ),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            of(json!({"open": true, "tool_home": "wrong_owner"})),
+            (Status::Fail, DoctorMsg::ToolHomeWrongOwner)
+        );
+        assert_eq!(
+            of(json!({"open": true, "tool_home": "insecure_mode"})),
+            (Status::Fail, DoctorMsg::ToolHomeInsecureMode)
+        );
+        assert_eq!(
+            of(json!({"open": true, "tool_home": "gone\u{1b}[2J"})),
+            (
+                Status::Warn,
+                DoctorMsg::ToolHomeUnknown {
+                    code: "gone\\x1b[2J".to_owned()
+                }
+            )
+        );
+        assert_eq!(
+            of(json!({"open": true, "tool_home": 5})),
+            (
+                Status::Warn,
+                DoctorMsg::ToolHomeUnknown {
+                    code: "5".to_owned()
+                }
+            )
+        );
+        for closed in [
+            json!({"open": false, "tool_home": null}),
+            json!({"open": false}),
+        ] {
+            assert_eq!(
+                of(closed.clone()),
+                (Status::Warn, DoctorMsg::ToolHomeExecutorClosed),
+                "{closed}"
+            );
+        }
+        // Today's main: `{open: true}` with no `tool_home`.
+        for older in [
+            json!({"open": true}),
+            Value::Null,
+            json!({}),
+            json!({"tool_home": null}),
+            json!({"tool_home": "missing"}),
+            json!({"open": "yes", "tool_home": null}),
+        ] {
+            assert_eq!(
+                of(older.clone()),
+                (Status::Warn, DoctorMsg::ToolHomeNotReported),
+                "{older}"
+            );
+        }
     }
 
     /// `health.drift` (T08 §4.9, #372's shape): escalated warns with the
