@@ -27,7 +27,10 @@
 #          when the command matches Warden's network heuristic
 # hook:    matched by the `minimal` hook profile
 # m1:      "deny" = refused locally in M1 with deny_rule lisa_unconfined_spawn
-#          (the tool spawns programs as `lisa`, outside the executor, F11)
+#          (the tool spawns programs as `lisa`, outside the executor, F11);
+#          "unproxied" = refused locally with deny_rule lisa_unproxied_fetch
+#          (the tool fetches URLs itself, outside the harness proxy, release
+#          item 52, until upstream L13; T11 §4.4.3)
 schema = 1
 
 [[tool]]
@@ -73,6 +76,8 @@ translate = "network_url"
 field = "url"
 warden = "read"
 taint = "web"
+hook = true
+m1 = "unproxied"
 
 [[tool]]
 names = ["web_search"]
@@ -88,6 +93,8 @@ translate = "network_url"
 field = "url"
 warden = "self"
 taint = "web"
+hook = true
+m1 = "unproxied"
 
 [[tool]]
 names = ["takoapi"]
@@ -188,9 +195,18 @@ translate = "reason"
 warden = "read"
 
 [[tool]]
-names = ["social_compose", "task_create", "task_update", "watch_create"]
+names = ["social_compose", "task_create", "task_update"]
 translate = "reason"
 warden = "draft"
+
+# A watcher fetches its URL in the background, outside the proxy and with
+# no hook (release item 52): refused until upstream L13.
+[[tool]]
+names = ["watch_create"]
+translate = "reason"
+warden = "draft"
+hook = true
+m1 = "unproxied"
 
 [[tool]]
 names = ["transcribe"]

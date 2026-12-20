@@ -91,7 +91,8 @@ fn parse_entry(text: &str) -> Option<(HostPattern, Option<u16>, Option<IpAddr>)>
 /// already confirmed, and, in a tainted session, from the generation (the
 /// taint floor asks for anything else).
 ///
-/// It is not the `harness-*` list, which takes only `Approval` grants.
+/// It is not the `harness-*` list, which takes no envelope grant in v0.2.0
+/// (release item 56).
 #[must_use]
 pub fn egress_hosts(envelope: &Envelope, ctx: &EvalContext<'_>) -> Vec<String> {
     let mut hosts = Vec::new();

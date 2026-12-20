@@ -581,7 +581,7 @@
 [Doctor::NoSandbox] no sandbox backend: commands cannot be confined
 [Doctor::Sandbox] linux-landlock: uid_separation, landlock, seccomp
 [Doctor::Egress] outbound network enforced
-[Doctor::Egress] outbound network cooperative: the allowlist is not enforced by the kernel
+[Doctor::Egress] outbound network cooperative: the allowlist is not enforced by the kernel, and LISA's subagents, task-engine runs and scheduled heartbeats can fetch a URL with a literal IP address directly, outside the proxy (give the container CAP_NET_ADMIN before it handles untrusted content)
 [Doctor::Egress] outbound network none: nothing controls outbound traffic
 [Doctor::LimitsDelegated] cgroup limits delegated
 [Doctor::LimitsNotDelegated] cgroups not delegated: per-execution cgroup limits and approval-origin check 2 are unavailable (limits fall back to rlimits). The default Docker container cannot delegate them; use the VM unit (Delegate=yes), or set [spawner] cgroup_base to a root-owned subtree with the cpu, memory and pids controllers
@@ -622,6 +622,18 @@
 [Doctor::Generation] 17 (marked good)
 [Doctor::Generation] 17 (last known good 15), awaiting review
 [Doctor::Generation] 1 (none marked good yet)
+[Doctor::GenerationUnverified] generation 18, or a failed generation it was built on, did not pass verification: a person must act. `andromeda gen show 18` shows its source and the failed checks, and `andromeda gen list` marks which generation failed verification. After a change or a rollback: `andromeda gen rollback --last-good`, or approve a change that fixes it. After a factory (image) update a rollback does not help: approve a fix on the current generation, or follow F07 §4.1 (`sudo andromeda rescue factory-reset --level harness` and reapply the fix, or go back to the previous image)
+[Doctor::GenerationUnreported] generation 18: andromedad did not report its verification state (possibly an older andromedad)
+[Doctor::DriftUnreverted] drift handling escalated since 2026-12-13T10:00:00Z: 2 protected place(s) could not be put back or checked; the most recent recorded failures: mcp.json, plugins/x/.mcp.json. A person must act. `andromeda audit query --kind drift.reverted --since 2026-12-13T09:59:30Z` lists them (the records with `failed`, and why; a code rather than a path is a scan that could not run, and andromedad's log says what it needs). Put them back by hand (a tree the kernel cannot walk: `sudo andromeda rescue fix-perms`) and the next drift scan clears this, or adopt the change through `andromeda change propose --from <DIR> --title <TEXT>` and its approval
+[Doctor::DriftUnreverted] drift handling escalated since 2026-12-13T10:00:00Z: 7 protected place(s) could not be put back or checked; the most recent recorded failures: a, b, c, d, e and 2 more (the audit may hold more). A person must act. `andromeda audit query --kind drift.reverted --since 2026-12-13T09:59:30Z` lists them (the records with `failed`, and why; a code rather than a path is a scan that could not run, and andromedad's log says what it needs). Put them back by hand (a tree the kernel cannot walk: `sudo andromeda rescue fix-perms`) and the next drift scan clears this, or adopt the change through `andromeda change propose --from <DIR> --title <TEXT>` and its approval
+[Doctor::DriftUnreverted] drift handling escalated: 1 protected place(s) could not be put back or checked. A person must act. `andromeda audit query --kind drift.reverted` lists them (the records with `failed`, and why; a code rather than a path is a scan that could not run, and andromedad's log says what it needs). Put them back by hand (a tree the kernel cannot walk: `sudo andromeda rescue fix-perms`) and the next drift scan clears this, or adopt the change through `andromeda change propose --from <DIR> --title <TEXT>` and its approval
+[Doctor::DriftEscalated] drift handling escalated since 2026-12-13T10:00:00Z: 0 place(s) could not be put back or checked, and the last scan stopped at 1 place(s). The drift.reverted records name the paths that failed to revert; andromedad's log says why
+[Doctor::DriftEscalated] drift handling escalated: an unknown number of place(s) could not be put back or checked, and the last scan stopped at an unknown number of place(s). The drift.reverted records name the paths that failed to revert; andromedad's log says why
+[Doctor::DriftNotVerified] no drift scan has completed since andromedad started: it started moments ago, or its scans fail (see its log)
+[Doctor::DriftUnreadable] andromedad does not report when it last scanned for drift in a form this CLI reads
+[Doctor::DriftPeriodUnknown] last scan 2026-12-13T10:00:00Z, but andromedad does not report its scan period, so whether that is recent cannot be judged
+[Doctor::DriftStale] drift scan stale since 2026-12-13T10:00:00Z: none completed for over two scan periods (30s); see andromedad's log
+[Doctor::DriftChecked] last scan 2026-12-13T10:00:00Z
 [Doctor::Approvals] none pending
 [Doctor::Approvals] 2 pending, the oldest for 5m 1s
 [Doctor::NotStopped] not in emergency stop
@@ -634,7 +646,7 @@
 [Doctor::AdoptionVerifying] drift adoption is held while the start verifies the generation in force (since 2026-12-14T09:30:00Z)
 [Doctor::AdoptionStuck] drift adoption has been held since 2026-12-14T09:30:00Z, waiting for a start verification that will not come on its own (a drift generation sits on the one awaiting it): stop andromedad, then run sudo andromeda rescue rollback --to <G>, G being the generation of the latest drift.reverted record with held "adoption" (andromeda audit query --kind drift.reverted), or --last-good
 [Doctor::AdoptionStuck] drift adoption has been held since an unknown time, waiting for a start verification that will not come on its own (a drift generation sits on the one awaiting it): stop andromedad, then run sudo andromeda rescue rollback --to <G>, G being the generation of the latest drift.reverted record with held "adoption" (andromeda audit query --kind drift.reverted), or --last-good
-[Doctor::AdoptionFailedInForce] drift adoption is held: a generation whose verification failed is in force (roll it back or approve a fix)
+[Doctor::AdoptionFailedInForce] drift adoption is held: a generation whose verification failed is in force (the generation check says what to do)
 [Doctor::AdoptionUnknown] drift adoption is held for a reason this CLI does not know: checks_pending
 [Doctor::CliPath] /opt/andromeda/bin/andromeda
 [Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda, not /opt/andromeda/bin/andromeda: check it is the installed version
