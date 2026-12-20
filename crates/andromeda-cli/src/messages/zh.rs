@@ -1595,6 +1595,27 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::ServicesReady { count } => format!("{count} 个服务就绪"),
         DoctorMsg::ServicesNotReady { services } => format!("未就绪：{}", list(services)),
         DoctorMsg::ServicesFailed { services } => format!("关键服务失败：{}", list(services)),
+        DoctorMsg::SafeModeNeedsPerson {
+            service,
+            from,
+            to,
+            why,
+        } => {
+            let number = |n: &Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let held = service.as_deref().unwrap_or("它扣住的服务");
+            format!(
+                "处于安全模式{}：从第 {} 代回到第 {} 代需要人来决定{}。在线：`andromeda gen rollback {to}`；\
+                 停掉 andromedad 时：`sudo andromeda rescue rollback --to {to}`，再 `sudo andromeda rescue clear-safe-mode`，\
+                 然后启动 andromedad；要在当前代际上重试：`andromeda services restart {held}`",
+                service
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!("（因为 {s}）")),
+                number(from),
+                number(to),
+                why.as_deref().map_or_else(String::new, |why| format!("：{why}")),
+                to = number(to),
+            )
+        }
         DoctorMsg::SafeMode { service } => match service {
             Some(service) => format!("处于安全模式（因 {service}）"),
             None => "处于安全模式".to_owned(),
@@ -2592,6 +2613,53 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::AuditBroken { error } => {
             format!("审计哈希链校验不通过：{error}。什么都没有改动。")
         }
+        RescueMsg::SessionsChecked {
+            sessions,
+            records,
+            broken,
+        } => {
+            if *broken == 0 {
+                format!("会话日志：校验了 {sessions} 个会话、{records} 条记录，完好。")
+            } else {
+                format!("会话日志：校验了 {sessions} 个会话、{records} 条记录；{broken} 个日志损坏：")
+            }
+        }
+        RescueMsg::SessionBroken { session, code } => format!(
+            "  会话 {session}：{}（{}）",
+            super::broken_log_code(*code),
+            session_code_zh(*code)
+        ),
+        RescueMsg::SessionsTorn { sessions } => format!(
+            "{} 个日志以不完整的记录结尾（正在写入，或启动恢复会截掉的残尾；不算损坏，也不校验）：{}",
+            sessions.len(),
+            sessions.join("、")
+        ),
+        RescueMsg::SidecarsMissing { count } => format!(
+            "缺少 {count} 个调用索引文件（仅供参考）：打开的会话在下次启动或查找回退到整条扫描时重写；已关闭的会话不会重写。调用索引出现之前就关闭的会话从来没有这些文件，不计在内。"
+        ),
+        RescueMsg::IndexMismatch {
+            session,
+            block,
+            expected,
+            found,
+        } => {
+            let found = found.map_or_else(
+                || "文件不是整数个 ID 或读不了".to_owned(),
+                |f| format!("实有 {f} 个"),
+            );
+            format!(
+                "会话 {session} 第 {block} 块的调用索引与日志不符（应有 {expected} 个 ID，{found}）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。"
+            )
+        }
+        RescueMsg::SessionsKeyUnreadable { error } => format!(
+            "读不了内核的验证密钥（kernel/keys/signing.key）：{error}。没有校验任何会话日志。"
+        ),
+        RescueMsg::SessionsUnreadable { error } => {
+            format!("列不出会话日志：{error}。没有校验任何会话日志。")
+        }
+        RescueMsg::SessionsNotIntact { broken, sessions } => {
+            format!("{sessions} 个会话日志中有 {broken} 个校验不通过。什么都没有改动。")
+        }
         RescueMsg::NothingToClear {
             target: RescueTarget::Stop,
         } => "没有需要清除的紧急停止。".to_owned(),
@@ -3369,5 +3437,20 @@ fn console_act(message: &ConsoleMsg) -> String {
             format!(" 其他用户仍能向这个终端写入（mesg n 失败：{error}）")
         }
         _ => String::new(),
+    }
+}
+
+pub(super) fn session_code_zh(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "有记录的 prev 不是前一条的哈希",
+        C::SeqGap => "记录缺失、重复或乱序",
+        C::InvalidRecord => "有一行接在链上却不是会话记录",
+        C::UnreadableLine => "有一行不是 JSON，且后面还有记录",
+        C::FoldError => "这些记录拼不成一个会话",
+        C::MissingLog => "有检查点却没有日志",
+        C::SetAside => "之前已作为损坏放到一边（保留为 events.corrupt.jsonl）",
+        C::Unreadable => "日志读不了",
+        C::SignatureInvalid => "有信封或授权不带本内核的签名",
     }
 }
