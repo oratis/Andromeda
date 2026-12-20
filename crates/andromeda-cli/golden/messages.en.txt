@@ -81,6 +81,7 @@
 [Code budget_exhausted] The budget is exhausted: see `andromeda usage`.
 [Code limit_exceeded] A count limit was reached (sessions, pending items and the like): finish or close some first.
 [Code sandbox_unavailable] No sandbox backend is available and degrading is not allowed: see `andromeda doctor`.
+[Code tool_home_unavailable] The tool account's home (<workspace>/.home) is not usable, so no executor run can start: `andromeda doctor` says why and how to fix it.
 [Code apply_unavailable] The approved change cannot take effect right now; it stays approved.
 [Code storage_unavailable] The state volume cannot be written (a full disk?), so nothing that must be audited can run: free space, then see `andromeda doctor`.
 [Code internal_error] andromedad failed internally: see its log, or run `andromeda doctor`.
@@ -642,6 +643,15 @@
 [Doctor::DriftPeriodUnknown] last scan 2026-12-13T10:00:00Z, but andromedad does not report its scan period, so whether that is recent cannot be judged
 [Doctor::DriftStale] drift scan stale since 2026-12-13T10:00:00Z: none completed for over two scan periods (30s); see andromedad's log
 [Doctor::DriftChecked] last scan 2026-12-13T10:00:00Z
+[Doctor::ToolHomeReady] the tool account's home is in place: a directory owned by agent, not writable by its group or by others
+[Doctor::ToolHomeUnusable] the tool account's home (<workspace>/.home; /workspace/.home by default) is missing: every executor run (agent commands, `andromeda exec`, package steps) is refused with 503 tool_home_unavailable. To create it, restart the container (in a VM, `systemctl restart andromeda-prepare.service`, or reboot): andromeda-init creates it, owned by agent, mode 0700, once the workspace is mounted (restarting andromedad alone does not). Where nothing runs andromeda-init, create it as the tool account: `sudo -u agent mkdir -m 0700 <workspace>/.home` (no root, and it fails rather than follow a link)
+[Doctor::ToolHomeUnusable] the tool account's home (<workspace>/.home; /workspace/.home by default) is not a directory (a file or a link): every executor run (agent commands, `andromeda exec`, package steps) is refused with 503 tool_home_unavailable. andromeda-init refuses to start with it: remove or rename the file or link at that path, then restart the container (in a VM, `systemctl restart andromeda-prepare.service`, or reboot), and andromeda-init creates the directory
+[Doctor::ToolHomeUnusable] andromedad cannot inspect the tool account's home (<workspace>/.home; /workspace/.home by default) (a permission or I/O error): every executor run (agent commands, `andromeda exec`, package steps) is refused with 503 tool_home_unavailable. A restart alone does not fix this: check the permissions and mounts of the workspace volume (andromedad's account must be able to search the workspace; its log has the error)
+[Doctor::ToolHomeWrongOwner] the tool account's home (<workspace>/.home; /workspace/.home by default) is owned by another account, which could plant files tool runs read: every executor run (agent commands, `andromeda exec`, package steps) is refused with 503 tool_home_unavailable. Inspect it, then move it aside or remove it, and restart the container (in a VM, `systemctl restart andromeda-prepare.service`, or reboot): andromeda-init creates a fresh one (it takes over only an empty one and refuses a non-empty one). Do not chown it: that would keep any files planted inside
+[Doctor::ToolHomeInsecureMode] the tool account's home (<workspace>/.home; /workspace/.home by default) is writable by its group or by others, who could plant files tool runs read: every executor run (agent commands, `andromeda exec`, package steps) is refused with 503 tool_home_unavailable. Inspect it, then move it aside or remove it, and restart the container (in a VM, `systemctl restart andromeda-prepare.service`, or reboot): andromeda-init creates a fresh one, mode 0700. Do not chmod it: that would keep any files planted inside
+[Doctor::ToolHomeUnknown] andromedad reports the tool account's home as gone, which this CLI does not know
+[Doctor::ToolHomeExecutorClosed] the executor is not open: no executor run can start, and the tool account's home was not checked (andromedad's log says why)
+[Doctor::ToolHomeNotReported] andromedad does not report the tool account's home (older than release item 57, which a missing home broke): update it
 [Doctor::Approvals] none pending
 [Doctor::Approvals] 2 pending, the oldest for 5m 1s
 [Doctor::McpServersNone] no third-party MCP server is configured for LISA
@@ -941,6 +951,17 @@
 [Rescue::AuditUnreadable] The audit log cannot be read: No such file or directory (os error 2)
 [Rescue::AuditIntact] Audit chain intact: records 1–48231 in 3 segments, 0 quarantine bridges
 [Rescue::AuditBroken] The audit chain does not verify: hash mismatch at seq 812. Nothing was changed.
+[Rescue::SessionsChecked] Session logs: 14 session(s), 9412 record(s) verified: intact.
+[Rescue::SessionsChecked] Session logs: 14 session(s), 9412 record(s) verified; 2 log(s) broken:
+[Rescue::SessionBroken]   session 7979a783-3202-4c37-81e0-5504bb5f0001: chain_break (a record does not hash the one before it)
+[Rescue::SessionBroken]   session 7979a783-3202-4c37-81e0-5504bb5f0002: signature_invalid (an envelope or grant does not carry this kernel's signature)
+[Rescue::SessionsTorn] 1 log(s) end with an incomplete record, a write in progress or a torn tail startup recovery cuts (not damage, not verified): 7979a783-3202-4c37-81e0-5504bb5f0003
+[Rescue::SidecarsMissing] 3 call-index file(s) missing (informational): an open session's are rewritten at its next start or when a lookup falls back to a full scan; a closed session's are not. Sessions closed before the call index never had them and are not counted.
+[Rescue::IndexMismatch] The call index of session 7979a783-3202-4c37-81e0-5504bb5f0004, block 2, does not match its log (4096 ID(s) expected, 4090 found). Informational: the log is intact. An open session's file is rewritten at its next start or when a lookup falls back to a full scan; a closed session's is never rewritten, and a file for no block is never removed.
+[Rescue::IndexMismatch] The call index of session 7979a783-3202-4c37-81e0-5504bb5f0004, block 3, does not match its log (120 ID(s) expected, the file holds no whole number of IDs or cannot be read). Informational: the log is intact. An open session's file is rewritten at its next start or when a lookup falls back to a full scan; a closed session's is never rewritten, and a file for no block is never removed.
+[Rescue::SessionsKeyUnreadable] Cannot read the kernel's verifying key (kernel/keys/signing.key): not a regular file. No session log was verified.
+[Rescue::SessionsUnreadable] Cannot list the session logs: permission denied. No session log was verified.
+[Rescue::SessionsNotIntact] 2 of 14 session log(s) do not verify. Nothing was changed.
 [Rescue::NothingToClear] There is no emergency stop to clear.
 [Rescue::NothingToClear] There is no safe-mode marker to clear.
 [Rescue::Cleared] Emergency stop cleared (kernel/stopped and kernel/stopped.resuming removed).

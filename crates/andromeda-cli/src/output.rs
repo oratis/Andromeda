@@ -14,6 +14,7 @@
 //! Writing to a closed stdout (`andromeda whoami | head -0`) is a runtime
 //! failure (exit 1), never a panic.
 
+use andromeda_core::text::is_invisible;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -164,26 +165,12 @@ pub(crate) fn table(rows: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// Characters that hide or reorder text: bidirectional controls, zero-width
-/// and invisible formatting characters, tag characters, variation
-/// selectors, Hangul fillers and line or paragraph separators.
-fn is_invisible(code: u32) -> bool {
-    matches!(code, 0x202a..=0x202e | 0x2066..=0x2069 | 0x200e | 0x200f | 0x061c)
-        || matches!(
-            code,
-            0x200b..=0x200d | 0x2060..=0x2064 | 0xfeff | 0x00ad | 0x180e | 0x034f | 0x17b4 | 0x17b5
-        )
-        || matches!(code, 0x2028 | 0x2029)
-        || matches!(code, 0xfe00..=0xfe0f | 0xe0100..=0xe01ef)
-        || matches!(code, 0xe0000..=0xe007f)
-        || matches!(code, 0x115f | 0x1160 | 0x3164 | 0xffa0)
-}
-
 fn escape(text: &str, keep: &[char]) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
         let code = u32::from(character);
-        let hidden = (character.is_control() && !keep.contains(&character)) || is_invisible(code);
+        let hidden =
+            (character.is_control() && !keep.contains(&character)) || is_invisible(character);
         if !hidden {
             out.push(character);
         } else if code <= 0xff {
@@ -197,7 +184,8 @@ fn escape(text: &str, keep: &[char]) -> String {
 
 /// Makes untrusted multi-line text safe to print: every C0 and C1 control
 /// except newline and tab, and every invisible character of
-/// [`is_invisible`], become visible escapes such as `\x1b` and `\u{202e}`
+/// [`is_invisible`] (shared with andromedad and the harness), become
+/// visible escapes such as `\x1b` and `\u{202e}`
 /// (T10 §4.4 rule 7, F04 §6.2).
 pub(crate) fn sanitize(text: &str) -> String {
     escape(text, &['\n', '\t'])
@@ -217,7 +205,7 @@ pub(crate) fn flatten(text: &str) -> String {
 /// Whether `c` is neither a control nor an invisible or reordering
 /// character.
 pub(crate) fn shown_plainly(c: char) -> bool {
-    !c.is_control() && !is_invisible(u32::from(c))
+    !c.is_control() && !is_invisible(c)
 }
 
 /// [`sanitize`] for a single-line field (a principal, a listener, an error

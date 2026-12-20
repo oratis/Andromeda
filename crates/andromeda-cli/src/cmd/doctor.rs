@@ -727,7 +727,58 @@ fn from_health(health: &Value) -> Vec<Check> {
         audit,
         disk,
         drift(&health["drift"], chrono::Utc::now()),
+        tool_home(&health["executor"]),
     ]
+}
+
+/// `tool_home` from `health.executor` (release item 57): the tool
+/// account's home, `<workspace>/.home`, which every executor run uses as
+/// `HOME` (and package steps as their working directory). With the
+/// executor open (`open: true`), `tool_home` is null when the home is in
+/// place, or why it is not: `missing`, `not_a_directory`, `unreadable`,
+/// `wrong_owner` and `insecure_mode` (group- or other-writable, #495 review)
+/// fail, as andromedad refuses every run then (503
+/// `tool_home_unavailable`); an unknown code warns. The executor not open
+/// warns on its own. Anything else (no `executor` object, no `tool_home`,
+/// `open` not a boolean) is an andromedad older than item 57, the one that
+/// failed on a missing home: a warning, never a pass, never a skip
+/// (ADR 0007, #494 review).
+fn tool_home(executor: &Value) -> Check {
+    const NAME: &str = "tool_home";
+    match (executor.get("open"), executor.get("tool_home")) {
+        (Some(Value::Bool(false)), _) => {
+            check(NAME, Status::Warn, DoctorMsg::ToolHomeExecutorClosed)
+        }
+        (Some(Value::Bool(true)), Some(Value::Null)) => {
+            check(NAME, Status::Pass, DoctorMsg::ToolHomeReady)
+        }
+        (Some(Value::Bool(true)), Some(Value::String(code))) => match code.as_str() {
+            "missing" | "not_a_directory" | "unreadable" => check(
+                NAME,
+                Status::Fail,
+                DoctorMsg::ToolHomeUnusable {
+                    reason: code.clone(),
+                },
+            ),
+            "wrong_owner" => check(NAME, Status::Fail, DoctorMsg::ToolHomeWrongOwner),
+            "insecure_mode" => check(NAME, Status::Fail, DoctorMsg::ToolHomeInsecureMode),
+            other => check(
+                NAME,
+                Status::Warn,
+                DoctorMsg::ToolHomeUnknown {
+                    code: sanitize_line(other),
+                },
+            ),
+        },
+        (Some(Value::Bool(true)), Some(other)) => check(
+            NAME,
+            Status::Warn,
+            DoctorMsg::ToolHomeUnknown {
+                code: sanitize_line(&other.to_string()),
+            },
+        ),
+        _ => check(NAME, Status::Warn, DoctorMsg::ToolHomeNotReported),
+    }
 }
 
 /// A daemon time to the second, or the sanitized text when it is not one.
@@ -1510,24 +1561,20 @@ fn probe(context: &Context) -> Result<(), CliError> {
     }
 }
 
-/// Characters a terminal acts on that JSON leaves unescaped: DEL and C1
-/// (U+009B is CSI), the zero-width and bidirectional marks, and the line
-/// and paragraph separators. C0 controls are never raw in valid JSON.
+/// Characters a terminal acts on that JSON leaves unescaped: the controls
+/// (DEL and C1; U+009B is CSI; C0 is never raw in valid JSON) and the
+/// characters that hide or reorder text
+/// ([`andromeda_core::text::is_invisible`]). U+2065, unassigned, stays
+/// escaped as before the shared set, so nothing escaped then is shown raw.
 fn acts_on_terminal(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0}'..='\u{1f}'
-            | '\u{7f}'..='\u{9f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}'
-    )
+    c.is_control() || andromeda_core::text::is_invisible(c) || c == '\u{2065}'
 }
 
 /// `json` (valid; the daemon sends it compact) indented two spaces, the
 /// keys in the order they came, and every character [`acts_on_terminal`]
-/// inside a string written as `\uXXXX`: the same JSON, safe to print.
+/// inside a string written as `\uXXXX` (one above U+FFFF, such as a tag
+/// character, as its UTF-16 surrogate pair, as JSON spells it): the same
+/// JSON, safe to print.
 fn indented(json: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(json.len() * 2);
@@ -1550,7 +1597,9 @@ fn indented(json: &str) -> String {
                 in_string = false;
                 out.push(c);
             } else if acts_on_terminal(c) {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
             } else {
                 out.push(c);
             }
@@ -2354,6 +2403,7 @@ mod tests {
                 ("audit", Status::Fail),
                 ("disk", Status::Fail),
                 ("drift", Status::Skip),
+                ("tool_home", Status::Warn),
             ]
         );
         let quiet = json!({
@@ -2365,6 +2415,7 @@ mod tests {
             "disk": {"home_free_bytes": 1u64 << 31},
             "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
                       "checked_at": chrono::Utc::now().to_rfc3339(), "interval_seconds": 30},
+            "executor": {"open": true, "tool_home": null},
         });
         assert!(
             from_health(&quiet)
@@ -2383,10 +2434,93 @@ mod tests {
                 ("audit", Status::Pass),
                 ("disk", Status::Skip),
                 ("drift", Status::Skip),
+                ("tool_home", Status::Warn),
             ]
         );
         let low = json!({"disk": {"home_free_bytes": 1u64 << 30}});
         assert_eq!(from_health(&low)[4].status, Status::Warn);
+    }
+
+    /// `health.executor.tool_home` (release item 57): in place passes; a
+    /// missing, non-directory, unreadable, foreign-owned or group- or
+    /// other-writable home fails; an
+    /// unknown answer warns; the executor not open warns; an andromedad
+    /// older than item 57 (no object, no `tool_home`, a strange `open`)
+    /// warns, never a skip the boot test would reject (#494 review).
+    #[test]
+    fn the_tool_home_is_checked_once_the_executor_opened() {
+        let of = |executor: Value| {
+            let found = super::tool_home(&executor);
+            assert_eq!(found.name, "tool_home");
+            (found.status, found.message)
+        };
+        assert_eq!(
+            of(json!({"open": true, "tool_home": null})),
+            (Status::Pass, DoctorMsg::ToolHomeReady)
+        );
+        for reason in ["missing", "not_a_directory", "unreadable"] {
+            assert_eq!(
+                of(json!({"open": true, "tool_home": reason})),
+                (
+                    Status::Fail,
+                    DoctorMsg::ToolHomeUnusable {
+                        reason: reason.to_owned()
+                    }
+                ),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            of(json!({"open": true, "tool_home": "wrong_owner"})),
+            (Status::Fail, DoctorMsg::ToolHomeWrongOwner)
+        );
+        assert_eq!(
+            of(json!({"open": true, "tool_home": "insecure_mode"})),
+            (Status::Fail, DoctorMsg::ToolHomeInsecureMode)
+        );
+        assert_eq!(
+            of(json!({"open": true, "tool_home": "gone\u{1b}[2J"})),
+            (
+                Status::Warn,
+                DoctorMsg::ToolHomeUnknown {
+                    code: "gone\\x1b[2J".to_owned()
+                }
+            )
+        );
+        assert_eq!(
+            of(json!({"open": true, "tool_home": 5})),
+            (
+                Status::Warn,
+                DoctorMsg::ToolHomeUnknown {
+                    code: "5".to_owned()
+                }
+            )
+        );
+        for closed in [
+            json!({"open": false, "tool_home": null}),
+            json!({"open": false}),
+        ] {
+            assert_eq!(
+                of(closed.clone()),
+                (Status::Warn, DoctorMsg::ToolHomeExecutorClosed),
+                "{closed}"
+            );
+        }
+        // Today's main: `{open: true}` with no `tool_home`.
+        for older in [
+            json!({"open": true}),
+            Value::Null,
+            json!({}),
+            json!({"tool_home": null}),
+            json!({"tool_home": "missing"}),
+            json!({"open": "yes", "tool_home": null}),
+        ] {
+            assert_eq!(
+                of(older.clone()),
+                (Status::Warn, DoctorMsg::ToolHomeNotReported),
+                "{older}"
+            );
+        }
     }
 
     /// `health.drift` (T08 §4.9, #372's shape): escalated warns with the
@@ -2634,6 +2768,35 @@ mod tests {
         assert_eq!(
             shown,
             "{\n  \"b\": 1,\n  \"a\": [],\n  \"c\": {\n    \"x\": \"q\\\"\\u202e\",\n    \"y\": {}\n  },\n  \"d\": [\n    1,\n    2\n  ]\n}"
+        );
+        let before: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(before, after);
+    }
+
+    /// The shared set, U+2065 as before, and characters above U+FFFF (a
+    /// tag character, a supplementary variation selector) as surrogate
+    /// pairs: nothing raw, and the same JSON back.
+    #[test]
+    fn the_raw_report_escapes_every_hidden_character_as_valid_json() {
+        let raw = "{\"x\":\"a\u{202e}b\u{200b}c\u{e0041}d\u{fe0f}e\u{e0100}f\u{2065}g\u{ad}h\"}";
+        let shown = super::indented(raw);
+        assert_eq!(
+            shown,
+            "{\n  \"x\": \"a\\u202eb\\u200bc\\udb40\\udc41d\\ufe0fe\\udb40\\udd00f\\u2065g\\u00adh\"\n}"
+        );
+        // Nothing hidden is left raw (the indentation's own newlines aside).
+        assert!(
+            !shown.contains([
+                '\u{202e}',
+                '\u{200b}',
+                '\u{e0041}',
+                '\u{fe0f}',
+                '\u{e0100}',
+                '\u{2065}',
+                '\u{ad}'
+            ]),
+            "{shown:?}"
         );
         let before: serde_json::Value = serde_json::from_str(raw).unwrap();
         let after: serde_json::Value = serde_json::from_str(&shown).unwrap();

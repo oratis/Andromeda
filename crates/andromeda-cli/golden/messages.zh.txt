@@ -81,6 +81,7 @@
 [Code budget_exhausted] 预算已用尽：参见 `andromeda usage`。
 [Code limit_exceeded] 达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。
 [Code sandbox_unavailable] 没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。
+[Code tool_home_unavailable] 工具账户的家目录（<workspace>/.home）不可用，执行器的运行都无法开始：`andromeda doctor` 会说明原因与修法。
 [Code apply_unavailable] 已批准的变更暂时无法生效，变更保持已批准。
 [Code storage_unavailable] 状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。
 [Code internal_error] andromedad 内部出错：查看它的日志，或运行 `andromeda doctor`。
@@ -642,6 +643,15 @@
 [Doctor::DriftPeriodUnknown] 最近一次扫描 2026-12-13T10:00:00Z，但 andromedad 没有报告扫描周期，判断不了它是否够新
 [Doctor::DriftStale] 漂移扫描自 2026-12-13T10:00:00Z 起就没有更新：超过两个扫描周期（30 秒）没有完成过扫描；查看 andromedad 的日志
 [Doctor::DriftChecked] 最近一次扫描 2026-12-13T10:00:00Z
+[Doctor::ToolHomeReady] 工具账户的家目录就绪：是目录，属 agent，同组与其他账户不可写
+[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）不存在：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。要创建它，重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：工作区挂上之后，andromeda-init 会创建它，属 agent，权限 0700（只重启 andromedad 不会）。不运行 andromeda-init 的部署，以工具账户创建：`sudo -u agent mkdir -m 0700 <workspace>/.home`（不用 root，遇到链接会失败而不会跟过去）
+[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）不是目录（是文件或链接）：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。andromeda-init 会因它拒绝启动：删掉或改名那个路径上的文件或链接，再重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器），andromeda-init 会创建目录
+[Doctor::ToolHomeUnusable] andromedad 检查不了工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）（权限或读写错误）：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。只重启解决不了：检查工作区卷的权限与挂载（andromedad 的账户要能搜索工作区；错误见它的日志）
+[Doctor::ToolHomeWrongOwner] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的（它只接管空的，有文件的会拒绝）。不要 chown：那样会留下被放进去的文件
+[Doctor::ToolHomeInsecureMode] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）同组或其他账户可写，它们可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的，权限 0700。不要 chmod：那样会留下被放进去的文件
+[Doctor::ToolHomeUnknown] andromedad 报告工具账户的家目录为 gone，本 CLI 不认识
+[Doctor::ToolHomeExecutorClosed] 执行器没有打开：执行器的运行都无法开始，工具账户的家目录也没有检查（原因见 andromedad 的日志）
+[Doctor::ToolHomeNotReported] andromedad 没有报告工具账户的家目录（早于发布清单第 57 项，那时家目录缺失会出错）：请更新它
 [Doctor::Approvals] 没有待确认事项
 [Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
 [Doctor::McpServersNone] LISA 没有配置第三方 MCP 服务器
@@ -941,6 +951,17 @@
 [Rescue::AuditUnreadable] 读不了审计日志：No such file or directory (os error 2)
 [Rescue::AuditIntact] 审计哈希链完整：记录 1–48231，3 个分段，0 处隔离桥接
 [Rescue::AuditBroken] 审计哈希链校验不通过：hash mismatch at seq 812。什么都没有改动。
+[Rescue::SessionsChecked] 会话日志：校验了 14 个会话、9412 条记录，完好。
+[Rescue::SessionsChecked] 会话日志：校验了 14 个会话、9412 条记录；2 个日志损坏：
+[Rescue::SessionBroken]   会话 7979a783-3202-4c37-81e0-5504bb5f0001：chain_break（有记录的 prev 不是前一条的哈希）
+[Rescue::SessionBroken]   会话 7979a783-3202-4c37-81e0-5504bb5f0002：signature_invalid（有信封或授权不带本内核的签名）
+[Rescue::SessionsTorn] 1 个日志以不完整的记录结尾（正在写入，或启动恢复会截掉的残尾；不算损坏，也不校验）：7979a783-3202-4c37-81e0-5504bb5f0003
+[Rescue::SidecarsMissing] 缺少 3 个调用索引文件（仅供参考）：打开的会话在下次启动或查找回退到整条扫描时重写；已关闭的会话不会重写。调用索引出现之前就关闭的会话从来没有这些文件，不计在内。
+[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 2 块的调用索引与日志不符（应有 4096 个 ID，实有 4090 个）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。
+[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 3 块的调用索引与日志不符（应有 120 个 ID，文件不是整数个 ID 或读不了）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。
+[Rescue::SessionsKeyUnreadable] 读不了内核的验证密钥（kernel/keys/signing.key）：not a regular file。没有校验任何会话日志。
+[Rescue::SessionsUnreadable] 列不出会话日志：permission denied。没有校验任何会话日志。
+[Rescue::SessionsNotIntact] 14 个会话日志中有 2 个校验不通过。什么都没有改动。
 [Rescue::NothingToClear] 没有需要清除的紧急停止。
 [Rescue::NothingToClear] 没有需要清除的安全模式标记。
 [Rescue::Cleared] 紧急停止已清除（删除了 kernel/stopped 与 kernel/stopped.resuming）。

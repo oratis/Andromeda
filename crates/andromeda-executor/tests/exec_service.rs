@@ -577,12 +577,21 @@ async fn world_custom(
         control_socket: paths.control_socket(),
         tool_account: "agent".into(),
         tool_home: root.join("ws/.home"),
+        tool_uid: None,
         kernel_uid: 950,
         egress: None,
         tools: None,
         tool_run_homes: root.join("homes"),
     };
     std::fs::create_dir_all(root.join("homes")).unwrap();
+    // The tool account's home: andromeda-init makes it (release item 57).
+    std::fs::create_dir_all(root.join("ws/.home")).unwrap();
+    // 0700 whatever the umask: a home its group could write is refused.
+    std::fs::set_permissions(
+        root.join("ws/.home"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let mut config = config;
     edit(&mut config);
     let service = ExecService::open(
@@ -1015,6 +1024,7 @@ fn config_like(w: &World) -> ExecConfig {
         control_socket: w.root.join("sock"),
         tool_account: "agent".into(),
         tool_home: w.root.join("ws/.home"),
+        tool_uid: None,
         kernel_uid: 950,
         egress: None,
         tools: None,
@@ -4049,4 +4059,252 @@ async fn full_network_needs_the_packet_filter() {
     assert!(!kinds.contains(&"exec.started"), "{kinds:?}");
     assert!(run(false, NetworkNeed::Full).await.0.is_ok());
     assert!(run(true, NetworkNeed::Allowlist).await.0.is_ok());
+}
+
+/// Release item 57 (T06 §4.12.2 step 7): a run whose `HOME` is the tool account's own
+/// starts only when that home is a directory, not a link: a missing one or
+/// a link is refused with 503 `tool_home_unavailable` and its reason before
+/// anything is spawned, instead of failing at the launcher's `chdir` as an
+/// opaque `spawn_failed`. Once it is there, the same run starts.
+#[tokio::test]
+async fn a_run_needs_the_tool_accounts_home() {
+    let w = world().await;
+    let home = w.root.join("ws/.home");
+    let start = || async {
+        w.service
+            .start(
+                ExecOrigin::Operator,
+                request(execute(&w, "echo", &["x"]), None),
+            )
+            .await
+            .map(|_| ())
+    };
+    std::fs::remove_dir(&home).unwrap();
+    let refused = start().await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable { reason: "missing" }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(refused.status(), 503);
+    let body = refused.body();
+    assert_eq!(body.error, "tool_home_unavailable");
+    assert_eq!(
+        body.details.get("reason"),
+        Some(&serde_json::json!("missing"))
+    );
+    // A link in its place (to a real directory) is not a home either.
+    let elsewhere = w.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &home).unwrap();
+    let refused = start().await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable {
+                reason: "not_a_directory"
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+    std::fs::remove_file(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    start().await.unwrap();
+}
+
+/// The checks `tool_home_check` makes, for runs and the health body (T06
+/// §4.12.2 step 7): with the tool account's uid given, a home owned by
+/// anyone else is `wrong_owner`; one its group or others may write to is
+/// `insecure_mode`, whoever owns it.
+#[tokio::test]
+async fn the_tool_home_must_be_the_tool_accounts() {
+    let w = world().await;
+    let home = w.root.join("ws/.home");
+    let me = rustix::process::geteuid().as_raw();
+    assert_eq!(andromeda_executor::tool_home_check(&home, Some(me)), Ok(()));
+    assert_eq!(andromeda_executor::tool_home_check(&home, None), Ok(()));
+    assert_eq!(
+        andromeda_executor::tool_home_check(&home, Some(me + 1)),
+        Err("wrong_owner")
+    );
+    assert_eq!(
+        andromeda_executor::tool_home_check(&w.root.join("gone"), None),
+        Err("missing")
+    );
+    let file = w.root.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    assert_eq!(
+        andromeda_executor::tool_home_check(&file, None),
+        Err("not_a_directory")
+    );
+    for open in [0o770, 0o757, 0o777] {
+        set_mode(&home, open);
+        for uid in [Some(me), None] {
+            assert_eq!(
+                andromeda_executor::tool_home_check(&home, uid),
+                Err(andromeda_executor::TOOL_HOME_INSECURE_MODE),
+                "{open:o}"
+            );
+        }
+    }
+    set_mode(&home, 0o750);
+    assert_eq!(andromeda_executor::tool_home_check(&home, Some(me)), Ok(()));
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Release item 57's mode half, at the run: a tool home its group or
+/// others may write to is refused as `insecure_mode` before anything is
+/// spawned (another principal could plant rc files the run reads), with the
+/// move-aside remedy and never a chmod or chown; closed again, the run
+/// starts.
+#[tokio::test]
+async fn a_run_refuses_a_tool_home_open_to_others() {
+    let w = world().await;
+    let home = w.root.join("ws/.home");
+    set_mode(&home, 0o775);
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable { reason } if reason == andromeda_executor::TOOL_HOME_INSECURE_MODE
+        ),
+        "{refused:?}"
+    );
+    let message = refused.to_string();
+    assert!(message.contains("move it aside"), "{message}");
+    assert!(message.contains("Do not chmod it"), "{message}");
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+    set_mode(&home, 0o700);
+    w.service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .map(|_| ())
+        .unwrap();
+}
+
+/// Each `tool_home_unavailable` reason says what to do (coordinator,
+/// release item 57, in `andromeda doctor`'s words, #494): "restart" is the
+/// container's (or the VM's andromeda-prepare.service), never andromedad's
+/// alone; a missing home has the no-init fallback as the tool account;
+/// another owner's or an open one is moved aside, and the message says not
+/// to chown or chmod it (the other reasons mention neither).
+#[test]
+fn every_tool_home_reason_says_what_to_do() {
+    const RESTART: &str =
+        "restart the container (in a VM, `systemctl restart andromeda-prepare.service`, or reboot)";
+    const ALONE: &str = "restarting andromedad alone does not";
+    for (reason, says, never) in [
+        (
+            "missing",
+            vec![
+                RESTART,
+                ALONE,
+                "andromeda-init makes it, owned by agent, mode 0700",
+                "`sudo -u agent mkdir -m 0700 <workspace>/.home`",
+            ],
+            None,
+        ),
+        (
+            "not_a_directory",
+            vec!["remove or rename what is at that path", RESTART, ALONE],
+            None,
+        ),
+        (
+            "wrong_owner",
+            vec!["move it aside or remove it", RESTART, ALONE],
+            Some("Do not chown it"),
+        ),
+        (
+            andromeda_executor::TOOL_HOME_INSECURE_MODE,
+            vec!["move it aside or remove it", RESTART, ALONE],
+            Some("Do not chmod it"),
+        ),
+        (
+            "unreadable",
+            vec![
+                "check the permissions and mounts of the workspace volume (a restart alone does not fix it)",
+            ],
+            None,
+        ),
+    ] {
+        let message = ExecError::ToolHomeUnavailable { reason }.to_string();
+        assert!(message.starts_with("the tool account's home "), "{message}");
+        for part in says {
+            assert!(message.contains(part), "{reason}: {part:?} in {message}");
+        }
+        // chown or chmod only in the warning: never as the remedy.
+        let rest = match never {
+            Some(warning) => {
+                assert!(message.contains(warning), "{reason}: {message}");
+                message.replace(warning, "")
+            }
+            None => message.clone(),
+        };
+        assert!(
+            !rest.contains("chown") && !rest.contains("chmod"),
+            "{reason}: {message}"
+        );
+    }
+}
+
+/// Release item 57's owner half, at the run: with the tool account's uid
+/// set, a home owned by anyone else is refused as `wrong_owner` (another
+/// owner could have planted files tool runs read); set to its owner, the
+/// run starts.
+#[tokio::test]
+async fn a_run_refuses_a_tool_home_of_another_owner() {
+    let w = world().await;
+    let me = rustix::process::geteuid().as_raw();
+    w.service.set_tool_uid_for_tests(Some(me + 1));
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable {
+                reason: "wrong_owner"
+            }
+        ),
+        "{refused:?}"
+    );
+    // What to do, and never chown (release item 57).
+    let message = refused.to_string();
+    assert!(message.contains("move it aside"), "{message}");
+    assert!(message.contains("Do not chown it"), "{message}");
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+    w.service.set_tool_uid_for_tests(Some(me));
+    w.service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .map(|_| ())
+        .unwrap();
 }

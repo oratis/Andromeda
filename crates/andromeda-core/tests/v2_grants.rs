@@ -386,3 +386,15 @@ fn a_boxed_grant_budget_keeps_the_wire_of_option_budget() {
         serde_json::to_value(Some(budget)).unwrap()
     );
 }
+
+/// #492 review: one default port per scheme, for the gate, the egress
+/// proxy and policy alike.
+#[test]
+fn a_schemes_default_port_is_its_well_known_one() {
+    use andromeda_core::default_port;
+    assert_eq!(default_port("http"), Some(80));
+    assert_eq!(default_port("https"), Some(443));
+    assert_eq!(default_port("HTTPS"), Some(443));
+    assert_eq!(default_port("ftp"), None);
+    assert_eq!(default_port(""), None);
+}
