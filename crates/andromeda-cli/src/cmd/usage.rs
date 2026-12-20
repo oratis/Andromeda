@@ -16,8 +16,8 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::Context;
-use crate::client::Method;
 use crate::client::http::with_query;
+use crate::client::{Client, ClientError, Method};
 use crate::failure::{CliError, exit};
 use crate::messages::{Msg, ViewMsg};
 use crate::output::{Output, sanitize_line, table, when};
@@ -65,11 +65,12 @@ pub(crate) fn usage(
             ("session", session),
         ],
     );
+    let failed = |error: ClientError| failure(&error, &client, output);
     if output.json {
-        let body = context.request_raw(&client, Method::Get, &path, None)?;
+        let body = client.send_raw(Method::Get, &path, None).map_err(failed)?;
         return Output::raw(&body);
     }
-    let answer = context.request(&client, Method::Get, &path, None)?;
+    let answer = client.send(Method::Get, &path, None).map_err(failed)?;
     let render = |message: ViewMsg| output.render(&Msg::View(message));
     let mut lines = vec![render(ViewMsg::UsageHeader {
         since: when(&answer["window"]["since"]).unwrap_or_else(|| "—".to_owned()),
@@ -152,6 +153,35 @@ fn columns(header: &str) -> Vec<String> {
 
 fn text(value: &Value) -> String {
     value.as_str().map_or_else(|| "—".to_owned(), sanitize_line)
+}
+
+/// `usage`'s failure. andromedad keeps no per-session history in v0.2.0:
+/// `--by session` and `--session` get its 400
+/// `per_session_usage_not_recorded`, said plainly instead of as a bad
+/// request (coordinator, 2026-12-14). Exit 1, as for any 400 (T10 §4.4).
+fn failure(error: &ClientError, client: &Client, output: Output) -> CliError {
+    if per_session_unrecorded(error) {
+        CliError {
+            exit: exit::RUNTIME,
+            code: error.code().map(str::to_owned),
+            message: output.render(&Msg::View(ViewMsg::UsagePerSessionUnrecorded)),
+            causes: Vec::new(),
+        }
+    } else {
+        CliError::from_client(error, client, output)
+    }
+}
+
+/// andromedad's answer to a per-session question it cannot answer in this
+/// version: 400 with `details.reason` `per_session_usage_not_recorded`.
+fn per_session_unrecorded(error: &ClientError) -> bool {
+    matches!(error, ClientError::Http(failure)
+        if failure.status == 400
+            && failure
+                .details
+                .as_ref()
+                .and_then(|details| details["reason"].as_str())
+                == Some("per_session_usage_not_recorded"))
 }
 
 /// The budget's name: today, this month, a session by 8 characters, ….

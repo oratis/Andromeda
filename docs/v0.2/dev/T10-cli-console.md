@@ -904,7 +904,10 @@ $ andromeda audit verify
 - 与 F05 的示例不同的地方：按会话分组时没有调用、执行墙钟与出网三列（T05 §4.11.4 的行里没有这些维度，它们在会话预算的 `used` 里）；各种分组共用一套列。
 - #263 评审后：价格表关闭时预算表的花费一栏写 `—`（与行、合计一致；没人记录过的值不写成 `$0.00`，ADR 0007）；进度条在 `u128` 里算，上限接近 `u64::MAX` 也不溢出；
   `harness describe --component` 在 `--json` 时同样生效（只输出该组件的条目，未知组件退出 7）。谁能调用以守护进程为准（见上表）。
-- 尚未：`andromedad` 还没有接上 `/v2/usage`，对真守护进程今天得到 404（退出 7）。
+- **按会话的用量**（协调方 2026-12-14 裁定）：v0.2.0 的内核账本不按会话、按小时保存数据，`--by session` 与 `--session` 得到 400 `bad_request`、`details.reason` 为 `per_session_usage_not_recorded`。
+  CLI 照实说明：“这个版本的 andromedad 不记录按会话的用量历史，所以 `--by session` 与 `--session` 无法回答；请看 `andromeda usage` 的合计（按服务商、模型或天）”，退出 1（同其他 400，§4.4）；
+  `--json` 时同一说明进 stderr 的错误行（`"error":"bad_request"`），stdout 为空。别的 400 照常解释。记录按会话的用量是 v0.2.x 的后续。测试 `tests/views.rs` 的 `per_session_usage_is_said_to_be_unrecorded`。
+- 尚未：`andromedad` 还没有接上 `/v2/usage`（随 Track A 的发布项 41 接上），对真守护进程今天得到 404（退出 7）。
 
 #### 4.6.6 `services`、`stop`、`resume`、`session`
 

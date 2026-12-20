@@ -1252,6 +1252,9 @@ pub(crate) enum ViewMsg {
         attribution: String,
         pricing: bool,
     },
+    /// `--by session` or `--session`: andromedad keeps no per-session
+    /// history in this version (400 `per_session_usage_not_recorded`).
+    UsagePerSessionUnrecorded,
     /// The budgets' header, tab-separated.
     BudgetsHeader,
     BudgetToday,
@@ -3147,6 +3150,7 @@ mod tests {
             },
             Msg::View(view) => match view {
                 ViewMsg::UsageHeader { .. } => "View::UsageHeader",
+                ViewMsg::UsagePerSessionUnrecorded => "View::UsagePerSessionUnrecorded",
                 ViewMsg::BudgetsHeader => "View::BudgetsHeader",
                 ViewMsg::BudgetToday => "View::BudgetToday",
                 ViewMsg::BudgetMonth => "View::BudgetMonth",
@@ -3994,6 +3998,7 @@ mod tests {
         "View::RowsTitle",
         "View::Total",
         "View::UsageHeader",
+        "View::UsagePerSessionUnrecorded",
         "WhoamiLine",
     ];
 
@@ -4696,6 +4701,7 @@ mod tests {
             })
         }));
         let mut views = vec![
+            ViewMsg::UsagePerSessionUnrecorded,
             ViewMsg::UsageHeader {
                 since: "2026-12-03 00:00 UTC".into(),
                 attribution: "unattributed".into(),

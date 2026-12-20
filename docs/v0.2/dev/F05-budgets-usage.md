@@ -224,8 +224,9 @@ c0a4e1f2  heartbeat     6/200      51k/4M        2k/400k      9/1000     40s/180
 `估算` 列是用量靠保守估计入账的请求数（T05 §4.8.1），非零说明该服务商没返回用量或返回不完整。
 以 harness 身份调用时只看得到全局预算与自己的会话；只读接口（viewer）不能按会话查看（T05 §4.11.4）。
 
-**v0.2.0 不记录按会话的用量历史**：账本只有按服务商、模型的小时合计，没有会话。`andromeda usage --by session`（以及 `--session`）在 v0.2.0 说明“本版本不记录”，
-守护进程对 operator、host 的这种问法答 400 `bad_request`、`details.reason` 为 `per_session_usage_not_recorded`。记录按会话的历史是 v0.2.x 的工作项。
+**v0.2.0 不记录按会话的用量历史（协调方 2026-12-14 裁定）**：账本只有按服务商、模型的小时合计，没有会话，所以 `--by session` 与 `--session` 还回答不了：
+守护进程对 operator、host 的这种问法答 400 `bad_request`（`details.reason = "per_session_usage_not_recorded"`），CLI 说明“这个版本不记录按会话的用量历史”
+并指向不按会话的合计，退出码非零（T10 §4.6.5）。上面 `--by session` 的示例是记录之后的样子，记录按会话的用量是 v0.2.x 的工作项。
 
 ### 3.8 价格表（可选，默认关闭）
 

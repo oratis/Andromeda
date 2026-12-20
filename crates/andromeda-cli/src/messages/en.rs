@@ -1527,6 +1527,11 @@ fn chain_problem(problem: ChainProblem) -> &'static str {
 
 fn view(message: &ViewMsg) -> String {
     match message {
+        ViewMsg::UsagePerSessionUnrecorded => "per-session usage history isn't recorded in this \
+                                               version of andromedad, so --by session and \
+                                               --session cannot be answered; see the totals of \
+                                               andromeda usage (by provider, model or day)"
+            .to_owned(),
         ViewMsg::UsageHeader {
             since,
             attribution,
