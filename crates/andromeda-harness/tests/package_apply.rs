@@ -1080,12 +1080,14 @@ async fn packages_present_queries_every_install() {
 }
 
 /// An unreadable answer before the apply counts as present: the undo
-/// leaves that package alone.
+/// leaves that package alone. The query ran (dpkg `iF `: half configured);
+/// one that could not run fails the apply instead (release item 57, part 3:
+/// this test used a refused query, which was the bug).
 #[tokio::test]
 async fn an_unknown_answer_before_the_apply_keeps_the_package() {
     let plan = plan("", "[[apt]]\nname = \"jq\"");
     let fake = Fake::failing(&[], |call| match call {
-        Call::Exec(j) if j.purpose == Purpose::Query => Some(refused("sandbox_unavailable")),
+        Call::Exec(j) if j.purpose == Purpose::Query => Some(exited(0, "iF \n", "")),
         _ => None,
     });
     let report = apply(&plan, &fake).await;
@@ -1524,4 +1526,122 @@ async fn a_withdrawn_channel_from_the_runner_fails_the_apply() {
     );
     assert_eq!(report.deferred, Vec::<Step>::new());
     assert!(!fake.has("npm:left-pad"), "nothing after the failure ran");
+}
+
+/// A failed run's executor error, as a query that could not run reports it.
+fn exit_error(code: &str) -> ExitError {
+    ExitError {
+        code: code.into(),
+        step: None,
+        message: code.into(),
+    }
+}
+
+/// Release item 57, part 3: a query before the apply that could not run
+/// fails the apply before any step (`query_not_run`, with the query's
+/// error): not started, failed to start (`spawn_failed`, exit 125, an
+/// error), killed, and lost. Probing stops at it, `found` ends with it as
+/// `unknown`, the recorder is not called, and nothing is installed (counted
+/// as present, the package would have been installed and left by the undo).
+#[tokio::test]
+async fn a_query_that_could_not_run_fails_the_apply_before_any_step() {
+    let cases: Vec<(&str, RunOutcome, Option<ExitError>)> = vec![
+        (
+            "not started",
+            refused("helper_unavailable"),
+            Some(exit_error("helper_unavailable")),
+        ),
+        (
+            "failed to start",
+            RunOutcome::new(RunStatus::Exec {
+                reason: ExitReason::SpawnFailed,
+                exit_code: Some(125),
+                error: Some(exit_error("spawn_failed")),
+            }),
+            Some(exit_error("spawn_failed")),
+        ),
+        (
+            "killed",
+            RunOutcome::new(RunStatus::Exec {
+                reason: ExitReason::Killed,
+                exit_code: None,
+                error: None,
+            }),
+            None,
+        ),
+        ("lost", RunOutcome::new(RunStatus::Lost), None),
+    ];
+    for (what, outcome, want) in cases {
+        let plan = plan(MIXED_OLD, MIXED_NEW);
+        let runner = Fake::failing(&[], move |call| {
+            matches!(call, Call::Exec(j) if j.purpose == Purpose::Query).then(|| outcome.clone())
+        });
+        let mut recorded = 0;
+        let report = apply_recorded(&plan, &runner, AptChannel::Available, |_| {
+            recorded += 1;
+            Ok(())
+        })
+        .await;
+        let failure = report.failure.clone().expect(what);
+        assert_eq!(failure.reason, FailureReason::QueryNotRun, "{what}");
+        assert_eq!(failure.error, want, "{what}: the query's error");
+        assert!(runner.changes().is_empty(), "{what}: no step ran");
+        assert!(report.ran.is_empty(), "{what}");
+        assert_eq!(report.not_run, plan.steps(), "{what}");
+        assert_eq!(report.found.len(), 1, "{what}: probing stops at it");
+        assert_eq!(report.found[0].presence, Presence::Unknown, "{what}");
+        assert_eq!(recorded, 0, "{what}: nothing ran, nothing to record");
+        assert!(report.new.is_empty() && !runner.has("apt:jq"), "{what}");
+    }
+}
+
+/// A query that ran and answered ambiguously (dpkg `iU `: unpacked, not
+/// configured) is not one that could not run: it still counts as present,
+/// so the apply goes ahead and the package is not new (the undo leaves it).
+#[tokio::test]
+async fn an_ambiguous_query_answer_still_counts_as_present() {
+    let plan = plan("", "[[apt]]\nname = \"jq\"");
+    let runner = Fake::failing(&[], |call| {
+        matches!(call, Call::Exec(j) if j.purpose == Purpose::Query).then(|| exited(0, "iU \n", ""))
+    });
+    let report = apply(&plan, &runner).await;
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(report.found[0].presence, Presence::Unknown);
+    assert!(runner.has("apt:jq"), "the apply went ahead");
+    assert!(report.new.is_empty(), "counted as present: not new");
+}
+
+/// Release item 57, part 3: with the channel known closed, an apt package's
+/// install is deferred to the next start, so it is not queried at all (its
+/// query would fail here) and `found` does not list it; the apply goes
+/// ahead, its apt steps deferred and its npm install run.
+#[tokio::test]
+async fn a_closed_channel_skips_the_queries_of_deferred_apt_installs() {
+    let plan = plan("", "[[apt]]\nname = \"jq\"\n[[npm]]\nname = \"left-pad\"");
+    let runner = Fake::failing(&[], |call| match call {
+        Call::Exec(j) if j.purpose == Purpose::Query && j.argv[0] == "/usr/bin/dpkg-query" => {
+            Some(refused("sandbox_unavailable"))
+        }
+        _ => None,
+    });
+    let report = apply_recorded(&plan, &runner, AptChannel::Closed, |_| Ok(())).await;
+    assert!(report.ok(), "{report:?}");
+    assert!(
+        !runner
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Exec(j) if j.argv[0] == "/usr/bin/dpkg-query")),
+        "the deferred apt install is never queried"
+    );
+    assert_eq!(
+        report
+            .found
+            .iter()
+            .map(|f| f.package.name.as_str())
+            .collect::<Vec<_>>(),
+        ["left-pad"]
+    );
+    assert_eq!(report.deferred.len(), 2, "{:?}", report.deferred);
+    assert!(runner.has("npm:left-pad") && !runner.has("apt:jq"));
+    assert_eq!(names(&report.new), ["Npm:left-pad"]);
 }
