@@ -239,6 +239,7 @@ fn explained(output: Output, error: &StateError) -> CliError {
         StateError::Pending(_) => (exit::CONFLICT, StateMsg::Pending { error: text }),
         StateError::Audit(_) => (exit::RUNTIME, StateMsg::AuditRefused { error: text }),
         StateError::Refused(_) => (exit::RUNTIME, StateMsg::Refused { error: text }),
+        StateError::Unfinished(_) => (exit::RUNTIME, StateMsg::Unfinished { error: text }),
         StateError::LisaInUse(classes) => (
             exit::CONFLICT,
             StateMsg::LisaInUse {

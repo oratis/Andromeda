@@ -1768,10 +1768,12 @@ fn doctor(message: &DoctorMsg) -> String {
         }
         DoctorMsg::Egress { value } => match value.as_str() {
             "enforced" => "outbound network enforced".to_owned(),
-            "cooperative" => {
-                "outbound network cooperative: the allowlist is not enforced by the kernel"
-                    .to_owned()
-            }
+            "cooperative" => "outbound network cooperative: the allowlist is not enforced by the \
+                              kernel, and LISA's subagents, task-engine runs and scheduled \
+                              heartbeats can fetch a URL with a literal IP address directly, \
+                              outside the proxy (give the container CAP_NET_ADMIN before it \
+                              handles untrusted content)"
+                .to_owned(),
             other => format!("outbound network {other}: nothing controls outbound traffic"),
         },
         DoctorMsg::LimitsDelegated => "cgroup limits delegated".to_owned(),
@@ -3436,6 +3438,7 @@ fn state(message: &StateMsg) -> String {
             "the audit record cannot be written: {error}; nothing was done (--without-audit writes it to logs/rescue.log instead)"
         ),
         StateMsg::Refused { error } => format!("refused: {error}"),
+        StateMsg::Unfinished { error } => format!("not finished: {error}"),
         StateMsg::Verify { error } => format!("verification failed: {error}"),
         StateMsg::Version { error } => format!("not an archive this release can import: {error}"),
         StateMsg::Target { error } => format!("this volume cannot take an import: {error}"),

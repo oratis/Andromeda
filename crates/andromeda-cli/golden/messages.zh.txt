@@ -590,7 +590,7 @@
 [Doctor::NoSandbox] 没有沙箱后端：命令无法被约束
 [Doctor::Sandbox] linux-landlock，特性：uid_separation、landlock、seccomp
 [Doctor::Egress] 出网控制 enforced
-[Doctor::Egress] 出网控制 cooperative：允许清单不由内核强制
+[Doctor::Egress] 出网控制 cooperative：允许清单不由内核强制，LISA 的子代理、任务引擎运行与定时心跳可以绕过代理直连 IP 字面量的 URL（处理不可信内容之前请给容器加 CAP_NET_ADMIN）
 [Doctor::Egress] 出网控制 none：出站流量不受控制
 [Doctor::LimitsDelegated] cgroup 限额已委派
 [Doctor::LimitsNotDelegated] cgroup 未委派：每次执行的 cgroup 限额与批准来源检查第 2 条都不可用（限额退回 rlimit）。默认的 Docker 容器无法委派；请改用 VM 单元（Delegate=yes），或把 [spawner] cgroup_base 设为一个属 root、cpu、memory 与 pids 控制器可用的子树
@@ -964,6 +964,7 @@
 [State::Unaudited] 审计记录写不进去（disk full）；因为给了 --without-audit，已改写到 logs/rescue.log
 [State::AuditRefused] 审计记录写不进去：disk full；什么都没做（--without-audit 会改写到 logs/rescue.log）
 [State::Refused] 拒绝：lisa/x is a Symlink
+[State::Unfinished] 尚未完成：the import is in place, but its leftovers in /tmp/t/home/.import-5e0c.done could not be removed (busy); clear the cause, then run `sudo andromeda state import --resume`
 [State::Verify] 校验未通过：the tree digest is 1; EXPORT.json says 2
 [State::Version] 不是本版本能导入的导出包：export format 2 (this release reads 1)
 [State::Target] 这个卷不能接受导入：the target volume has usage records
