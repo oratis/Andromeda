@@ -470,8 +470,11 @@ fn tool_run_homes(
         ));
         match make(&dir) {
             Ok(()) => {
-                std::fs::write(&record, format!("{}\n", dir.display()))
-                    .map_err(|e| format!("{}: {e}", record.display()))?;
+                // Unrecorded, nothing would remove it (#465 review NOTE).
+                if let Err(e) = std::fs::write(&record, format!("{}\n", dir.display())) {
+                    let _ = std::fs::remove_dir(&dir);
+                    return Err(format!("{}: {e}", record.display()));
+                }
                 return Ok(dir);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -544,5 +547,10 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         config,
     )
     .await
+    .inspect(|service| {
+        if let Some(why) = service.tool_run_homes_unusable() {
+            tracing::warn!(%why, "the tool runs' HOME parent is unusable: tool runs are refused");
+        }
+    })
     .map_err(|e| e.to_string())
 }
