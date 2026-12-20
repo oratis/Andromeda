@@ -591,6 +591,9 @@ fn drift_that_could_not_be_put_back_fails() {
     routes[0].2["drift"] = json!({"escalated": true, "since": "2026-12-20T09:00:00Z",
         "unreverted": 2, "truncated": 0, "checked_at": chrono::Utc::now().to_rfc3339(),
         "interval_seconds": 30, "adoption_held": null, "adoption_held_since": null});
+    // The drift lookup's audit, in place of factory_update's (which then
+    // finds no image update and skips).
+    routes.retain(|(path, ..)| *path != "/v2/audit");
     routes.push((
         "/v2/audit",
         StatusCode::OK,
@@ -626,7 +629,7 @@ fn drift_that_could_not_be_put_back_fails() {
     let asked = seen.lock().unwrap().clone();
     let audit: Vec<&String> = asked
         .iter()
-        .filter(|uri| uri.starts_with("/v2/audit?"))
+        .filter(|uri| uri.starts_with("/v2/audit?") && uri.contains("kind=drift.reverted"))
         .collect();
     assert_eq!(audit.len(), 1, "{asked:?}");
     for part in [
@@ -673,6 +676,8 @@ fn drift_failure_names_are_sanitized_and_fall_back_to_the_count() {
     routes[0].2["drift"] = json!({"escalated": true, "since": "2026-12-20T09:00:00Z",
         "unreverted": 2, "truncated": 0, "checked_at": chrono::Utc::now().to_rfc3339(),
         "interval_seconds": 30, "adoption_held": null, "adoption_held_since": null});
+    // Each case's audit answer replaces factory_update's.
+    routes.retain(|(path, ..)| *path != "/v2/audit");
     let path = bin();
     let line_of = |stdout: &str| {
         stdout
