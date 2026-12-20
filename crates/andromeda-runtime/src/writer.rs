@@ -69,6 +69,9 @@ pub struct Assigned {
     pub log: LogId,
     pub seq: u64,
     pub hash: String,
+    /// Where its log ends after it (bytes): the audit log decides rotation
+    /// from it without asking the writer (T03-18).
+    pub offset: u64,
 }
 
 /// What a record builder sees: its own `seq` and `prev`, and the records
@@ -197,6 +200,9 @@ pub struct Stats {
     pub batches: AtomicU64,
     pub syncs: AtomicU64,
     pub records: AtomicU64,
+    /// `heads()` answered: the audit log asks only when an append crosses a
+    /// threshold (T03-18).
+    pub heads: AtomicU64,
 }
 
 type AckSender = oneshot::Sender<Result<Ack, WriterError>>;
@@ -705,6 +711,7 @@ impl State {
                 let _ = reply.send(result);
             }
             Command::Heads(reply) => {
+                self.stats.heads.fetch_add(1, Ordering::Relaxed);
                 let _ = reply.send(
                     self.logs
                         .iter()
@@ -810,6 +817,7 @@ impl State {
                         log: append.log.clone(),
                         seq: head.seq,
                         hash: head.hash,
+                        offset: head.offset,
                     });
                     #[cfg(feature = "fault-injection")]
                     if fires(&self.faults.kill_after_writes) {

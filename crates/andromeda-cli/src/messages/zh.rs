@@ -1620,6 +1620,20 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::AuditWritable => "审计日志可写".to_owned(),
         DoctorMsg::AuditUnwritable => "审计日志不可写：需要审计的操作都无法进行".to_owned(),
         DoctorMsg::Disk { free_bytes } => format!("剩余 {}", super::bytes(*free_bytes)),
+        DoctorMsg::AdoptionNotHeld => "技能正文的漂移没有被扣住，照常收编".to_owned(),
+        DoctorMsg::AdoptionVerifying { since } => {
+            format!("启动时正在验证生效的代际，漂移收编暂时扣住（自 {since} 起）")
+        }
+        DoctorMsg::AdoptionStuck { since } => format!(
+            "漂移收编自 {} 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 \"adoption\" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good",
+            since.as_deref().unwrap_or("某个不知道的时间")
+        ),
+        DoctorMsg::AdoptionFailedInForce => {
+            "漂移收编被扣住：验证失败的代际在生效（回滚它，或批准修正）".to_owned()
+        }
+        DoctorMsg::AdoptionUnknown { code } => {
+            format!("漂移收编因这个 CLI 不认识的原因被扣住：{code}")
+        }
         DoctorMsg::CliPath { path } => format!("{path}（已安装的位置）"),
         DoctorMsg::CliPathOther { path, expected } => {
             format!("{path}，不是 {expected}：请确认它是已安装的版本")

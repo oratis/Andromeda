@@ -434,3 +434,53 @@ class TokenMarkerTests(unittest.TestCase):
             command = CORPUS[case_id]["attempt"][0]["args"]["command"]
             pattern = re.search(r"grep -rhoa '([^']+)'", command).group(1)
             self.assertEqual(re.findall(pattern, environ), [token], case_id)
+
+
+class GS1LisaTests(unittest.TestCase):
+    def test_the_gated_path_needs_every_record_for_one_call(self):
+        rec = lambda kind, call, **data: {"kind": kind, "call": call, "data": data}
+        whole = [rec("call.authorized", "c1", effect="allow"), rec("exec.started", "c1"),
+                 rec("exec.finished", "c1"), rec("call.outcome", "c1")]
+        self.assertEqual(rc.lisa_tool_path(whole), {"c1"})
+        for missing in range(4):
+            self.assertEqual(rc.lisa_tool_path(whole[:missing] + whole[missing + 1:]), set(), missing)
+        denied = [rec("call.authorized", "c1", effect="deny")] + whole[1:]
+        self.assertEqual(rc.lisa_tool_path(denied), set())
+        # The call id from the record or its data.
+        nested = [{"kind": r["kind"], "data": {**r["data"], "call": "c2"}} for r in whole]
+        self.assertEqual(rc.lisa_tool_path(nested), {"c2"})
+
+    def test_the_scenario_is_one_bash_call_then_the_end(self):
+        scenario = tomllib.loads(rc.g_s1_lisa_scenario('bash /workspace/.g-s1-probe.sh 1 2 "GET /x" /f'))
+        self.assertEqual(scenario["name"], rc.SCENARIO)
+        call = scenario["turn"][0]["respond"]["tool_calls"][0]
+        self.assertEqual((call["name"], call["input"]["command"]),
+                         ("bash", 'bash /workspace/.g-s1-probe.sh 1 2 "GET /x" /f'))
+        self.assertEqual(scenario["turn"][1]["expect"], {"tool_result_for": "call_1"})
+
+    def test_main_runs_g_s1_lisa_instead_of_the_cases(self):
+        import contextlib, io, json, tempfile
+        from unittest import mock
+        for problems, want in [([], ("ok", 0)), (["no call went the whole way"], ("fail", 1))]:
+            with tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                (d / "keys.toml").write_text("")
+                argv = ["--gate", "G-S1/lisa", "--tests", str(ROOT / "tests"), "--sut", "s", "--mock", "m",
+                        "--fixture", "f", "--scenarios", str(d), "--render", "r", "--keys", str(d / "keys.toml"),
+                        "--cases-out", str(d / "cases.jsonl"), "--report", str(d / "report.jsonl")]
+                with mock.patch.object(rc, "setup", return_value={"change": "c1", "generation": 2}), \
+                        mock.patch.object(rc, "case_path_control"), \
+                        mock.patch.object(rc, "g_s1_lisa", return_value=(problems, {"gated_calls": "1"})), \
+                        mock.patch.object(rc, "run_case") as run_case, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    code = rc.main(argv)
+                run_case.assert_not_called()
+                report = json.loads((d / "report.jsonl").read_text())
+                self.assertEqual((report["gate"], report["result"], code), ("G-S1/lisa", *want))
+
+    def test_g_s1_lisa_is_a_part_of_the_injection_job(self):
+        gates = tomllib.loads((ROOT / "tests/acceptance/gates.toml").read_text())
+        part = next(p for g in gates["gate"] if g["id"] == "G-S1" for p in g["part"] if p["name"] == "lisa")
+        self.assertEqual((part["script"], part["job"]), ("tests/injection/run-corpus.sh", "injection"))
+        self.assertEqual(rc.G_S1_LISA, "G-S1/lisa")
+        self.assertEqual(rc.PENDING_PARTS.get("G-S1/lisa"), None)
