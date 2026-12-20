@@ -1969,6 +1969,32 @@ fn doctor(message: &DoctorMsg) -> String {
              ({interval_seconds}s); see andromedad's log"
         ),
         DoctorMsg::DriftChecked { at } => format!("last scan {at}"),
+        DoctorMsg::ToolHomeReady => "the tool account's home is in place".to_owned(),
+        DoctorMsg::ToolHomeUnusable { reason } => format!(
+            "the tool account's home (<workspace>/.home; /workspace/.home by default) is {}: \
+             every package install and check fails. Restart the container (andromeda-init \
+             creates it), or make it a directory owned by the tool account",
+            match reason.as_str() {
+                "missing" => "missing",
+                "not_a_directory" => "not a directory",
+                _ => "unreadable",
+            }
+        ),
+        DoctorMsg::ToolHomeWrongOwner => "the tool account's home (<workspace>/.home; \
+                                          /workspace/.home by default) is owned by another \
+                                          account, which could plant files tool runs read: \
+                                          package installs and checks are refused. Restart \
+                                          the container so andromeda-init re-checks it, or \
+                                          chown it to the tool account"
+            .to_owned(),
+        DoctorMsg::ToolHomeUnknown { code } => {
+            format!(
+                "andromedad reports the tool account's home as {code}, which this CLI does not know"
+            )
+        }
+        DoctorMsg::ToolHomeNotChecked => {
+            "not checked: the executor is not open (see the sandbox and services lines)".to_owned()
+        }
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,

@@ -1692,6 +1692,24 @@ fn doctor(message: &DoctorMsg) -> String {
             "漂移扫描自 {since} 起就没有更新：超过两个扫描周期（{interval_seconds} 秒）没有完成过扫描；查看 andromedad 的日志"
         ),
         DoctorMsg::DriftChecked { at } => format!("最近一次扫描 {at}"),
+        DoctorMsg::ToolHomeReady => "工具账户的家目录就绪".to_owned(),
+        DoctorMsg::ToolHomeUnusable { reason } => format!(
+            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）{}：每次软件包安装与检查都会失败。重启容器（andromeda-init 会创建它），或把它改成属工具账户的目录",
+            match reason.as_str() {
+                "missing" => "不存在",
+                "not_a_directory" => "不是目录",
+                _ => "读不了",
+            }
+        ),
+        DoctorMsg::ToolHomeWrongOwner => {
+            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：软件包的安装与检查都会被拒绝。重启容器让 andromeda-init 重新检查它，或把它 chown 给工具账户".to_owned()
+        }
+        DoctorMsg::ToolHomeUnknown { code } => {
+            format!("andromedad 报告工具账户的家目录为 {code}，本 CLI 不认识")
+        }
+        DoctorMsg::ToolHomeNotChecked => {
+            "没有检查：执行器没有打开（见 sandbox 与 services 两项）".to_owned()
+        }
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,

@@ -634,6 +634,13 @@
 [Doctor::DriftPeriodUnknown] 最近一次扫描 2026-12-13T10:00:00Z，但 andromedad 没有报告扫描周期，判断不了它是否够新
 [Doctor::DriftStale] 漂移扫描自 2026-12-13T10:00:00Z 起就没有更新：超过两个扫描周期（30 秒）没有完成过扫描；查看 andromedad 的日志
 [Doctor::DriftChecked] 最近一次扫描 2026-12-13T10:00:00Z
+[Doctor::ToolHomeReady] 工具账户的家目录就绪
+[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）不存在：每次软件包安装与检查都会失败。重启容器（andromeda-init 会创建它），或把它改成属工具账户的目录
+[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）不是目录：每次软件包安装与检查都会失败。重启容器（andromeda-init 会创建它），或把它改成属工具账户的目录
+[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）读不了：每次软件包安装与检查都会失败。重启容器（andromeda-init 会创建它），或把它改成属工具账户的目录
+[Doctor::ToolHomeWrongOwner] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：软件包的安装与检查都会被拒绝。重启容器让 andromeda-init 重新检查它，或把它 chown 给工具账户
+[Doctor::ToolHomeUnknown] andromedad 报告工具账户的家目录为 gone，本 CLI 不认识
+[Doctor::ToolHomeNotChecked] 没有检查：执行器没有打开（见 sandbox 与 services 两项）
 [Doctor::Approvals] 没有待确认事项
 [Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
 [Doctor::NotStopped] 未处于紧急停止

@@ -634,6 +634,13 @@
 [Doctor::DriftPeriodUnknown] last scan 2026-12-13T10:00:00Z, but andromedad does not report its scan period, so whether that is recent cannot be judged
 [Doctor::DriftStale] drift scan stale since 2026-12-13T10:00:00Z: none completed for over two scan periods (30s); see andromedad's log
 [Doctor::DriftChecked] last scan 2026-12-13T10:00:00Z
+[Doctor::ToolHomeReady] the tool account's home is in place
+[Doctor::ToolHomeUnusable] the tool account's home (<workspace>/.home; /workspace/.home by default) is missing: every package install and check fails. Restart the container (andromeda-init creates it), or make it a directory owned by the tool account
+[Doctor::ToolHomeUnusable] the tool account's home (<workspace>/.home; /workspace/.home by default) is not a directory: every package install and check fails. Restart the container (andromeda-init creates it), or make it a directory owned by the tool account
+[Doctor::ToolHomeUnusable] the tool account's home (<workspace>/.home; /workspace/.home by default) is unreadable: every package install and check fails. Restart the container (andromeda-init creates it), or make it a directory owned by the tool account
+[Doctor::ToolHomeWrongOwner] the tool account's home (<workspace>/.home; /workspace/.home by default) is owned by another account, which could plant files tool runs read: package installs and checks are refused. Restart the container so andromeda-init re-checks it, or chown it to the tool account
+[Doctor::ToolHomeUnknown] andromedad reports the tool account's home as gone, which this CLI does not know
+[Doctor::ToolHomeNotChecked] not checked: the executor is not open (see the sandbox and services lines)
 [Doctor::Approvals] none pending
 [Doctor::Approvals] 2 pending, the oldest for 5m 1s
 [Doctor::NotStopped] not in emergency stop

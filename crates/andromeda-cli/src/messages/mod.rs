@@ -2556,6 +2556,21 @@ pub(crate) enum DoctorMsg {
     DriftChecked {
         at: String,
     },
+    /// `health.executor.tool_home` null with the executor open.
+    ToolHomeReady,
+    /// The tool account's home is `missing`, `not_a_directory` or
+    /// `unreadable` (release item 57): package runs and checks fail.
+    ToolHomeUnusable {
+        reason: String,
+    },
+    /// The tool account's home is owned by another account.
+    ToolHomeWrongOwner,
+    /// A `tool_home` this CLI does not know, shown as given.
+    ToolHomeUnknown {
+        code: String,
+    },
+    /// The executor is not open: the home was not checked.
+    ToolHomeNotChecked,
     Approvals {
         pending: u64,
         oldest_seconds: Option<u64>,
@@ -6052,6 +6067,11 @@ mod tests {
             DoctorMsg::GenerationUnverified { .. } => "GenerationUnverified",
             DoctorMsg::GenerationUnreported { .. } => "GenerationUnreported",
             DoctorMsg::DriftUnreverted { .. } => "DriftUnreverted",
+            DoctorMsg::ToolHomeReady => "ToolHomeReady",
+            DoctorMsg::ToolHomeUnusable { .. } => "ToolHomeUnusable",
+            DoctorMsg::ToolHomeWrongOwner => "ToolHomeWrongOwner",
+            DoctorMsg::ToolHomeUnknown { .. } => "ToolHomeUnknown",
+            DoctorMsg::ToolHomeNotChecked => "ToolHomeNotChecked",
             DoctorMsg::DriftEscalated { .. } => "DriftEscalated",
             DoctorMsg::DriftNotVerified => "DriftNotVerified",
             DoctorMsg::DriftUnreadable => "DriftUnreadable",
@@ -6208,6 +6228,11 @@ mod tests {
         "Summary",
         "TerminalGroupWritable",
         "TerminalPrivate",
+        "ToolHomeNotChecked",
+        "ToolHomeReady",
+        "ToolHomeUnknown",
+        "ToolHomeUnusable",
+        "ToolHomeWrongOwner",
         "Unreachable",
     ];
 
@@ -6558,6 +6583,21 @@ mod tests {
             DoctorMsg::DriftChecked {
                 at: "2026-12-13T10:00:00Z".into(),
             },
+            DoctorMsg::ToolHomeReady,
+            DoctorMsg::ToolHomeUnusable {
+                reason: "missing".into(),
+            },
+            DoctorMsg::ToolHomeUnusable {
+                reason: "not_a_directory".into(),
+            },
+            DoctorMsg::ToolHomeUnusable {
+                reason: "unreadable".into(),
+            },
+            DoctorMsg::ToolHomeWrongOwner,
+            DoctorMsg::ToolHomeUnknown {
+                code: "gone".into(),
+            },
+            DoctorMsg::ToolHomeNotChecked,
             DoctorMsg::Approvals {
                 pending: 0,
                 oldest_seconds: None,
