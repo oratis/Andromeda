@@ -563,6 +563,7 @@ async fn a_crash_is_recovered_and_a_broken_ledger_refused() {
                     requests: 1,
                     ..andromeda_core::Usage::default()
                 },
+                unpriced: false,
             },
             Utc::now(),
         )

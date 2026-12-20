@@ -1021,7 +1021,8 @@ andromedad 未运行，已取得状态卷锁。
   不拿默认值顶替（#424 评审）；导出与 `--resume` 不渲染，不受它影响。
 - 内容、校验与导入规则见 [F07 §5.3](./F07-recovery-update.md)：导出按描述符读、从不跟随链接；`state.exported` 与 `state.imported` 先写（`--without-audit` 时改写到 `logs/rescue.log`）；
   导入全程持有 `kernel/.lock`，暂存、全部校验通过、再查完能事先知道的一切（工作区为空、没有要挪开的挂载点、目标目录与暂存目录在同一个文件系统）之后才追加审计（每次导入只写一次），
-  按 journal 到位；移动失败时逐步撤回、目标卷回到导入之前；暂存目录改名 `….done` 之后的同步失败时如实说导入已到位、最后一步可能经不起崩溃，提示检查磁盘后 `--resume`，不撤回（#424 评审）；中途中断时 `--resume` 完成或撤销，journal 读不了时拒绝并保留暂存目录；暂存期间守护进程以 `import_pending` 拒绝启动；导入的当前代际置“待复核”。
+  按 journal 到位；移动失败时逐步撤回、目标卷回到导入之前；暂存目录改名 `….done` 之后的同步失败时如实说导入已到位、最后一步可能经不起崩溃，提示检查磁盘后 `--resume`，不撤回（#424 评审）；
+  这种“已到位、最后一步没做完”（同步失败或 `….done` 删不掉）是 `StateError::Unfinished`，消息以“not finished:”/“尚未完成：”开头，不说“refused”（#450 评审：导入已经完成，不是被拒）；中途中断时 `--resume` 完成或撤销，journal 读不了时拒绝并保留暂存目录；暂存期间守护进程以 `import_pending` 拒绝启动；导入的当前代际置“待复核”。
   导出时 LISA 文件与工作区里的链接（符号链接、硬链接、特殊文件）跳过并按 `link` 类计数，`kernel/` 与代际仓里的仍让导出拒绝；工作区里其他人可写的那一位不导出，导入时有这一位的拒绝。
 - **密钥**：v0.2 永不导出 `kernel/secrets/`、`kernel/keys/`，也永不导出 LISA 的凭据与配对文件（T11 §4.12.1 的清单，`lisa/` 与每个 `users/*/` 下，没有包含它们的选项），
   `EXPORT.json` 只记密钥名，输出按类给略去的个数、不列路径。代际内容原样导出，`channels.json`、`mcp.json` 里的字面密钥靠变更流程的密钥扫描（T08 校验，启发式）挡在仓外。
@@ -1543,7 +1544,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   `as_root_factory_reset_lisa_removes_lisas_own_directories`（属另一个 uid、`0700` 的 `memory/`、`soul/` 删掉，不留任何 `.andromeda-removing-*`，重跑删除 0 项）与
   `as_root_the_harness_group_must_be_the_kernel_accounts`（`LISA_HOME` 属内核账户不在的组 100 时，什么都不做就拒绝，连 `rescue.invoked` 也不写）。
   以 root 运行时（`run-root-tests-docker.sh`）状态卷属 `nobody`，同样的测试走真正的降权与补充组。
-  在线 `reset-routes` 经守护进程真正应用的端到端（`model.route` 验证通过、密钥不变，F07-A7）随 #378 的应用端到端补上。
+  在线 `reset-routes` 经守护进程真正应用的端到端（`model.route` 验证通过、密钥不变，F07-A7）在 `andromeda-daemon` 的 [`tests/e2e_apply.rs`](../../../crates/andromeda-daemon/tests/e2e_apply.rs)：`an_online_reset_routes_puts_the_factory_routes_back`，基础代际与 CLI 一样取 `GET /v2/generations?limit=1` 的 `current`；出厂不带默认路由时的同一重置是 `an_online_reset_routes_to_the_routeless_factory_skips_model_route`（T08 §6）。
 
 ### 4.9 消息目录
 
