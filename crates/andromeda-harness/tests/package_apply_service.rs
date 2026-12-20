@@ -850,3 +850,29 @@ async fn a_withdrawn_channel_fails_the_apply_through_the_service() {
             .all(|r| r.network == NetworkNeed::None)
     );
 }
+
+/// Release item 57: without the tool account's home (a fresh workspace
+/// before andromeda-init makes `.home`), the service refuses the first
+/// query (`tool_home_unavailable`) and the apply fails before any step with
+/// `query_not_run` carrying that error: nothing spawned, nothing installed.
+/// The other tests here make the home first, as init does; this one keeps
+/// the case that hid the bug (every query failed at the launcher's chdir).
+#[tokio::test]
+async fn a_missing_tool_home_fails_the_apply_before_any_step() {
+    let w = world(&["apt:jq", "npm-g:eslint"]).await;
+    std::fs::remove_dir(&w.home).unwrap();
+    let runner = ExecRunner::new(&w.service, runner_config(&w.home));
+    let plan = plan(&w.home);
+    let report = apply_recorded(&plan, &runner, AptChannel::Available, |_| Ok(())).await;
+    let failure = report.failure.as_ref().expect("the apply failed");
+    assert_eq!(failure.reason, FailureReason::QueryNotRun);
+    assert_eq!(
+        failure.error.as_ref().map(|e| e.code.as_str()),
+        Some("tool_home_unavailable")
+    );
+    assert!(report.ran.is_empty(), "{report:#?}");
+    assert_eq!(report.not_run, plan.steps());
+    assert_eq!(report.new, Vec::new());
+    assert_eq!(*w.helper.apt.lock().unwrap(), []);
+    assert!(w.helper.spawned.lock().unwrap().is_empty());
+}
