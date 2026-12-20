@@ -142,6 +142,10 @@ fn code(code: Code) -> &'static str {
             "No sandbox backend is available and degrading is not allowed: see `andromeda \
              doctor`."
         }
+        Code::ToolHomeUnavailable => {
+            "The tool account's home (<workspace>/.home) is not usable, so no executor run can \
+             start: `andromeda doctor` says why and how to fix it."
+        }
         Code::ApplyUnavailable => {
             "The approved change cannot take effect right now; it stays approved."
         }
@@ -2134,6 +2138,77 @@ fn doctor(message: &DoctorMsg) -> String {
              ({interval_seconds}s); see andromedad's log"
         ),
         DoctorMsg::DriftChecked { at } => format!("last scan {at}"),
+        DoctorMsg::ToolHomeReady => {
+            "the tool account's home is in place: a directory owned by agent, not writable by \
+             its group or by others"
+                .to_owned()
+        }
+        DoctorMsg::ToolHomeUnusable { reason } => {
+            let refused = "every executor run (agent commands, `andromeda exec`, package \
+                           steps) is refused with 503 tool_home_unavailable";
+            let home = "the tool account's home (<workspace>/.home; /workspace/.home by default)";
+            let restart = "restart the container (in a VM, `systemctl restart \
+                           andromeda-prepare.service`, or reboot)";
+            match reason.as_str() {
+                "missing" => format!(
+                    "{home} is missing: {refused}. To create it, {restart}: andromeda-init \
+                     creates it, owned by agent, mode 0700, once the workspace is mounted \
+                     (restarting andromedad alone does not). Where nothing runs andromeda-init, \
+                     create it as the tool account: `sudo -u agent mkdir -m 0700 \
+                     <workspace>/.home` (no root, and it fails rather than follow a link)"
+                ),
+                "not_a_directory" => format!(
+                    "{home} is not a directory (a file or a link): {refused}. andromeda-init \
+                     refuses to start with it: remove or rename the file or link at that path, \
+                     then {restart}, and andromeda-init creates the directory"
+                ),
+                _ => format!(
+                    "andromedad cannot inspect {home} (a permission or I/O error): {refused}. A \
+                     restart alone does not fix this: check the permissions and mounts of the \
+                     workspace volume (andromedad's account must be able to search the \
+                     workspace; its log has the error)"
+                ),
+            }
+        }
+        DoctorMsg::ToolHomeWrongOwner => "the tool account's home (<workspace>/.home; \
+                                          /workspace/.home by default) is owned by another \
+                                          account, which could plant files tool runs read: \
+                                          every executor run (agent commands, `andromeda \
+                                          exec`, package steps) is refused with 503 \
+                                          tool_home_unavailable. Inspect it, then move it \
+                                          aside or remove it, and restart the container (in \
+                                          a VM, `systemctl restart \
+                                          andromeda-prepare.service`, or reboot): \
+                                          andromeda-init creates a fresh one (it takes over \
+                                          only an empty \
+                                          one and refuses a non-empty one). Do not chown it: \
+                                          that would keep any files planted inside"
+            .to_owned(),
+        DoctorMsg::ToolHomeInsecureMode => "the tool account's home (<workspace>/.home; \
+                                       /workspace/.home by default) is writable by its group \
+                                       or by others, who could plant files tool runs read: \
+                                       every executor run (agent commands, `andromeda exec`, \
+                                       package steps) is refused with 503 \
+                                       tool_home_unavailable. Inspect it, then move it aside \
+                                       or remove it, and restart the container (in a VM, \
+                                       `systemctl restart andromeda-prepare.service`, or \
+                                       reboot): andromeda-init creates a fresh one, mode \
+                                       0700. Do not chmod it: that would keep \
+                                       any files planted inside"
+            .to_owned(),
+        DoctorMsg::ToolHomeUnknown { code } => {
+            format!(
+                "andromedad reports the tool account's home as {code}, which this CLI does not know"
+            )
+        }
+        DoctorMsg::ToolHomeExecutorClosed => "the executor is not open: no executor run can \
+                                              start, and the tool account's home was not \
+                                              checked (andromedad's log says why)"
+            .to_owned(),
+        DoctorMsg::ToolHomeNotReported => "andromedad does not report the tool account's home \
+                                           (older than release item 57, which a missing home \
+                                           broke): update it"
+            .to_owned(),
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,
@@ -3161,6 +3236,65 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::AuditBroken { error } => {
             format!("The audit chain does not verify: {error}. Nothing was changed.")
         }
+        RescueMsg::SessionsChecked {
+            sessions,
+            records,
+            broken,
+        } => {
+            if *broken == 0 {
+                format!("Session logs: {sessions} session(s), {records} record(s) verified: intact.")
+            } else {
+                format!(
+                    "Session logs: {sessions} session(s), {records} record(s) verified; {broken} \
+                     log(s) broken:"
+                )
+            }
+        }
+        RescueMsg::SessionBroken { session, code } => format!(
+            "  session {session}: {} ({})",
+            super::broken_log_code(*code),
+            session_code_en(*code)
+        ),
+        RescueMsg::SessionsTorn { sessions } => format!(
+            "{} log(s) end with an incomplete record, a write in progress or a torn tail startup \
+             recovery cuts (not damage, not verified): {}",
+            sessions.len(),
+            sessions.join(", ")
+        ),
+        RescueMsg::SidecarsMissing { count } => format!(
+            "{count} call-index file(s) missing (informational): an open session's are \
+             rewritten at its next start or when a lookup falls back to a full scan; a closed \
+             session's are not. Sessions closed before the call index never had them and are \
+             not counted."
+        ),
+        RescueMsg::IndexMismatch {
+            session,
+            block,
+            expected,
+            found,
+        } => {
+            let found = found.map_or_else(
+                || "the file holds no whole number of IDs or cannot be read".to_owned(),
+                |f| format!("{f} found"),
+            );
+            format!(
+                "The call index of session {session}, block {block}, does not match its log \
+                 ({expected} ID(s) expected, {found}). Informational: the log is intact. An open \
+                 session's file is rewritten at its next start or when a lookup falls back to a \
+                 full scan; a closed session's is never rewritten, and a file for no block is \
+                 never removed."
+            )
+        }
+        RescueMsg::SessionsKeyUnreadable { error } => format!(
+            "Cannot read the kernel's verifying key (kernel/keys/signing.key): {error}. No session \
+             log was verified."
+        ),
+        RescueMsg::SessionsUnreadable { error } => {
+            format!("Cannot list the session logs: {error}. No session log was verified.")
+        }
+        RescueMsg::SessionsNotIntact { broken, sessions } => {
+            format!("{broken} of {sessions} session log(s) do not verify. Nothing was changed.")
+        }
         RescueMsg::NothingToClear {
             target: RescueTarget::Stop,
         } => "There is no emergency stop to clear.".to_owned(),
@@ -3993,5 +4127,20 @@ fn console_act(message: &ConsoleMsg) -> String {
             " No confirmation code could be made: nothing can be approved".to_owned()
         }
         _ => String::new(),
+    }
+}
+
+pub(super) fn session_code_en(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "a record does not hash the one before it",
+        C::SeqGap => "records are missing, repeated or out of order",
+        C::InvalidRecord => "a line continues the chain but is not a session record",
+        C::UnreadableLine => "a line that is not JSON has records after it",
+        C::FoldError => "the records do not make one session",
+        C::MissingLog => "its checkpoint is there and its log is not",
+        C::SetAside => "it was set aside as corrupt earlier (kept as events.corrupt.jsonl)",
+        C::Unreadable => "the log could not be read",
+        C::SignatureInvalid => "an envelope or grant does not carry this kernel's signature",
     }
 }

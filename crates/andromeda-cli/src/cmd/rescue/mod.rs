@@ -59,13 +59,23 @@ use crate::output::{Output, sanitize_line};
 /// How long the health probe may take (T10 §4.8).
 const PROBE: Duration = Duration::from_secs(2);
 
+/// `rescue audit-verify`'s options.
+#[derive(Debug, clap::Args)]
+pub(crate) struct AuditVerify {
+    /// Also verify every session log, open and closed, end to end: the
+    /// chain, the fold and every envelope's signature (T03 §4.3.5).
+    #[arg(long)]
+    sessions: bool,
+}
+
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum RescueCommand {
     /// The state volume and what andromedad last said: generation, stop,
     /// safe mode, permissions, space, the last audit records.
     Status,
-    /// Verify the audit log's hash chain (read-only).
-    AuditVerify,
+    /// Verify the audit log's hash chain (read-only); with `--sessions`,
+    /// every session log as well.
+    AuditVerify(AuditVerify),
     /// Lift the emergency stop (`kernel/stopped`, `kernel/stopped.resuming`).
     ClearStop(Audited),
     /// Remove the safe-mode marker (F07 §5.1).
@@ -230,7 +240,9 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
     }
     let step = || match command {
         RescueCommand::Status => direct::status(output, lock.paths(), true, check),
-        RescueCommand::AuditVerify => direct::audit_verify(output, lock.paths()),
+        RescueCommand::AuditVerify(args) => {
+            direct::audit_verify(output, lock.paths(), args.sessions)
+        }
         RescueCommand::ClearStop(audited) => direct::clear(
             output,
             &lock,
@@ -292,8 +304,8 @@ fn never_started(
         RescueCommand::Status => as_account(output, &volume.account, || {
             direct::status(output, &volume.paths, false, check)
         }),
-        RescueCommand::AuditVerify => as_account(output, &volume.account, || {
-            direct::audit_verify(output, &volume.paths)
+        RescueCommand::AuditVerify(args) => as_account(output, &volume.account, || {
+            direct::audit_verify(output, &volume.paths, args.sessions)
         }),
         RescueCommand::ClearStop(_)
         | RescueCommand::ClearSafeMode(_)
@@ -325,10 +337,10 @@ fn online_step(context: &Context, command: &RescueCommand) -> Result<(), CliErro
         RescueCommand::Rollback(args) => reset::online_rollback(context, args.to.target(output)?),
         RescueCommand::ResetRoutes(_) => routes::online(context),
         // andromedad holds the lock; the chain is read only.
-        RescueCommand::AuditVerify => {
+        RescueCommand::AuditVerify(args) => {
             let volume = volume(output)?;
             as_account(output, &volume.account, || {
-                direct::audit_verify(output, &volume.paths)
+                direct::audit_verify(output, &volume.paths, args.sessions)
             })
         }
     }

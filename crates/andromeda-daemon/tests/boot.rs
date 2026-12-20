@@ -2577,6 +2577,24 @@ fn isolated(kernel: &Booted) {
         });
 }
 
+/// A harness that attests a sandbox (as the runtime's tests have it), so a
+/// write outside the workspace is asked about rather than refused for the
+/// isolation this host lacks (a harness write is checked against the
+/// harness's isolation, T02 step 7).
+fn harness_sandboxed(kernel: &Booted) {
+    let attestation: andromeda_core::IsolationAttestation = serde_json::from_value(
+        serde_json::json!({"level":"sandbox","features":[],"boundary":"vm","backend":"linux-landlock"}),
+    )
+    .unwrap();
+    let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    kernel
+        .context
+        .replace(andromeda_runtime::sessions::ContextSnapshot {
+            harness: std::sync::Arc::new(attestation),
+            ..(*snap).clone()
+        });
+}
+
 /// The operator approves `approval` for the rest of its session.
 async fn approve_for_session(kernel: &Booted, approval: andromeda_core::ApprovalId) {
     use andromeda_daemon::approvals::{Decide, DecidedBy, Decision, Scope};
@@ -2617,6 +2635,7 @@ async fn an_approval_used_before_a_stop_is_settled_by_the_next_start() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     isolated(&kernel);
+    harness_sandboxed(&kernel);
     let svc = kernel.session_service.clone().unwrap();
     let created = svc
         .create(
@@ -2634,9 +2653,12 @@ async fn an_approval_used_before_a_stop_is_settled_by_the_next_start() {
         panic!("not a full view");
     };
     let call: CallRequest = serde_json::from_value(serde_json::json!({
-        "call": andromeda_core::CallId::new(), "tool": "fetch", "summary": "fetch",
+        "call": andromeda_core::CallId::new(), "tool": "write_file", "summary": "write the report",
         "input_digest": "e".repeat(64),
-        "actions": [{"kind":"network_request","host":"api.example.com","port":443}]}))
+        // A write outside the workspace that no grant covers: it asks (a
+        // harness network_request to an unlisted host is refused instead,
+        // release item 56 (c)).
+        "actions": [{"kind":"write_file","path":"/srv/api"}]}))
     .unwrap();
     let asked = svc
         .authorize(Principal::Harness, view.id, call.clone(), Utc::now())

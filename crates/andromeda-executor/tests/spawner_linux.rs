@@ -1208,6 +1208,15 @@ async fn exec_pty_scenario(socket: &Path) -> Value {
         .unwrap();
     let state = home.join("kernel/exec-e2e");
     std::fs::create_dir_all(&state).unwrap();
+    // The tool account's home: a directory of its own, 0700 (release item
+    // 57 refuses a group- or other-writable one, such as `/tmp`, as
+    // `insecure_mode`). This side runs as the kernel account, which cannot
+    // hand it to the tool account, so it stays the kernel account's and
+    // `tool_uid` stays `None` (no owner check). The runs here never use
+    // their HOME: python3 in `/tmp`, writing to its terminal.
+    let tool_home = state.join("tool-home");
+    std::fs::create_dir_all(&tool_home).unwrap();
+    std::fs::set_permissions(&tool_home, std::fs::Permissions::from_mode(0o700)).unwrap();
     let paths = Paths::resolve(
         &InstallLayout::LinuxFhs,
         &PathsConfig {
@@ -1259,7 +1268,8 @@ async fn exec_pty_scenario(socket: &Path) -> Value {
         inflight_path: state.join("inflight.json"),
         control_socket: paths.control_socket(),
         tool_account: std::env::var(TOOL_NAME_ENV).unwrap(),
-        tool_home: "/tmp".into(),
+        tool_home,
+        tool_uid: None,
         kernel_uid: rustix::process::geteuid().as_raw(),
         egress: None,
         tools: None,
