@@ -188,10 +188,10 @@ pub trait UsageLedger: Send + Sync + 'static {
     /// `session`). A ledger that does not record per-session usage says so
     /// here, and `GET /v2/usage` answers such a question 400
     /// `per_session_usage_not_recorded` without asking it (v0.2.0's kernel
-    /// ledger; coordinator, 2026-12-14).
-    fn records_sessions(&self) -> bool {
-        true
-    }
+    /// ledger; coordinator, 2026-12-14). No default: every ledger states
+    /// it, so a new one cannot answer by session with rows it does not
+    /// have (ADR 0007; Track C, #471 review).
+    fn records_sessions(&self) -> bool;
 }
 
 /// What `GET /v2/usage` groups by (§4.11.4).

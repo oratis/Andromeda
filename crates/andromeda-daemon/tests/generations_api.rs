@@ -801,6 +801,17 @@ async fn a_refused_rollback_answers_by_its_code() {
 /// it: generation `n`, generation `n - 1`'s content. The start verifies it
 /// (T04 §4.3 step 8; as `tests/e2e_apply.rs` makes one).
 fn factory_update(k: &Kernel, n: u64) {
+    made_current(
+        k,
+        n,
+        andromeda_harness::store::Source::FactoryUpdate {},
+        "an image update",
+    );
+}
+
+/// Generation `n`, generation `n - 1`'s content, made current with
+/// `source` and no verification result.
+fn made_current(k: &Kernel, n: u64, source: andromeda_harness::store::Source, title: &str) {
     let g = |n| GenerationId::new(n).unwrap();
     let store = k.store();
     let lock = store.lock().unwrap();
@@ -810,11 +821,11 @@ fn factory_update(k: &Kernel, n: u64) {
     meta.generation = g(n);
     meta.parent = Some(g(n - 1));
     meta.created_at = chrono::Utc::now();
-    meta.source = andromeda_harness::store::Source::FactoryUpdate {};
+    meta.source = source;
     meta.proposer = "system".into();
     meta.session = None;
     meta.classification = None;
-    meta.title = "an image update".into();
+    meta.title = title.into();
     meta.verify = None;
     meta.marked_good_at = None;
     store.write(&lock, &manifest, &meta).unwrap();
@@ -1219,17 +1230,86 @@ async fn mark_good_refuses_a_generation_still_verifying_or_known_bad() {
         "generation 1 has none"
     );
 
-    // No result and none pending, as a drift adoption: markable.
-    {
-        let lock = store.lock().unwrap();
-        meta.verify = None;
-        store.update_meta(&lock, &meta).unwrap();
-    }
-    let (status, body) = k.mark(2, "mark-good", "").await;
+    // A drift adoption: no result and none owed (the start does not
+    // verify it), current: markable.
+    made_current(
+        &k,
+        3,
+        andromeda_harness::store::Source::Drift {},
+        "drift adopted",
+    );
+    let (status, body) = k.mark(3, "mark-good", "").await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["good"], 2);
+    assert_eq!(body["good"], 3);
     let marks = records(&k.f, "generation.marked_good");
     assert_eq!(marks.last().unwrap()["data"]["verified"], Value::Null);
+    k.booted.stop("test").await;
+}
+
+/// #471 re-review: a current generation that owes the start's
+/// verification is not marked good even when that verification did not run
+/// (safe mode, or no parts: `verify_at_start` returns before opening its
+/// window): `verify: None`, no journal, yet 409 `verification_pending`.
+/// Marked good it would turn the crash-loop fallback off unverified.
+/// Generation 1 (never verified) stays markable, and so does 2 once it is
+/// no longer current.
+#[tokio::test]
+async fn a_current_generation_owing_its_start_verification_is_not_marked_good() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    factory_update(&k, 2);
+    assert!(
+        !k.booted.parts_cell.start_verification_pending(),
+        "no window"
+    );
+    let (status, body) = k.mark(2, "mark-good", "").await;
+    assert_eq!(
+        (status, &body["error"], &body["details"]["reason"]),
+        (
+            409,
+            &json!("generation_conflict"),
+            &json!("verification_pending")
+        ),
+        "{body}"
+    );
+    assert_eq!(k.store().meta(id(2)).unwrap().marked_good_at, None);
+    let (status, body) = k.mark(1, "mark-good", "").await;
+    assert_eq!(status, 200, "{body}");
+    let marks = records(&k.f, "generation.marked_good");
+    assert_eq!(marks.len(), 1, "generation 1's only: {marks:?}");
+    // Once another generation is current, 2 owes nothing at the start:
+    // markable.
+    made_current(
+        &k,
+        3,
+        andromeda_harness::store::Source::Drift {},
+        "drift adopted",
+    );
+    let (status, body) = k.mark(2, "mark-good", "").await;
+    assert_eq!(status, 200, "{body}");
+    k.booted.stop("test").await;
+}
+
+/// A journal that cannot be read is not taken as "none pending": mark-good
+/// answers 503 `storage_unavailable` and records nothing.
+#[tokio::test]
+async fn an_unreadable_journal_is_not_none_pending() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let dir = k
+        .booted
+        .paths
+        .changes_dir()
+        .join(andromeda_core::ChangeId::new().to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(andromeda_harness::apply::JOURNAL), b"{not json").unwrap();
+    let (status, body) = k.mark(1, "mark-good", "").await;
+    assert_eq!(
+        (status, &body["error"]),
+        (503, &json!("storage_unavailable")),
+        "{body}"
+    );
+    assert_eq!(records(&k.f, "generation.marked_good").len(), 0);
     k.booted.stop("test").await;
 }
 

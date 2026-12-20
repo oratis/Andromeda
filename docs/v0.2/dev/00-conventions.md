@@ -296,7 +296,7 @@ v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名
 | 403 | `exec_not_authorized` | `/v2/exec` 引用的调用没有放行判定（T06） |
 | 403 | `host_managed` | 该平台的密钥由宿主应用管理，guest 内不能录入或删除（F01、T05） |
 | 404 | `not_found` | 资源不存在 |
-| 404 | `generation_unknown` | 回滚的目标代际不存在或已被清理（`POST /v2/generations/rollback`，T08 §4.10）；客户端据此与没有这条路由的 404 区分 |
+| 404 | `generation_unknown` | 点名的代际不存在或已被清理（`POST /v2/generations/rollback` 的目标，`POST /v2/generations/{n}/pin`、`/unpin`、`/mark-good` 的 `n`，T08 §4.10–§4.11）；客户端据此与没有这条路由的 404 区分 |
 | 409 | `already_exists` | 资源已存在 |
 | 409 | `revision_conflict` | v0.1 任务的乐观并发冲突；也用于待确认事项已不在待定状态 |
 | 409 | `generation_conflict` | 变更基于的代际已不是当前代际 |
