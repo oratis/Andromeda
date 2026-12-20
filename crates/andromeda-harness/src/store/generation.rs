@@ -249,6 +249,12 @@ pub struct VerifyCheck {
     pub name: String,
     pub ok: bool,
     pub ms: u64,
+    /// Not applicable to this generation, and why, stated rather than
+    /// silent (ADR 0007): `model.route` on a generation that routes no
+    /// default (`chat`) model is `no_default_route` (release item 46). Such
+    /// a check counts as passed (`ok`); absent for a check that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
 }
 
 /// The checks of §4.8 and whether all passed.

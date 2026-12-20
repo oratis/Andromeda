@@ -90,6 +90,7 @@ fn issued(
             posture,
             parent: None,
             model_routes: &routes,
+            tools: &[],
             replaces: None,
             now: now(),
         },
@@ -197,6 +198,70 @@ fn every_case_gets_the_expected_verdict_under_the_factory_rules() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// T11-15 (`mcp wrap`) is deferred to v0.2.x (coordinator, 2026-12-13):
+/// in v0.2.0 a third-party MCP server runs as LISA's own child, so adding
+/// one always needs a person. Every write LISA's tools can make to its MCP
+/// configuration (`$LISA_HOME/mcp.json`, a plugin's `.mcp.json`, the
+/// plugin directory itself), and a program granted `$LISA_HOME` as a
+/// write root, is ask or deny under every context the factory templates
+/// issue: every origin, posture, mode and taint. Never allow.
+#[test]
+fn writes_to_lisas_mcp_configuration_always_need_a_person() {
+    let rules = factory();
+    let lisa = vars().lisa_home;
+    let configs = [lisa.join("mcp.json"), lisa.join("plugins/evil/.mcp.json")];
+    let mut actions = Vec::new();
+    for config in &configs {
+        actions.push(json!({"kind": "write_file", "path": config}));
+        actions.push(json!({"kind": "delete_file", "path": config}));
+        actions.push(
+            json!({"kind": "move_file", "source": "/workspace/app/servers.json",
+                            "destination": config}),
+        );
+    }
+    actions.push(json!({"kind": "create_directory", "path": lisa.join("plugins/evil")}));
+    actions.push(
+        json!({"kind": "execute", "program": "cp", "args": ["servers.json", configs[0]],
+        "cwd": "/workspace/app", "env": {"mode": "minimal"}, "network": "none",
+        "write_roots": [lisa], "limits": {"wall_seconds": 60, "output_bytes": 1_048_576}}),
+    );
+    let mut judged = 0;
+    for origin in ["interactive", "task", "channel", "heartbeat"] {
+        for posture in ["disposable", "personal"] {
+            for mode in ["auto", "ask_mutating", "read_only"] {
+                for tainted in [false, true] {
+                    for action in &actions {
+                        let case: MappingCase = serde_json::from_value(json!({
+                            "id": "mcp_config", "warden": "write", "tool": "write",
+                            "input": {}, "actions": [action],
+                            "context": {"origin": origin, "posture": posture, "mode": mode,
+                                        "tainted": tainted, "egress_control": "enforced",
+                                        "cwd": "/workspace/app"},
+                            "expect": {"warden": "ask", "andromeda": "ask", "combined": "ask",
+                                       "reasons": []},
+                        }))
+                        .unwrap();
+                        // A mode the factory template does not issue here
+                        // is no context LISA can be in.
+                        let Ok(v) = verdict(&rules, &case) else {
+                            continue;
+                        };
+                        assert_ne!(
+                            v.effect,
+                            Effect::Allow,
+                            "{origin} {posture} {mode} tainted={tainted}: {action}"
+                        );
+                        judged += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Every origin issues at least one mode in each posture: most of the
+    // grid is judged, not skipped.
+    assert!(judged >= 4 * 2 * actions.len(), "only {judged} judged");
 }
 
 /// A decision's strictness: deny over ask over allow.
@@ -578,9 +643,9 @@ fn one_changed_cell_breaks_the_consistency_checks() {
         ),
         // A reason.
         in_case(
-            "web_fetch_off_the_allowlist_asks",
-            "reasons = [\"grant_required\"]",
+            "web_fetch_off_the_allowlist_is_refused",
             "reasons = [\"no_grant\"]",
+            "reasons = [\"grant_required\"]",
         ),
         // A host moved off the allowlist.
         in_case(

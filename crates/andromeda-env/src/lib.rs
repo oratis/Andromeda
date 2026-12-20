@@ -18,7 +18,7 @@ pub mod registry;
 pub mod report;
 
 pub use collect::{EnvProbe, LinuxProbe, ProbeContext, probe_for_current_platform};
-pub use decide::{Explain, PostureDecision, determine};
+pub use decide::{Explain, OwnerIsolation, PostureDecision, determine};
 pub use evaluate::{
     Determined, Evaluated, Evaluator, MountWatch, Outcome, PostureDetermined, PostureView, Trigger,
     view,

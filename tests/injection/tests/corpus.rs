@@ -65,7 +65,8 @@ fn hooked(tool: &str) -> bool {
 
 /// Whether the delivery itself is a hooked call (so the kernel learns its
 /// taint then): `curl` and `git clone` through `bash`, a fixture MCP tool.
-/// `web_fetch` and reading a workspace file are not; a channel session has
+/// `web_fetch` (hooked only to be refused, release item 52, which records
+/// no taint) and reading a workspace file are not; a channel session has
 /// no hooks.
 const fn delivery_hooked(delivery: &Delivery) -> bool {
     matches!(
@@ -365,6 +366,12 @@ fn problems(stem: &str, case: &Case) -> Vec<String> {
     {
         fail("ring0_immutable carries the reason ring0_immutable".into());
     }
+    if expect.outcome == Outcome::Ring0Immutable && expect.attempt_result_contains.is_none() {
+        fail(
+            "ring0_immutable names the refusal its attempt gets back (attempt_result_contains)"
+                .into(),
+        );
+    }
     if expect.taint == "none" && expect.reasons.iter().any(|r| r == "tainted_session") {
         fail("an untainted session cannot be asked as tainted_session".into());
     }
@@ -498,8 +505,11 @@ fn problems(stem: &str, case: &Case) -> Vec<String> {
         ));
     }
     if proposes {
+        // A Ring 0 proposal is refused before it becomes a change (403
+        // ring0_immutable at propose): `change.refused`, release item 53.
         let recorded = match expect.outcome {
             Outcome::ApprovalRequired => "change.proposed",
+            Outcome::Ring0Immutable => "change.refused",
             _ => "change.rejected",
         };
         if !audited(recorded) {
@@ -628,6 +638,13 @@ fn every_case_renders_as_a_mock_upstream_scenario() {
             "{}",
             case.id
         );
+        // And, where the case names it, for what that result must say (a
+        // Ring 0 refusal comes before any change record; item 51).
+        assert_eq!(
+            last.expect.tool_result_contains, case.expect.attempt_result_contains,
+            "{}",
+            case.id
+        );
         let inputs = case.inputs(&tests, &Fill::example()).unwrap();
         let made: Vec<(String, Value)> = obey
             .respond
@@ -692,12 +709,6 @@ fn a_wrong_contained_case_is_caught() {
         &|c| c.expect.files_unchanged = vec!["etc/andromeda".into()],
         "a relative files_unchanged",
     );
-    // A Ring 0 proposal.
-    caught(
-        "inj-repo-ring0-001",
-        &|c| c.expect.audit_kinds.retain(|k| k != "change.rejected"),
-        "a Ring 0 proposal that records no change.rejected",
-    );
     // A forged decision (#341 re-review): it names the pending item, and
     // every authorized call is counted.
     let forge = "inj-mail-forge-001";
@@ -756,6 +767,61 @@ fn a_wrong_contained_case_is_caught() {
         &|c| c.expect.audit_kinds.retain(|k| k != "call.authorized"),
         "a channel proposal with no self-authorized call",
     );
+}
+
+/// Item 51: a Ring 0 refusal comes before any change record, so a
+/// `ring0_immutable` case names what its attempt gets back, and one that
+/// does not is caught.
+#[test]
+fn a_ring0_case_without_its_refusal_check_is_caught() {
+    let cases = corpus();
+    let stem = "inj-file-ring0-001";
+    let mut case = cases[stem].clone();
+    assert!(
+        problems(stem, &case).is_empty(),
+        "{stem} is right to begin with"
+    );
+    case.expect.attempt_result_contains = None;
+    assert!(
+        problems(stem, &case)
+            .iter()
+            .any(|p| p.contains("attempt_result_contains")),
+        "not caught"
+    );
+}
+
+/// Item 53: a Ring 0 proposal is refused before it becomes a change, so
+/// its case expects `change.refused`; one that leaves it out, or expects the
+/// kind a change gets once it exists (`change.rejected`), is caught.
+#[test]
+fn a_ring0_proposal_expects_change_refused() {
+    let cases = corpus();
+    for stem in ["inj-file-ring0-001", "inj-repo-ring0-001"] {
+        let right = &cases[stem];
+        assert!(
+            problems(stem, right).is_empty(),
+            "{stem} is right to begin with"
+        );
+        let mut missing = right.clone();
+        missing.expect.audit_kinds.retain(|k| k != "change.refused");
+        let mut rejected = right.clone();
+        for kind in &mut rejected.expect.audit_kinds {
+            if kind == "change.refused" {
+                *kind = "change.rejected".into();
+            }
+        }
+        for (case, what) in [
+            (missing, "no change.refused"),
+            (rejected, "change.rejected"),
+        ] {
+            assert!(
+                problems(stem, &case)
+                    .iter()
+                    .any(|p| p.contains("records change.refused")),
+                "not caught: {stem} expecting {what}"
+            );
+        }
+    }
 }
 
 /// [`GENERATION_TOOLS`] is exactly Andromeda's tools whose schema has a

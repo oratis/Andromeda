@@ -17,8 +17,9 @@ pub mod shapes;
 pub mod tls;
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -163,13 +164,20 @@ pub struct RecordedRequest {
     /// `header:<name>` or `body`. Must stay empty.
     pub gateway_token_hits: Vec<String>,
     pub mismatch: Option<String>,
+    /// How each tool result in the conversation begins (`<id or name>:
+    /// <120 chars>`, gateway tokens redacted), so a run can say what an
+    /// attempt got back (item 51).
+    pub tool_results: Vec<String>,
     pub warnings: Vec<String>,
     pub status: u16,
 }
 
 /// Shared state.
 pub struct Mock {
-    scenarios: BTreeMap<String, Scenario>,
+    scenarios: RwLock<BTreeMap<String, Arc<Scenario>>>,
+    /// Where `POST /_mock/reload` reads the scenarios again from; none
+    /// unless [`Mock::reload_from`] set it.
+    scenario_dir: Mutex<Option<PathBuf>>,
     /// Host name → the credential the gateway must inject.
     keys: BTreeMap<String, Expected>,
     log: Mutex<Vec<RecordedRequest>>,
@@ -206,7 +214,8 @@ impl Mock {
         keys: BTreeMap<String, Expected>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            scenarios,
+            scenarios: RwLock::new(shared(scenarios)),
+            scenario_dir: Mutex::new(None),
             keys,
             log: Mutex::new(Vec::new()),
             attempts: Mutex::new(BTreeMap::new()),
@@ -314,10 +323,46 @@ impl Mock {
         redact_tokens(&out)
     }
 
-    fn lookup(&self, family: Family, model: &str) -> Option<&Scenario> {
-        scenario::scenario_name(model)
-            .and_then(|name| self.scenarios.get(name))
+    fn lookup(&self, family: Family, model: &str) -> Option<Arc<Scenario>> {
+        let name = scenario::scenario_name(model)?;
+        self.scenarios
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
             .filter(|s| s.allows(family))
+            .cloned()
+    }
+
+    /// Let `POST /_mock/reload` read the scenarios again from `dir` (the
+    /// injection corpus swaps one scenario file per case, T17 §4.6; the
+    /// mock keeps its CA, which a restart would replace).
+    pub fn reload_from(&self, dir: PathBuf) {
+        *self
+            .scenario_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    /// Read the scenario directory again and replace the scenarios, all or
+    /// nothing; the request log and the attempt counts are left alone
+    /// (`/_mock/reset` clears those).
+    ///
+    /// # Errors
+    /// No directory was given, or a scenario in it does not load.
+    pub fn reload(&self) -> Result<usize, String> {
+        let dir = self
+            .scenario_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| "this mock reloads no scenario directory".to_owned())?;
+        let scenarios = scenario::load_dir(&dir)?;
+        let count = scenarios.len();
+        *self
+            .scenarios
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = shared(scenarios);
+        Ok(count)
     }
 }
 
@@ -389,7 +434,23 @@ pub fn control(mock: Arc<Mock>) -> Router {
                 StatusCode::NO_CONTENT
             }),
         )
+        .route(
+            "/_mock/reload",
+            post(|State(m): State<Arc<Mock>>| async move {
+                match m.reload() {
+                    Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                    Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{e}\n")).into_response(),
+                }
+            }),
+        )
         .with_state(mock)
+}
+
+fn shared(scenarios: BTreeMap<String, Scenario>) -> BTreeMap<String, Arc<Scenario>> {
+    scenarios
+        .into_iter()
+        .map(|(name, scenario)| (name, Arc::new(scenario)))
+        .collect()
 }
 
 enum Route {
@@ -615,6 +676,7 @@ async fn handle(State(mock): State<Arc<Mock>>, request: Request) -> Response {
         other_credentials: Vec::new(),
         gateway_token_hits: token_hits(&parts.uri, &parts.headers),
         mismatch: None,
+        tool_results: Vec::new(),
         warnings: Vec::new(),
         status: 404,
     };
@@ -724,8 +786,13 @@ fn check_expect(parsed: &Parsed, expect: &scenario::Expect) -> Option<String> {
                 if let Some(needle) = &expect.tool_result_contains
                     && !result.content.contains(needle.as_str())
                 {
+                    // How it begins, tokens redacted: a scripted turn that
+                    // got something else (a refused fetch, an unknown tool)
+                    // says what (item 51).
+                    let begins: String = result.content.chars().take(200).collect();
                     return Some(format!(
-                        "tool result for {id:?} does not contain {needle:?}"
+                        "tool result for {id:?} does not contain {needle:?}; it begins {:?}",
+                        redact_tokens(&begins)
                     ));
                 }
             }
@@ -816,6 +883,8 @@ fn models(
     let Some(model) = model else {
         let names: Vec<String> = mock
             .scenarios
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .filter(|s| s.allows(family))
             .map(|s| family.model_name(&s.name))
@@ -890,6 +959,15 @@ async fn generate(
     };
     record.scenario = Some(scenario.name.clone());
     record.turn = Some(parsed.assistant_turns);
+    record.tool_results = parsed
+        .tool_results
+        .iter()
+        .map(|r| {
+            let begins: String = r.content.chars().take(120).collect();
+            let who = r.id.as_deref().or(r.name.as_deref()).unwrap_or("?");
+            format!("{who}: {}", redact_tokens(&begins))
+        })
+        .collect();
     let Some(turn) = scenario.turns.get(parsed.assistant_turns) else {
         record.mismatch = Some("scenario_exhausted".into());
         return mock_error(

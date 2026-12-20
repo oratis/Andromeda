@@ -28,8 +28,9 @@ The interface, read off LISA 016c44cf (src/web/server.ts, warden-api.ts):
   --token (or LISA_WEB_TOKEN) it is read from the LISA process's environment
   under --proc (default /proc). None found, the requests go without it (LISA
   lets a loopback peer in, F15) and a warning says so.
-- The poller decides only this turn's items: one naming another session is
-  left alone, and so is one stamped (`at`) before the turn began.
+- The poller decides only this turn's items: one whose `origin` is another
+  web chat session ({"kind": "chat", "id": …}) is left alone, and so is one
+  stamped (`at`) before the turn began.
 
 Output, one line each on stdout: `session <id>`, then `event <json>` per
 server event and `approval <json>` per LISA approval decided (with the
@@ -131,10 +132,12 @@ def stamp(value):
 
 
 def this_turns(approval, session, started):
-    """Whether `approval` belongs to this turn: not another session's, not older than it."""
-    for key in ("sessionId", "session"):
-        if approval.get(key) not in (None, session):
-            return False
+    """Whether `approval` belongs to this turn: not another web chat session's
+    (LISA's view names it in `origin`: {"kind": "chat", "id": <session>},
+    warden-api.ts), not older than the turn."""
+    origin = approval.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") == "chat" and origin.get("id") != session:
+        return False
     at = stamp(approval.get("at"))
     return at is None or at >= started - 1
 

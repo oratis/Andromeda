@@ -54,6 +54,8 @@ struct FakeBackend {
     /// What the fake helper saw: signals in order, and whether a process
     /// connection was closed by the service.
     log: Arc<FakeLog>,
+    /// The helper reports no packet filter in effect (no `NET_ADMIN`).
+    no_filter: bool,
 }
 
 #[derive(Default)]
@@ -310,7 +312,11 @@ impl SandboxBackend for FakeBackend {
         "linux-landlock".into()
     }
     fn capabilities(&self) -> Option<HelperCapabilities> {
-        Some(capabilities())
+        let mut caps = capabilities();
+        if self.no_filter {
+            caps.egress_filter.installed = false;
+        }
+        Some(caps)
     }
     fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
         self.spawned.lock().unwrap().push(request.clone());
@@ -571,9 +577,21 @@ async fn world_custom(
         control_socket: paths.control_socket(),
         tool_account: "agent".into(),
         tool_home: root.join("ws/.home"),
+        tool_uid: None,
         kernel_uid: 950,
         egress: None,
+        tools: None,
+        tool_run_homes: root.join("homes"),
     };
+    std::fs::create_dir_all(root.join("homes")).unwrap();
+    // The tool account's home: andromeda-init makes it (release item 57).
+    std::fs::create_dir_all(root.join("ws/.home")).unwrap();
+    // 0700 whatever the umask: a home its group could write is refused.
+    std::fs::set_permissions(
+        root.join("ws/.home"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let mut config = config;
     edit(&mut config);
     let service = ExecService::open(
@@ -1006,8 +1024,11 @@ fn config_like(w: &World) -> ExecConfig {
         control_socket: w.root.join("sock"),
         tool_account: "agent".into(),
         tool_home: w.root.join("ws/.home"),
+        tool_uid: None,
         kernel_uid: 950,
         egress: None,
+        tools: None,
+        tool_run_homes: w.root.join("homes"),
     }
 }
 
@@ -3406,6 +3427,546 @@ mod apt {
     }
 }
 
+/// A fake `ToolLookup`: `program` is the tool's entry; `broken` makes
+/// every lookup an error (an unreadable manifest).
+struct FakeTools {
+    program: String,
+    broken: bool,
+    asked: std::sync::Mutex<Vec<String>>,
+    /// The generation each lookup named.
+    generations: std::sync::Mutex<Vec<GenerationId>>,
+    /// The working directory a tool's own run uses (the workspace).
+    cwd: std::sync::Mutex<PathBuf>,
+}
+
+impl andromeda_executor::ToolLookup for FakeTools {
+    fn tool(
+        &self,
+        program: &Path,
+        generation: GenerationId,
+    ) -> Result<Option<andromeda_executor::ToolExec>, String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(program.to_string_lossy().into_owned());
+        self.generations.lock().unwrap().push(generation);
+        if self.broken {
+            return Err("tool.toml does not parse".into());
+        }
+        Ok(
+            (program == Path::new(&self.program)).then(|| andromeda_executor::ToolExec {
+                hosts: vec!["api.example.test".into(), ".cdn.example.test".into()],
+                // Sealed copy of the entry; the fake backend runs `sleep`-like
+                // for any program it does not script.
+                sealed_program: PathBuf::from("/home/harness.d/000002/tools/hello/run"),
+                argv: vec!["run".into(), "--quiet".into()],
+                cwd: self.cwd.lock().unwrap().clone(),
+            }),
+        )
+    }
+}
+
+/// One authorized `allowlist` execution of `program args` under a world
+/// with `tools`; what was spawned, and the grant its credential holds
+/// (`None`: no credential).
+async fn tool_run(
+    tools: Arc<FakeTools>,
+    program: &str,
+    args: &[&str],
+    origin_operator: bool,
+) -> (
+    andromeda_executor::proto::SpawnRequest,
+    Option<andromeda_executor::egress::EgressGrant>,
+) {
+    tool_run_with(
+        tools,
+        program,
+        args,
+        origin_operator,
+        NetworkNeed::Allowlist,
+    )
+    .await
+    .unwrap()
+}
+
+/// As [`tool_run`], with the run's network; `Err` when the start is
+/// refused.
+async fn tool_run_with(
+    tools: Arc<FakeTools>,
+    program: &str,
+    args: &[&str],
+    origin_operator: bool,
+    need: NetworkNeed,
+) -> Result<
+    (
+        andromeda_executor::proto::SpawnRequest,
+        Option<andromeda_executor::egress::EgressGrant>,
+    ),
+    ExecError,
+> {
+    tool_run_shaped(tools, program, args, origin_operator, need, |_| {}, |_| {})
+        .await
+        .map(|(spawned, grant, _)| (spawned, grant))
+}
+
+/// As [`tool_run_with`]; the tool's working directory is the action's as
+/// built, then `shape` may change the action (its environment, its
+/// working directory) before it is authorized, and `config` the service's.
+/// Also returns the world, still alive.
+async fn tool_run_shaped(
+    tools: Arc<FakeTools>,
+    program: &str,
+    args: &[&str],
+    origin_operator: bool,
+    need: NetworkNeed,
+    shape: impl FnOnce(&mut Action),
+    config: impl FnOnce(&mut ExecConfig) + Send + 'static,
+) -> Result<
+    (
+        andromeda_executor::proto::SpawnRequest,
+        Option<andromeda_executor::egress::EgressGrant>,
+        World,
+    ),
+    ExecError,
+> {
+    tool_run_while(
+        tools,
+        program,
+        args,
+        origin_operator,
+        need,
+        shape,
+        config,
+        |_, _| {},
+    )
+    .await
+}
+
+/// As [`tool_run_shaped`], calling `during` while the process runs.
+#[allow(clippy::too_many_arguments)]
+async fn tool_run_while(
+    tools: Arc<FakeTools>,
+    program: &str,
+    args: &[&str],
+    origin_operator: bool,
+    need: NetworkNeed,
+    shape: impl FnOnce(&mut Action),
+    config: impl FnOnce(&mut ExecConfig) + Send + 'static,
+    during: impl FnOnce(&andromeda_executor::proto::SpawnRequest, &World),
+) -> Result<
+    (
+        andromeda_executor::proto::SpawnRequest,
+        Option<andromeda_executor::egress::EgressGrant>,
+        World,
+    ),
+    ExecError,
+> {
+    use andromeda_executor::egress::CredentialTable;
+    let fake = Arc::clone(&tools);
+    let table = Arc::new(CredentialTable::default());
+    let shared = Arc::clone(&table);
+    let lookup: Arc<dyn andromeda_executor::ToolLookup> = tools;
+    let w = world_custom(8, None, move |c| {
+        c.egress = Some(andromeda_executor::service::EgressConfig {
+            credentials: shared,
+            listen: "127.0.0.1:7780".parse().unwrap(),
+        });
+        c.tools = Some(lookup);
+        config(c);
+    })
+    .await;
+    let mut action = execute(&w, program, args);
+    if let Action::Execute { network, cwd, .. } = &mut action {
+        *network = need;
+        fake.cwd.lock().unwrap().clone_from(cwd);
+    }
+    shape(&mut action);
+    let (origin, call) = if origin_operator {
+        (ExecOrigin::Operator, None)
+    } else {
+        let ids = authorize(&w, &action, Utc::now());
+        (
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            Some(ids),
+        )
+    };
+    let mut stream = w.service.start(origin, request(action, call)).await?;
+    while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
+    let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+    during(&spawned, &w);
+    let grant = spawned.env.get("HTTPS_PROXY").map(|url| {
+        let rest = url.strip_prefix("http://").unwrap();
+        let (user, rest) = rest.split_once(':').unwrap();
+        let (password, _) = rest.split_once('@').unwrap();
+        table.authenticate(user, password).unwrap().grant
+    });
+    w.service
+        .signal(
+            spawned.spawn_id,
+            if origin_operator {
+                Principal::Operator
+            } else {
+                Principal::Harness
+            },
+            Signal::Term,
+            SignalTarget::Group,
+        )
+        .await
+        .unwrap();
+    collect(&mut stream).await;
+    Ok((spawned, grant, w))
+}
+
+const ENTRY: &str = "/home/harness/tools/hello/run";
+
+fn fake_tools(broken: bool) -> Arc<FakeTools> {
+    Arc::new(FakeTools {
+        program: ENTRY.into(),
+        broken,
+        asked: std::sync::Mutex::new(Vec::new()),
+        generations: std::sync::Mutex::new(Vec::new()),
+        cwd: std::sync::Mutex::new(PathBuf::new()),
+    })
+}
+
+/// A generation tool's own run (T06 §4.9.3, T02-15: the envelope grants
+/// the program, not its hosts): exactly its `argv[1..]` plus the input as
+/// the last argument gets the manifest's hosts with the envelope's, and the
+/// sealed copy of its entry is what runs.
+#[tokio::test]
+async fn a_tools_own_run_gets_its_manifests_hosts_and_runs_its_sealed_file() {
+    use andromeda_executor::egress::EgressGrant;
+    let (spawned, grant) =
+        tool_run(fake_tools(false), ENTRY, &["--quiet", "{\"q\":1}"], false).await;
+    assert_eq!(spawned.program, "/home/harness.d/000002/tools/hello/run");
+    assert_eq!(spawned.args, ["--quiet", "{\"q\":1}"]);
+    assert_eq!(
+        grant,
+        Some(EgressGrant::Hosts(vec![
+            "registry.npmjs.org".into(),
+            "api.example.test".into(),
+            ".cdn.example.test".into(),
+        ]))
+    );
+}
+
+/// Adversarial: the tool's program with other arguments (one more, one
+/// fewer, a different flag) is not the tool's run: the envelope's hosts
+/// only, and the shared tool home. It still runs the sealed copy (#402
+/// review: any run of the entry, so a generation switch cannot swap the
+/// program under any authorization). Otherwise any arguments to an
+/// interpreter-like entry would carry the tool's hosts.
+#[tokio::test]
+async fn the_tools_program_with_other_arguments_gets_no_tool_hosts() {
+    use andromeda_executor::egress::EgressGrant;
+    for args in [
+        &["--quiet"][..],
+        &["--quiet", "{}", "extra"][..],
+        &["--loud", "{}"][..],
+    ] {
+        let (spawned, grant) = tool_run(fake_tools(false), ENTRY, args, false).await;
+        assert_eq!(
+            spawned.program, "/home/harness.d/000002/tools/hello/run",
+            "{args:?}"
+        );
+        assert_eq!(
+            grant,
+            Some(EgressGrant::Hosts(vec!["registry.npmjs.org".into()])),
+            "{args:?}"
+        );
+        assert!(!spawned.env.contains_key("PYTHONNOUSERSITE"), "{args:?}");
+    }
+}
+
+/// A tool's selftest, which the kernel runs (`ExecOrigin::KernelTool`,
+/// T04-11): the same environment as the tool's own run, so a tool that
+/// needs a writable HOME fails at its Tool change (coordinator 2026-12-13,
+/// #402). A plain kernel run (a package install) keeps the shared tool
+/// home, where npm and pip put what they install.
+#[tokio::test]
+async fn a_tools_selftest_runs_in_a_tool_runs_environment() {
+    let w = world().await;
+    let start = |origin: ExecOrigin| {
+        let w = &w;
+        async move {
+            let mut stream = w
+                .service
+                .start(origin, request(execute(w, "echo", &["ok"]), None))
+                .await
+                .unwrap();
+            collect(&mut stream).await;
+            w.backend.spawned.lock().unwrap().last().cloned().unwrap()
+        }
+    };
+    let selftest = start(ExecOrigin::KernelTool).await;
+    let home = PathBuf::from(&selftest.env["HOME"]);
+    assert!(home.starts_with(w.root.join("homes")), "{home:?}");
+    assert!(!home.exists(), "removed when the run ended");
+    assert_eq!(
+        selftest.env.get("PYTHONNOUSERSITE").map(String::as_str),
+        Some("1")
+    );
+    let install = start(ExecOrigin::Kernel).await;
+    assert_eq!(
+        install.env["HOME"],
+        w.root.join("ws/.home").display().to_string()
+    );
+    assert!(!install.env.contains_key("PYTHONNOUSERSITE"));
+}
+
+/// A tool run whose HOME cannot be made is the kernel's failure, not the
+/// caller's (500 `internal_error`, #402 review), and nothing is spawned.
+#[tokio::test]
+async fn a_tool_run_without_a_home_is_an_internal_error() {
+    let refused = tool_run_shaped(
+        fake_tools(false),
+        ENTRY,
+        &["--quiet", "{}"],
+        false,
+        NetworkNeed::Allowlist,
+        |_| {},
+        |c| c.tool_run_homes = c.tool_run_homes.join("missing/deeper"),
+    )
+    .await
+    .map(|_| ())
+    .unwrap_err();
+    assert_eq!(
+        (refused.status(), refused.body().error.as_str()),
+        (500, "internal_error")
+    );
+}
+
+/// The private homes a killed kernel left go when the service opens; other
+/// entries, and another account's, stay (#402 review).
+#[tokio::test]
+async fn opening_the_service_sweeps_leftover_run_homes() {
+    use std::os::unix::fs::MetadataExt as _;
+    let planted = std::sync::Arc::new(std::sync::Mutex::new(PathBuf::new()));
+    let seen = Arc::clone(&planted);
+    let w = world_custom(8, None, move |c| {
+        c.kernel_uid = std::fs::metadata(&c.tool_run_homes).unwrap().uid();
+        let left = c.tool_run_homes.join("andromeda-tool-home-left");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(c.tool_run_homes.join("unrelated")).unwrap();
+        *seen.lock().unwrap() = left;
+    })
+    .await;
+    assert!(!planted.lock().unwrap().exists());
+    assert!(w.root.join("homes/unrelated").exists());
+}
+
+/// A change to an action before it is authorized.
+type ActionShape = Box<dyn FnOnce(&mut Action)>;
+
+/// Adversarial (#402 review): the tool's exact program and arguments with
+/// an environment of the caller's (`PYTHONPATH`, `NODE_OPTIONS`: the
+/// caller's code would run inside the tool), or another working
+/// directory, is not the tool's run: no manifest hosts, no private home.
+#[tokio::test]
+async fn the_tools_arguments_with_another_env_or_cwd_get_no_tool_hosts() {
+    use andromeda_executor::egress::EgressGrant;
+    let explicit = |name: &str, value: &str| EnvPolicy::Explicit {
+        vars: std::collections::BTreeMap::from([(name.to_owned(), value.to_owned())]),
+    };
+    let shapes: Vec<(&str, ActionShape)> = vec![
+        (
+            "PYTHONPATH",
+            Box::new(move |a: &mut Action| {
+                if let Action::Execute { env, .. } = a {
+                    *env = explicit("PYTHONPATH", "/workspace/x");
+                }
+            }),
+        ),
+        (
+            "NODE_OPTIONS",
+            Box::new(move |a: &mut Action| {
+                if let Action::Execute { env, .. } = a {
+                    *env = explicit("NODE_OPTIONS", "--require /workspace/x.js");
+                }
+            }),
+        ),
+        (
+            "cwd",
+            Box::new(|a: &mut Action| {
+                if let Action::Execute { cwd, .. } = a {
+                    cwd.push("elsewhere");
+                }
+            }),
+        ),
+    ];
+    for (what, shape) in shapes {
+        let (spawned, grant, _w) = tool_run_shaped(
+            fake_tools(false),
+            ENTRY,
+            &["--quiet", "{}"],
+            false,
+            NetworkNeed::Allowlist,
+            shape,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            grant,
+            Some(EgressGrant::Hosts(vec!["registry.npmjs.org".into()])),
+            "{what}"
+        );
+        assert!(!spawned.env.contains_key("PYTHONNOUSERSITE"), "{what}");
+    }
+}
+
+/// A tool's own run (coordinator 2026-12-13, #402): a private, empty HOME
+/// the kernel created (read-only to the tool) and removes when the run
+/// ends; no user site, none of the interpreter variables. And the lookup
+/// names the generation the execution was authorized in. Adversarial,
+/// with a real Python: a module planted in the shared tool home's user site
+/// is not imported under the run's environment.
+#[tokio::test]
+async fn a_tools_own_run_gets_a_private_home_and_no_user_site() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let tools = fake_tools(false);
+    // While the tool runs (#402 review): its HOME exists, is empty, the
+    // kernel's, 0555, and Python run with the tool's environment does not
+    // import a module planted in the shared tool home's user site.
+    let checked = std::cell::Cell::new(false);
+    let (spawned, _grant, w) = tool_run_while(
+        Arc::clone(&tools),
+        ENTRY,
+        &["--quiet", "{}"],
+        false,
+        NetworkNeed::Allowlist,
+        |_| {},
+        |_| {},
+        |spawned, w| {
+            let home = PathBuf::from(&spawned.env["HOME"]);
+            let meta = std::fs::metadata(&home).expect("the HOME exists while the tool runs");
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o555);
+            assert_eq!(meta.uid(), std::fs::metadata(&w.root).unwrap().uid());
+            assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0, "empty");
+            planted_user_site_is_not_imported(&w.root.join("ws/.home"), &spawned.env);
+            checked.set(true);
+        },
+    )
+    .await
+    .unwrap();
+    assert!(checked.get());
+    let home = PathBuf::from(&spawned.env["HOME"]);
+    assert!(home.starts_with(w.root.join("homes")), "{home:?}");
+    assert!(
+        home.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("andromeda-tool-home-")
+    );
+    assert!(!home.exists(), "removed when the run ended");
+    assert_eq!(
+        spawned.env.get("PYTHONNOUSERSITE").map(String::as_str),
+        Some("1")
+    );
+    for name in andromeda_executor::service::TOOL_RUN_UNSET {
+        assert!(!spawned.env.contains_key(name), "{name}");
+    }
+    assert!(
+        !spawned.env["PATH"].contains("/ws/.home"),
+        "{}",
+        spawned.env["PATH"]
+    );
+    assert_eq!(*tools.generations.lock().unwrap(), [w.ctx.generation()]);
+}
+
+/// Plant a module in `shared`'s user site: it imports with `HOME=shared`
+/// (the control), and not with `env`. Needs `python3`, which every CI
+/// runner has: its absence fails the test rather than skipping the check.
+fn planted_user_site_is_not_imported(
+    shared: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) {
+    const PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
+    let probe = std::process::Command::new("python3")
+        .args(["-c", "import site; print(site.getusersitepackages())"])
+        .env_clear()
+        .env("HOME", shared)
+        .env("PATH", PATH)
+        .output()
+        .expect("python3 runs");
+    assert!(probe.status.success(), "{probe:?}");
+    let site = PathBuf::from(String::from_utf8_lossy(&probe.stdout).trim());
+    assert!(site.starts_with(shared), "{}", site.display());
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("andromeda_planted.py"), "PLANTED = True\n").unwrap();
+    let imports = |env: &std::collections::BTreeMap<String, String>| {
+        std::process::Command::new("python3")
+            .args(["-c", "import andromeda_planted"])
+            .env_clear()
+            .envs(env)
+            .env("PATH", PATH)
+            .current_dir("/")
+            .status()
+            .expect("python3 runs")
+            .success()
+    };
+    let mut shared_env = std::collections::BTreeMap::new();
+    shared_env.insert("HOME".to_owned(), shared.display().to_string());
+    assert!(
+        imports(&shared_env),
+        "the control: the planted module imports with the shared home"
+    );
+    assert!(!imports(env), "a tool run does not import it");
+}
+
+/// A manifest that cannot be read refuses the run (fail closed, #402
+/// review): neither the link path nor a credential, whatever its network.
+#[tokio::test]
+async fn a_tool_whose_manifest_cannot_be_read_is_refused() {
+    for need in [NetworkNeed::Allowlist, NetworkNeed::None] {
+        let refused = tool_run_with(fake_tools(true), ENTRY, &["--quiet", "{}"], false, need).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ExecError::NotAuthorized {
+                    why: "tool_unreadable"
+                })
+            ),
+            "{need:?}: {:?}",
+            refused.err()
+        );
+    }
+}
+
+/// #402 review: a tool's run without network runs its sealed file too, so
+/// a generation switch cannot swap the program under any tool run; it gets
+/// no credential (no network).
+#[tokio::test]
+async fn a_tools_run_without_network_runs_its_sealed_file() {
+    let (spawned, grant) = tool_run_with(
+        fake_tools(false),
+        ENTRY,
+        &["--quiet", "{}"],
+        false,
+        NetworkNeed::None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(spawned.program, "/home/harness.d/000002/tools/hello/run");
+    assert_eq!(grant, None);
+}
+
+/// Only an authorized run is looked up: an operator's `allowlist` stays
+/// decided live, whatever program it names.
+#[tokio::test]
+async fn an_operators_run_is_never_taken_for_a_tools() {
+    use andromeda_executor::egress::EgressGrant;
+    let tools = fake_tools(false);
+    let (spawned, grant) = tool_run(Arc::clone(&tools), ENTRY, &["--quiet", "{}"], true).await;
+    assert_eq!(grant, Some(EgressGrant::Live));
+    assert_eq!(spawned.program, ENTRY);
+    assert!(tools.asked.lock().unwrap().is_empty());
+}
+
 /// Egress wiring part 2 (coordinator's condition, 2026-12-13): LISA's own
 /// `harness-*` variables never reach an execution. Its environment is
 /// built from the request alone, never inherited from the caller, and a
@@ -3457,4 +4018,293 @@ async fn lisas_proxy_variables_never_reach_an_execution() {
         "{:?}",
         spawned.env
     );
+}
+
+/// Q3 (the user's decision 2026-12-13, release item 36): without the packet
+/// filter, `full` is refused (Landlock cannot keep LISA's owner port closed
+/// while allowing the rest); with it, `full` runs; `allowlist` runs either
+/// way (the helper limits its connects to 7780 without the filter).
+#[tokio::test]
+async fn full_network_needs_the_packet_filter() {
+    let run = |no_filter: bool, need: NetworkNeed| async move {
+        let backend = Arc::new(FakeBackend {
+            no_filter,
+            ..FakeBackend::default()
+        });
+        let w = world_custom(8, Some(backend), |_| {}).await;
+        let mut action = execute(&w, "echo", &["ok"]);
+        if let Action::Execute { network, .. } = &mut action {
+            *network = need;
+        }
+        let started = w
+            .service
+            .start(ExecOrigin::Operator, request(action, None))
+            .await;
+        let result = match started {
+            Ok(mut stream) => {
+                collect(&mut stream).await;
+                Ok(())
+            }
+            Err(e) => Err((e.status(), e.body().error, e.to_string())),
+        };
+        (result, w.audit.kinds())
+    };
+    let (refused, kinds) = run(true, NetworkNeed::Full).await;
+    let (status, code, message) = refused.unwrap_err();
+    assert_eq!((status, code.as_str()), (422, "posture_violation"));
+    assert!(
+        message.contains("NET_ADMIN") && message.contains("LISA"),
+        "{message}"
+    );
+    assert!(!kinds.contains(&"exec.started"), "{kinds:?}");
+    assert!(run(false, NetworkNeed::Full).await.0.is_ok());
+    assert!(run(true, NetworkNeed::Allowlist).await.0.is_ok());
+}
+
+/// Release item 57 (T06 §4.12.2 step 7): a run whose `HOME` is the tool account's own
+/// starts only when that home is a directory, not a link: a missing one or
+/// a link is refused with 503 `tool_home_unavailable` and its reason before
+/// anything is spawned, instead of failing at the launcher's `chdir` as an
+/// opaque `spawn_failed`. Once it is there, the same run starts.
+#[tokio::test]
+async fn a_run_needs_the_tool_accounts_home() {
+    let w = world().await;
+    let home = w.root.join("ws/.home");
+    let start = || async {
+        w.service
+            .start(
+                ExecOrigin::Operator,
+                request(execute(&w, "echo", &["x"]), None),
+            )
+            .await
+            .map(|_| ())
+    };
+    std::fs::remove_dir(&home).unwrap();
+    let refused = start().await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable { reason: "missing" }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(refused.status(), 503);
+    let body = refused.body();
+    assert_eq!(body.error, "tool_home_unavailable");
+    assert_eq!(
+        body.details.get("reason"),
+        Some(&serde_json::json!("missing"))
+    );
+    // A link in its place (to a real directory) is not a home either.
+    let elsewhere = w.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &home).unwrap();
+    let refused = start().await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable {
+                reason: "not_a_directory"
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+    std::fs::remove_file(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    start().await.unwrap();
+}
+
+/// The checks `tool_home_check` makes, for runs and the health body (T06
+/// §4.12.2 step 7): with the tool account's uid given, a home owned by
+/// anyone else is `wrong_owner`; one its group or others may write to is
+/// `insecure_mode`, whoever owns it.
+#[tokio::test]
+async fn the_tool_home_must_be_the_tool_accounts() {
+    let w = world().await;
+    let home = w.root.join("ws/.home");
+    let me = rustix::process::geteuid().as_raw();
+    assert_eq!(andromeda_executor::tool_home_check(&home, Some(me)), Ok(()));
+    assert_eq!(andromeda_executor::tool_home_check(&home, None), Ok(()));
+    assert_eq!(
+        andromeda_executor::tool_home_check(&home, Some(me + 1)),
+        Err("wrong_owner")
+    );
+    assert_eq!(
+        andromeda_executor::tool_home_check(&w.root.join("gone"), None),
+        Err("missing")
+    );
+    let file = w.root.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    assert_eq!(
+        andromeda_executor::tool_home_check(&file, None),
+        Err("not_a_directory")
+    );
+    for open in [0o770, 0o757, 0o777] {
+        set_mode(&home, open);
+        for uid in [Some(me), None] {
+            assert_eq!(
+                andromeda_executor::tool_home_check(&home, uid),
+                Err(andromeda_executor::TOOL_HOME_INSECURE_MODE),
+                "{open:o}"
+            );
+        }
+    }
+    set_mode(&home, 0o750);
+    assert_eq!(andromeda_executor::tool_home_check(&home, Some(me)), Ok(()));
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Release item 57's mode half, at the run: a tool home its group or
+/// others may write to is refused as `insecure_mode` before anything is
+/// spawned (another principal could plant rc files the run reads), with the
+/// move-aside remedy and never a chmod or chown; closed again, the run
+/// starts.
+#[tokio::test]
+async fn a_run_refuses_a_tool_home_open_to_others() {
+    let w = world().await;
+    let home = w.root.join("ws/.home");
+    set_mode(&home, 0o775);
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable { reason } if reason == andromeda_executor::TOOL_HOME_INSECURE_MODE
+        ),
+        "{refused:?}"
+    );
+    let message = refused.to_string();
+    assert!(message.contains("move it aside"), "{message}");
+    assert!(message.contains("Do not chmod it"), "{message}");
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+    set_mode(&home, 0o700);
+    w.service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .map(|_| ())
+        .unwrap();
+}
+
+/// Each `tool_home_unavailable` reason says what to do (coordinator,
+/// release item 57, in `andromeda doctor`'s words, #494): "restart" is the
+/// container's (or the VM's andromeda-prepare.service), never andromedad's
+/// alone; a missing home has the no-init fallback as the tool account;
+/// another owner's or an open one is moved aside, and the message says not
+/// to chown or chmod it (the other reasons mention neither).
+#[test]
+fn every_tool_home_reason_says_what_to_do() {
+    const RESTART: &str =
+        "restart the container (in a VM, `systemctl restart andromeda-prepare.service`, or reboot)";
+    const ALONE: &str = "restarting andromedad alone does not";
+    for (reason, says, never) in [
+        (
+            "missing",
+            vec![
+                RESTART,
+                ALONE,
+                "andromeda-init makes it, owned by agent, mode 0700",
+                "`sudo -u agent mkdir -m 0700 <workspace>/.home`",
+            ],
+            None,
+        ),
+        (
+            "not_a_directory",
+            vec!["remove or rename what is at that path", RESTART, ALONE],
+            None,
+        ),
+        (
+            "wrong_owner",
+            vec!["move it aside or remove it", RESTART, ALONE],
+            Some("Do not chown it"),
+        ),
+        (
+            andromeda_executor::TOOL_HOME_INSECURE_MODE,
+            vec!["move it aside or remove it", RESTART, ALONE],
+            Some("Do not chmod it"),
+        ),
+        (
+            "unreadable",
+            vec![
+                "check the permissions and mounts of the workspace volume (a restart alone does not fix it)",
+            ],
+            None,
+        ),
+    ] {
+        let message = ExecError::ToolHomeUnavailable { reason }.to_string();
+        assert!(message.starts_with("the tool account's home "), "{message}");
+        for part in says {
+            assert!(message.contains(part), "{reason}: {part:?} in {message}");
+        }
+        // chown or chmod only in the warning: never as the remedy.
+        let rest = match never {
+            Some(warning) => {
+                assert!(message.contains(warning), "{reason}: {message}");
+                message.replace(warning, "")
+            }
+            None => message.clone(),
+        };
+        assert!(
+            !rest.contains("chown") && !rest.contains("chmod"),
+            "{reason}: {message}"
+        );
+    }
+}
+
+/// Release item 57's owner half, at the run: with the tool account's uid
+/// set, a home owned by anyone else is refused as `wrong_owner` (another
+/// owner could have planted files tool runs read); set to its owner, the
+/// run starts.
+#[tokio::test]
+async fn a_run_refuses_a_tool_home_of_another_owner() {
+    let w = world().await;
+    let me = rustix::process::geteuid().as_raw();
+    w.service.set_tool_uid_for_tests(Some(me + 1));
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable {
+                reason: "wrong_owner"
+            }
+        ),
+        "{refused:?}"
+    );
+    // What to do, and never chown (release item 57).
+    let message = refused.to_string();
+    assert!(message.contains("move it aside"), "{message}");
+    assert!(message.contains("Do not chown it"), "{message}");
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+    w.service.set_tool_uid_for_tests(Some(me));
+    w.service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .map(|_| ())
+        .unwrap();
 }

@@ -46,7 +46,7 @@ pub enum HookProfile {
 
 /// The `PreToolUse` and `PostToolUse` matcher of the minimal profile
 /// (T11 §4.4.2): the tools LISA's Web chat already asks about.
-pub const MINIMAL_MATCHER: &str = "^(bash|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$";
+pub const MINIMAL_MATCHER: &str = "^(bash|web_fetch|kb_ingest|watch_create|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$";
 /// LISA's timeouts for the other hooks, in milliseconds (T11 §4.4.2).
 const POST_TIMEOUT_MS: u64 = 15_000;
 const PROMPT_TIMEOUT_MS: u64 = 10_000;
@@ -65,13 +65,70 @@ pub struct HookTiming {
     wait_seconds: u64,
 }
 
-/// Longest supported confirmation lifetime (one week).
+/// Longest confirmation lifetime the hook timings are worked out for (one
+/// week). Wider than [`CALL_TTL_SECONDS_RANGE`] on purpose: this bounds
+/// [`HookTiming::from_call_ttl`]'s arithmetic (its timeouts must still fit
+/// LISA's timer, `MAX_TIMER_MS`), not what andromedad accepts, which
+/// [`P3Inputs::from_deployment`] checks first against the range.
 const MAX_CALL_TTL_SECONDS: u64 = 7 * 24 * 3600;
 
 /// `[approvals] call_ttl_seconds` when the deployment configuration does
 /// not set it: the daemon's default (F04 §3.5), and what `andromeda state
 /// import` renders the plugin with (#424).
 pub const DEFAULT_CALL_TTL_SECONDS: u64 = 600;
+
+/// The bounds of `[approvals] call_ttl_seconds`: the values andromedad
+/// accepts (F04 §3.5), as opposed to [`DEFAULT_CALL_TTL_SECONDS`], the
+/// value it takes when the field is unset.
+pub const CALL_TTL_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 60..=3600;
+
+/// `[approvals] call_ttl_seconds` as andromedad accepts it (F04 §3.5): its
+/// configuration check and approval broker take it from here, and so does
+/// `andromeda state import` reading the same configuration (#424 review),
+/// so a TTL the daemon refuses is never rendered.
+///
+/// # Errors
+/// Outside [`CALL_TTL_SECONDS_RANGE`]: why, naming the field.
+pub fn check_call_ttl_seconds(seconds: u64) -> Result<u64, String> {
+    if CALL_TTL_SECONDS_RANGE.contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(format!(
+            "approvals.call_ttl_seconds must be within {}–{}, not {seconds}",
+            CALL_TTL_SECONDS_RANGE.start(),
+            CALL_TTL_SECONDS_RANGE.end()
+        ))
+    }
+}
+
+/// What P3 renders `lisa/` with, from the deployment configuration: T11's
+/// default hook profile until the configuration has `[lisa] hook_profile`
+/// (T11 §12 item 8), and the hook timing from `[approvals]
+/// call_ttl_seconds`. andromedad's P3 (`DriftGuard`) and `andromeda state
+/// import`'s target check both take theirs from here, so the two cannot
+/// render differently (#424 review); `[lisa] hook_profile` belongs here
+/// when it comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P3Inputs {
+    pub profile: HookProfile,
+    pub timing: HookTiming,
+}
+
+impl P3Inputs {
+    /// The inputs for a deployment whose `[approvals] call_ttl_seconds` is
+    /// `call_ttl_seconds`.
+    ///
+    /// # Errors
+    /// [`PluginError::Timing`] for a TTL andromedad refuses
+    /// ([`check_call_ttl_seconds`]).
+    pub fn from_deployment(call_ttl_seconds: u64) -> Result<Self, PluginError> {
+        let seconds = check_call_ttl_seconds(call_ttl_seconds).map_err(PluginError::Timing)?;
+        Ok(Self {
+            profile: HookProfile::default(),
+            timing: HookTiming::from_call_ttl(seconds)?,
+        })
+    }
+}
 
 impl HookTiming {
     /// `<T> = (ttl + 60) × 1000`, `<W> = ttl + 30` (T11 §4.4.2).
@@ -474,7 +531,30 @@ pub fn materialize(
     files: &[PluginFile],
     owners: &Owners,
 ) -> Result<MaterializeReport, PluginError> {
-    materialize_inner(lisa_home, files, owners)
+    check_plugins_dir(lisa_home, owners)?;
+    let modes = tree_modes(owners);
+    let mut report = MaterializeReport::default();
+    let root = lisa_home.join(ANDROMEDA_PLUGIN);
+    let mut wanted_dirs = BTreeSet::from([root.clone()]);
+    for file in files {
+        let mut parent = root.join(file.path);
+        while let Some(next) = parent.parent() {
+            if !next.starts_with(&root) {
+                break;
+            }
+            wanted_dirs.insert(next.to_path_buf());
+            parent = next.to_path_buf();
+        }
+    }
+    for dir in &wanted_dirs {
+        ensure_plain_dir(dir, &modes, &mut report)?;
+    }
+    let wanted_files: BTreeSet<PathBuf> = files.iter().map(|file| root.join(file.path)).collect();
+    remove_extras(&root, &wanted_dirs, &wanted_files, &mut report)?;
+    for file in files {
+        ensure_plugin_file(&root.join(file.path), &file.content, &modes, &mut report)?;
+    }
+    Ok(report)
 }
 
 /// P3 (T11 §4.2.4) as `andromedad` runs it before every start of `lisa`,
@@ -526,37 +606,6 @@ pub fn p3_files(
         )
     }));
     Ok(out)
-}
-
-fn materialize_inner(
-    lisa_home: &Path,
-    files: &[PluginFile],
-    owners: &Owners,
-) -> Result<MaterializeReport, PluginError> {
-    check_plugins_dir(lisa_home, owners)?;
-    let modes = tree_modes(owners);
-    let mut report = MaterializeReport::default();
-    let root = lisa_home.join(ANDROMEDA_PLUGIN);
-    let mut wanted_dirs = BTreeSet::from([root.clone()]);
-    for file in files {
-        let mut parent = root.join(file.path);
-        while let Some(next) = parent.parent() {
-            if !next.starts_with(&root) {
-                break;
-            }
-            wanted_dirs.insert(next.to_path_buf());
-            parent = next.to_path_buf();
-        }
-    }
-    for dir in &wanted_dirs {
-        ensure_plain_dir(dir, &modes, &mut report)?;
-    }
-    let wanted_files: BTreeSet<PathBuf> = files.iter().map(|file| root.join(file.path)).collect();
-    remove_extras(&root, &wanted_dirs, &wanted_files, &mut report)?;
-    for file in files {
-        ensure_plugin_file(&root.join(file.path), &file.content, &modes, &mut report)?;
-    }
-    Ok(report)
 }
 
 /// The six system skills (T11 §4.4.5): name and `SKILL.md`, compiled in.
@@ -758,6 +807,7 @@ fn remove_extras(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use andromeda_core::paths::{InstallLayout, PathsConfig};
@@ -766,6 +816,37 @@ mod tests {
     use super::*;
 
     const BIN: &str = "/usr/bin/andromeda";
+
+    /// The minimal profile hooks exactly the tool map's `hook = true` rows,
+    /// plus every MCP tool (#489 re-review M3): leaving out `web_fetch`,
+    /// `kb_ingest` or `watch_create`, which are hooked only to be refused
+    /// (release item 52), would let them run unasked.
+    #[test]
+    fn the_minimal_matcher_hooks_the_tool_maps_rows() {
+        let map: toml::Value = toml::from_str(include_str!("../tool-map.toml")).unwrap();
+        let mut hooked: Vec<String> = map["tool"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.get("hook").and_then(toml::Value::as_bool) == Some(true))
+            .flat_map(|row| row["names"].as_array().unwrap().iter())
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect();
+        hooked.push("mcp__.+".to_owned());
+        hooked.sort_unstable();
+        let mut matched: Vec<String> = MINIMAL_MATCHER
+            .strip_prefix("^(")
+            .and_then(|m| m.strip_suffix(")$"))
+            .unwrap()
+            .split('|')
+            .map(str::to_owned)
+            .collect();
+        matched.sort_unstable();
+        assert_eq!(matched, hooked);
+        for tool in ["web_fetch", "kb_ingest", "watch_create"] {
+            assert!(matched.iter().any(|m| m == tool), "{tool}");
+        }
+    }
 
     fn linux() -> Paths {
         Paths::for_layout(&InstallLayout::LinuxFhs).unwrap()
@@ -862,6 +943,26 @@ mod tests {
             wait_seconds: u64::MAX,
         };
         assert!(overflow.check().is_err());
+    }
+
+    /// #424 review: P3's inputs come from the deployment's TTL only within
+    /// what andromedad accepts (F04 §3.5), with T11's default profile and
+    /// the TTL's own timing; anything else is refused, never clamped.
+    #[test]
+    fn p3_inputs_take_only_a_ttl_andromedad_accepts() {
+        for seconds in [60, 600, 900, 3600] {
+            let inputs = P3Inputs::from_deployment(seconds).unwrap();
+            assert_eq!(inputs.profile, HookProfile::Minimal);
+            assert_eq!(inputs.timing, HookTiming::from_call_ttl(seconds).unwrap());
+        }
+        for seconds in [0, 59, 3601, 7 * 24 * 3600] {
+            let error = P3Inputs::from_deployment(seconds).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!("approvals.call_ttl_seconds must be within 60–3600, not {seconds}")
+            );
+            assert_eq!(check_call_ttl_seconds(seconds).unwrap_err(), error);
+        }
     }
 
     /// 00 §8: the whole rendered output of both profiles, byte for byte.
@@ -1077,6 +1178,105 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    /// `from`'s tree copied to `to`, directories and files.
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// Every regular file below `dir`, by path relative to `home`.
+    fn files_below(home: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                files_below(home, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(home)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    /// #424 follow-up (Track C's review): [`p3_files`] is exactly what [`p3`]
+    /// writes. P3 is run into a prepared `LISA_HOME`, with the shipped
+    /// templates installed where the image puts them; every file it leaves
+    /// under `plugins/andromeda/` and `skills/` equals the listed one byte
+    /// for byte, and neither side has a file the other lacks.
+    #[test]
+    fn p3_files_is_what_p3_writes() {
+        let temp = TempDir::new().unwrap();
+        let owners = owners(&temp);
+        let paths = Paths::resolve(
+            &InstallLayout::LinuxFhs,
+            &PathsConfig {
+                home: Some(temp.path().join("home")),
+                lib_dir: Some(temp.path().join("lib")),
+                ..PathsConfig::default()
+            },
+        )
+        .unwrap();
+        // The whole shipped `plugin/` directory, as the image installs it
+        // (`stage-andromeda.sh`): a template added there is in the test too.
+        let installed = paths.defaults_lisa_plugin();
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin"),
+            &installed,
+        );
+        let home = temp.path().join("lisa");
+        crate::prepare::prepare_lisa_home(&home, &owners).unwrap();
+        let inputs = P3Inputs::from_deployment(DEFAULT_CALL_TTL_SECONDS).unwrap();
+        p3(
+            &home,
+            &paths,
+            inputs.profile,
+            inputs.timing,
+            "0.2.0",
+            &owners,
+        )
+        .unwrap();
+        let mut written = BTreeMap::new();
+        files_below(&home, &home.join(ANDROMEDA_PLUGIN), &mut written);
+        files_below(&home, &home.join("skills"), &mut written);
+        let listed: BTreeMap<String, Vec<u8>> =
+            p3_files(&paths, inputs.profile, inputs.timing, "0.2.0")
+                .unwrap()
+                .into_iter()
+                .collect();
+        let missing: Vec<&String> = written
+            .keys()
+            .filter(|k| !listed.contains_key(*k))
+            .collect();
+        let extra: Vec<&String> = listed
+            .keys()
+            .filter(|k| !written.contains_key(*k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "written by p3, not in p3_files: {missing:?}"
+        );
+        assert!(
+            extra.is_empty(),
+            "in p3_files, not written by p3: {extra:?}"
+        );
+        for (path, bytes) in &written {
+            assert!(listed[path] == *bytes, "{path} differs");
+        }
+        assert!(!written.is_empty());
     }
 
     /// T11 §4.4.5: the six system skills, kernel-owned and read-only to

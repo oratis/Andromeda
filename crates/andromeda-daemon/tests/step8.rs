@@ -7,7 +7,7 @@
 mod support;
 
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -27,7 +27,7 @@ use andromeda_harness::store::{
     GenerationStore, Manifest, Meta, Source, VerifyCheck, VerifyResult,
 };
 use andromeda_harness::view::{Layout, switch_to};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use support::Fixture;
 
@@ -145,6 +145,7 @@ fn set_verify(paths: &Paths, n: u64, ok: bool) {
             name: "policy.load".into(),
             ok,
             ms: 3,
+            skipped: None,
         }],
     });
     store.update_meta(&lock, &meta).unwrap();
@@ -1159,6 +1160,10 @@ struct Seen {
 struct FakeParts {
     seen: std::sync::Arc<Seen>,
     failing: Vec<&'static str>,
+    /// When set, the first check sets `current` back to generation 1 under
+    /// the store's lock (free during the checks, item 45): a forced store
+    /// move, which the applier's refusal otherwise keeps out (#467).
+    moves: Option<Paths>,
 }
 
 struct FakePorts<'a> {
@@ -1232,12 +1237,16 @@ impl CheckPorts for FakePorts<'_> {
     }
     fn run(&self, check: Check, _: std::time::Duration) -> PortFuture<'_, Result<(), String>> {
         let name = check.name();
-        self.parts
-            .seen
-            .checks
-            .lock()
-            .unwrap()
-            .push((self.generation, name.clone()));
+        let first = {
+            let mut checks = self.parts.seen.checks.lock().unwrap();
+            checks.push((self.generation, name.clone()));
+            checks.len() == 1
+        };
+        if first && let Some(paths) = &self.parts.moves {
+            let store = store(paths);
+            let lock = store.lock().unwrap();
+            store.set_current(&lock, g(1)).unwrap();
+        }
         let fails = self.parts.failing.iter().any(|f| *f == name);
         Box::pin(async move {
             if fails {
@@ -1313,9 +1322,117 @@ fn fake(failing: Vec<&'static str>) -> (FakeParts, std::sync::Arc<Seen>) {
         FakeParts {
             seen: std::sync::Arc::clone(&seen),
             failing,
+            moves: None,
         },
         seen,
     )
+}
+
+/// [`fake`] whose first check moves the store ([`FakeParts::moves`]).
+fn fake_moving(paths: &Paths) -> (FakeParts, std::sync::Arc<Seen>) {
+    let (mut parts, seen) = fake(Vec::new());
+    parts.moves = Some(paths.clone());
+    (parts, seen)
+}
+
+/// The backstop (coordinator, 2026-12-14, #467): should the store move
+/// while the start verifies a factory update anyway, nothing is recorded
+/// and the run is superseded, not failed: the context is not settled on
+/// it, nothing is rolled back, and no failure is left for a person.
+#[tokio::test]
+async fn a_factory_update_the_store_moved_under_at_the_start_is_superseded() {
+    let f = fixture!();
+    let (paths, _) = unverified_change(&f).await;
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    let audit = Audit::default();
+    let (parts, seen) = fake_moving(&paths);
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        done,
+        Verified::FactoryUpdateSuperseded {
+            generation: g(2),
+            current: g(1),
+        }
+    );
+    assert_eq!(store(&paths).meta(g(2)).unwrap().verify, None);
+    assert_eq!(current(&paths), g(1));
+    assert!(audit.0.lock().unwrap().is_empty(), "nothing rolled back");
+    assert!(seen.settled.lock().unwrap().is_empty(), "not settled on it");
+}
+
+/// The same for a change's generation: superseded (`Settled::Superseded`,
+/// naming the generation now current), not rolled back, nothing recorded.
+#[tokio::test]
+async fn a_change_the_store_moved_under_at_the_start_is_superseded_not_rolled_back() {
+    let f = fixture!();
+    let (paths, change) = unverified_change(&f).await;
+    let audit = Audit::default();
+    let (parts, seen) = fake_moving(&paths);
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    let Verified::Change {
+        change: moved,
+        settled: Settled::Superseded {
+            failed,
+            current: now,
+        },
+    } = done
+    else {
+        panic!("{done:?}");
+    };
+    assert_eq!(moved, change);
+    assert_eq!(now, g(1));
+    assert!(
+        failed
+            .failures
+            .iter()
+            .any(|(c, _)| c == "verify.superseded"),
+        "{failed:?}"
+    );
+    assert_eq!(store(&paths).meta(g(2)).unwrap().verify, None);
+    assert_eq!(current(&paths), g(1));
+    assert!(audit.0.lock().unwrap().is_empty(), "nothing rolled back");
+    assert!(seen.settled.lock().unwrap().is_empty());
+}
+
+/// ADR 0007 (#467 review): where the store stood when the verification
+/// began cannot be read (here the generations directory cannot be listed,
+/// though each file in it can be read), so whether it moved is unknown:
+/// nothing is recorded (`verify.read`), and an unknown result rolls
+/// nothing back.
+#[tokio::test]
+async fn an_unreadable_start_mark_records_nothing() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root lists any directory");
+        return;
+    }
+    let f = fixture!();
+    let (paths, change) = unverified_change(&f).await;
+    let dir = paths.generations_dir();
+    let mode = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let audit = Audit::default();
+    let (parts, _) = fake(Vec::new());
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now()).await;
+    fs::set_permissions(&dir, mode).unwrap();
+    let Some(Verified::Change {
+        change: unknown,
+        settled: Settled::Unrecovered { failed, .. },
+    }) = done
+    else {
+        panic!("{done:?}");
+    };
+    assert_eq!(unknown, change);
+    assert!(
+        failed.failures.iter().any(|(c, _)| c == "verify.read"),
+        "{failed:?}"
+    );
+    assert_eq!(store(&paths).meta(g(2)).unwrap().verify, None);
+    assert_eq!(current(&paths), g(2));
+    assert!(audit.0.lock().unwrap().is_empty(), "nothing rolled back");
 }
 
 /// A change's generation without a verification result is verified once
@@ -1653,19 +1770,6 @@ fn lisa_installed(paths: &Paths) {
     fs::create_dir_all(paths.lisa_home()).unwrap();
 }
 
-/// Reverted drift proposed nowhere: there is none here.
-struct NoProposals;
-
-impl andromeda_daemon::drift::DriftProposals for NoProposals {
-    fn propose(
-        &self,
-        _: GenerationId,
-        _: Vec<andromeda_harness::change::WireOp>,
-    ) -> BoxFut<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 fn audit_data(f: &Fixture, kind: &str) -> Vec<serde_json::Value> {
     records(f, kind)
         .into_iter()
@@ -1681,6 +1785,32 @@ async fn health(f: &Fixture, router: &axum::Router) -> (serde_json::Value, serde
     (body["generation"].clone(), body["status"].clone())
 }
 
+/// `GET /v2/health`'s `drift.adoption_held` and `drift.adoption_held_since`
+/// (release item 37), as the viewer sees them: a code and a time, the same
+/// for every principal, so the operator's are the same.
+async fn hold(f: &Fixture, kernel: &boot::Booted) -> (serde_json::Value, Option<DateTime<Utc>>) {
+    let mut seen = Vec::new();
+    for router in [
+        kernel.control_router(),
+        kernel.router_on(andromeda_daemon::peer::ListenerKind::Viewer),
+    ] {
+        let (status, body) = support::call(&router, f.me + 3, "GET", "/v2/health", "").await;
+        assert_eq!(status, 200, "{body}");
+        seen.push(body["drift"].clone());
+    }
+    assert_eq!(seen[0], seen[1], "the viewer's drift is the operator's");
+    let since = seen[0]["adoption_held_since"]
+        .as_str()
+        .map(|t| DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&Utc));
+    assert_eq!(
+        seen[0]["adoption_held"].is_null(),
+        since.is_none(),
+        "{}",
+        seen[0]
+    );
+    (seen[0]["adoption_held"].clone(), since)
+}
+
 /// Release item 17: P4 (step 13) runs before the start's verification
 /// (after steps 13 and 14), which checks the current generation only. Over
 /// an image update not verified yet (an unverified factory update), free
@@ -1690,24 +1820,21 @@ async fn health(f: &Fixture, router: &axum::Router) -> (serde_json::Value, serde
 /// resumes: the skill text becomes a drift generation on top of the
 /// verified update. Health reflects the result both ways (#385): the
 /// update's `current_verified` is `null` while it waits, `true` once the
-/// start's verification passed.
+/// start's verification passed; and the hold itself (release item 37):
+/// `drift.adoption_held` is `verify_pending` from the round that held the
+/// skill text until the round that adopts it, then `null`. These are the
+/// kernel's own drift handling (`Booted::drift`), the one health reads.
 #[tokio::test]
 async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
-    use andromeda_daemon::drift::DriftGuard;
     use andromeda_daemon::health_generation::GENERATION_TTL;
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     let router = kernel.control_router();
     let paths = kernel.paths.clone();
     lisa_installed(&paths);
-    let guard = DriftGuard::new(
-        paths.clone(),
-        kernel.audit.clone(),
-        std::sync::Arc::clone(&kernel.context),
-        600,
-        std::sync::Arc::new(NoProposals),
-    );
+    let guard = &kernel.drift;
     guard.before_lisa().await.unwrap();
+    assert_eq!(hold(&f, &kernel).await, (serde_json::Value::Null, None));
     // An image update, not verified yet: generation 2, a factory update.
     let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
     apply::acknowledge(&layout(&paths), &change).unwrap();
@@ -1742,6 +1869,9 @@ async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
         "not verified yet: {generation}"
     );
     assert_eq!(status, "ok", "a hold is not degraded");
+    let (code, since) = hold(&f, &kernel).await;
+    assert_eq!(code, "verify_pending");
+    assert!(since.is_some());
 
     let audit = Audit::default();
     let (parts, _) = fake(Vec::new());
@@ -1774,7 +1904,11 @@ async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
+    // What the drift handling last decided, not a new walk: still held
+    // until a round decides again.
+    assert_eq!(hold(&f, &kernel).await, (code, since));
     guard.before_lisa().await.unwrap();
+    assert_eq!(hold(&f, &kernel).await, (serde_json::Value::Null, None));
     let adopted = audit_data(&f, "drift.adopted");
     assert_eq!(adopted.len(), 1, "adoption resumes: {adopted:?}");
     assert_eq!(adopted[0]["previous"], 2);
@@ -1820,22 +1954,19 @@ async fn the_hold_looks_through_drift_adoptions_to_the_generation_in_force() {
 /// holds a failed generation of any source), scan after scan. The hold is
 /// recorded once per reason: `verify_pending` while the update waits, then
 /// `current_unverified` once its verification failed (#436 review).
-/// Health shows the failure (#385): `current_verified: false`, `degraded`.
+/// Health shows the failure (#385): `current_verified: false`, `degraded`;
+/// and the hold (release item 37): `drift.adoption_held` goes from
+/// `verify_pending` to `current_unverified`, a new hold with a new
+/// `adoption_held_since` that later rounds keep.
 #[tokio::test]
 async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
-    use andromeda_daemon::drift::DriftGuard;
+    use andromeda_daemon::health_generation::GENERATION_TTL;
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     let router = kernel.control_router();
     let paths = kernel.paths.clone();
     lisa_installed(&paths);
-    let guard = DriftGuard::new(
-        paths.clone(),
-        kernel.audit.clone(),
-        std::sync::Arc::clone(&kernel.context),
-        600,
-        std::sync::Arc::new(NoProposals),
-    );
+    let guard = &kernel.drift;
     guard.before_lisa().await.unwrap();
     let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
     apply::acknowledge(&layout(&paths), &change).unwrap();
@@ -1844,6 +1975,8 @@ async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
     fs::create_dir_all(&skill).unwrap();
     fs::write(skill.join("SKILL.md"), "# notes\n").unwrap();
     guard.before_lisa().await.unwrap();
+    let (code, pending) = hold(&f, &kernel).await;
+    assert_eq!(code, "verify_pending");
     let audit = Audit::default();
     let (parts, _) = fake(vec!["lisa.health"]);
     let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
@@ -1851,11 +1984,17 @@ async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
         .expect("verified at the start");
     assert!(matches!(done, Verified::FactoryUpdateFailed(_)), "{done:?}");
 
+    let mut failed_since = Vec::new();
     for _ in 0..2 {
         guard.before_lisa().await.unwrap();
         assert!(audit_data(&f, "drift.adopted").is_empty(), "never adopted");
         assert_eq!(current(&paths), g(2), "the failed update stays current");
+        let (code, since) = hold(&f, &kernel).await;
+        assert_eq!(code, "current_unverified");
+        failed_since.push(since.unwrap());
     }
+    assert!(failed_since[0] >= pending.unwrap(), "a new hold");
+    assert_eq!(failed_since[0], failed_since[1], "the same hold");
     let held: Vec<_> = audit_data(&f, "drift.reverted")
         .into_iter()
         .filter(|r| r["held"] == "adoption")
@@ -1864,8 +2003,21 @@ async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
     assert_eq!(held[0]["code"], "verify_pending");
     assert_eq!(held[1]["code"], "current_unverified");
     assert!(held.iter().all(|h| h["generation"] == 2), "{held:?}");
-    let (generation, status) = health(&f, &router).await;
-    assert_eq!(generation["current"], 2, "{generation}");
+    // The health object is re-read once its TTL is over (#385); the hold
+    // checks above read health while the update still waited.
+    let deadline = std::time::Instant::now() + GENERATION_TTL * 5;
+    let (generation, status) = loop {
+        let (generation, status) = health(&f, &router).await;
+        assert_eq!(generation["current"], 2, "{generation}");
+        if generation["current_verified"] == false {
+            break (generation, status);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "health never showed the failure: {generation}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     assert_eq!(generation["current_verified"], false, "{generation}");
     assert_eq!(status, "degraded");
     kernel.stop("test").await;
@@ -1928,4 +2080,73 @@ async fn a_drift_chain_past_the_walk_bound_holds() {
     fs::write(dir.join("current"), format!("{}\n", top - 1)).unwrap();
     assert_eq!(adoption_held(&store(&paths)).unwrap(), None);
     assert_eq!(failed_in_force(&store(&paths)).unwrap(), None);
+}
+
+// --- egress: a generation tool's facts for its runs (T06 §4.9.3) --------------
+
+/// `andromedad`'s tool lookup (egress wiring part 3): the link path of a
+/// current generation's exposed command tool gives its manifest's hosts in
+/// the allowlist's form, the entry inside the generation's sealed view, and
+/// its argv; any other path is not a tool. Adversarial: a sealed path
+/// outside `harness.d`, or hosts not the manifest's, would let a run reach
+/// what no person approved.
+#[tokio::test]
+async fn the_kernel_looks_a_tool_up_by_its_entry() {
+    use andromeda_executor::ToolLookup as _;
+    let f = fixture!();
+    let paths = started(&f).await;
+    let tool = "schema = 1\nname = \"hello\"\ndescription = \"Say hello\"\nexpose_to_harness = true\n\n\
+        [entry]\ntype = \"command\"\nargv = [\"run.sh\", \"--quiet\"]\n\n[input]\nschema = \"schema/input.json\"\n\n\
+        [requires]\nprofile = \"workspace\"\nnetwork = [\"api.example.test\", \".cdn.example.test\"]\n\n\
+        [limits]\nwall_seconds = 60\nmemory_bytes = 268435456\noutput_bytes = 1048576\n";
+    let first = apply_ops(
+        &paths,
+        1,
+        &json!([
+            {"op": "put", "domain": "andromeda", "path": "tools/hello/tool.toml", "mode": "0644",
+             "content_b64": b64(tool.as_bytes())},
+            {"op": "put", "domain": "andromeda", "path": "tools/hello/run.sh", "mode": "0755",
+             "content_b64": b64(b"#!/bin/sh\necho hello\n")},
+            {"op": "put", "domain": "andromeda", "path": "tools/hello/schema/input.json", "mode": "0644",
+             "content_b64": b64(b"{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}\n")},
+        ]),
+    );
+    let lookup = andromeda_daemon::executor::KernelTools::new(paths.clone());
+    let entry = paths.harness_view().join("tools/hello/run.sh");
+    let found = lookup.tool(&entry, g(2)).unwrap().unwrap();
+    assert_eq!(found.cwd, paths.workspace());
+    let mut hosts = found.hosts.clone();
+    hosts.sort();
+    assert_eq!(hosts, [".cdn.example.test", "api.example.test"]);
+    assert_eq!(found.argv, ["run.sh", "--quiet"]);
+    assert!(
+        found.sealed_program.starts_with(paths.harness_views_dir()),
+        "{}",
+        found.sealed_program.display()
+    );
+    assert!(found.sealed_program.ends_with("tools/hello/run.sh"));
+    assert!(found.sealed_program.is_file());
+    // Not a tool's entry: another file of it, a path elsewhere.
+    for other in [
+        paths.harness_view().join("tools/hello/schema/input.json"),
+        paths.workspace().join("run.sh"),
+    ] {
+        assert_eq!(
+            lookup.tool(&other, g(2)).unwrap(),
+            None,
+            "{}",
+            other.display()
+        );
+    }
+    apply::acknowledge(&layout(&paths), &first).unwrap();
+    // The generation the execution was authorized in, not the store's
+    // current one (#402 review): generation 3 drops the tool; looked up in
+    // 2 it is still 2's, in 3 it is none.
+    apply_ops(
+        &paths,
+        2,
+        &json!([{"op": "delete", "domain": "andromeda", "path": "tools/hello/tool.toml"}]),
+    );
+    assert_eq!(lookup.tool(&entry, g(2)).unwrap(), Some(found));
+    assert_eq!(lookup.tool(&entry, g(3)).unwrap(), None);
 }

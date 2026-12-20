@@ -604,6 +604,9 @@ pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
 包括同一个签名的大写或带空白的写法；读取照旧宽松，这些文本原样读回、原样写出，只是永远验不过。理由：签名的可塑性（同一个签名不该有第二种被接受的文本），且信封只由我们自己的签发器产生。
 **这是行为变化**：旧的 `String` 字段经 `hex::decode` 验签，接受大写、忽略首尾空白，所以从前大写或带空白的签名也能验过。每个签发器都产生规范的小写形式：
 `sign` 与 v1 的签名都经 `sign_message`（`SignatureHex::from_bytes`），desktop-v0.1 的签名器用 `{:02x}`，`v0.1.0-beta.1` 还没有能力签名，没有别的语言的签名器，所以没有现存的签名受影响。
+**受影响的是 v1 的任务准入**：`require_signed` 模式下的 `CapabilityAdmission`（[`tasks/admission.rs`](../../../crates/andromeda-runtime/src/tasks/admission.rs)）验的是外部签发方（持私钥的一方，不是我们的签发器）的 capability 签名；
+这样的签发方若写出大写或带空白的十六进制，现在会被拒（`Malformed`），从前能过。仓库里没有 v1 的签发组件，文档也没有描述任何签发方（[`task-control-plane.md`](../../development/task-control-plane.md)：仓库中尚无 capability 签发组件，镜像不配置 keyring，默认 `unsigned_allowed` 不验签），
+所以仓库与文档里没有能写出非规范文本的签发方；外部签发方须写出 128 个小写十六进制字符。
 同一个签名的非规范文本仍会让含它的授权或信封的 JSON（以及签名字节、摘要）不同，但那样的授权或信封验不过，不会被当作有效。
 测试：`tests/v2_signing.rs` 的 `a_noncanonical_signature_reads_back_byte_identical_and_never_verifies`（大写的信封签名与授权签名原样读回、签名字节就是收到的文本的；
 大写、前置空白、尾随换行的写法都是 `Malformed`，小写验过），`capability_signing.rs` 的 `a_noncanonical_text_of_a_valid_signature_is_malformed`（v1 的同一规则），
@@ -707,8 +710,9 @@ impl Paths {
 `pattern` 用 `regex` 求值（这些模式在它与 ECMA-262 里含义相同）；`format` 只是注记（`date-time` 另有 `pattern`）。路径归一化、保留环境变量名、主机与后缀的标签语法（后缀以点开头、至少两个标签已写进 schema）、环与类的一致、`expires_at` 晚于 `issued_at`、未评级拒绝的原因码、签名等由解码器检查，schema 不表达。
 schema 比解码器更严的有四处，前三处是有意的：`CallRequest` 的动作按提议解码，数量与动作不变量由 `validate_actions` 判为拒绝（§4.8）；`ChangeClassification` 按解码 `Action` 时 `validate()` 的要求写（`kinds` 非空、包名合法、出网条目非空），单独解码归类不调用 `validate()`；时间戳须以 `Z` 结尾（00 §4.1）。
 第四处是已知的宽松：schema 都写 `type: object`，而 serde 为结构体与内部标签枚举派生的解码也接受按字段顺序排列的数组。
-`Action`、`CapabilitySignature`、`ChangeClassification`、`EnvPolicy`、`ExecLimits`、`Grant`、`GrantSource`、`HostPattern`、`Resource`、`SandboxFeature`、`SessionOrigin` 这 11 个类型如此（嵌套在哪里都一样）。
-两种写法过同样的检查，摘要按 Rust 再序列化的对象计算，所以结论不变；这不是契约，客户端须发送对象。测试的 `ARRAY_FORMS` 锁定这张表。
+`Action`、`CapabilitySignature`、`ChangeClassification`、`EnvPolicy`、`ExecLimits`、`Grant`、`GrantSource`、`HostPattern`、`Resource`、`SandboxFeature`、`SessionOrigin` 这 11 个类型如此，单独解码或嵌套时都是；只有三处嵌套字段经 `encoding::object` 读、在那里拒绝数组：`Action::Execute.limits` 与 `ExecConstraints.limits`（`ExecLimits`），以及 `Envelope.signature`（`CapabilitySignature`）。
+两种写法过同样的检查，摘要按 Rust 再序列化的对象计算，所以结论不变；这不是契约，客户端须发送对象。测试的 `ARRAY_FORMS` 锁定这张表，但它只探测顶层类型；
+嵌套的三处例外由 `tests/v2_sessions.rs` 的 `request_and_decision_require_named_json_objects`（`Action::Execute.limits`、`Envelope.signature`）与 `exec_constraints_limits_refuse_the_array_form`（`ExecConstraints.limits`）锁定。
 
 ## 7. 完成定义
 

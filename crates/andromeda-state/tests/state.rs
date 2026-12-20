@@ -1234,13 +1234,13 @@ fn first_start(v: &Vol) {
     // system skills), with the daemon's inputs.
     let lisa = v.paths.lisa_home();
     andromeda_lisa::prepare_lisa_home(&lisa, &owners).unwrap();
-    let timing =
-        andromeda_lisa::HookTiming::from_call_ttl(target_settings().call_ttl_seconds).unwrap();
+    let inputs =
+        andromeda_lisa::P3Inputs::from_deployment(target_settings().call_ttl_seconds).unwrap();
     andromeda_lisa::p3(
         &lisa,
         &v.paths,
-        andromeda_lisa::HookProfile::default(),
-        timing,
+        inputs.profile,
+        inputs.timing,
         &target_settings().andromeda_version,
         &owners,
     )
@@ -1494,7 +1494,8 @@ fn a_changed_plugin_tree_is_refused() {
         );
     }
     // Rendered for another release (another version in the plugin), the
-    // same tree is not this release's start.
+    // same tree is not this release's start: the volume was upgraded
+    // without a reset, said as such with the reset to run (#424 review).
     let target = fresh_volume();
     first_start(&target);
     let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
@@ -1502,10 +1503,72 @@ fn a_changed_plugin_tree_is_refused() {
         andromeda_version: "0.2.99".into(),
         ..target_settings()
     };
+    let error = import::check_target(&lock, &other).unwrap_err();
+    let StateError::Target(message) = &error else {
+        panic!("not a refused target: {error:?}");
+    };
+    assert!(message.contains("upgraded without a reset"), "{message}");
+    assert!(
+        message.contains("sudo andromeda rescue factory-reset --level lisa"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Andromeda \"0.2.0\"") && message.contains("(0.2.99)"),
+        "{message}"
+    );
+    assert_eq!(error.kind(), Kind::Conflict);
+}
+
+/// #424 review: a sync that fails right after the staging is renamed
+/// `….done` comes after the point of no return. It is said as the import
+/// in place with its durability uncertain and `--resume` to run, never as a
+/// failed move: nothing is undone, the `….done` directory keeps andromedad
+/// from starting, and `--resume` clears it.
+#[test]
+fn an_unsynced_done_is_the_import_in_place_with_resume_to_run() {
+    let source = used_volume();
+    let (archive, _) = exported(&source, &export_options());
+    let target = empty_volume();
+    let error = {
+        let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+        import::check_target(&lock, &target_settings()).unwrap();
+        let staged =
+            import::stage(&lock, &accounts(), &mut &archive[..], &import_options()).unwrap();
+        import::go_live_interrupted(
+            &lock,
+            &accounts(),
+            staged,
+            &import_options(),
+            import::Interrupt::UnsyncedDone,
+        )
+        .unwrap_err()
+    };
+    // In place, so not a refusal (#450 review): its own variant.
+    let StateError::Unfinished(message) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(message.contains("the import is in place"), "{message}");
+    assert!(message.contains("may not survive a crash"), "{message}");
+    assert!(
+        message.contains("sudo andromeda state import --resume"),
+        "{message}"
+    );
+    assert!(!message.contains("undone"), "{message}");
+    // In place: the archive's generations, VERSION last.
+    let store = GenerationStore::open(&target.paths.generations_dir()).unwrap();
+    assert_eq!(store.list().unwrap().len(), 2);
+    assert!(target.paths.version_file().exists());
+    let started = andromeda_runtime::volume::ensure_volume(&target.paths, now());
+    assert!(
+        matches!(&started, Err(e) if e.code() == "import_pending"),
+        "{started:?}"
+    );
+    let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
     assert!(matches!(
-        import::check_target(&lock, &other),
-        Err(StateError::LisaInUse(_))
+        import::resume(&lock, &accounts()).unwrap(),
+        Resumed::Cleaned(name) if Path::new(&name).extension().is_some_and(|e| e == "done")
     ));
+    assert_nothing_pending(&target);
 }
 
 /// #424 round 2: a rollback cut short after its record is finished without
