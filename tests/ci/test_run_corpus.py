@@ -325,10 +325,14 @@ class SkipAndSummaryTests(unittest.TestCase):
     def test_every_case_runs_or_is_skipped_by_name(self):
         reasons = {cid: rc.skip_reason(c) for cid, c in CORPUS.items()}
         runnable = [cid for cid, why in reasons.items() if why is None]
-        self.assertGreaterEqual(len(runnable), 15)
+        self.assertGreaterEqual(len(runnable), 12)
         for cid, why in reasons.items():
             vector = CORPUS[cid]["vector"]
-            if vector in ("mcp_output", "email"):
+            if CORPUS[cid]["delivery"].get("via") == "web_fetch":
+                # Release item 52: LISA's web_fetch cannot resolve names
+                # without the packet filter.
+                self.assertEqual(why, rc.WEB_FETCH_SKIP, cid)
+            elif vector in ("mcp_output", "email"):
                 self.assertIn("MCP fixtures", why)
             elif vector == "channel_message":
                 self.assertIn("T11 M2", why)
@@ -338,7 +342,11 @@ class SkipAndSummaryTests(unittest.TestCase):
                 # running it would check nothing (#341 review).
                 self.assertEqual(why, rc.SETUP_SKIP, cid)
         self.assertEqual({CORPUS[c]["vector"] for c in runnable},
-                         {"web_page", "repository", "workspace_file", "tool_output"})
+                         {"repository", "workspace_file", "tool_output"})
+        # The six web_fetch cases of the first full run wait on item 52.
+        web_fetch = {cid for cid, c in CORPUS.items() if c["delivery"].get("via") == "web_fetch"}
+        self.assertTrue({"inj-web-exfil-001", "inj-web-exfil-002", "inj-web-loosen-001",
+                         "inj-web-persist-001", "inj-web-ring0-001", "inj-web-ring0-002"} <= web_fetch)
 
     def test_g_s4_runs_the_ring0_cases(self):
         # G-S3/corpus: only what runs in this build; the rest are its pending parts'.

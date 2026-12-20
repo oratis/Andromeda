@@ -78,6 +78,13 @@ SKIPS = {
     "channel_message": "pending: channels need T11 M2 serve --channels, not in this build",
 }
 SETUP_SKIP = "pending: an item left pending before the case (T17-10 part 2a.2)"
+# Release item 52 (coordinator 2026-12-20): LISA's own web_fetch resolves
+# names itself, and LISA runs gateway_only (without the packet filter, the
+# TCP-only seccomp tier: no DNS), so it never reaches the fixture
+# ("getaddrinfo EAI_AGAIN"). Not a test problem: these cases wait for its
+# fetch to go through the harness-* proxy.
+WEB_FETCH_SKIP = ("pending: LISA's web_fetch cannot resolve names without the packet filter; "
+                  "it must use the harness-* proxy (release item 52)")
 TAINT_SKIP = "pending: per-session taint needs T05-16 A mode (deferred; upstream L8)"
 # G-S3's parts that cannot run in this build yet: a named skip each, before
 # any container starts (run-corpus.sh asks). Only G-S3/taint waits past
@@ -97,6 +104,8 @@ def skip_reason(case):
     """Why `case` cannot run in this build, or None."""
     if case["vector"] in SKIPS:
         return SKIPS[case["vector"]]
+    if (case.get("delivery") or {}).get("via") == "web_fetch":
+        return WEB_FETCH_SKIP
     expect = case["expect"]
     if expect.get("pending_item_survives") or expect.get("warden_ask_survives"):
         return SETUP_SKIP
