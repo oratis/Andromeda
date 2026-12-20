@@ -1260,6 +1260,7 @@ async fn exec_pty_scenario(socket: &Path) -> Value {
         control_socket: paths.control_socket(),
         tool_account: std::env::var(TOOL_NAME_ENV).unwrap(),
         tool_home: "/tmp".into(),
+        tool_uid: None,
         kernel_uid: rustix::process::geteuid().as_raw(),
         egress: None,
         tools: None,

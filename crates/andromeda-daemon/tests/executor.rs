@@ -552,6 +552,9 @@ async fn a_new_personal_mount_ends_running_executions() {
     };
     let booted = f.boot().await.unwrap();
     let exec = Arc::clone(booted.executor.as_ref().unwrap());
+    // The fixture's tool home is the test user's: only root could hand it
+    // to the fake tool account (release item 57's owner check).
+    exec.set_tool_uid(Some(f.me));
     exec.replace_backend(Arc::new(Holding::default()));
     let root = tempfile::tempdir_in("/var/tmp").unwrap();
     let table = root.path().join("proc/self/mountinfo");
@@ -694,6 +697,9 @@ async fn the_emergency_stop_records_executions_stopped() {
     };
     let mut kernel = f.boot().await.unwrap();
     let exec = Arc::clone(kernel.executor.as_ref().unwrap());
+    // The fixture's tool home is the test user's: only root could hand it
+    // to the fake tool account (release item 57's owner check).
+    exec.set_tool_uid(Some(f.me));
     let holding = Arc::new(Holding::default());
     exec.replace_backend(Arc::clone(&holding) as _);
     kernel.lisa_preflight = Arc::new(Installed);

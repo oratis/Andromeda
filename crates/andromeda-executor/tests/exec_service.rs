@@ -577,6 +577,7 @@ async fn world_custom(
         control_socket: paths.control_socket(),
         tool_account: "agent".into(),
         tool_home: root.join("ws/.home"),
+        tool_uid: None,
         kernel_uid: 950,
         egress: None,
         tools: None,
@@ -1017,6 +1018,7 @@ fn config_like(w: &World) -> ExecConfig {
         control_socket: w.root.join("sock"),
         tool_account: "agent".into(),
         tool_home: w.root.join("ws/.home"),
+        tool_uid: None,
         kernel_uid: 950,
         egress: None,
         tools: None,
@@ -4131,4 +4133,43 @@ async fn the_tool_home_must_be_the_tool_accounts() {
         andromeda_executor::tool_home_check(&file, None),
         Err("not_a_directory")
     );
+}
+
+/// Release item 57's owner half, at the run: with the tool account's uid
+/// set, a home owned by anyone else is refused as `wrong_owner` (another
+/// owner could have planted files tool runs read); set to its owner, the
+/// run starts.
+#[tokio::test]
+async fn a_run_refuses_a_tool_home_of_another_owner() {
+    let w = world().await;
+    let me = rustix::process::geteuid().as_raw();
+    w.service.set_tool_uid(Some(me + 1));
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable {
+                reason: "wrong_owner"
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+    w.service.set_tool_uid(Some(me));
+    w.service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .map(|_| ())
+        .unwrap();
 }

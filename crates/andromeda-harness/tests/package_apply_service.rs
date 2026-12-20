@@ -525,6 +525,7 @@ async fn world(present: &[&str]) -> World {
         control_socket: paths.control_socket(),
         tool_account: "agent".into(),
         tool_home: home.clone(),
+        tool_uid: None,
         kernel_uid: 950,
         egress: Some(EgressConfig {
             credentials: Arc::new(CredentialTable::default()),

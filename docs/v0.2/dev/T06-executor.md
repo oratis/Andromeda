@@ -1099,7 +1099,7 @@ operator 的执行同样以 `agent` 身份运行，受档位、T02 `[exec].max` 
 | 4 | 并发：全局 `max_concurrent_exec`、每会话 `max_concurrent_exec_per_session` | 429 `budget_exhausted`，`details.dimension = "concurrent_exec"` |
 | 5 | 约束：harness 取 `ExecConstraints`；operator 取 `action` 与 `[exec].max`、`[ceiling]` 逐项取小 | — |
 | 6 | 路径：`cwd` 在 `andromedad` 侧规范化（解析符号链接）后必须落在档位读授予内、不在任何拒绝集合内；`write_roots` 规范化后落在 `extra_write_under` 内；`hidden_paths` = 姿态的 `personal_mounts`，减去本次调用中被来源为 `Approval` 或 `Operator` 的授权整体覆盖的挂载（授予等于挂载点或在它之上；人明确放行的个人数据不隐藏，T02 §4.9 第 3 条；授予严格落在挂载内部时挂载仍被隐藏，与 §4.11 一致；仅当档位要求隐藏时） | 400 `bad_request`；姿态为 `personal` 而档位 `hide_personal_mounts = false` → 422 `posture_violation` |
-| 7 | 构造环境（§4.12.4）并生成代理凭据；`HOME` 是工具账户的家目录（`ExecConfig.tool_home`，除代际工具自己的运行外都是）时，它必须是目录、不是链接（发布项 57：软件包步骤的命令也以它为工作目录，缺了就在启动器的 `chdir` 失败成看不出原因的 `spawn_failed`；属主由 `andromeda-init` 以 root 保证，T04 §4.11） | 400 `bad_request`（出现保留名）；503 `tool_home_unavailable`，`details.reason` 为 `missing`、`not_a_directory` 或 `unreadable` |
+| 7 | 构造环境（§4.12.4）并生成代理凭据；`HOME` 是工具账户的家目录（`ExecConfig.tool_home`，除代际工具自己的运行外都是）时，它必须是工具账户的目录、不是链接（发布项 57：软件包步骤的命令也以它为工作目录，缺了就在启动器的 `chdir` 失败成看不出原因的 `spawn_failed`；属别人的可能被放了工具运行会读的文件，如 `.npmrc`、shell 的 rc 文件；`andromeda-init` 启动时建它、核对属主，T04 §4.11） | 400 `bad_request`（出现保留名）；503 `tool_home_unavailable`，`details.reason` 为 `missing`、`not_a_directory`、`wrong_owner` 或 `unreadable` |
 | 8 | 回 `200`、`Content-Type: application/x-ndjson`、`X-Andromeda-Exec-Id`，首行 `accepted`；随后打开进程连接发 `spawn` | 此后的任何失败都以 `exit` 行报告，HTTP 状态不变 |
 
 #### 4.12.3 与授权动作的一致性
