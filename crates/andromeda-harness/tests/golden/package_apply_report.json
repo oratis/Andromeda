@@ -30,13 +30,6 @@
   "found": [
     {
       "package": {
-        "manager": "apt",
-        "name": "jq"
-      },
-      "presence": "absent"
-    },
-    {
-      "package": {
         "manager": "npm",
         "name": "left-pad"
       },

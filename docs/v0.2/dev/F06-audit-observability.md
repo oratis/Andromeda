@@ -41,11 +41,12 @@
 | `sandbox` | `GET /v2/services` 的 `spawner` | `ready` | — | 不可用：执行类请求会得到 `sandbox_unavailable` |
 | `services` | `GET /v2/services` | 全部 `ready` | 非关键服务 `backoff`、`failed` | 关键服务 `failed`，或处于安全模式 |
 | `providers` | `GET /v2/models/providers` 的 `last_probe`（T05） | 全部 `ok` | 部分失败 | 没有任何 `ok` 的服务商 |
-| `generation` | `health.generation` | 当前代际已标记良好 | 未标记良好，或带“待复核” | — |
+| `generation` | `health.generation` | 当前代际已标记良好，`current_verified` 为 `true` 或 `null`（`null` 不附注：第 1 代、离线 `rescue rollback`、启动回退与漂移收编产生的代际从不验证，在线回滚经 settle 验证；启动时还在验证由 `drift.adoption` 报出） | 未标记良好，或带“待复核”；`current_verified` 没报告或既不是布尔也不是 `null`：守护进程没报告验证状态（可能较旧），不当作通过（ADR 0007，协调方 2026-12-20） | `current_verified` 为 `false`（任何来源，含被漂移收编盖住的失败，§3.2）：需要人处理，见 T04 §4.3 第 8 步；说明不猜来源，指向 `andromeda gen show N` 与标出失败代际的 `andromeda gen list`，并分别给出变更或回滚的代际与出厂层更新失败时的出路（后者回滚没用，`sudo andromeda rescue factory-reset --level harness`，F07 §4.1） |
 | `approvals` | `health.approvals` | 没有超过有效期一半的待定事项 | 有（F04 §6.1） | — |
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |
 | `disk` | `health.disk` | 剩余 ≥ 2 GiB | < 2 GiB | < 256 MiB |
+| `drift` | `health.drift`（T08 §4.9） | 最近一次扫描在两个扫描周期之内 | `escalated` 但没有还原不了的（`unreverted` 为 0 或没报告，例如只是扫描停下；列出开始时间与处数，个数没报告时写“未知”）；`checked_at` 为 `null`（启动以来还没完成过扫描），或没报告、读不出；没报告 `interval_seconds`（判断不了是否够新，不当作通过，ADR 0007）；或比 2 × `interval_seconds` 更旧 | `escalated` 且 `unreverted` > 0：受保护的内容改了又还原不了，需要人，与 `current_verified` 为 `false` 同类（协调方 2026-12-20，把 #372 对空值与过期扫描的裁决延伸到升级）。说明列出审计里最近记录到的失败（`drift.reverted` 带 `failed` 的路径或扫描的错误码，从开始时间往前一个扫描周期查起，多于 5 个时只列 5 个和余数，应答被截断时注明可能还有更多；读不到审计时只给个数）、查看它们的命令 `andromeda audit query --kind drift.reverted --since <起点>`，以及两条出路：手工改回去（内核走不了的目录用 `sudo andromeda rescue fix-perms`），下一次扫描即解除；或经 `andromeda change propose --from <DIR> --title <TEXT>` 把改动作为变更收编、经批准 |
 | `drift.adoption` | `health.drift.adoption_held`、`adoption_held_since`（T04 §4.6，发布项 37） | 没有扣住，或 `verify_pending` 不到 10 分钟 | `verify_pending` 超过 10 分钟（一直扣住，指向 rescue 回滚）、`current_unverified`、不认识的码 | — |
 | `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读 | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2） |
 | `approval_no_new_privs` | 本地读 `/proc/self/status` 的 `NoNewPrivs` | 为 0 | 为 1 或没有这一行：从这个 shell 做出的每个批准决定都会被拒（F04 §6.2.2 第 4(a) 条），说明常见原因（`--security-opt no-new-privileges` 的容器、带 `NoNewPrivileges=` 的 systemd 单元）并请换一个 shell | — |
@@ -71,7 +72,7 @@
   "approvals": {"pending": 2, "oldest_pending_age_seconds": 79},
   "posture": {"kind": "disposable", "boundary": "container", "principal_separation": "full",
               "egress_control": "enforced", "degraded_count": 0, "digest": "a03c…"},
-  "executor": {"open": true},
+  "executor": {"open": true, "tool_home": null},
   "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
             "checked_at": "2026-12-03T15:20:41Z", "interval_seconds": 30,
             "adoption_held": null, "adoption_held_since": null},
@@ -81,6 +82,8 @@
 ```
 
 - `image` 取自 `/usr/lib/andromeda/image.json`（T12 §4.6），启动时读一次；文件不存在（开发环境）时为 `null`。
+- `executor.tool_home`：执行器打开时，工具账户的家目录为什么不能用（`missing`、`not_a_directory`、`wrong_owner`、`insecure_mode`（组或其他人可写）、`unreadable`；发布项 57），能用或执行器没打开时为 `null`。这时要用它的运行都以 503 `tool_home_unavailable` 拒绝（T06 §4.12.2），`andromeda doctor` 的 `tool_home` 检查失败。
+  修复按原因（“重启”指重启容器，VM 里 `systemctl restart andromeda-prepare.service` 或重启机器；只重启 andromedad 不会）：`missing` 重启，`andromeda-init` 在工作区挂上后以 agent、0700 建它，不运行 `andromeda-init` 时以工具账户 `sudo -u agent mkdir -m 0700 <工作区>/.home`；`not_a_directory` 删掉或改名那个路径上的东西再重启；`wrong_owner` 与 `insecure_mode` 检查后把它移开或删掉再重启，init 另建一个新的；`unreadable` 查工作区卷的权限与挂载（只重启没用）。从不 `chown`、`chmod`，消息对这两种明说不要（T04 §4.11，与 `andromeda doctor` 的 `tool_home` 一致）。它不改变 `status`。
 - `status` 取第一个成立的：`stopped`（紧急停止）→ `audit_unwritable`（T03 写者处于失败态）→ `safe_mode`（F07 §5.1 的标记存在）→
   `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、漂移升级（`drift.escalated`：还原失败、扫描截断等，T08 §4.9、T04 §4.6）、当前代际的验证失败（`generation.current_verified == false`）、或任一非关键服务 `failed`）→ `ok`。
 - `generation`：`current` 是当前代际，`good` 是 `good` 指向的代际（没有时为 `null`），`current_tainted` 是当前代际的待复核标记（T08 §4.9），`current_verified` 是当前代际记录的验证结果，不论它的来源（变更、回滚、出厂更新）（`true`、`false`，还没记录时为 `null`；在验证失败的代际（任何来源）上面做的漂移收编不验证，被盖住的失败仍生效，报 `false`）；只有代际编号与标志，没有变更内容与失败详情，所以 viewer 与 tool 得到同一个对象（§3.7）。存储读不了时为 `null`。

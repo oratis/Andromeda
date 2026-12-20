@@ -380,7 +380,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 |---|---|---|
 | `daemon.started`、`daemon.stopping` | 守护进程启动、停止 | T04 |
 | `posture.determined` | 启动时或姿态变化时 | T07 |
-| `session.created`、`session.closed`、`session.tainted`、`session.resigned` | 会话生命周期；`resigned` 为姿态或代际变化后重签信封 | T03 |
+| `session.created`、`session.closed`、`session.tainted`、`session.resigned` | 会话生命周期；`resigned` 为重签信封：姿态或代际变化之后（T03-8），或会话范围的审批把它的授权加进信封之后（T03-16） | T03 |
 | `session.index_rebuilt` | 会话的调用索引附属文件与内核持有的哈希不符，已从验过的日志重建，会话照常服务（`data`：`session`、`count`（启动以来该会话第几次）、`reason`、`blocks`）；架构变更，协调方 2026-12-13 批准 | T03 |
 | `call.authorized` | 每次授权判定（放行、拒绝、需确认都记） | T02 / T03 |
 | `call.outcome` | 调用结果上报 | T03 |
@@ -399,6 +399,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `packages.replayed` | 换镜像后按 `packages.toml` 重装软件包 | T12 / F07 |
 | `model.request` | 每次模型请求的元数据（服务商、模型、用量、状态），**不含内容** | T05 |
 | `budget.exceeded` | 预算拦截 | T05 |
+| `token.revoke_failed` | 网关令牌的吊销三次尝试（间隔 0、100、500 ms）都没写进盘（`data`：`what` 为 `start`、`lisa`、`heartbeat` 或 `all`，只吊销一个令牌时有 `id`，`error`；主体 `kernel`）：吊销在内存里已生效，下一次启动会再作废每个 LISA 与心跳令牌（T05 §4.6.2） | T05 |
 | `service.started`、`service.exited`、`service.restarted` | 被监督进程 | T04 |
 | `service.restart_requested` | 人经 `POST /v2/services/{name}/restart` 请求重启：以调用者的主体同步写入，`data = {"service"}`；真正的重启仍由监督器记 `service.restarted` | T04 |
 | `stop_all`、`resume` | 紧急停止与恢复 | T04 |
