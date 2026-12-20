@@ -1881,21 +1881,41 @@ mod tests {
         assert!(andromeda_runtime::audit::EVENT_KINDS.contains(&"token.revoke_failed"));
     }
 
-    /// T05 §4.6.2: a revocation every try failed to write is recorded once,
-    /// as the kernel, saying whose it was, the one token's id when there was
-    /// one, and the last error; a revocation one retry wrote, never.
+    /// T05 §4.6.2: a revocation every one of its three tries failed to
+    /// write is recorded once, as the kernel, with exactly `what`, the one
+    /// token's id when there was one, and the last error (#368 review 1:
+    /// literal values, the whole `data`, no other key); a revocation one
+    /// retry wrote, never.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unwritten_revocation_is_recorded_once_saying_whose() {
         let (recorded, pipe) = recording();
         let token = Uuid::new_v4();
+        let error = unwritable().to_string();
         let cases = [
-            (Revoking::Start, None),
-            (Revoking::Lisa, Some(token)),
-            (Revoking::Lisa, None),
-            (Revoking::Heartbeat, Some(token)),
-            (Revoking::All, None),
+            (
+                Revoking::Start,
+                None,
+                json!({"what": "start", "error": error}),
+            ),
+            (
+                Revoking::Lisa,
+                Some(token),
+                json!({"what": "lisa", "id": token, "error": error}),
+            ),
+            (
+                Revoking::Lisa,
+                None,
+                json!({"what": "lisa", "error": error}),
+            ),
+            (
+                Revoking::Heartbeat,
+                Some(token),
+                json!({"what": "heartbeat", "id": token, "error": error}),
+            ),
+            (Revoking::All, None, json!({"what": "all", "error": error})),
         ];
-        for (whose, id) in cases {
+        for (whose, id, _) in &cases {
+            let (whose, id) = (*whose, *id);
             let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counted = Arc::clone(&tries);
             let audit = Arc::clone(&pipe);
@@ -1908,11 +1928,7 @@ mod tests {
             .await
             .unwrap();
             assert!(result.is_err(), "{whose:?}");
-            assert_eq!(
-                tries.load(Ordering::SeqCst),
-                REVOKE_TRIES.len(),
-                "{whose:?}"
-            );
+            assert_eq!(tries.load(Ordering::SeqCst), 3, "{whose:?}");
         }
         // Written on the second try: nothing to record.
         let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1933,19 +1949,37 @@ mod tests {
         assert!(pipe.drain(Duration::from_secs(5)).await);
         let recorded = recorded.0.lock().unwrap();
         assert_eq!(recorded.len(), cases.len(), "{recorded:?}");
-        for ((kind, principal, data), (whose, id)) in recorded.iter().zip(cases) {
+        for ((kind, principal, data), (_, _, want)) in recorded.iter().zip(cases) {
             assert_eq!(*kind, "token.revoke_failed");
             assert_eq!(*principal, Principal::Kernel);
-            assert_eq!(data["what"], whose.name());
-            assert_eq!(data.get("id"), id.map(|id| json!(id)).as_ref(), "{data}");
-            assert!(
-                data["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("/secrets/tokens.json"),
-                "{data}"
-            );
+            assert_eq!(data, &want);
         }
+    }
+
+    /// The error is cut to 256 bytes and marked with "…" (`clip`), so the
+    /// record stays small whatever the error says (#368 review 1).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_revocation_error_is_clipped() {
+        let (recorded, pipe) = recording();
+        let long = format!("/secrets/{}", "x".repeat(400));
+        let failing = move || andromeda_gateway::SecretError::Io {
+            action: "write",
+            path: long.clone().into(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        let full = failing().to_string();
+        assert!(full.len() > 300);
+        let audit = Arc::clone(&pipe);
+        let result = tokio::task::spawn_blocking(move || {
+            revoke_persisted(&audit, Revoking::All, None, || Err(failing()))
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(pipe.drain(Duration::from_secs(5)).await);
+        let recorded = recorded.0.lock().unwrap();
+        let error = recorded[0].2["error"].as_str().unwrap();
+        assert_eq!(error, format!("{}…", &full[..256]));
     }
 
     /// The start revocation when the token file cannot be written (#315
