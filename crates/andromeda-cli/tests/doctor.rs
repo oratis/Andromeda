@@ -276,6 +276,7 @@ fn status_of<'a>(checks: &'a [(String, String)], name: &str) -> &'a str {
 /// F06 §3.1: every check, each `pass` against a healthy andromedad (but
 /// `cli_path`, which is not /usr/bin here, and the terminal, absent).
 #[test]
+#[allow(clippy::too_many_lines)] // One line per check.
 fn a_healthy_system_passes_and_reports_json() {
     let server = serve(complete());
     let path = bin();
