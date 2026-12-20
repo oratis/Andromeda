@@ -1466,13 +1466,15 @@ impl GatewayPorts {
 
     /// Whether `model.route` is planned (T08 §4.8): the default (`chat`)
     /// route's provider needs no key, or its key is stored; and when there
-    /// is no default route, so that the check fails saying so.
+    /// is no default route, so that the check is recorded as not applying.
     #[must_use]
     pub fn route_key_stored(&self) -> bool {
         let models = self.gateway.models();
-        // No default route: `model.route` is still planned, and fails with
-        // its message rather than being dropped, so a change that removes
-        // `chat` does not verify hollow (#383 review, ADR 0007).
+        // No default route: `model.route` is still planned, and recorded
+        // `skipped: no_default_route` rather than dropped (ADR 0007; release
+        // item 46, which replaced #383's failure here: a factory state with
+        // no route could never verify). A change that removes the base's
+        // route is warned of at validation (`removes_default_route`).
         let Some(route) = models.routes().strong() else {
             return true;
         };
@@ -1485,6 +1487,13 @@ impl GatewayPorts {
                     .as_ref()
                     .is_none_or(|name| self.secrets.meta(name).is_some())
             })
+    }
+
+    /// Whether the gateway's routes name a default (`chat`) model: without
+    /// one, `model.route` does not apply (release item 46).
+    #[must_use]
+    pub fn routes_a_default_model(&self) -> bool {
+        self.gateway.models().routes().strong().is_some()
     }
 
     /// `model.route`: the default route's provider answers for its model

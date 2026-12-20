@@ -175,21 +175,38 @@ fn jq() -> PackageEntry {
     }
 }
 
-/// `meta.json`'s `verify` with a failed reload among the checks, as
-/// written (00 §8: every wire format has its golden).
+/// `meta.json`'s `verify` with a failed reload among the checks, and a
+/// check that does not apply (`skipped`, release item 46), as written
+/// (00 §8: every wire format has its golden). It reads back as written,
+/// and a record from before `skipped` (no such key) still reads.
 #[test]
 fn the_verify_record_is_golden() {
     let outcome = |name: &str, failure: Option<&str>, ms| Outcome {
         name: name.into(),
         failure: failure.map(str::to_owned),
         ms,
+        skipped: None,
     };
     let result = verify_result(&[
         outcome("reload.gateway", Some("the gateway did not answer"), 30_000),
         outcome("policy.load", None, 3),
         outcome("tool.selftest:repo_digest", None, 412),
+        Outcome {
+            name: "model.route".into(),
+            failure: None,
+            ms: 0,
+            skipped: Some("no_default_route".into()),
+        },
         outcome("lisa.health", Some("timed out after 30s"), 30_000),
     ]);
+    let back: andromeda_harness::store::VerifyResult =
+        serde_json::from_value(serde_json::to_value(&result).unwrap()).unwrap();
+    assert_eq!(back, result);
+    let before: andromeda_harness::store::VerifyResult = serde_json::from_str(
+        r#"{"ok": true, "checks": [{"name": "model.route", "ok": true, "ms": 410}]}"#,
+    )
+    .unwrap();
+    assert_eq!(before.checks[0].skipped, None);
     let value = serde_json::to_value(&result).unwrap();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -211,6 +228,7 @@ fn the_result_passes_only_when_every_outcome_did() {
         name: name.into(),
         failure: None,
         ms,
+        skipped: None,
     };
     let outcomes = vec![pass("reload.policy", 1), pass("policy.load", 3)];
     let result = verify_result(&outcomes);
@@ -225,6 +243,7 @@ fn the_result_passes_only_when_every_outcome_did() {
         name: "reload.gateway".into(),
         failure: Some("the gateway did not answer".into()),
         ms: 7,
+        skipped: None,
     });
     let result = verify_result(&failed);
     assert!(!result.ok);
