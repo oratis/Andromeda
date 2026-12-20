@@ -699,7 +699,8 @@ class SbomTests(unittest.TestCase):
 #   FAKE_STAT='{"<path>": "<type>|<mode>|<owner>|<group>"}'  stat answers
 #   FAKE_APT_VERDICT='<line>'  what item 11's change in the container prints
 #       (`applied <generation> <asked> <codes>`, `no-package-step <part>`,
-#       `no-approvals-api`, `problem <text>`); `no-package-step applier` by default
+#       `no-approvals-api`, `problem <text>`); `applied 2 yes package_next_start`
+#       by default (the package step and the approvals have landed)
 #   FAKE_APT_BASELINE=installed  the package is there before the change
 #   FAKE_APT_RESTART=missing  not installed after the restart that follows the change
 #   FAKE_APT_UPDATED=installed  the image item 11 builds already has the package
@@ -923,7 +924,7 @@ if command == "exec":
     ISOLATION = env("FAKE_OWNER_ISOLATION", "")
     if cmd[:2] == ["/usr/bin/python3", "-"]:
         sys.stdin.read()
-        verdict = env("FAKE_APT_VERDICT", "no-package-step applier")
+        verdict = env("FAKE_APT_VERDICT", "applied 2 yes package_next_start")
         if verdict.startswith("applied"):
             open(os.path.join(state, "applied-" + name), "w").write(str(count("restarts-" + name)))
         say(verdict + "\n")
@@ -1187,9 +1188,12 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("_PENDING reason=T06-15", result.stdout)
         self.assertNotIn("STATE_LAYOUT_HARNESS", result.stdout)
         self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending="
-                      "RESTART_GENERATION,AUDIT_VERIFY," + DOCTOR_PENDING + ",STOP_AUDIT,APT_PACKAGES\n", result.stdout)
-        # Item 11 while the package step waits (#380).
-        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T08-10:no-package-step:applier\n", result.stdout)
+                      "RESTART_GENERATION,AUDIT_VERIFY," + DOCTOR_PENDING + ",STOP_AUDIT\n", result.stdout)
+        # Item 11 is a hard check: the package step (#378, #380) and the
+        # approvals (#287) have landed.
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_OK package=hello generation=2 asked=yes "
+                      "findings=package_next_start\n", result.stdout)
+        self.assertNotIn("APT_PACKAGES_PENDING", result.stdout)
         calls = self.calls()
         # The socket T04 §4.4 names, checked as a 0666 socket.
         self.assertTrue(any("/run/andromeda/andromedad.sock" in c and " stat " in f" {c} " for c in calls),
@@ -1339,50 +1343,57 @@ class ScriptTests(unittest.TestCase):
                         FAKE_PACKAGES_TOML='schema = 1\n[[apt]]\nname = "hello"\n', **self.complete)
 
     def test_apt_packages_pending_while_the_package_step_waits(self):
-        # Today's table: both waiting, and the apply refused not_wired.
+        # The table before #287, #378 and #380, on a copy: both waiting, and
+        # the apply refused not_wired.
         self.forget()
-        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_DAEMON="present")
+        result = self.run_with_waiting({"PACKAGE_STEP": "T08-10", "APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="no-package-step applier")
         self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T08-10:no-package-step:applier\n", result.stdout)
         self.forget()
-        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_DAEMON="present",
-                                 FAKE_APT_VERDICT="no-package-step packages")
+        result = self.run_with_waiting({"PACKAGE_STEP": "T08-10", "APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="no-package-step packages")
         self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T08-10:no-package-step:packages\n", result.stdout)
         self.assertFalse(any(c.startswith("build ") for c in self.calls()))
 
     def test_apt_packages_pending_while_the_approvals_wait(self):
         self.forget()
-        result = self.run_with_waiting({"PACKAGE_STEP": "", "APPROVALS": "T04-10"}, "andromeda:cli-amd64",
+        result = self.run_with_waiting({"APPROVALS": "T04-10"}, "andromeda:cli-amd64",
                                        FAKE_DAEMON="present", FAKE_APT_VERDICT="no-approvals-api")
         self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T04-10:no-approvals-api\n", result.stdout)
 
     def test_apt_packages_entries_never_outlive_their_steps(self):
-        # The package step answered (the apply wanted only an approval) with
-        # WAITING_PACKAGE_STEP still set; then the change applied with
-        # both set.
+        # On copies with the entries restored: the package step answered (the
+        # apply wanted only an approval) with WAITING_PACKAGE_STEP still set;
+        # then the change applied with both set.
         self.forget()
-        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_DAEMON="present",
-                                 FAKE_APT_VERDICT="no-approvals-api")
+        result = self.run_with_waiting({"PACKAGE_STEP": "T08-10", "APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="no-approvals-api")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("yet WAITING_PACKAGE_STEP is set", result.stderr)
         self.assertIn("clear WAITING_PACKAGE_STEP", result.stderr)
         self.forget()
-        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_DAEMON="present",
-                                 FAKE_APT_VERDICT="applied 2 yes -")
+        result = self.run_with_waiting({"PACKAGE_STEP": "T08-10", "APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="applied 2 yes -")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("the package change applied, yet WAITING_PACKAGE_STEP is set", result.stderr)
         self.forget()
-        result = self.run_with_waiting({"PACKAGE_STEP": ""}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+        result = self.run_with_waiting({"APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
                                        FAKE_APT_VERDICT="applied 2 yes -")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("yet WAITING_APPROVALS is set", result.stderr)
         # Applied without asking anyone: the approvals were not used, so
         # their entry is not judged.
         self.forget()
-        result = self.run_with_waiting({"PACKAGE_STEP": ""}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+        result = self.run_with_waiting({"APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
                                        FAKE_APT_VERDICT="applied 2 no -")
         self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_OK", result.stdout, result.stderr)
 
     def test_apt_packages_fails_once_the_steps_are_cleared(self):
+        # Cleared in the script itself (#287, #378, #380), not only by
+        # ANDROMEDA_BOOT_WAITING=none.
+        self.boot_fails("andromedad has no package step", FAKE_DAEMON="present",
+                        FAKE_APT_VERDICT="no-package-step applier")
+        self.boot_fails("/v2/approvals is not served", FAKE_DAEMON="present", FAKE_APT_VERDICT="no-approvals-api")
         self.boot_fails("andromedad has no package step", **dict(self.complete, FAKE_APT_VERDICT="no-package-step packages"))
         self.boot_fails("/v2/approvals is not served", **dict(self.complete, FAKE_APT_VERDICT="no-approvals-api"))
         self.boot_fails("item 11's change failed: POST /v2/approvals/x/decide answered 403",

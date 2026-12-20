@@ -138,13 +138,15 @@ WAITING_GENERATION=''
 #           an entry waits the route must answer 404 (the tripwire in
 #           section 9, still tested on a copy that restores it).
 WAITING_GENERATIONS_ROUTE=''
-#   APPROVALS  T04-10: /v2/approvals served (#287). Until then item 11's
-#           package change, which asks a person, cannot be approved.
-WAITING_APPROVALS='T04-10'
+#   APPROVALS  T04-10: /v2/approvals served, so item 11's package change,
+#           which asks a person, can be approved. Landed (#287): cleared.
+WAITING_APPROVALS=''
 #   PACKAGE_STEP  T08-7 part 2 and T08-10: the production applier and its
-#           package step in andromedad (#378, #380). Until then an apply of
-#           item 11's change answers 503 apply_unavailable, not_wired.
-WAITING_PACKAGE_STEP='T08-10'
+#           package step in andromedad. Landed (#378, #380): cleared, so
+#           item 11 applies, restarts and changes the image for real. While
+#           an entry waits an apply answering 503 apply_unavailable,
+#           not_wired is pending (both tripwires tested on copies).
+WAITING_PACKAGE_STEP=''
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in
