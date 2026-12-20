@@ -2541,7 +2541,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let uid = std::fs::metadata(&base).unwrap().uid();
+        let mut uid = std::fs::metadata(&base).unwrap().uid();
+        // Under root (the root-only test jobs) a closed directory of root's
+        // is safe by design: the account in question is another, `nobody`.
+        let as_root = uid == 0;
+        if as_root {
+            uid = 65534;
+            std::os::unix::fs::chown(&base, Some(uid), Some(uid)).unwrap();
+        }
         assert!(
             holds_entries_safely(&base, uid).is_ok(),
             "the account's own, closed"
@@ -2562,6 +2569,9 @@ mod tests {
         );
         let homes = base.join("homes");
         std::fs::create_dir(&homes).unwrap();
+        if as_root {
+            std::os::unix::fs::chown(&homes, Some(uid), Some(uid)).unwrap();
+        }
         std::fs::set_permissions(&homes, std::fs::Permissions::from_mode(0o711)).unwrap();
         assert!(HomesDir::open(&homes, uid).is_ok());
         for mode in [0o777, 0o770, 0o1777] {
