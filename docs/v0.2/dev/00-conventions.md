@@ -399,7 +399,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `packages.replayed` | 换镜像后按 `packages.toml` 重装软件包 | T12 / F07 |
 | `model.request` | 每次模型请求的元数据（服务商、模型、用量、状态），**不含内容** | T05 |
 | `budget.exceeded` | 预算拦截 | T05 |
-| `token.revoke_failed` | 网关令牌的吊销重试三次后仍没写进盘（`data`：`what` 为 `start`、`lisa`、`heartbeat` 或 `all`，只吊销一个令牌时有 `id`，`error`；主体 `kernel`）：吊销在内存里已生效，下一次启动会再作废每个 LISA 与心跳令牌（T05 §4.6.2） | T05 |
+| `token.revoke_failed` | 网关令牌的吊销三次尝试（间隔 0、100、500 ms）都没写进盘（`data`：`what` 为 `start`、`lisa`、`heartbeat` 或 `all`，只吊销一个令牌时有 `id`，`error`；主体 `kernel`）：吊销在内存里已生效，下一次启动会再作废每个 LISA 与心跳令牌（T05 §4.6.2） | T05 |
 | `service.started`、`service.exited`、`service.restarted` | 被监督进程 | T04 |
 | `service.restart_requested` | 人经 `POST /v2/services/{name}/restart` 请求重启：以调用者的主体同步写入，`data = {"service"}`；真正的重启仍由监督器记 `service.restarted` | T04 |
 | `stop_all`、`resume` | 紧急停止与恢复 | T04 |
