@@ -68,8 +68,8 @@ KNOWN_LIMITATIONS = [
      "egress change allows `html.duckduckgo.com` on a posture that is not personal. Without the "
      "packet filter (no CAP_NET_ADMIN), LISA's subagents, task-engine runs, connectors and any "
      "heartbeat an operator schedules, which have no hook, can still fetch a URL with a literal "
-     "IP address directly, "
-     "outside the proxy: give the container CAP_NET_ADMIN before it handles untrusted content. "
+     "IP address directly, outside the proxy (whether LISA's scheduled reflection calls tools is "
+     "not yet checked): give the container CAP_NET_ADMIN before it handles untrusted content. "
      "Lifted once a LISA with upstream L13 is pinned."),
 ]
 

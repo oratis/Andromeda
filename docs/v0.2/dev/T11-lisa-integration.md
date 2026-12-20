@@ -356,7 +356,10 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
     （`integrations/lisa/src/launch.rs`；`src/web/server.ts:1860` 只在 `idleMinutes` 大于 0 时起它）；
   - 任务引擎的运行：`task_create`、`task_update` 不挂钩子，任务运行时的调用不触发钩子；
   - 连接器（GitHub、Google、飞书、workspace）：按 #489 评审对发布包的阅读，直接用同一套钉住地址的传输与解析；
-  - gate 的失败放行一例：被 SIGKILL 或 OOM 杀死时 LISA 记为 0，即放行（§4.8.3）。
+  - gate 的失败放行一例：被 SIGKILL 或 OOM 杀死时 LISA 记为 0，即放行（§4.8.3）；
+  - 定时反思（`serve --web` 在 `policy.reflection = "scheduled"` 时的定时器，`src/web/server.ts:1987` 起）**尚未核对**：
+    它若调用工具，那些调用同样不经钩子。核对它要读 LISA 的 `src/reflect.ts` 与 `src/runtime-policy.ts`，等用户同意（协调方 2026-12-20）；
+    没有它会去抓取的证据之前不加 `--no-reflect`。
   不拒绝 `task`、`task_create`、`task_update`：丢掉子代理与任务的代价太大，而这些残余只在没有包过滤时存在（协调方 2026-12-20）。
   `task` 的询问文字是 LISA（Warden）的，不是 Andromeda 生成的，所以没有在那里加说明。处理不可信内容的部署应给容器 `CAP_NET_ADMIN`
   （有包过滤）；`doctor` 的 `posture.egress` 在 cooperative 时就这样说。
