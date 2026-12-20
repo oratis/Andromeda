@@ -697,6 +697,12 @@ fn a_missing_tool_home_fails() {
         line.contains("andromeda-init creates it, owned by agent, mode 0700"),
         "{line}"
     );
+    // #494 re-review: init runs at container start (andromeda-prepare.service
+    // in a VM), not with andromedad; the manual step runs as agent, not root.
+    assert!(line.contains("restart the container"), "{line}");
+    assert!(line.contains("andromeda-prepare.service"), "{line}");
+    assert!(line.contains("sudo -u agent mkdir -m 0700"), "{line}");
+    assert!(!line.contains("install -d"), "{line}");
     let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(status_of(&checks(&report), "tool_home"), "fail");

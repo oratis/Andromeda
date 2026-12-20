@@ -1974,23 +1974,28 @@ fn doctor(message: &DoctorMsg) -> String {
         ),
         DoctorMsg::DriftChecked { at } => format!("last scan {at}"),
         DoctorMsg::ToolHomeReady => {
-            "the tool account's home is in place (owned by agent, mode 0700)".to_owned()
+            "the tool account's home is in place: a directory owned by agent, not writable by \
+             its group or by others"
+                .to_owned()
         }
         DoctorMsg::ToolHomeUnusable { reason } => {
             let refused = "every executor run (agent commands, `andromeda exec`, package \
                            steps) is refused with 503 tool_home_unavailable";
             let home = "the tool account's home (<workspace>/.home; /workspace/.home by default)";
+            let restart = "restart the container (in a VM, `systemctl restart \
+                           andromeda-prepare.service`, or reboot)";
             match reason.as_str() {
                 "missing" => format!(
-                    "{home} is missing: {refused}. Restart andromedad: andromeda-init creates it, \
-                     owned by agent, mode 0700, once the workspace is mounted. Where nothing runs \
-                     andromeda-init, create it: `install -d -o agent -g agent -m 0700 \
-                     <workspace>/.home`"
+                    "{home} is missing: {refused}. To create it, {restart}: andromeda-init \
+                     creates it, owned by agent, mode 0700, once the workspace is mounted \
+                     (restarting andromedad alone does not). Where nothing runs andromeda-init, \
+                     create it as the tool account: `sudo -u agent mkdir -m 0700 \
+                     <workspace>/.home` (no root, and it fails rather than follow a link)"
                 ),
                 "not_a_directory" => format!(
                     "{home} is not a directory (a file or a link): {refused}. andromeda-init \
                      refuses to start with it: remove or rename the file or link at that path, \
-                     then restart, and andromeda-init creates the directory"
+                     then {restart}, and andromeda-init creates the directory"
                 ),
                 _ => format!(
                     "andromedad cannot inspect {home} (a permission or I/O error): {refused}. A \
@@ -2006,8 +2011,11 @@ fn doctor(message: &DoctorMsg) -> String {
                                           every executor run (agent commands, `andromeda \
                                           exec`, package steps) is refused with 503 \
                                           tool_home_unavailable. Inspect it, then move it \
-                                          aside or remove it, and restart: andromeda-init \
-                                          creates a fresh one (it takes over only an empty \
+                                          aside or remove it, and restart the container (in \
+                                          a VM, `systemctl restart \
+                                          andromeda-prepare.service`, or reboot): \
+                                          andromeda-init creates a fresh one (it takes over \
+                                          only an empty \
                                           one and refuses a non-empty one). Do not chown it: \
                                           that would keep any files planted inside"
             .to_owned(),
@@ -2017,8 +2025,10 @@ fn doctor(message: &DoctorMsg) -> String {
                                        every executor run (agent commands, `andromeda exec`, \
                                        package steps) is refused with 503 \
                                        tool_home_unavailable. Inspect it, then move it aside \
-                                       or remove it, and restart: andromeda-init creates a \
-                                       fresh one, mode 0700. Do not chmod it: that would keep \
+                                       or remove it, and restart the container (in a VM, \
+                                       `systemctl restart andromeda-prepare.service`, or \
+                                       reboot): andromeda-init creates a fresh one, mode \
+                                       0700. Do not chmod it: that would keep \
                                        any files planted inside"
             .to_owned(),
         DoctorMsg::ToolHomeUnknown { code } => {

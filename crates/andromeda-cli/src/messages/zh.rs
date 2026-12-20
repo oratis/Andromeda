@@ -1695,16 +1695,19 @@ fn doctor(message: &DoctorMsg) -> String {
             "漂移扫描自 {since} 起就没有更新：超过两个扫描周期（{interval_seconds} 秒）没有完成过扫描；查看 andromedad 的日志"
         ),
         DoctorMsg::DriftChecked { at } => format!("最近一次扫描 {at}"),
-        DoctorMsg::ToolHomeReady => "工具账户的家目录就绪（属 agent，权限 0700）".to_owned(),
+        DoctorMsg::ToolHomeReady => {
+            "工具账户的家目录就绪：是目录，属 agent，同组与其他账户不可写".to_owned()
+        }
         DoctorMsg::ToolHomeUnusable { reason } => {
             let refused = "执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable";
             let home = "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）";
+            let restart = "重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）";
             match reason.as_str() {
                 "missing" => format!(
-                    "{home}不存在：{refused}。重启 andromedad：工作区挂上之后，andromeda-init 会创建它，属 agent，权限 0700。不运行 andromeda-init 的部署，自己创建：`install -d -o agent -g agent -m 0700 <workspace>/.home`"
+                    "{home}不存在：{refused}。要创建它，{restart}：工作区挂上之后，andromeda-init 会创建它，属 agent，权限 0700（只重启 andromedad 不会）。不运行 andromeda-init 的部署，以工具账户创建：`sudo -u agent mkdir -m 0700 <workspace>/.home`（不用 root，遇到链接会失败而不会跟过去）"
                 ),
                 "not_a_directory" => format!(
-                    "{home}不是目录（是文件或链接）：{refused}。andromeda-init 会因它拒绝启动：删掉或改名那个路径上的文件或链接，再重启，andromeda-init 会创建目录"
+                    "{home}不是目录（是文件或链接）：{refused}。andromeda-init 会因它拒绝启动：删掉或改名那个路径上的文件或链接，再{restart}，andromeda-init 会创建目录"
                 ),
                 _ => format!(
                     "andromedad 检查不了{home}（权限或读写错误）：{refused}。只重启解决不了：检查工作区卷的权限与挂载（andromedad 的账户要能搜索工作区；错误见它的日志）"
@@ -1712,10 +1715,10 @@ fn doctor(message: &DoctorMsg) -> String {
             }
         }
         DoctorMsg::ToolHomeWrongOwner => {
-            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启：andromeda-init 会创建一个新的（它只接管空的，有文件的会拒绝）。不要 chown：那样会留下被放进去的文件".to_owned()
+            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的（它只接管空的，有文件的会拒绝）。不要 chown：那样会留下被放进去的文件".to_owned()
         }
         DoctorMsg::ToolHomeInsecureMode => {
-            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）同组或其他账户可写，它们可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启：andromeda-init 会创建一个新的，权限 0700。不要 chmod：那样会留下被放进去的文件".to_owned()
+            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）同组或其他账户可写，它们可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的，权限 0700。不要 chmod：那样会留下被放进去的文件".to_owned()
         }
         DoctorMsg::ToolHomeUnknown { code } => {
             format!("andromedad 报告工具账户的家目录为 {code}，本 CLI 不认识")

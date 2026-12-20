@@ -518,10 +518,14 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   `tests/doctor.rs` 的 `drift_that_could_not_be_put_back_fails`（退出 8、点名、两条出路、`--json` 为 `fail`；没有还原不了的则 `warn`、退出 0），
   `every_daemon_string_is_sanitized` 覆盖守护进程给的 `drift.since`。
 - **`tool_home`**（发布清单第 57 项）：读 `GET /v2/health` 的 `executor.open` 与 `executor.tool_home`（工具账户 `agent` 的家目录 `<workspace>/.home`，
-  0700；执行器的每次运行以它为 `HOME`，软件包步骤以它为工作目录）。执行器打开（`open: true`）而 `tool_home` 为 `null` → `pass`；
+  0700；执行器的每次运行以它为 `HOME`，软件包步骤以它为工作目录）。执行器打开（`open: true`）而 `tool_home` 为 `null` → `pass`，
+  说明只写它证明的：是目录、属 agent、同组与其他账户不可写（健康应答不报告权限位，ADR 0007，#494 复审）；
   `missing`、`not_a_directory`、`unreadable`、`wrong_owner`、`insecure_mode`（同组或其他账户可写，#495 评审）→ `fail`，因为这时守护进程拒绝执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤，
-  503 `tool_home_unavailable`）。说明按原因给出与 `andromeda-init`（T04 §4.11 的 `tool_home`）一致的出路：缺失就重启（`andromeda-init` 在工作区挂上之后
-  以 agent、0700 创建它；不运行 `andromeda-init` 的部署用 `install -d -o agent -g agent -m 0700 <workspace>/.home`）；不是目录时 `andromeda-init`
+  503 `tool_home_unavailable`）。说明按原因给出与 `andromeda-init`（T04 §4.11 的 `tool_home`）一致的出路：“重启”都指重启容器（VM 里
+  `systemctl restart andromeda-prepare.service` 或重启机器）：`andromeda-init` 只在容器启动时、andromedad 之前做这一步（VM 里是
+  `andromeda-prepare.service` 跑的 `andromeda-init --prepare`），只重启 andromedad 不会建家目录（#494 复审）。缺失就重启，`andromeda-init` 在工作区挂上之后
+  以 agent、0700 创建它；不运行 `andromeda-init` 的部署以工具账户建：`sudo -u agent mkdir -m 0700 <workspace>/.home`（不用 root：工作区 agent 与 lisa
+  都能写，root 的 `install -d` 可能跟着放进去的链接走，而且等于 chown 加 chmod；`mkdir` 遇到链接会失败）。不是目录时 `andromeda-init`
   拒绝启动，删掉或改名那个路径上的文件或链接再重启；读不了是 andromedad 自己 `stat` 失败，只重启没用，要查工作区卷的权限与挂载；属别的账户
   （协调方 2026-12-20：它可能放进工具运行时会读的文件）时，先检查，再挪到一边或删掉，然后重启，`andromeda-init` 创建新的；不要 chown，那样会留下被放进去的文件。同组或其他账户可写（`insecure_mode`）
   出路相同，不要 chmod，理由一样。

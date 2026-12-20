@@ -635,12 +635,12 @@
 [Doctor::DriftPeriodUnknown] 最近一次扫描 2026-12-13T10:00:00Z，但 andromedad 没有报告扫描周期，判断不了它是否够新
 [Doctor::DriftStale] 漂移扫描自 2026-12-13T10:00:00Z 起就没有更新：超过两个扫描周期（30 秒）没有完成过扫描；查看 andromedad 的日志
 [Doctor::DriftChecked] 最近一次扫描 2026-12-13T10:00:00Z
-[Doctor::ToolHomeReady] 工具账户的家目录就绪（属 agent，权限 0700）
-[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）不存在：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。重启 andromedad：工作区挂上之后，andromeda-init 会创建它，属 agent，权限 0700。不运行 andromeda-init 的部署，自己创建：`install -d -o agent -g agent -m 0700 <workspace>/.home`
-[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）不是目录（是文件或链接）：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。andromeda-init 会因它拒绝启动：删掉或改名那个路径上的文件或链接，再重启，andromeda-init 会创建目录
+[Doctor::ToolHomeReady] 工具账户的家目录就绪：是目录，属 agent，同组与其他账户不可写
+[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）不存在：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。要创建它，重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：工作区挂上之后，andromeda-init 会创建它，属 agent，权限 0700（只重启 andromedad 不会）。不运行 andromeda-init 的部署，以工具账户创建：`sudo -u agent mkdir -m 0700 <workspace>/.home`（不用 root，遇到链接会失败而不会跟过去）
+[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）不是目录（是文件或链接）：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。andromeda-init 会因它拒绝启动：删掉或改名那个路径上的文件或链接，再重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器），andromeda-init 会创建目录
 [Doctor::ToolHomeUnusable] andromedad 检查不了工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）（权限或读写错误）：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。只重启解决不了：检查工作区卷的权限与挂载（andromedad 的账户要能搜索工作区；错误见它的日志）
-[Doctor::ToolHomeWrongOwner] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启：andromeda-init 会创建一个新的（它只接管空的，有文件的会拒绝）。不要 chown：那样会留下被放进去的文件
-[Doctor::ToolHomeInsecureMode] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）同组或其他账户可写，它们可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启：andromeda-init 会创建一个新的，权限 0700。不要 chmod：那样会留下被放进去的文件
+[Doctor::ToolHomeWrongOwner] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的（它只接管空的，有文件的会拒绝）。不要 chown：那样会留下被放进去的文件
+[Doctor::ToolHomeInsecureMode] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）同组或其他账户可写，它们可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的，权限 0700。不要 chmod：那样会留下被放进去的文件
 [Doctor::ToolHomeUnknown] andromedad 报告工具账户的家目录为 gone，本 CLI 不认识
 [Doctor::ToolHomeExecutorClosed] 执行器没有打开：执行器的运行都无法开始，工具账户的家目录也没有检查（原因见 andromedad 的日志）
 [Doctor::ToolHomeNotReported] andromedad 没有报告工具账户的家目录（早于发布清单第 57 项，那时家目录缺失会出错）：请更新它
