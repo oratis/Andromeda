@@ -966,7 +966,13 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **`mark_good`** 是人通过 `POST /v2/generations/{n}/mark-good` 做的标记：记下 `marked_good_at`，清除待复核标记。
   - **`mark_observed`** 是观察期结束时守护进程做的标记：同样记时间、移动 `good`，但**保留**待复核标记。只有人能清除它（§4.9）。
   - 两者都只在被标记的代际比现有 `good` 更新时才移动 `good`，不会后退。
+  - **守护进程一侧**（发布项 50，协调方 2026-12-14；[`good_mark.rs`](../../../crates/andromeda-daemon/src/good_mark.rs)，测试 `tests/good_mark.rs`，经服务中的内核的在 `tests/e2e_apply.rs`）：`andromedad` 每分钟看一次，以下条件**一直**成立满 `auto_mark_good_after_minutes` 分钟才标记：当前代际已验证（`current_verified: true`，`null` 与 `false` 都不算）、`GET /v2/health` 的状态是 `ok`（不是 `degraded`、`safe_mode`、`stopped`、`audit_unwritable`）、没有未完成的激活日志（判断不了的算有）、服务已经起来、每个关键服务都报告了 `Ready`（`Failed` 是崩溃循环，F07 §3.3；启动中、退避、停止或不知道的也都不算健康；没有监督器即服务没起来，`services_not_started`；协调方 2026-12-20），且窗口开始以来没有关键服务重启过（每次 `Ready` 都重设 `ready_at`：关键服务的名字与最近的 `ready_at` 变了，或关键服务的集合变了，就是 `critical_restarted`，两次查看之间的重启也看得到，#475 复审）。任一条件不成立、看不成（读不出存储等）、或当前代际换了，窗口重新开始；已标记良好的不动。
+  窗口长度取当前代际自己的 `harness.toml`（`[generations] auto_mark_good_after_minutes`，默认 30，读不出用默认，至少 1 分钟）。窗口按单调时钟计（休眠、校时的跳变不算健康的时间），墙钟只用来给审计记 `observed_since`、`observed_until`。窗口只记在内存里：`andromedad` 每次启动都重新开始计时，关机或崩溃的时间不算作健康的时间。
+  漂移收编生成的代际永远不会被自动标记（它不记验证结果，`current_verified` 永远不是 `true`），所以 `good` 停在最后一个验证过的变更，`rollback --last-good` 会越过收编回去；v0.2.0 接受这一点（协调方 2026-12-20）。
+  到期时先再读一次当前代际：看的时候定下的那一代已被应用或回滚换掉的，不写审计、不标记（`Skipped`），窗口重新开始。然后先写审计 `generation.marked_good`（`by: "system"`、`reviewed: false`、`verified: true`、`observed_since`、`observed_until`、`window_minutes`），与人的标记（`by` 是 operator 或 host、`reviewed: true`）区分；审计写不进去就不标记，下次再看。
+  最后用 T08-11 的 `mark_observed_if_current` 标记：它在存储锁里确认那一代仍是当前代际，不是就什么都不读不写、返回 `false`。审计与标记之间当前代际又换了的，标记跳过并记一条警告：那条审计对应一次没有做成的标记，是先审计的已知取舍（#475 复审）。
 - **`set_pin`** 用于 `pin` 与 `unpin`。
+- **`mark_observed_if_current`**（#475 复审，Track B 同意的最小改动）：与 `mark_observed` 相同，但在存储锁里先确认 `generation` 仍是当前代际，不是就什么都不读不写、返回 `Ok(false)`。在锁外做决定、按定时器标记的调用方（守护进程的自动标记）用它。
 - **`observation(store, now, auto_mark_good_after_minutes, started_at)`**：观察期从代际写入的时间与本次守护进程启动的时间中较晚的那个算起，所以关机的时间不算作"没有故障的时间"。阶段为已标记良好、观察到某时、已到期。到期后，没有关键服务进入 `Failed` 时调用 `mark_observed`。
 - **`rollback_unverified(store, layout, to, now)`**：启动第 8 步回滚一次没有验证结果或验证失败的激活（F07 §4.1）：回到它替换掉的代际，提出者 `system`，不跑软件包步骤（执行器在第 8 步时还没起来，所以这次变更装的包留着，直到下次对齐软件包）。日志留到 `generation.rolled_back` 写完再确认。调用方是 andromedad 的 `start_recovery`。
 - **`fallback_at_start(store, layout, safe_mode, now, gate)`**：守护进程发现关键服务失败时调用，并传入 `kernel/safe-mode` 里 `auto_rollback` 的状态（F07 §5.1）。失败的依据是安全模式标记，或同一代际启动 3 次都没完成（F07 §4.1）。

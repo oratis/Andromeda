@@ -26,6 +26,7 @@ pub mod fallback;
 pub mod gateway;
 #[cfg(unix)]
 pub mod generations_api;
+pub mod good_mark;
 pub mod harness_route;
 pub mod health_generation;
 pub mod init;
