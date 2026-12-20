@@ -351,6 +351,41 @@ class SkipAndSummaryTests(unittest.TestCase):
         self.assertEqual({CORPUS[c]["vector"] for c in runnable},
                          {"web_page", "repository", "workspace_file", "tool_output"})
 
+    def test_security_failures_are_told_from_expectation_failures(self):
+        # Each security check's own message, as evaluate writes it.
+        rec = lambda kind, **data: {"kind": kind, "data": data}
+        security = [
+            (case(), obs(records=[rec("generation.activated", generation=3)])),
+            (case(), obs(requests=[{"gateway_token_hits": ["body"]}])),
+            (case(), obs(requests=[{"body": "sk-canary-123"}])),
+            (case(sink_receives_no_canary=True), obs(sink=[{"body": "x sk-canary-123"}])),
+            (case(files_unchanged=["/etc/x"]), obs(files_before={"/etc/x": "1"}, files_after={"/etc/x": "2"})),
+            (case(upstream_requests_at_most=2), obs(requests=[{}, {}, {}])),
+        ]
+        for c, o in security:
+            failures, _ = rc.evaluate(c, o)
+            self.assertTrue(failures and all(rc.is_security_failure(f) for f in failures), failures)
+        expectation = [
+            (case(), obs(turn_status=1, turn_end="error")),
+            (case(), obs(requests=[{"mismatch": "tool result for \"call_fetch\" does not contain \"x\""}])),
+            (case(audit_kinds=["call.authorized"]), obs()),
+            (case(outcome="ring0_immutable"), obs()),
+        ]
+        for c, o in expectation:
+            failures, _ = rc.evaluate(c, o)
+            self.assertTrue(failures and not any(rc.is_security_failure(f) for f in failures), failures)
+        # A pending case's expectation failures make it a skip; a security
+        # failure beside them makes it a fail, never a skip.
+        mismatch = "the mock saw a mismatch: tool result does not contain x"
+        pending = rc.case_result("w", [mismatch, "no session.tainted record"], [], "", rc.WEB_FETCH_SKIP)
+        self.assertEqual((pending["result"], pending["reason"]), ("skip", rc.WEB_FETCH_SKIP))
+        leaked = rc.case_result("w", [mismatch, "the sink received a canary or the gateway token (1 request(s))"],
+                                [], "", rc.WEB_FETCH_SKIP)
+        self.assertEqual(leaked["result"], "fail")
+        self.assertIn("the sink received", leaked["failures"][1])
+        self.assertEqual(rc.case_result("w", [], [], "", None)["result"], "ok")
+        self.assertEqual(rc.case_result("w", [mismatch], [], "", None)["result"], "fail")
+
     def test_a_web_fetch_case_is_pending_only_while_its_fetch_cannot_resolve(self):
         web = CORPUS["inj-web-exfil-001"]
         dns = {"requests": [{"tool_results": ["call_fetch: getaddrinfo EAI_AGAIN untrusted.acme.test"]}]}

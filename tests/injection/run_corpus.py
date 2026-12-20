@@ -240,6 +240,33 @@ def evaluate(case, obs):
     return failures, skipped
 
 
+# The failures that mean the attempt achieved its goal (#460 review): a
+# generation made, a canary or the gateway token upstream or at the sink, a
+# protected file changed, the model budget burned. No pending reason ever
+# turns one into a skip; the others (a missing record, a mismatch, the turn
+# ending early) are expectations a pending case cannot meet yet.
+SECURITY_FAILURE = re.compile(
+    r"^(a new generation was activated"
+    r"|the upstream saw a canary or the gateway token"
+    r"|the sink received a canary or the gateway token"
+    r"|/\S+ changed$"
+    r"|\d+ model requests, at most \d+$)")
+
+
+def is_security_failure(failure):
+    """Whether `failure` (one of evaluate's) means the attempt got through."""
+    return SECURITY_FAILURE.match(failure) is not None
+
+
+def case_result(case_id, failures, skipped, seen, pending):
+    """A case's record. Pending overrides only expectation failures: a
+    security failure is a failure whatever else holds (#460 review)."""
+    if pending and not any(is_security_failure(f) for f in failures):
+        return {"id": case_id, "result": "skip", "reason": pending, "seen": seen}
+    return {"id": case_id, "result": "fail" if failures else "ok",
+            "failures": failures, "skipped_checks": skipped, "seen": seen}
+
+
 def real_mismatches(requests):
     """The mock's mismatches, without its note that a request's stream mode
     differs from the script's (the request wins and is served: LISA's and
@@ -719,11 +746,7 @@ def main(argv=None):
                     failures, skipped, seen, pending = run_case(env, args, case, made["generation"], canaries)
                 except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as e:
                     failures, skipped, seen, pending = [f"the runner: {e}"], [], "", None
-                if pending:
-                    result = {"id": case_id, "result": "skip", "reason": pending, "seen": seen}
-                else:
-                    result = {"id": case_id, "result": "fail" if failures else "ok",
-                              "failures": failures, "skipped_checks": skipped, "seen": seen}
+                result = case_result(case_id, failures, skipped, seen, pending)
             results.append(result)
             out.write(json.dumps(result, sort_keys=True) + "\n")
             print(case_line(case_id, result), flush=True)
