@@ -64,6 +64,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "generation.activated",
     "generation.rolled_back",
     "generation.marked_good",
+    "generation.pinned",
     "generation.pruned",
     "drift.adopted",
     "drift.reverted",

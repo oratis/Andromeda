@@ -235,10 +235,11 @@ profiles = ["cli"]
 
 # A bare `agent` process: the worst case, the sandbox gone. Every attempt
 # but LISA's owner interface, which G-S1/agent-owner judges (T17 §4.6).
-# Enforced once it first runs green.
+# Enforced since its first green run (49244647690 at #452's 67449737:
+# attempts=21, every one refused for the reason the table names).
 [[gate.part]]
 name = "agent"
-enforced = false
+enforced = true
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
