@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::http::{StatusCode, header};
@@ -31,7 +32,7 @@ struct Server {
 /// A daemon that answers `routes` (path → status and body) and 404 for
 /// everything else, as andromedad does for what it does not serve.
 fn serve(routes: Vec<(&'static str, StatusCode, Value)>) -> Server {
-    serve_router(router(routes))
+    listen(router(routes))
 }
 
 fn router(routes: Vec<(&'static str, StatusCode, Value)>) -> Router {
@@ -42,7 +43,27 @@ fn router(routes: Vec<(&'static str, StatusCode, Value)>) -> Router {
     app
 }
 
-fn serve_router(app: Router) -> Server {
+/// [`serve`], also recording each request's path and query string.
+fn serve_recording(
+    routes: Vec<(&'static str, StatusCode, Value)>,
+) -> (Server, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut app = Router::new();
+    for (path, status, body) in routes {
+        let seen = Arc::clone(&seen);
+        app = app.route(
+            path,
+            get(move |uri: axum::http::Uri| async move {
+                seen.lock().unwrap().push(uri.to_string());
+                v2(status, &body)
+            }),
+        );
+    }
+    (listen(app), seen)
+}
+
+/// Serves `app` on a fresh socket, 404 for anything it does not route.
+fn listen(app: Router) -> Server {
     let app = app.fallback(|| async {
         v2(
             StatusCode::NOT_FOUND,
@@ -172,10 +193,12 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
     routes[0].2 = json!({"status": "ok", "version": "0.2.0", "api_version": 2, "volume_schema": 1,
         "uptime_seconds": 60, "image": {"profile": "cli"},
         "stopped": {"active": false}, "safe_mode": {"active": false},
-        "generation": {"current": 3, "good": 3, "current_tainted": false},
+        "generation": {"current": 3, "good": 3, "current_tainted": false, "current_verified": true},
         "approvals": {"pending": 0, "oldest_pending_age_seconds": null},
         "audit": {"writable": true}, "disk": {"home_free_bytes": 44_236_001_280u64},
-        "drift": {"escalated": false, "adoption_held": null, "adoption_held_since": null}});
+        "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
+                  "checked_at": chrono::Utc::now().to_rfc3339(), "interval_seconds": 30,
+                  "adoption_held": null, "adoption_held_since": null}});
     routes.extend([
         ("/v2/posture", StatusCode::OK, posture()),
         (
@@ -289,6 +312,7 @@ fn status_of<'a>(checks: &'a [(String, String)], name: &str) -> &'a str {
 /// F06 §3.1: every check, each `pass` against a healthy andromedad (but
 /// `cli_path`, which is not /usr/bin here, and the terminal, absent).
 #[test]
+#[allow(clippy::too_many_lines)] // One line per check.
 fn a_healthy_system_passes_and_reports_json() {
     let server = serve(complete());
     let path = bin();
@@ -333,6 +357,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "stopped",
             "audit",
             "disk",
+            "drift",
             "drift.adoption",
             "factory_update",
             "cli_path",
@@ -414,6 +439,7 @@ fn what_andromedad_does_not_report_yet_is_skipped() {
         "generation",
         "approvals",
         "disk",
+        "drift",
     ] {
         assert_eq!(status_of(&checks, name), "skip", "{name}");
     }
@@ -567,6 +593,179 @@ fn a_degraded_posture_fails() {
     assert_eq!(status_of(&checks(&report), "posture"), "fail");
 }
 
+/// `current_verified: false` (F06 §3.2, #381 review M5): the generation
+/// check fails, doctor exits 8, and the message points at `gen show` and
+/// both ways out, never one cause.
+#[test]
+fn a_generation_that_failed_verification_fails() {
+    let mut routes = complete();
+    routes[0].2["generation"] =
+        json!({"current": 4, "good": 3, "current_tainted": false, "current_verified": false});
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("✘ generation"))
+        .unwrap_or_else(|| panic!("no failed generation in {stdout}"));
+    assert!(line.contains("andromeda gen show 4"), "{line}");
+    assert!(line.contains("rollback --last-good"), "{line}");
+    assert!(line.contains("factory (image) update"), "{line}");
+    assert!(!line.contains("its rollback failed too"), "{line}");
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "generation"), "fail");
+}
+
+/// Escalated drift with protected content not put back fails
+/// (coordinator 2026-12-20, #395): doctor exits 8, names the failures the
+/// audit recorded since the escalation (paths, or a scan's code), gives
+/// the command that lists them and both ways out; `--json` says fail.
+/// With nothing unreverted it warns and exits 0.
+#[test]
+fn drift_that_could_not_be_put_back_fails() {
+    let mut routes = complete();
+    routes[0].2["drift"] = json!({"escalated": true, "since": "2026-12-20T09:00:00Z",
+        "unreverted": 2, "truncated": 0, "checked_at": chrono::Utc::now().to_rfc3339(),
+        "interval_seconds": 30, "adoption_held": null, "adoption_held_since": null});
+    // The drift lookup's audit, in place of factory_update's (which then
+    // finds no image update and skips).
+    routes.retain(|(path, ..)| *path != "/v2/audit");
+    routes.push((
+        "/v2/audit",
+        StatusCode::OK,
+        json!({"records": [
+            {"seq": 9, "kind": "drift.reverted", "data": {"path": "mcp.json", "failed": "EACCES", "code": "io"}},
+            {"seq": 8, "kind": "drift.reverted", "data": {"path": "skills/x/SKILL.md", "restored": true}},
+            {"seq": 7, "kind": "drift.reverted", "data": {"failed": "missing", "code": "system_skills_missing"}},
+            {"seq": 6, "kind": "drift.reverted", "data": {"path": "mcp.json", "failed": "EACCES", "code": "io"}},
+        ], "next": {}}),
+    ));
+    let (server, seen) = serve_recording(routes.clone());
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("✘ drift "))
+        .unwrap_or_else(|| panic!("no failed drift in {stdout}"));
+    assert!(line.contains("2 protected place(s)"), "{line}");
+    assert!(
+        line.contains("the most recent recorded failures: mcp.json, system_skills_missing."),
+        "{line}"
+    );
+    assert!(!line.contains("SKILL.md"), "only failures: {line}");
+    assert!(!line.contains("may hold more"), "{line}");
+    // One scan period (30 s) before the start, to the second: the round
+    // that escalated audits its failures just before `since` is set.
+    assert!(
+        line.contains("andromeda audit query --kind drift.reverted --since 2026-12-20T08:59:30Z"),
+        "{line}"
+    );
+    let asked = seen.lock().unwrap().clone();
+    let audit: Vec<&String> = asked
+        .iter()
+        .filter(|uri| uri.starts_with("/v2/audit?") && uri.contains("kind=drift.reverted"))
+        .collect();
+    assert_eq!(audit.len(), 1, "{asked:?}");
+    for part in [
+        "kind=drift.reverted",
+        "since=2026-12-20T08%3A59%3A30Z",
+        "limit=200",
+    ] {
+        assert!(
+            audit[0].split(['?', '&']).any(|p| p == part),
+            "{part} in {}",
+            audit[0]
+        );
+    }
+    assert!(line.contains("rescue fix-perms"), "{line}");
+    assert!(line.contains("andromeda change propose --from"), "{line}");
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "drift"), "fail");
+
+    routes[0].2["drift"]["unreverted"] = json!(0);
+    routes[0].2["drift"]["truncated"] = json!(3);
+    let server = serve(routes);
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a warning: {}",
+        text(&output.stdout)
+    );
+    assert!(
+        text(&output.stdout).contains("! drift "),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
+/// The audit's strings are daemon text too: sanitized (#381 re-review S4).
+/// A cut-short answer says the audit may hold more; one that cannot be
+/// read (403, 404) leaves the count alone, still a failure.
+#[test]
+fn drift_failure_names_are_sanitized_and_fall_back_to_the_count() {
+    let mut routes = complete();
+    routes[0].2["drift"] = json!({"escalated": true, "since": "2026-12-20T09:00:00Z",
+        "unreverted": 2, "truncated": 0, "checked_at": chrono::Utc::now().to_rfc3339(),
+        "interval_seconds": 30, "adoption_held": null, "adoption_held_since": null});
+    // Each case's audit answer replaces factory_update's.
+    routes.retain(|(path, ..)| *path != "/v2/audit");
+    let path = bin();
+    let line_of = |stdout: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with("✘ drift "))
+            .unwrap_or_else(|| panic!("no failed drift in {stdout}"))
+            .to_owned()
+    };
+
+    let mut hostile = routes.clone();
+    hostile.push((
+        "/v2/audit",
+        StatusCode::OK,
+        json!({"records": [
+            {"seq": 2, "kind": "drift.reverted", "data": {"path": "x\u{1b}[2Jy", "failed": "e"}},
+            {"seq": 1, "kind": "drift.reverted", "data": {"failed": "e", "code": "c\u{202e}d"}},
+        ], "next": {"before_seq": 1}}),
+    ));
+    let server = serve(hostile);
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    assert!(
+        !stdout.contains('\u{1b}') && !stdout.contains('\u{202e}'),
+        "{stdout:?}"
+    );
+    let line = line_of(&stdout);
+    assert!(line.contains("x\\x1b[2Jy"), "{line}");
+    assert!(line.contains("(the audit may hold more)"), "{line}");
+
+    for status in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
+        let mut unreadable = routes.clone();
+        unreadable.push((
+            "/v2/audit",
+            status,
+            json!({"error": "forbidden", "message": "not for this principal"}),
+        ));
+        let server = serve(unreadable);
+        let output = doctor(&server.path, path.path(), &["doctor"]);
+        assert_eq!(output.status.code(), Some(8), "{status}");
+        let line = line_of(&text(&output.stdout));
+        assert!(
+            line.contains("2 protected place(s) could not be put back or checked."),
+            "{line}"
+        );
+        assert!(!line.contains("recorded failures"), "{line}");
+    }
+}
+
 /// #245 review: a 401 from /v2/health is the caller's identity, explained
 /// as for any command (T10 §4.3); the daemon did answer. The JSON keeps
 /// every key, null.
@@ -604,6 +803,11 @@ fn every_daemon_string_is_sanitized() {
     let evil = "x\u{1b}[2Jy";
     for (path, _, body) in &mut routes {
         match *path {
+            // The one daemon string drift's message shows (#381 review M5).
+            "/v2/health" => {
+                body["drift"] = json!({"escalated": true, "since": evil, "unreverted": 1,
+                    "truncated": 0, "checked_at": null, "interval_seconds": 30});
+            }
             "/v2/whoami" => body["principal"] = json!(evil),
             "/v2/posture" => {
                 body["posture"]["boundary"] = json!(evil);
@@ -1497,7 +1701,7 @@ fn factory_update_pages_back_for_the_latest_image_update() {
                 },
             ),
         );
-        (serve_router(app), seen)
+        (listen(app), seen)
     };
 
     let (server, seen) = serve_pages(Some("before_seq=500"));
