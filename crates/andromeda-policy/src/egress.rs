@@ -91,7 +91,8 @@ fn parse_entry(text: &str) -> Option<(HostPattern, Option<u16>, Option<IpAddr>)>
 /// already confirmed, and, in a tainted session, from the generation (the
 /// taint floor asks for anything else).
 ///
-/// It is not the `harness-*` list, which takes only `Approval` grants.
+/// It is not the `harness-*` list, which takes no envelope grant in v0.2.0
+/// (release item 56).
 #[must_use]
 pub fn egress_hosts(envelope: &Envelope, ctx: &EvalContext<'_>) -> Vec<String> {
     let mut hosts = Vec::new();
@@ -182,14 +183,16 @@ pub fn generation_egress_hosts(rules: &RuleSet) -> Vec<String> {
 /// - The generation's `[[egress]]` entries ([`generation_egress_hosts`])
 ///   never on a personal posture, and on another posture only when no
 ///   template of it asks for `@egress`. A proxied connection belongs to no
-///   session and nobody can confirm it; on a personal posture LISA reaches
-///   those hosts only through tools that ask (`NetworkRequest`, an
-///   `allowlist` execution), not through its own proxied traffic.
+///   session and nobody can confirm it; on a personal posture LISA's own
+///   proxied traffic never reaches those hosts (an `allowlist` execution
+///   does, through its envelope's snapshot).
 ///
 /// The caller passes the posture in effect (degraded included) and the
 /// hosts of the current, approved generation.
 ///
-/// The `Approval` grants of live harness envelopes are added by the caller.
+/// No envelope grant is added in v0.2.0 (release item 56, ADR 0014): LISA
+/// has one credential for every session, so a host approved in one session
+/// would be open to all of LISA's traffic.
 #[must_use]
 pub fn harness_egress_hosts(
     rules: &RuleSet,

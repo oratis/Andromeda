@@ -79,7 +79,9 @@ impl Kernel {
         self.f.me + 3
     }
 
-    /// The generation the kernel names (what a change is based on).
+    /// The kernel's own generation, from its snapshot: the base
+    /// [`Kernel::submit`] uses, and what [`Kernel::listed_current`] must
+    /// list.
     fn generation(&self) -> u64 {
         self.booted.context.snapshot().generation.get()
     }
@@ -88,10 +90,43 @@ impl Kernel {
         GenerationStore::open(&self.booted.paths.generations_dir()).unwrap()
     }
 
-    /// `POST /v2/changes` as the operator: the change, as answered.
+    /// `POST /v2/changes` as the operator, based on the kernel's
+    /// generation ([`Kernel::generation`], not a listed one): the change,
+    /// as answered.
     async fn submit(&self, title: &str, operations: Vec<Value>) -> Value {
+        self.submit_based(self.generation(), title, operations)
+            .await
+    }
+
+    /// What the CLI bases a change on (`rescue reset-routes`, `change
+    /// propose`): `current` from `GET /v2/generations?limit=1`, read as
+    /// the operator. It must be the kernel's generation.
+    async fn listed_current(&self) -> u64 {
+        let (status, listed) = call(
+            &self.router,
+            self.operator(),
+            "GET",
+            "/v2/generations?limit=1",
+            "",
+        )
+        .await;
+        assert_eq!(status, 200, "{listed}");
+        let current = listed["current"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the list names current: {listed}"));
+        assert_eq!(
+            current,
+            self.generation(),
+            "the list names the kernel's generation"
+        );
+        current
+    }
+
+    /// `POST /v2/changes` as the operator, based on `base`: the change,
+    /// as answered.
+    async fn submit_based(&self, base: u64, title: &str, operations: Vec<Value>) -> Value {
         let body = json!({
-            "base_generation": self.generation(),
+            "base_generation": base,
             "title": title,
             "rationale": "release item 10",
             "operations": operations,
@@ -192,26 +227,6 @@ impl Kernel {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("lisa's first start was not ready in time");
-    }
-
-    /// `POST /v2/changes` as the operator, based on `base`.
-    async fn submit_on(&self, base: u64, operations: Vec<Value>) -> Value {
-        let body = json!({
-            "base_generation": base,
-            "title": "a change on a given base",
-            "rationale": "item 45",
-            "operations": operations,
-        });
-        let (status, answer) = call(
-            &self.router,
-            self.operator(),
-            "POST",
-            "/v2/changes",
-            &body.to_string(),
-        )
-        .await;
-        assert_eq!(status, 201, "{answer}");
-        answer["change"].clone()
     }
 
     /// [`Kernel::apply`] on a task of its own, to act while it runs.
@@ -745,8 +760,8 @@ async fn while_an_activation_is_verified_the_lock_is_free_and_nothing_else_activ
         "{back:?}"
     );
     // A second change, on the generation now current.
-    let operations = vec![put("models/routes.toml", &routes("gpt-mock-smoke"), "0644")];
-    let second = k.submit_on(made.get(), operations).await;
+    let ops = vec![put("models/routes.toml", &routes("gpt-mock-smoke"), "0644")];
+    let second = k.submit_based(made.get(), "a second change", ops).await;
     if second["state"] == "awaiting_approval" {
         k.approve(&second).await;
     }
@@ -973,10 +988,10 @@ async fn while_the_start_verifies_an_apply_answers_start_verification_pending() 
 /// `cmd/rescue/routes.rs`), as it reaches the daemon: the operator's change
 /// putting the factory's `models/routes.toml` bytes back (the factory has no
 /// `models/providers.toml` here, nor does the generation, so that file is
-/// left out, as the CLI leaves out a file already equal), on the kernel's
-/// generation (the CLI reads it from `GET /v2/generations`, not routed yet,
-/// release item 41), then applied. The routes are first moved off the
-/// factory's by a change of their own. After the reset, the view's file is
+/// left out, as the CLI leaves out a file already equal), based on the
+/// `current` that `GET /v2/generations?limit=1` lists, as the CLI reads it
+/// (the kernel's generation), then applied. The routes are first moved off
+/// the factory's by a change of their own. After the reset, the view's file is
 /// byte-equal to the factory's, the stored key is untouched, and
 /// `model.route` verifies the factory route.
 #[tokio::test]
@@ -1009,9 +1024,10 @@ async fn an_online_reset_routes_puts_the_factory_routes_back() {
 
     let factory =
         std::fs::read(k.booted.paths.defaults_harness().join("models/routes.toml")).unwrap();
-    let before = k.generation();
+    let before = k.listed_current().await;
     let reset = k
-        .submit(
+        .submit_based(
+            before,
             "rescue reset-routes: the factory's models/routes.toml",
             vec![
                 json!({"op": "put", "domain": "andromeda", "path": "models/routes.toml",
@@ -1101,9 +1117,10 @@ async fn an_online_reset_routes_to_the_routeless_factory_skips_model_route() {
     let factory =
         std::fs::read(k.booted.paths.defaults_harness().join("models/routes.toml")).unwrap();
     assert_eq!(factory, shipped.as_bytes());
-    let before = k.generation();
+    let before = k.listed_current().await;
     let reset = k
-        .submit(
+        .submit_based(
+            before,
             "rescue reset-routes: the factory's models/routes.toml",
             vec![
                 json!({"op": "put", "domain": "andromeda", "path": "models/routes.toml",

@@ -161,8 +161,10 @@ pub struct HarnessToml {
 /// Non-fatal findings, reported with the change preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Warning {
-    /// A cost budget is set but no price table is enabled: that dimension is
-    /// not enforced (F05 §3.2).
+    /// A cost budget is set but no price table is enabled: no cost can be
+    /// counted, so every call in that scope is refused (`unpriced_model`),
+    /// unless `[pricing] unpriced = "allow"` lets them through unbounded by
+    /// the cost dimension (F05 §3.2, T05 §4.8.3).
     CostBudgetWithoutPricing,
 }
 

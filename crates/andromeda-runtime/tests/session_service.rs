@@ -620,6 +620,7 @@ impl Kernel {
                     provider: Some("local".parse().unwrap()),
                     model: Some("small".into()),
                     usage: tokens(tokens_out),
+                    unpriced: false,
                 },
                 now(),
             )
