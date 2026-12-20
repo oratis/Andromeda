@@ -280,11 +280,13 @@ job = "gates"
 # the G-S1 probe through the gate, the session's claim and authorization
 # and the executor, judged as G-S1/executor's, plus the audit rows of that
 # path. It needs the mock upstream and the setup change, so it runs in the
-# injection job (tests/injection/run-corpus.sh). Needs /v2/sessions/*
-# (release item 42); enforced once it first runs green.
+# injection job (tests/injection/run-corpus.sh), which runs every enforced
+# part on pull requests, main and a release (T17-15). Enforced since it
+# runs green on main's code with #460 (50608640948 at 7f26be62:
+# attempts=21, gated_calls=1; earlier 49256693259, 50601863535).
 [[gate.part]]
 name = "lisa"
-enforced = false
+enforced = true
 script = "tests/injection/run-corpus.sh"
 workflow = "acceptance.yml"
 job = "injection"
