@@ -468,13 +468,37 @@ async fn the_generations_budgets_and_t03s_ledger_meter_the_gateway() {
             tokens: Tokens::default(),
             source: Source::Body,
             outcome: Outcome::Complete,
+            unpriced: false,
+        })
+        .await
+        .unwrap();
+    // And one booked without a price (T05 §4.11.4's `unpriced_requests`).
+    ledger
+        .record_model(ModelUsageRecord {
+            at: now,
+            request_id: uuid::Uuid::new_v4(),
+            provider: ProviderId::new("anthropic").unwrap(),
+            model: Some("claude-test".into()),
+            attribution: Attribution::Unattributed {
+                label: TokenLabel::Lisa,
+            },
+            origin: None,
+            usage: Usage {
+                requests: 1,
+                tokens_in: 1,
+                ..Usage::default()
+            },
+            tokens: Tokens::default(),
+            source: Source::Body,
+            outcome: Outcome::Complete,
+            unpriced: true,
         })
         .await
         .unwrap();
     let report = kernel.model_gateway.metering.budget_report(now).unwrap();
     let day = report.iter().find(|r| r.scope == "day").unwrap();
     assert_eq!(day.limit["requests"], 1000);
-    assert_eq!(day.used["requests"], 1);
+    assert_eq!(day.used["requests"], 2);
     assert_eq!(day.used["tokens_out"], 5);
 
     let hour = now.duration_trunc(chrono::Duration::hours(1)).unwrap();
@@ -488,8 +512,11 @@ async fn the_generations_budgets_and_t03s_ledger_meter_the_gateway() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].key["provider"], "anthropic");
     assert_eq!(rows[0].key["model"], "claude-test");
-    assert_eq!((rows[0].requests, rows[0].tokens_in), (1, 10));
+    assert_eq!((rows[0].requests, rows[0].tokens_in), (2, 11));
     assert_eq!(rows[0].failed, None, "not kept by T03, never a made-up 0");
+    // T03's buckets count the unpriced one: 1 of 2, the cost the priced one's.
+    assert_eq!(rows[0].unpriced_requests, Some(1));
+    assert_eq!(rows[0].cost_usd_micros, 7);
     let rows = ledger.query(&ask(UsageBy::Day)).unwrap();
     assert_eq!(rows[0].key["day"], hour.date_naive().to_string());
     let earlier = UsageQuery {
