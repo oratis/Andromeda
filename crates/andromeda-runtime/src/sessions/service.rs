@@ -1330,7 +1330,7 @@ impl SessionService {
                 durability,
             })
             .await?;
-        if let Err(e) = i.audit.after_append(now).await {
+        if let Err(e) = i.audit.after_ack(&ack, now).await {
             tracing::warn!(error = %e, "audit rotation failed after a session record");
         }
         let audit_seq = ack.assigned[0].seq;
@@ -1412,7 +1412,7 @@ impl SessionService {
                 durability,
             })
             .await?;
-        if let Err(e) = i.audit.after_append(now).await {
+        if let Err(e) = i.audit.after_ack(&ack, now).await {
             tracing::warn!(error = %e, "audit rotation failed after session records");
         }
         let mut seqs = Vec::with_capacity(states.len());
@@ -1970,7 +1970,7 @@ impl SessionService {
             .await;
         match written {
             Ok(ack) => {
-                if let Err(e) = i.audit.after_append(now).await {
+                if let Err(e) = i.audit.after_ack(&ack, now).await {
                     tracing::warn!(error = %e, "audit rotation failed after session.created");
                 }
                 Ok((

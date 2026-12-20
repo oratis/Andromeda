@@ -69,6 +69,10 @@ const DISK_WARN_BYTES: u64 = 2 << 30;
 const DISK_FAIL_BYTES: u64 = 256 << 20;
 /// An approval older than half its default 10 minutes warns (F04 §6.1).
 const APPROVAL_WARN_SECONDS: u64 = 300;
+/// How long `drift.adoption_held: "verify_pending"` may last before doctor
+/// warns (release item 37): a start verifies within minutes, so a hold
+/// older than this is T04 §4.6's stuck case, which never ends on its own.
+const ADOPTION_HELD_WARN_SECONDS: i64 = 600;
 /// How long `andromedad --check` may take in the offline branch.
 const CHECK_SECONDS: u64 = 10;
 
@@ -646,6 +650,57 @@ fn from_health(health: &Value) -> Vec<Check> {
     vec![generation, approvals, stopped, audit, disk]
 }
 
+/// `drift.adoption` (release item 37, T04 §4.6's adoption gate): why
+/// skill-text drift is not adopted now, from `GET /v2/health`'s
+/// `drift.adoption_held` (the hold's code, or `null`) and
+/// `adoption_held_since`. Held while the start verifies the generation in
+/// force (`verify_pending`) passes for [`ADOPTION_HELD_WARN_SECONDS`], then
+/// warns with T04's way out: a drift generation on top of the one awaiting
+/// its verification means that verification never comes. A failed
+/// generation in force (`current_unverified`), or a code this CLI does not
+/// know, warns too. An andromedad without the field is skipped; a hold
+/// whose start cannot be read is taken as stuck (ADR 0007).
+fn drift_adoption(health: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
+    let drift = &health["drift"];
+    let Some(held) = drift.get("adoption_held") else {
+        return check("drift.adoption", Status::Skip, DoctorMsg::NotReported);
+    };
+    let since = drift["adoption_held_since"]
+        .as_str()
+        .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
+        .map(|since| since.with_timezone(&chrono::Utc));
+    let shown = since.map(|since| since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    match held {
+        Value::Null => check("drift.adoption", Status::Pass, DoctorMsg::AdoptionNotHeld),
+        Value::String(code) if code == "verify_pending" => match since {
+            Some(since) if (now - since).num_seconds() < ADOPTION_HELD_WARN_SECONDS => check(
+                "drift.adoption",
+                Status::Pass,
+                DoctorMsg::AdoptionVerifying {
+                    since: shown.unwrap_or_default(),
+                },
+            ),
+            _ => check(
+                "drift.adoption",
+                Status::Warn,
+                DoctorMsg::AdoptionStuck { since: shown },
+            ),
+        },
+        Value::String(code) if code == "current_unverified" => check(
+            "drift.adoption",
+            Status::Warn,
+            DoctorMsg::AdoptionFailedInForce,
+        ),
+        other => check(
+            "drift.adoption",
+            Status::Warn,
+            DoctorMsg::AdoptionUnknown {
+                code: text(other).unwrap_or_else(|| sanitize_line(&other.to_string())),
+            },
+        ),
+    }
+}
+
 /// `cli_path`: where `andromeda` resolves on `PATH`, against the install
 /// layout's `expected` (T10 §4.12).
 fn cli_path(path: Option<&std::ffi::OsStr>, expected: &Path) -> Check {
@@ -1170,6 +1225,7 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
     checks.extend(from_health(&health));
+    checks.push(drift_adoption(&health, chrono::Utc::now()));
     checks.extend(local_checks());
     let mut bodies = Map::new();
     for (key, answer) in [
@@ -1761,6 +1817,77 @@ mod tests {
         );
         let low = json!({"disk": {"home_free_bytes": 1u64 << 30}});
         assert_eq!(from_health(&low)[4].status, Status::Warn);
+    }
+
+    /// Release item 37: `drift.adoption` passes with no hold, and while the
+    /// start verifies for less than the threshold; warns past it (or with
+    /// an unreadable start), for a failed generation in force, and for an
+    /// unknown code; an andromedad without the field is skipped.
+    #[test]
+    fn a_drift_adoption_hold_that_does_not_end_warns() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-14T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let of = |drift: Value| {
+            let found = drift_adoption(&json!({"drift": drift}), now);
+            assert_eq!(found.name, "drift.adoption");
+            (found.status, found.message)
+        };
+        assert_eq!(
+            of(json!({"escalated": false})),
+            (Status::Skip, DoctorMsg::NotReported)
+        );
+        assert_eq!(
+            drift_adoption(&json!({"drift": null}), now).status,
+            Status::Skip
+        );
+        assert_eq!(
+            of(json!({"adoption_held": null, "adoption_held_since": null})),
+            (Status::Pass, DoctorMsg::AdoptionNotHeld)
+        );
+        let pending = |since: Value| {
+            of(json!({"adoption_held": "verify_pending", "adoption_held_since": since}))
+        };
+        assert_eq!(
+            pending(json!("2026-12-14T09:51:00Z")),
+            (
+                Status::Pass,
+                DoctorMsg::AdoptionVerifying {
+                    since: "2026-12-14T09:51:00Z".to_owned()
+                }
+            )
+        );
+        assert_eq!(
+            pending(json!("2026-12-14T09:50:00+00:00")),
+            (
+                Status::Warn,
+                DoctorMsg::AdoptionStuck {
+                    since: Some("2026-12-14T09:50:00Z".to_owned())
+                }
+            )
+        );
+        for unreadable in [Value::Null, json!("yesterday"), json!(5)] {
+            assert_eq!(
+                pending(unreadable.clone()),
+                (Status::Warn, DoctorMsg::AdoptionStuck { since: None }),
+                "{unreadable}"
+            );
+        }
+        assert_eq!(
+            of(
+                json!({"adoption_held": "current_unverified", "adoption_held_since": "2026-12-14T09:59:00Z"})
+            ),
+            (Status::Warn, DoctorMsg::AdoptionFailedInForce)
+        );
+        assert_eq!(
+            of(json!({"adoption_held": "checks_pending"})),
+            (
+                Status::Warn,
+                DoctorMsg::AdoptionUnknown {
+                    code: "checks_pending".to_owned()
+                }
+            )
+        );
     }
 
     /// `doctor --probe`'s human form: indented, keys in the order sent,

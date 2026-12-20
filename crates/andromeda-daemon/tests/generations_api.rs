@@ -658,7 +658,7 @@ async fn the_wire_shapes_are_golden() {
     let (_, unpinned) = k.mark(2, "unpin", "").await;
     let (_, marked) = k.mark(3, "mark-good", "").await;
     k.booted.stop("test").await;
-    let unverified = left_unverified().await;
+    let unverified = Box::pin(left_unverified()).await;
     golden(
         "generations_api.json",
         &normalized(json!({

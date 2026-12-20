@@ -173,12 +173,11 @@ pub enum Unserved {
 /// cannot be left 404 unnoticed, and one that gets a handler leaves the
 /// list.
 pub const UNSERVED: &[(&str, &str, Unserved)] = {
-    use Unserved::{NotServed, Pending};
+    use Unserved::NotServed;
     const SIGNED: Unserved = NotServed(
         "signed approvals: v0.4, with T16 (T04 §4.5, coordinator 2026-12-06); the rows stay as \
          00 §4.3 has them",
     );
-    const MODELS: Unserved = Pending("#453: the /v2/models routes");
     &[
         ("POST", "/v2/approvals/{id}/signed-decide", SIGNED),
         ("GET", "/v2/approvers", SIGNED),
@@ -193,9 +192,6 @@ pub const UNSERVED: &[(&str, &str, Unserved)] = {
                  edition)",
             ),
         ),
-        ("GET", "/v2/models/providers", MODELS),
-        ("GET", "/v2/models/routes", MODELS),
-        ("POST", "/v2/models/probe", MODELS),
         (
             "GET",
             "/v2/events",
