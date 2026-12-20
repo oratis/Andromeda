@@ -109,7 +109,7 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
     routes[0].2 = json!({"status": "ok", "version": "0.2.0", "api_version": 2, "volume_schema": 1,
         "uptime_seconds": 60, "image": {"profile": "cli"},
         "stopped": {"active": false}, "safe_mode": {"active": false},
-        "generation": {"current": 3, "good": 3, "current_tainted": false},
+        "generation": {"current": 3, "good": 3, "current_tainted": false, "current_verified": true},
         "approvals": {"pending": 0, "oldest_pending_age_seconds": null},
         "audit": {"writable": true}, "disk": {"home_free_bytes": 44_236_001_280u64},
         "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
@@ -439,6 +439,32 @@ fn a_degraded_posture_fails() {
     assert_eq!(status_of(&checks(&report), "posture"), "fail");
 }
 
+/// `current_verified: false` (F06 §3.2, #381 review M5): the generation
+/// check fails, doctor exits 8, and the message points at `gen show` and
+/// both ways out, never one cause.
+#[test]
+fn a_generation_that_failed_verification_fails() {
+    let mut routes = complete();
+    routes[0].2["generation"] =
+        json!({"current": 4, "good": 3, "current_tainted": false, "current_verified": false});
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("✘ generation"))
+        .unwrap_or_else(|| panic!("no failed generation in {stdout}"));
+    assert!(line.contains("andromeda gen show 4"), "{line}");
+    assert!(line.contains("rollback --last-good"), "{line}");
+    assert!(line.contains("factory (image) update"), "{line}");
+    assert!(!line.contains("its rollback failed too"), "{line}");
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "generation"), "fail");
+}
+
 /// #245 review: a 401 from /v2/health is the caller's identity, explained
 /// as for any command (T10 §4.3); the daemon did answer. The JSON keeps
 /// every key, null.
@@ -476,6 +502,11 @@ fn every_daemon_string_is_sanitized() {
     let evil = "x\u{1b}[2Jy";
     for (path, _, body) in &mut routes {
         match *path {
+            // The one daemon string drift's message shows (#381 review M5).
+            "/v2/health" => {
+                body["drift"] = json!({"escalated": true, "since": evil, "unreverted": 1,
+                    "truncated": 0, "checked_at": null, "interval_seconds": 30});
+            }
             "/v2/whoami" => body["principal"] = json!(evil),
             "/v2/posture" => {
                 body["posture"]["boundary"] = json!(evil);

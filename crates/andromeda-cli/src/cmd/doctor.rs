@@ -584,26 +584,19 @@ fn providers(answer: &Answer, principal: &str) -> Check {
     }
 }
 
-/// The drift scan period assumed when andromedad does not say it (an
-/// older daemon): T08 §4.9's default `drift.scan_interval_seconds`.
-const DRIFT_INTERVAL_DEFAULT: u64 = 30;
-
 /// The checks read from `GET /v2/health` (F06 §3.2): `generation`,
 /// `approvals`, `stopped`, `audit`, `disk`, `drift`. A field this
 /// andromedad reports as `null`, or does not report, is skipped.
 fn from_health(health: &Value) -> Vec<Check> {
-    from_health_at(health, chrono::Utc::now())
-}
-
-/// [`from_health`] at `now` (the tests' clock for drift's age).
-fn from_health_at(health: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<Check> {
     let skip = |name| check(name, Status::Skip, DoctorMsg::NotReported);
     let generation = &health["generation"];
     let generation = match generation["current"].as_u64() {
         None => skip("generation"),
-        // A generation that failed its verification, and whose rollback
-        // failed too, stays current: a person has to act (F06 §3.2,
-        // T08 §4.10).
+        // `current_verified: false`, whatever its source (#381 review): a
+        // change or rollback generation whose verification failed, a failed
+        // factory update (never rolled back), or drift adopted on top of
+        // one. Health does not say which, so the message points at `gen
+        // show` and the way out of each (F06 §3.2, T04 §4.3 step 8).
         Some(current) if generation.get("current_verified") == Some(&Value::Bool(false)) => check(
             "generation",
             Status::Fail,
@@ -619,13 +612,14 @@ fn from_health_at(health: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<Che
                 } else {
                     Status::Warn
                 },
+                // `current_verified: null` says nothing (#381 review M1):
+                // generation 1, adopted drift and rollbacks are never
+                // verified, and a start still verifying is drift.adoption's
+                // `verify_pending`.
                 DoctorMsg::Generation {
                     current,
                     good,
                     tainted,
-                    // Reported as null: verification has not run yet. Not
-                    // reported at all (an older daemon): nothing to say.
-                    unverified_yet: generation.get("current_verified") == Some(&Value::Null),
                 },
             )
         }
@@ -687,43 +681,57 @@ fn from_health_at(health: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<Che
         stopped,
         audit,
         disk,
-        drift(&health["drift"], now),
+        drift(&health["drift"], chrono::Utc::now()),
     ]
 }
 
-/// `drift` from `health.drift` (T08 §4.9, F06 §3.2): escalated is a
-/// failure to put LISA's changes back that needs a person; a scan that
-/// never completed, or none for two scan periods, is not checked yet or
-/// stale. The period is `interval_seconds`, or the default when an older
-/// andromedad does not say it (and the message says so).
+/// A daemon time to the second, or the sanitized text when it is not one.
+fn seconds(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| {
+            at.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
+        .or_else(|| text(value))
+}
+
+/// `drift` from `health.drift` (T08 §4.9, F06 §3.2): escalated needs a
+/// person; a scan that never completed, or none for two scan periods, is
+/// not checked yet or stale. Unknown is never a pass (ADR 0007, #381
+/// review M3): no `checked_at`, or one this CLI cannot read, and no
+/// `interval_seconds` warn, and missing counts are shown as unknown.
 fn drift(drift: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
     let Some(escalated) = drift["escalated"].as_bool() else {
         return check("drift", Status::Skip, DoctorMsg::NotReported);
     };
-    let checked = drift["checked_at"]
-        .as_str()
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        .map(|at| at.with_timezone(&chrono::Utc));
     if escalated {
         return check(
             "drift",
             Status::Warn,
             DoctorMsg::DriftEscalated {
-                since: text(&drift["since"]),
-                unreverted: drift["unreverted"].as_u64().unwrap_or(0),
-                truncated: drift["truncated"].as_u64().unwrap_or(0),
+                since: seconds(&drift["since"]),
+                unreverted: drift["unreverted"].as_u64(),
+                truncated: drift["truncated"].as_u64(),
             },
         );
     }
-    let Some(checked) = checked else {
-        return check("drift", Status::Warn, DoctorMsg::DriftNotVerified);
+    let checked = match drift.get("checked_at") {
+        Some(Value::Null) => return check("drift", Status::Warn, DoctorMsg::DriftNotVerified),
+        at => at
+            .and_then(Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc)),
     };
-    let (interval, assumed) = match drift["interval_seconds"].as_u64() {
-        Some(interval) => (interval, false),
-        None => (DRIFT_INTERVAL_DEFAULT, true),
+    let Some(checked) = checked else {
+        return check("drift", Status::Warn, DoctorMsg::DriftUnreadable);
+    };
+    let at = checked.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let Some(interval) = drift["interval_seconds"].as_u64() else {
+        return check("drift", Status::Warn, DoctorMsg::DriftPeriodUnknown { at });
     };
     let age = (now - checked).num_seconds();
-    let at = checked.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     if age > i64::try_from(interval.saturating_mul(2)).unwrap_or(i64::MAX) {
         check(
             "drift",
@@ -731,7 +739,6 @@ fn drift(drift: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
             DoctorMsg::DriftStale {
                 since: at,
                 interval_seconds: interval,
-                assumed,
             },
         )
     } else {
@@ -1912,32 +1919,54 @@ mod tests {
         assert_eq!(from_health(&low)[4].status, Status::Warn);
     }
 
-    /// `health.drift` (T08 §4.9, #372's shape): escalated warns with what
-    /// stayed; never scanned warns; a scan older than two periods is stale,
-    /// the period being `interval_seconds`, or the default (said so) from an
-    /// older daemon; a recent one passes. Not reported: skipped.
+    /// `health.drift` (T08 §4.9, #372's shape): escalated warns with the
+    /// counts (unknown when missing) and `since` to the second; a null
+    /// `checked_at` (never scanned since the start) warns, and so do a
+    /// missing or unreadable one and a missing `interval_seconds` (unknown
+    /// is never a pass, #381 review M3); a scan older than two periods is
+    /// stale; a recent one passes. Not reported: skipped.
     #[test]
     fn drift_is_escalated_unverified_stale_or_checked() {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-13T10:02:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
         let drift_of = |drift: Value| super::drift(&drift, now);
-        let escalated = drift_of(json!({"escalated": true, "since": "2026-12-13T09:00:00Z",
+        let escalated = drift_of(
+            json!({"escalated": true, "since": "2026-12-13T09:00:00.123456789Z",
             "unreverted": 2, "truncated": 1, "checked_at": "2026-12-13T10:01:50Z",
-            "interval_seconds": 30}));
+            "interval_seconds": 30}),
+        );
         assert_eq!(escalated.status, Status::Warn);
-        assert!(matches!(
+        assert_eq!(
             escalated.message,
             DoctorMsg::DriftEscalated {
-                unreverted: 2,
-                truncated: 1,
-                ..
+                since: Some("2026-12-13T09:00:00Z".to_owned()),
+                unreverted: Some(2),
+                truncated: Some(1),
             }
-        ));
+        );
+        let bare = drift_of(json!({"escalated": true}));
+        assert_eq!(
+            bare.message,
+            DoctorMsg::DriftEscalated {
+                since: None,
+                unreverted: None,
+                truncated: None,
+            }
+        );
         let never = drift_of(json!({"escalated": false, "since": null, "unreverted": 0,
             "truncated": 0, "checked_at": null, "interval_seconds": 30}));
         assert_eq!(never.status, Status::Warn);
-        assert!(matches!(never.message, DoctorMsg::DriftNotVerified));
+        assert_eq!(never.message, DoctorMsg::DriftNotVerified);
+        for unreadable in [
+            json!({"escalated": false, "interval_seconds": 30}),
+            json!({"escalated": false, "checked_at": "yesterday", "interval_seconds": 30}),
+            json!({"escalated": false, "checked_at": 5, "interval_seconds": 30}),
+        ] {
+            let found = drift_of(unreadable.clone());
+            assert_eq!(found.status, Status::Warn, "{unreadable}");
+            assert_eq!(found.message, DoctorMsg::DriftUnreadable, "{unreadable}");
+        }
         // 61 s ago with a 30 s period: stale; 59 s ago: not.
         let stale = drift_of(
             json!({"escalated": false, "checked_at": "2026-12-13T10:00:59Z",
@@ -1948,7 +1977,6 @@ mod tests {
             stale.message,
             DoctorMsg::DriftStale {
                 interval_seconds: 30,
-                assumed: false,
                 ..
             }
         ));
@@ -1963,50 +1991,47 @@ mod tests {
             "interval_seconds": 5}),
         );
         assert_eq!(android.status, Status::Warn);
-        // An older daemon without `interval_seconds`: the 30 s default, said.
-        let older = drift_of(json!({"escalated": false, "checked_at": "2026-12-13T09:59:00Z"}));
-        assert!(matches!(
-            older.message,
-            DoctorMsg::DriftStale {
-                interval_seconds: 30,
-                assumed: true,
-                ..
+        // No `interval_seconds`: even a scan a second ago is not a pass.
+        let unknown = drift_of(json!({"escalated": false, "checked_at": "2026-12-13T10:01:59Z"}));
+        assert_eq!(unknown.status, Status::Warn);
+        assert_eq!(
+            unknown.message,
+            DoctorMsg::DriftPeriodUnknown {
+                at: "2026-12-13T10:01:59Z".to_owned()
             }
-        ));
+        );
         assert_eq!(drift_of(Value::Null).status, Status::Skip);
     }
 
     /// `generation.current_verified` (F06 §3.2): `false` fails (a person
-    /// must act); `null` says not verified yet without changing the status;
-    /// not reported says nothing.
+    /// must act), whatever its source; `null` and not reported say nothing
+    /// (generation 1, adopted drift and rollbacks are never verified, #381
+    /// review M1).
     #[test]
     fn an_unverified_generation_needs_a_person() {
         let at = |generation: Value| from_health(&json!({"generation": generation})).remove(0);
         let failed = at(json!({"current": 18, "good": 17, "current_tainted": false,
             "current_verified": false}));
         assert_eq!(failed.status, Status::Fail);
-        assert!(matches!(
+        assert_eq!(
             failed.message,
             DoctorMsg::GenerationUnverified { current: 18 }
-        ));
-        let pending = at(json!({"current": 18, "good": 18, "current_tainted": false,
-            "current_verified": null}));
-        assert_eq!(pending.status, Status::Pass);
-        assert!(matches!(
-            pending.message,
-            DoctorMsg::Generation {
-                unverified_yet: true,
-                ..
-            }
-        ));
+        );
+        for verified in [json!(null), json!(true)] {
+            let found = at(json!({"current": 18, "good": 18, "current_tainted": false,
+                "current_verified": verified}));
+            assert_eq!(found.status, Status::Pass);
+            assert_eq!(
+                found.message,
+                DoctorMsg::Generation {
+                    current: 18,
+                    good: Some(18),
+                    tainted: false,
+                }
+            );
+        }
         let older = at(json!({"current": 18, "good": 18, "current_tainted": false}));
-        assert!(matches!(
-            older.message,
-            DoctorMsg::Generation {
-                unverified_yet: false,
-                ..
-            }
-        ));
+        assert_eq!(older.status, Status::Pass);
     }
 
     /// Release item 37: `drift.adoption` passes with no hold, and while the

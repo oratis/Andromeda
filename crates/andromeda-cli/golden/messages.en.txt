@@ -622,13 +622,13 @@
 [Doctor::Generation] 17 (marked good)
 [Doctor::Generation] 17 (last known good 15), awaiting review
 [Doctor::Generation] 1 (none marked good yet)
-[Doctor::Generation] 18 (last known good 17), not verified yet
-[Doctor::GenerationUnverified] current generation 18 failed verification and its rollback failed too: a person must roll back (`andromeda gen rollback --last-good`) or approve a change that fixes it
-[Doctor::DriftEscalated] LISA's files keep changing outside the change pipeline since 2026-12-13T10:00:00Z: 2 path(s) could not be put back, 1 scan(s) were cut short. The drift.reverted records in the audit log name them; stop what keeps writing them
-[Doctor::DriftEscalated] LISA's files keep changing outside the change pipeline: 0 path(s) could not be put back, 0 scan(s) were cut short. The drift.reverted records in the audit log name them; stop what keeps writing them
-[Doctor::DriftNotVerified] no drift scan has completed yet: andromedad started recently, or its scans fail (see its log)
+[Doctor::GenerationUnverified] generation 18, or a failed generation it was built on, did not pass verification: a person must act. `andromeda gen show 18` shows its source and the failed checks. After a change or a rollback: `andromeda gen rollback --last-good`, or approve a change that fixes it. After a factory (image) update a rollback does not help: approve a fix on the current generation, or follow F07 §4.1 (`rescue factory-reset --level harness` and reapply the fix, or go back to the previous image)
+[Doctor::DriftEscalated] drift handling escalated since 2026-12-13T10:00:00Z: 2 place(s) could not be put back or checked, and the last scan stopped at 1 place(s). The drift.reverted records name the paths that failed to revert; andromedad's log says why
+[Doctor::DriftEscalated] drift handling escalated: an unknown number of place(s) could not be put back or checked, and the last scan stopped at an unknown number of place(s). The drift.reverted records name the paths that failed to revert; andromedad's log says why
+[Doctor::DriftNotVerified] no drift scan has completed since andromedad started: it started moments ago, or its scans fail (see its log)
+[Doctor::DriftUnreadable] andromedad does not report when it last scanned for drift in a form this CLI reads
+[Doctor::DriftPeriodUnknown] last scan 2026-12-13T10:00:00Z, but andromedad does not report its scan period, so whether that is recent cannot be judged
 [Doctor::DriftStale] drift scan stale since 2026-12-13T10:00:00Z: none completed for over two scan periods (30s); see andromedad's log
-[Doctor::DriftStale] drift scan stale since 2026-12-13T10:00:00Z: none completed for over two scan periods (30s, the default: andromedad does not report its period); see andromedad's log
 [Doctor::DriftChecked] last scan 2026-12-13T10:00:00Z
 [Doctor::Approvals] none pending
 [Doctor::Approvals] 2 pending, the oldest for 5m 1s
@@ -642,7 +642,7 @@
 [Doctor::AdoptionVerifying] drift adoption is held while the start verifies the generation in force (since 2026-12-14T09:30:00Z)
 [Doctor::AdoptionStuck] drift adoption has been held since 2026-12-14T09:30:00Z, waiting for a start verification that will not come on its own (a drift generation sits on the one awaiting it): stop andromedad, then run sudo andromeda rescue rollback --to <G>, G being the generation of the latest drift.reverted record with held "adoption" (andromeda audit query --kind drift.reverted), or --last-good
 [Doctor::AdoptionStuck] drift adoption has been held since an unknown time, waiting for a start verification that will not come on its own (a drift generation sits on the one awaiting it): stop andromedad, then run sudo andromeda rescue rollback --to <G>, G being the generation of the latest drift.reverted record with held "adoption" (andromeda audit query --kind drift.reverted), or --last-good
-[Doctor::AdoptionFailedInForce] drift adoption is held: a generation whose verification failed is in force (roll it back or approve a fix)
+[Doctor::AdoptionFailedInForce] drift adoption is held: a generation whose verification failed is in force (the generation check says what to do)
 [Doctor::AdoptionUnknown] drift adoption is held for a reason this CLI does not know: checks_pending
 [Doctor::CliPath] /opt/andromeda/bin/andromeda
 [Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda, not /opt/andromeda/bin/andromeda: check it is the installed version

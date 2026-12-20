@@ -41,12 +41,12 @@
 | `sandbox` | `GET /v2/services` 的 `spawner` | `ready` | — | 不可用：执行类请求会得到 `sandbox_unavailable` |
 | `services` | `GET /v2/services` | 全部 `ready` | 非关键服务 `backoff`、`failed` | 关键服务 `failed`，或处于安全模式 |
 | `providers` | `GET /v2/models/providers` 的 `last_probe`（T05） | 全部 `ok` | 部分失败 | 没有任何 `ok` 的服务商 |
-| `generation` | `health.generation` | 当前代际已标记良好 | 未标记良好，或带“待复核”；`current_verified` 为 `null` 时只附注“尚未验证” | `current_verified` 为 `false`：没通过验证、回滚也失败，需要人回滚或批准修复 |
+| `generation` | `health.generation` | 当前代际已标记良好（`current_verified` 为 `null` 不附注：第 1 代、漂移收编与回滚产生的代际从不验证，启动时还在验证由 `drift.adoption` 报出） | 未标记良好，或带“待复核” | `current_verified` 为 `false`（任何来源，含被漂移收编盖住的失败，§3.2）：需要人处理，见 T04 §4.3 第 8 步；说明不猜来源，指向 `andromeda gen show N`，并分别给出变更或回滚的代际与出厂层更新失败时的出路（后者回滚没用，F07 §4.1） |
 | `approvals` | `health.approvals` | 没有超过有效期一半的待定事项 | 有（F04 §6.1） | — |
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |
 | `disk` | `health.disk` | 剩余 ≥ 2 GiB | < 2 GiB | < 256 MiB |
-| `drift` | `health.drift`（T08 §4.9） | 最近一次扫描在两个扫描周期之内 | `escalated`（列出时间、没还原的路径数、截断的扫描数）；`checked_at` 为 `null`（还没完成过扫描）；或比 2 × `interval_seconds` 更旧（没有该字段的旧守护进程按缺省 30 秒，并写明是假定的） | — |
+| `drift` | `health.drift`（T08 §4.9） | 最近一次扫描在两个扫描周期之内 | `escalated`（列出开始时间、没能还原或检查不了的处数、上一次扫描停下的处数，个数没报告时写“未知”；还原失败的路径见 `drift.reverted`，原因见 `andromedad` 的日志）；`checked_at` 为 `null`（启动以来还没完成过扫描），或没报告、读不出；没报告 `interval_seconds`（判断不了是否够新，不当作通过，ADR 0007）；或比 2 × `interval_seconds` 更旧 | — |
 | `drift.adoption` | `health.drift.adoption_held`、`adoption_held_since`（T04 §4.6，发布项 37） | 没有扣住，或 `verify_pending` 不到 10 分钟 | `verify_pending` 超过 10 分钟（一直扣住，指向 rescue 回滚）、`current_unverified`、不认识的码 | — |
 | `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读 | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2） |
 | `approval_no_new_privs` | 本地读 `/proc/self/status` 的 `NoNewPrivs` | 为 0 | 为 1 或没有这一行：从这个 shell 做出的每个批准决定都会被拒（F04 §6.2.2 第 4(a) 条），说明常见原因（`--security-opt no-new-privileges` 的容器、带 `NoNewPrivileges=` 的 systemd 单元）并请换一个 shell | — |

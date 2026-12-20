@@ -1864,7 +1864,6 @@ fn doctor(message: &DoctorMsg) -> String {
             current,
             good,
             tainted,
-            unverified_yet,
         } => {
             let mut line = match good {
                 Some(good) if good == current => format!("{current} (marked good)"),
@@ -1874,45 +1873,53 @@ fn doctor(message: &DoctorMsg) -> String {
             if *tainted {
                 line.push_str(", awaiting review");
             }
-            if *unverified_yet {
-                line.push_str(", not verified yet");
-            }
             line
         }
         DoctorMsg::GenerationUnverified { current } => format!(
-            "current generation {current} failed verification and its rollback failed too: a \
-             person must roll back (`andromeda gen rollback --last-good`) or approve a change \
-             that fixes it"
+            "generation {current}, or a failed generation it was built on, did not pass \
+             verification: a person must act. `andromeda gen show {current}` shows its source and \
+             the failed checks. After a change or a rollback: `andromeda gen rollback \
+             --last-good`, or approve a change that fixes it. After a factory (image) update a \
+             rollback does not help: approve a fix on the current generation, or follow F07 \
+             §4.1 (`rescue factory-reset --level harness` and reapply the fix, or go back to the \
+             previous image)"
         ),
         DoctorMsg::DriftEscalated {
             since,
             unreverted,
             truncated,
-        } => format!(
-            "LISA's files keep changing outside the change pipeline{}: {unreverted} path(s) \
-             could not be put back, {truncated} scan(s) were cut short. The drift.reverted \
-             records in the audit log name them; stop what keeps writing them",
-            since
-                .as_deref()
-                .map(|since| format!(" since {since}"))
-                .unwrap_or_default()
-        ),
-        DoctorMsg::DriftNotVerified => "no drift scan has completed yet: andromedad started \
-                                        recently, or its scans fail (see its log)"
+        } => {
+            let count = |n: &Option<u64>| {
+                n.map_or_else(|| "an unknown number of".to_owned(), |n| n.to_string())
+            };
+            format!(
+                "drift handling escalated{}: {} place(s) could not be put back or checked, and \
+                 the last scan stopped at {} place(s). The drift.reverted records name the paths \
+                 that failed to revert; andromedad's log says why",
+                since
+                    .as_deref()
+                    .map(|since| format!(" since {since}"))
+                    .unwrap_or_default(),
+                count(unreverted),
+                count(truncated)
+            )
+        }
+        DoctorMsg::DriftNotVerified => "no drift scan has completed since andromedad started: \
+                                        it started moments ago, or its scans fail (see its log)"
             .to_owned(),
+        DoctorMsg::DriftUnreadable => "andromedad does not report when it last scanned for \
+                                       drift in a form this CLI reads"
+            .to_owned(),
+        DoctorMsg::DriftPeriodUnknown { at } => format!(
+            "last scan {at}, but andromedad does not report its scan period, so whether that is \
+             recent cannot be judged"
+        ),
         DoctorMsg::DriftStale {
             since,
             interval_seconds,
-            assumed,
         } => format!(
-            "drift scan stale since {since}: none completed for over two scan periods ({}s{}); \
-             see andromedad's log",
-            interval_seconds,
-            if *assumed {
-                ", the default: andromedad does not report its period"
-            } else {
-                ""
-            }
+            "drift scan stale since {since}: none completed for over two scan periods \
+             ({interval_seconds}s); see andromedad's log"
         ),
         DoctorMsg::DriftChecked { at } => format!("last scan {at}"),
         DoctorMsg::Approvals {
@@ -1947,8 +1954,8 @@ fn doctor(message: &DoctorMsg) -> String {
             since.as_deref().unwrap_or("an unknown time")
         ),
         DoctorMsg::AdoptionFailedInForce => "drift adoption is held: a generation whose \
-                                             verification failed is in force (roll it back or \
-                                             approve a fix)"
+                                             verification failed is in force (the generation \
+                                             check says what to do)"
             .to_owned(),
         DoctorMsg::AdoptionUnknown { code } => {
             format!("drift adoption is held for a reason this CLI does not know: {code}")

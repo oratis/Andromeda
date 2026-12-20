@@ -622,13 +622,13 @@
 [Doctor::Generation] 17（已标记良好）
 [Doctor::Generation] 17（最近已知良好 15），待复核
 [Doctor::Generation] 1（还没有标记良好的代际）
-[Doctor::Generation] 18（最近已知良好 17），尚未验证
-[Doctor::GenerationUnverified] 当前代际 18 没通过验证，回滚也失败了：需要人来回滚（`andromeda gen rollback --last-good`），或批准一个修好它的变更
-[Doctor::DriftEscalated] LISA 的文件自 2026-12-13T10:00:00Z 起一直在变更流水线之外被改动：2 个路径没能还原，1 次扫描中途截断。审计日志里的 drift.reverted 记录点名了它们；找出并停掉一直写它们的东西
-[Doctor::DriftEscalated] LISA 的文件一直在变更流水线之外被改动：0 个路径没能还原，0 次扫描中途截断。审计日志里的 drift.reverted 记录点名了它们；找出并停掉一直写它们的东西
-[Doctor::DriftNotVerified] 还没有完成过一次漂移扫描：andromedad 刚启动，或扫描一直失败（查看它的日志）
+[Doctor::GenerationUnverified] 代际 18（或它所基于的某个失败代际）没通过验证：需要人处理。`andromeda gen show 18` 显示它的来源与没通过的检查项。变更或回滚产生的代际：`andromeda gen rollback --last-good`，或批准一个修好它的变更。出厂层（镜像）更新失败时回滚没用：在当前代际上批准修正，或按 F07 §4.1 处理（`rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）
+[Doctor::DriftEscalated] 漂移处理已升级（自 2026-12-13T10:00:00Z 起）：2 处没能还原或检查不了，上一次扫描在 1 处停下。还原失败的路径见 drift.reverted 记录，原因见 andromedad 的日志
+[Doctor::DriftEscalated] 漂移处理已升级：数目未知的处没能还原或检查不了，上一次扫描在数目未知的处停下。还原失败的路径见 drift.reverted 记录，原因见 andromedad 的日志
+[Doctor::DriftNotVerified] andromedad 启动以来还没有完成过一次漂移扫描：它刚启动，或扫描一直失败（查看它的日志）
+[Doctor::DriftUnreadable] andromedad 没有以本 CLI 读得懂的形式报告最近一次漂移扫描的时间
+[Doctor::DriftPeriodUnknown] 最近一次扫描 2026-12-13T10:00:00Z，但 andromedad 没有报告扫描周期，判断不了它是否够新
 [Doctor::DriftStale] 漂移扫描自 2026-12-13T10:00:00Z 起就没有更新：超过两个扫描周期（30 秒）没有完成过扫描；查看 andromedad 的日志
-[Doctor::DriftStale] 漂移扫描自 2026-12-13T10:00:00Z 起就没有更新：超过两个扫描周期（30 秒，缺省值：andromedad 没有报告它的周期）没有完成过扫描；查看 andromedad 的日志
 [Doctor::DriftChecked] 最近一次扫描 2026-12-13T10:00:00Z
 [Doctor::Approvals] 没有待确认事项
 [Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
@@ -642,7 +642,7 @@
 [Doctor::AdoptionVerifying] 启动时正在验证生效的代际，漂移收编暂时扣住（自 2026-12-14T09:30:00Z 起）
 [Doctor::AdoptionStuck] 漂移收编自 2026-12-14T09:30:00Z 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 "adoption" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good
 [Doctor::AdoptionStuck] 漂移收编自 某个不知道的时间 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 "adoption" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good
-[Doctor::AdoptionFailedInForce] 漂移收编被扣住：验证失败的代际在生效（回滚它，或批准修正）
+[Doctor::AdoptionFailedInForce] 漂移收编被扣住：验证失败的代际在生效（出路见 generation 一项）
 [Doctor::AdoptionUnknown] 漂移收编因这个 CLI 不认识的原因被扣住：checks_pending
 [Doctor::CliPath] /opt/andromeda/bin/andromeda（已安装的位置）
 [Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda，不是 /opt/andromeda/bin/andromeda：请确认它是已安装的版本

@@ -2505,28 +2505,32 @@ pub(crate) enum DoctorMsg {
         current: u64,
         good: Option<u64>,
         tainted: bool,
-        /// `current_verified` reported as `null`: not verified yet.
-        unverified_yet: bool,
     },
-    /// `current_verified: false`: it failed verification and stays current
-    /// (its rollback failed too); a person must act.
+    /// `current_verified: false`, from any source (a change or rollback
+    /// generation whose verification failed, a failed factory update, or
+    /// drift adopted on top of one): a person must act.
     GenerationUnverified {
         current: u64,
     },
-    /// `health.drift` (T08 §4.9): LISA's changes could not be put back.
+    /// `health.drift.escalated` (T08 §4.9); a count is `None` when
+    /// andromedad does not report it.
     DriftEscalated {
         since: Option<String>,
-        unreverted: u64,
-        truncated: u64,
+        unreverted: Option<u64>,
+        truncated: Option<u64>,
     },
-    /// No drift scan has completed yet.
+    /// `checked_at: null`: no drift scan has completed since the start.
     DriftNotVerified,
-    /// The last scan is older than two scan periods; `assumed` when the
-    /// period is the default because andromedad did not report it.
+    /// `checked_at` not reported, or not a time this CLI reads.
+    DriftUnreadable,
+    /// `interval_seconds` not reported: the last scan's age cannot be judged.
+    DriftPeriodUnknown {
+        at: String,
+    },
+    /// The last scan is older than two scan periods.
     DriftStale {
         since: String,
         interval_seconds: u64,
-        assumed: bool,
     },
     DriftChecked {
         at: String,
@@ -5886,6 +5890,8 @@ mod tests {
             DoctorMsg::GenerationUnverified { .. } => "GenerationUnverified",
             DoctorMsg::DriftEscalated { .. } => "DriftEscalated",
             DoctorMsg::DriftNotVerified => "DriftNotVerified",
+            DoctorMsg::DriftUnreadable => "DriftUnreadable",
+            DoctorMsg::DriftPeriodUnknown { .. } => "DriftPeriodUnknown",
             DoctorMsg::DriftStale { .. } => "DriftStale",
             DoctorMsg::DriftChecked { .. } => "DriftChecked",
             DoctorMsg::Approvals { .. } => "Approvals",
@@ -5952,7 +5958,9 @@ mod tests {
         "DriftChecked",
         "DriftEscalated",
         "DriftNotVerified",
+        "DriftPeriodUnknown",
         "DriftStale",
+        "DriftUnreadable",
         "Egress",
         "Generation",
         "GenerationUnverified",
@@ -6312,47 +6320,36 @@ mod tests {
                 current: 17,
                 good: Some(17),
                 tainted: false,
-                unverified_yet: false,
             },
             DoctorMsg::Generation {
                 current: 17,
                 good: Some(15),
                 tainted: true,
-                unverified_yet: false,
             },
             DoctorMsg::Generation {
                 current: 1,
                 good: None,
                 tainted: false,
-                unverified_yet: false,
-            },
-            DoctorMsg::Generation {
-                current: 18,
-                good: Some(17),
-                tainted: false,
-                unverified_yet: true,
             },
             DoctorMsg::GenerationUnverified { current: 18 },
             DoctorMsg::DriftEscalated {
                 since: Some("2026-12-13T10:00:00Z".into()),
-                unreverted: 2,
-                truncated: 1,
+                unreverted: Some(2),
+                truncated: Some(1),
             },
             DoctorMsg::DriftEscalated {
                 since: None,
-                unreverted: 0,
-                truncated: 0,
+                unreverted: None,
+                truncated: None,
             },
             DoctorMsg::DriftNotVerified,
-            DoctorMsg::DriftStale {
-                since: "2026-12-13T10:00:00Z".into(),
-                interval_seconds: 30,
-                assumed: false,
+            DoctorMsg::DriftUnreadable,
+            DoctorMsg::DriftPeriodUnknown {
+                at: "2026-12-13T10:00:00Z".into(),
             },
             DoctorMsg::DriftStale {
                 since: "2026-12-13T10:00:00Z".into(),
                 interval_seconds: 30,
-                assumed: true,
             },
             DoctorMsg::DriftChecked {
                 at: "2026-12-13T10:00:00Z".into(),
