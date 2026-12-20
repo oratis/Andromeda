@@ -794,8 +794,10 @@ impl<'a> Evaluator<'a> {
         let class = class(request_action);
         let mut need = ConfirmationPolicy::Never;
         // An execution without write roots writes the workspace (§4.7 step 10):
-        // that default is checked like any requested root.
-        let defaulted = with_default_write_root(request_action, &self.rules.paths.workspace);
+        // that default is checked like any requested root. A harness network
+        // request naming no port is evaluated on https's port throughout.
+        let defaulted = with_default_write_root(request_action, &self.rules.paths.workspace)
+            .or_else(|| with_default_port(request_action, self.ctx.principal));
         let action = defaulted.as_ref().unwrap_or(request_action);
 
         // 1. Invariants and policy paths.
@@ -860,12 +862,14 @@ impl<'a> Evaluator<'a> {
             }
         }
         let mut human_only = false;
+        // The port as sent, not the https default: a request naming none may
+        // still reach a port a deny rule names, and that keeps it denied.
+        if let Action::NetworkRequest { host, port } = request_action
+            && let Some(id) = self.deny_host_hit(host, *port)
+        {
+            out.hit(ReasonCode::DenyRule, format!("{host} is denied by {id}"));
+        }
         match action {
-            Action::NetworkRequest { host, port } => {
-                if let Some(id) = self.deny_host_hit(host, *port) {
-                    out.hit(ReasonCode::DenyRule, format!("{host} is denied by {id}"));
-                }
-            }
             Action::Execute { program, args, .. } => match self.exec_rule_hit(program, args) {
                 Some((id, ExecEffect::Deny)) => {
                     out.hit(ReasonCode::DenyRule, format!("{program} is denied by {id}"));
@@ -1202,6 +1206,27 @@ fn with_default_write_root(action: &Action, workspace: &Path) -> Option<Action> 
                 write_roots.push(workspace.to_owned());
             }
             Some(action)
+        }
+        _ => None,
+    }
+}
+
+/// A harness `NetworkRequest` that names no port, on https's port (#492
+/// review). The gate fills a URL's scheme port (`default_port`), so a request
+/// naming none is an https fetch: the normalisation the egress proxy and
+/// `egress::lisa_reaches` use. Coverage, step 9b, the offered grant and the
+/// confirm keys all see port 443, so approving such a request adds
+/// `github.com:443`, never every port of the host. Two things keep the
+/// request as sent: step 4's deny rules (a port-less request may still
+/// reach a port a deny rule names) and the approval subject (its digest
+/// binds the request).
+fn with_default_port(action: &Action, principal: Principal) -> Option<Action> {
+    match action {
+        Action::NetworkRequest { host, port: None } if principal == Principal::Harness => {
+            Some(Action::NetworkRequest {
+                host: host.clone(),
+                port: andromeda_core::default_port("https"),
+            })
         }
         _ => None,
     }

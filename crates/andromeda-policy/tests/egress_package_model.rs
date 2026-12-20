@@ -64,12 +64,11 @@ fn exact_suffix_and_port_entries_match_as_specified() {
         rules: rules_with(LISTED),
         ..fixture()
     };
-    // Exact entries never cover subdomains; a port-limited entry needs that explicit port.
-    for (host, port) in [
-        ("api.github.com", Some(443)),
-        ("github.com", None),
-        ("github.com", Some(80)),
-    ] {
+    // Exact entries never cover subdomains; a port-limited entry needs that
+    // port. A harness request naming none is an https fetch, on 443 (#492
+    // review), so the envelope's `github.com:443` covers it.
+    assert_eq!(f.one(net("github.com", None)).effect, Effect::Allow);
+    for (host, port) in [("api.github.com", Some(443)), ("github.com", Some(80))] {
         assert_eq!(
             codes(&f.one(net(host, port))),
             ["grant_required"],

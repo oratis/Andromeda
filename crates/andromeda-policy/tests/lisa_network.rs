@@ -87,12 +87,19 @@ fn a_host_off_lisas_list_is_refused_without_an_approval() {
 }
 
 /// The port as the proxy sees it (#492 review): the gate fills a URL's
-/// scheme port with `default_port`, as the proxy does, so a request that
-/// names none is checked on https's 443. A port-less request to
-/// `github.com` (listed as `github.com:443`) is not refused: it asks (the
-/// envelope's grant names port 443, and grants infer no default port), and
-/// the proxy lets `github.com:443` through. An explicit other port is not
-/// matched by a `:443` entry, in policy or at the proxy.
+/// scheme port with `default_port`, as the proxy does, so `evaluate` takes a
+/// harness request that names none as an https fetch, on port 443,
+/// throughout: coverage, step 9b, the offered grant and the confirm keys.
+/// - `github.com` (listed as `github.com:443`, covered by the envelope's
+///   `github.com:443`) is allowed, as the proxy allows `github.com:443`;
+/// - `api.github.com` (listed, not in the envelope) asks, and its offered
+///   grant names port 443, not every port; the approval subject keeps the
+///   request as sent (port null), and approving it allows the call;
+/// - an unlisted host is still `no_grant`;
+/// - an explicit other port is matched by no `:443` entry, in policy or at
+///   the proxy;
+/// - only the harness's own request is read so: an operator's port-less
+///   request is offered a grant for every port, as before.
 #[test]
 fn a_port_less_request_is_checked_on_https_port() {
     use andromeda_core::PostureKind;
@@ -102,15 +109,45 @@ fn a_port_less_request_is_checked_on_https_port() {
     assert!(list.contains(&"github.com:443".to_owned()), "{list:?}");
 
     let v = f.one(net("github.com", None));
+    assert_eq!((v.effect, codes(&v)), (Effect::Allow, vec![]), "{v:?}");
+    assert!(matches!(
+        decide_egress(&f.rules, Some(&list), "github.com", 443),
+        EgressDecision::Allow { .. }
+    ));
+
+    let v = f.one(net("api.github.com", None));
     assert_eq!(
         (v.effect, codes(&v)),
         (Effect::Ask, vec!["grant_required"]),
         "{v:?}"
     );
-    assert!(matches!(
-        decide_egress(&f.rules, Some(&list), "github.com", 443),
-        EgressDecision::Allow { .. }
-    ));
+    let (subject, digest) = v.approval.unwrap();
+    assert_eq!(
+        serde_json::to_value(&subject.offered_grants).unwrap(),
+        json!([{"type":"network","host":{"match":"exact","host":"api.github.com"},"port":443}])
+    );
+    assert_eq!(
+        serde_json::to_value(&subject.actions).unwrap(),
+        json!([{"kind":"network_request","host":"api.github.com","port":null}])
+    );
+    let mut approved = fixture();
+    approved.approval = Some(ApprovalFacts {
+        id: OTHER.parse().unwrap(),
+        digest,
+        status: ApprovalStatus::Approved,
+    });
+    assert_eq!(
+        approved.one(net("api.github.com", None)).effect,
+        Effect::Allow
+    );
+
+    let v = f.one(net("example.com", None));
+    assert_eq!(
+        (v.effect, codes(&v)),
+        (Effect::Deny, vec!["no_grant"]),
+        "{v:?}"
+    );
+    assert!(v.approval.is_none(), "{v:?}");
 
     let v = f.one(net("github.com", Some(8443)));
     assert_eq!(
@@ -122,6 +159,15 @@ fn a_port_less_request_is_checked_on_https_port() {
         decide_egress(&f.rules, Some(&list), "github.com", 8443),
         EgressDecision::Allow { .. }
     ));
+
+    let mut f = fixture();
+    f.principal = Principal::Operator;
+    f.env.issued_to = Principal::Operator;
+    let (subject, _) = f.one(net("example.com", None)).approval.unwrap();
+    assert_eq!(
+        serde_json::to_value(&subject.offered_grants).unwrap(),
+        json!([{"type":"network","host":{"match":"exact","host":"example.com"},"port":null}])
+    );
 }
 
 /// Nothing but LISA's list lets its own request through: a grant from a
