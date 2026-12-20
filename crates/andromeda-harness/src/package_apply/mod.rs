@@ -760,16 +760,24 @@ impl PackagePlan {
 const WHY_CHARS: usize = 160;
 
 /// One character as [`why`] shows it, as item 53's refused paths do
-/// (`andromeda-daemon`'s `changes.rs`, `listed_char`): a backslash doubled;
-/// a control character escaped (`\n`, `\u{1b}`); a bidi embedding,
-/// override or isolate, or a line or paragraph separator, as `\u{…}`.
+/// (`andromeda-daemon`'s `changes.rs`, `listed_char`), and a little more:
+/// a backslash doubled; a control character escaped (`\n`, `\u{1b}`,
+/// `\u{9b}`); a bidi embedding, override or isolate, a line or paragraph
+/// separator, and also (#493 re-review) the bidi marks U+200E, U+200F and
+/// U+061C and the zero-width U+200B–U+200D and U+FEFF, as `\u{…}`: the
+/// raw `/v2/changes` body and the audit log carry this text unescaped by
+/// any terminal-side filter.
 fn shown_char(c: char) -> String {
     match c {
         '\\' => "\\\\".to_owned(),
         c if c.is_control() => c.escape_default().collect(),
-        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' => {
-            c.escape_unicode().collect()
-        }
+        '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{061c}'
+        | '\u{feff}' => c.escape_unicode().collect(),
         c => c.to_string(),
     }
 }
@@ -1538,6 +1546,32 @@ mod tests {
             why(&cut),
             "exited, exit 0; stdout: {\"dependencies\":; stdout cut short; exec.finished #7"
         );
+        // The marks and zero-width characters, and a C1 control, escaped too
+        // (#493 re-review).
+        assert_eq!(
+            why(&outcome(
+                exec(Some(1), None, None),
+                "",
+                "a\u{200e}b\u{200f}c\u{61c}d\u{200b}e\u{200c}f\u{200d}g\u{feff}h\u{9b}i\n"
+            )),
+            "exited, exit 1; stderr: a\\u{200e}b\\u{200f}c\\u{61c}d\\u{200b}e\\u{200c}f\\u{200d}g\\u{feff}h\\u{9b}i"
+        );
+        // A cut that lands on escapes: a run of ESC at the end is kept as
+        // whole `\u{1b}` units, never half of one.
+        let said = why(&outcome(
+            exec(Some(1), None, None),
+            "",
+            &format!("{}{}", "z".repeat(100), "\u{1b}".repeat(60)),
+        ));
+        let shown = said.split("stderr: ").nth(1).unwrap();
+        assert!(shown.starts_with('…'), "{said}");
+        assert!(shown.chars().count() <= WHY_CHARS, "{said}");
+        let body = shown.trim_start_matches(['…', 'z']);
+        assert!(
+            !body.is_empty() && body.len().is_multiple_of("\\u{1b}".len()),
+            "{said}"
+        );
+        assert!(body.split("\\u{1b}").all(str::is_empty), "{said}");
     }
 
     #[test]
