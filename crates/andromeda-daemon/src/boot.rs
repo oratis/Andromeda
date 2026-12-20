@@ -1134,6 +1134,23 @@ fn change_route(
     })
 }
 
+/// The `/v2/generations` reads and rollback (T08 §4.10–§4.11, release
+/// item 41), split out of `Booted::routes` as `approvals_route` is. Pin,
+/// unpin and mark-good are not served yet (`endpoints::UNSERVED`).
+fn generations_route(
+    path: &str,
+    state: &crate::generations_api::GenerationsState,
+) -> Option<MethodRouter> {
+    use crate::generations_api::{diff, list, rollback, show};
+    Some(match path {
+        "/v2/generations" => get(list).with_state(state.clone()),
+        "/v2/generations/{n}" => get(show).with_state(state.clone()),
+        "/v2/generations/{a}/diff/{b}" => get(diff).with_state(state.clone()),
+        "/v2/generations/rollback" => axum::routing::post(rollback).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
 /// The T05-12/13 `/v2/models/*` rows (T05 §4.11), split out of
 /// `Booted::routes` as `approvals_route` is.
 fn models_route(path: &str, state: &crate::models_api::ModelsState) -> Option<MethodRouter> {
@@ -2478,6 +2495,32 @@ impl Booted {
         }
     }
 
+    /// What `GET /v2/harness` reads: the store and layout `/v2/changes`
+    /// uses.
+    fn harness_state(&self) -> crate::harness_route::HarnessState {
+        crate::harness_route::HarnessState {
+            store: self.changes.store.clone(),
+            layout: self.changes.layout.clone(),
+        }
+    }
+
+    /// What `/v2/generations` reads, and the applier its rollback uses.
+    fn generations_state(&self) -> crate::generations_api::GenerationsState {
+        crate::generations_api::GenerationsState {
+            store: self.changes.store.clone(),
+            layout: self.changes.layout.clone(),
+            applier: self.applier.clone(),
+        }
+    }
+
+    /// What `GET /v2/usage` reads (T05 §4.11.4).
+    fn usage_state(&self) -> crate::usage_api::UsageState {
+        crate::usage_api::UsageState {
+            metering: Arc::clone(&self.model_gateway.metering),
+            gateway: Arc::clone(&self.model_gateway.gateway),
+        }
+    }
+
     fn health_state(&self) -> HealthState {
         HealthState {
             started_at: self.started_at,
@@ -2522,10 +2565,6 @@ impl Booted {
             ports: self.model_gateway.ports(),
         };
         let changes = self.changes.clone();
-        let harness = crate::harness_route::HarnessState {
-            store: changes.store.clone(),
-            layout: changes.layout.clone(),
-        };
         let sessions = crate::session_routes::SessionsState {
             sessions: self.session_service.clone(),
         };
@@ -2569,8 +2608,12 @@ impl Booted {
                         sessions_route(method.as_ref(), path, &sessions)?
                     }
                     (_, "/v2/harness") => {
-                        get(crate::harness_route::get).with_state(harness.clone())
+                        get(crate::harness_route::get).with_state(self.harness_state())
                     }
+                    (_, path) if path.starts_with("/v2/generations") => {
+                        generations_route(path, &self.generations_state())?
+                    }
+                    (_, "/v2/usage") => get(crate::usage_api::get).with_state(self.usage_state()),
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
                         axum::routing::put(crate::secrets::put).with_state(secrets.clone())
                     }
