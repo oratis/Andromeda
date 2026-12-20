@@ -554,9 +554,13 @@ impl ChangeError {
             Self::DigestMismatch => (409, "approval_digest_mismatch"),
             Self::Forbidden => (403, "forbidden"),
             Self::Apply { code, .. } => match code.as_str() {
-                "generation_conflict" | "drift_pending" | "approval_digest_mismatch" => {
-                    (409, code.as_str())
-                }
+                // `recovery_pending`: another activation's journal is
+                // pending (it is settling, or was interrupted); nothing
+                // moved, the change stays `approved`, to retry (00 §4.4).
+                "generation_conflict"
+                | "drift_pending"
+                | "recovery_pending"
+                | "approval_digest_mismatch" => (409, code.as_str()),
                 // Not superseded (no generation moved): a short window at
                 // the start, to retry (coordinator, 2026-12-14).
                 START_VERIFICATION_PENDING => (409, "generation_conflict"),

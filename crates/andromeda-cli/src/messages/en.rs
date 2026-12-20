@@ -102,11 +102,12 @@ fn code(code: Code) -> &'static str {
         }
         Code::DriftPending => {
             "Files were changed outside the change pipeline and are not adopted yet: \
-             andromedad adopts or reverts them first. Try again shortly; see `andromeda doctor`."
+             andromedad adopts or reverts them first. Try again once the drift scan has run or \
+             the start's verification is done; see `andromeda doctor`."
         }
         Code::RecoveryPending => {
-            "An earlier activation was interrupted and is not recovered yet: andromedad \
-             recovers it when it next starts. Restart it, then try again."
+            "Another activation is settling, or an earlier one was interrupted: try again \
+             shortly. If it persists, andromedad recovers it when it next starts."
         }
         Code::InvalidTask => "The task is not valid.",
         Code::InvalidChange => "The change did not pass validation.",
@@ -133,7 +134,7 @@ fn code(code: Code) -> &'static str {
              close some first."
         }
         Code::PackageFailed => {
-            "The package step failed, so nothing took effect: see the change's result and \
+            "The package step failed, so nothing took effect; the message says which step. See \
              `andromeda doctor`."
         }
         Code::SandboxUnavailable => {

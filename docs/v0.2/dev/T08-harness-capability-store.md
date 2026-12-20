@@ -495,7 +495,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   启动时全部读回；读不出的记录让启动失败，不跳过（变更不能悄悄消失）；只有日志没有记录的目录不算变更。
 - **状态**：`ChangeState::may_become` 就是上图的箭头，测试逐对锁定全部 121 个组合。只有 `approved` 能进 `applying`，终态不再变。唯一的例外不经 `may_become`：未验证的 `applied`（`result.verified: false`），它的代际在下次启动被第 8 步回滚时，由 `ChangeService::recovered` 转 `rolled_back`（协调方 2026-12-13，见 T04 §4.3 第 8 步）。
   比上图多一条 `approved → rejected`：人批准的事项在使用前被取消（会话关闭，F04 §5.2）时，变更随之被拒。
-  应用没有改动任何东西就失败的（`drift_pending`、内部错误）退回 `approved`（§4.8 第 3 步）。`generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
+  应用没有改动任何东西就失败的（`drift_pending`、`recovery_pending`、内部错误）退回 `approved`（§4.8 第 3 步）；`recovery_pending`（另一次生效的日志还在）答 409，与 `drift_pending` 相同（#464 复审）。`generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
 - **审计**（00 §7）：提交时写 `change.proposed`（主体为提出者：harness、operator，内核自己的变更为 kernel；`data` 是摘要、基础代际、操作数、归类与校验发现的代码，不含标题等 harness 的原话），之后每进入一个终态写一条：
   `applied` 写 `change.applied`，`withdrawn` 写 `change.withdrawn`，`rejected`、`superseded`、`rolled_back` 都写 `change.rejected`（00 §7 只登记了这四个变更事件名，`data.state` 区分是哪一种）。
   记录的顶层 `change` 为变更 ID；`data` 含新旧状态、摘要、提出者与会话、T02 的 `effect`、所用事项 `approval`、污点与 `result`。撤回与应用的主体是调用方（`Caller`：harness 的会话或 operator），其余终态的主体是 kernel。

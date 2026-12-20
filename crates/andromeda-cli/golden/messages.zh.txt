@@ -67,8 +67,8 @@
 [Code generation_conflict] 系统在此期间已切换到别的代际：先查看当前代际，再重新提议。
 [Code approval_digest_mismatch] 该事项在你查看之后已被修改或替换：请重新打开，按它现在的内容确认。
 [Code nothing_to_roll_back] 没有可回滚的：目标代际就是当前代际，或内容相同。
-[Code drift_pending] 有管线之外的修改尚未收编：andromedad 会先收编或还原它们。稍后再试；参见 `andromeda doctor`。
-[Code recovery_pending] 上一次生效中断，尚未恢复：andromedad 下次启动时恢复它。重启它之后再试。
+[Code drift_pending] 有管线之外的修改尚未收编：andromedad 会先收编或还原它们。等漂移扫描跑过、或启动时的验证结束后再试；参见 `andromeda doctor`。
+[Code recovery_pending] 另一次生效正在结算，或上一次生效中断了：稍后再试。一直如此时，andromedad 下次启动时会恢复它。
 [Code invalid_task] 任务不合法。
 [Code invalid_change] 变更未通过校验。
 [Code approval_required] 该操作需要先获批准：用 `andromeda approvals list` 找到它，作出决定后再试。
@@ -77,7 +77,7 @@
 [Code posture_violation] 当前的隔离姿态不允许该操作：参见 `andromeda doctor`。
 [Code action_mismatch] 实际要执行的内容与已授权的不一致，所以没有执行。
 [Code authorization_stale] 放行判定已超过执行时限：请重新授权该调用。
-[Code package_failed] 软件包步骤失败，没有生效：参见该变更的结果与 `andromeda doctor`。
+[Code package_failed] 软件包步骤失败，没有生效；消息里写明是哪一步。参见 `andromeda doctor`。
 [Code budget_exhausted] 预算已用尽：参见 `andromeda usage`。
 [Code limit_exceeded] 达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。
 [Code sandbox_unavailable] 没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。

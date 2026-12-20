@@ -81,10 +81,10 @@ fn code(code: Code) -> &'static str {
         }
         Code::NothingToRollBack => "没有可回滚的：目标代际就是当前代际，或内容相同。",
         Code::DriftPending => {
-            "有管线之外的修改尚未收编：andromedad 会先收编或还原它们。稍后再试；参见 `andromeda doctor`。"
+            "有管线之外的修改尚未收编：andromedad 会先收编或还原它们。等漂移扫描跑过、或启动时的验证结束后再试；参见 `andromeda doctor`。"
         }
         Code::RecoveryPending => {
-            "上一次生效中断，尚未恢复：andromedad 下次启动时恢复它。重启它之后再试。"
+            "另一次生效正在结算，或上一次生效中断了：稍后再试。一直如此时，andromedad 下次启动时会恢复它。"
         }
         Code::InvalidTask => "任务不合法。",
         Code::InvalidChange => "变更未通过校验。",
@@ -98,7 +98,9 @@ fn code(code: Code) -> &'static str {
         Code::AuthorizationStale => "放行判定已超过执行时限：请重新授权该调用。",
         Code::BudgetExhausted => "预算已用尽：参见 `andromeda usage`。",
         Code::LimitExceeded => "达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。",
-        Code::PackageFailed => "软件包步骤失败，没有生效：参见该变更的结果与 `andromeda doctor`。",
+        Code::PackageFailed => {
+            "软件包步骤失败，没有生效；消息里写明是哪一步。参见 `andromeda doctor`。"
+        }
         Code::SandboxUnavailable => "没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。",
         Code::ApplyUnavailable => "已批准的变更暂时无法生效，变更保持已批准。",
         Code::StorageUnavailable => {
