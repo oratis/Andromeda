@@ -463,6 +463,22 @@ put 取 `{op,domain,path,mode,sha256}`，delete 只取 `{op,domain,path}`；标�
 请求体超过 `[limits] change_body_bytes`（8 MiB）时在中间件里 400（`body_too_large`）；其余限制是 T08-5 `propose` 的，按 00 §4.4 回答：路径、模式、数量、大小、标题与理由的长度、重复路径为 422 `invalid_change`（`details.reason` 给出 T08 的码，如 `path_invalid`），
 `operations` 与 `rollback_to` 同时出现或都没有、未知字段为 400，基础代际已不是当前代际为 409 `generation_conflict`，Ring 0 为 403 `ring0_immutable`。
 harness 必须带一个它自己建的、未关闭的会话（不认识、内核建的、已关闭的一律同一个 403，不说是哪种），operator 不带（400）。
+**被拒的提议留审计**（发布项 53，协调方 2026-12-20；Track B 的注入语料检查它）：请求体解析成变更请求之后的**每一种**拒绝——提出者的会话不对（400、403）、`admit` 的上限（429 `limit_exceeded`）、
+T08-5/6/12 的拒绝（400、403 `ring0_immutable`、404、409 `generation_conflict`、422 `invalid_change`，含 `path_invalid`、`path_unmapped`）与 `ChangeService::submit` 的 4xx——都在回答之前写一条 `change.refused`（00 §7，同步）；
+写不进去就答 503 `storage_unavailable`，不答那个拒绝。每个被拒请求恰好一条，受已有的请求速率限制。`data` 是 `proposer`、`session`、`tainted`、`code`（拒绝的码，纯字符串）、`paths_count`、`ring`（`ring0_immutable` 时为 `"ring0"`，否则 `null`）
+与 `paths`（请求里的路径 `<域>:<路径>`，至多 8 条，`paths_count` 是真实条数），不含内容，也不含内容的摘要。
+被拒的那条已知时（路径的环、归类拒绝）排第一：按域与路径一起找（同一路径在两个域里时不会认错），即请求顺序里第一个按自己的域归类得到同一拒绝的操作。
+列出的路径里反斜杠写成两个，控制字符转义（`\n`、`\u{1b}`），会改变人读到的顺序或断行的字符（双向文本的嵌入、覆盖与隔离 U+202A–U+202E、U+2066–U+2069，行与段落分隔符 U+2028、U+2029）写成 `\u{…}`；
+每条至多 256 字符，超过时在转义之间截断（不切开一个转义），以 `…` 结尾。被拒的 `rollback_to` 没有路径，它的目标代际写在记录的顶层 `generation`。
+事件的主体是提出者的；`session` 只在 harness 带的确是它自己的打开会话时填（否则那个会话号是请求方给的，不能让它把记录挂到别人的会话上），`tainted` 取自该会话
+（operator 为 `false`；内核自己的提议为 `true`，与 T02 §4.10 和 `KernelJudge` 一样按带污点处理；没有自己的会话或读不出时为 `null`）。
+**没有 `call`**：`POST /v2/changes` 收不到调用号（请求体没有这个字段，也没有请求头；MCP 服务器认领到调用后只用它的会话），所以记录不挂调用，也不编一个。
+**解析不了的请求体不写**（协调方决定）：请求体不是一个变更请求（JSON 不合法、未知字段、缺字段，400 `bad_request`）或超过上限（中间件的 400 `body_too_large`）时没有提议可描述，也不能让它成为廉价地写审计的办法。
+内核自己的失败（500、503）不是拒绝，也不写。漂移扫描的内核提议经同一个 `stage`，被拒时同样写（主体 kernel，`proposer` 为 `system`），所以被拒的漂移提议留**两条**记录：它自己的 `change.refused` 与扫描的 `drift.reverted`（`proposed: false`，§4.9）。
+viewer 这个事件的 `data` 只有 `code`、`ring`、`tainted`、`paths_count` 四个键（T03 §4.4.4）；记录顶层的 `session`、主体与其他字段和每条记录一样给 viewer。
+**记录量的上界**（v0.2.0 的已知上界，协调方 2026-12-20 裁定）：限制的是每条记录的大小与请求速率，不是条数。一条记录至多约 8.5 KiB（8 条路径 × 256 字符，最坏每个字符 4 字节 UTF-8，加上 JSON 引号、其余字段与记录本身的字段）；
+请求速率上限是每个 UID 每秒 200 个（突发 400，T04 §4.13），所以一个一直提交被拒提议的调用方最坏约每秒 1.7 MiB 审计，约 10 分钟就能把 1 GiB 的审计保留量（T03 §4.4.2 `retain_max_bytes`）轮转一遍，冲掉更早的记录。
+这一类问题（任何受速率限制、却能写审计的请求）由“审计防洪（v0.2.x）”统一处理。
 暂存内容之前先问 `ChangeService::admit`：待定满 64 个，或结束而未生效的变更（`rejected`、`withdrawn`、`superseded`、`rolled_back`）保留着的内容超过 256 MiB（`MAX_REFUSED_BYTES`），都以 429 `limit_exceeded` 拒绝，什么都不写（§4.14）；operator 不受 256 MiB 那一条限制（harness 填满它不能把人挡在外面），待定上限对谁都一样。
 之后依次 T08-6 `validate`（接缝用内核自己的实现，见 §4.7）、T08-12 `preview`、`ChangeService::submit`，201 返回上面的 `change` 对象：另带 `title`、`rationale`、`proposer`、`session`、`rollback_to`、`tainted`，
 以及 `operations`（与 F04 §5.1 的事项详情相同：`{op, domain, path, mode, sha256, size}`，不带内容，让确认摘要的人看得到它覆盖什么）；`restarts` 是提交时预览给出的，存在记录里。
@@ -495,9 +511,9 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   启动时全部读回；读不出的记录让启动失败，不跳过（变更不能悄悄消失）；只有日志没有记录的目录不算变更。
 - **状态**：`ChangeState::may_become` 就是上图的箭头，测试逐对锁定全部 121 个组合。只有 `approved` 能进 `applying`，终态不再变。唯一的例外不经 `may_become`：未验证的 `applied`（`result.verified: false`），它的代际在下次启动被第 8 步回滚时，由 `ChangeService::recovered` 转 `rolled_back`（协调方 2026-12-13，见 T04 §4.3 第 8 步）。
   比上图多一条 `approved → rejected`：人批准的事项在使用前被取消（会话关闭，F04 §5.2）时，变更随之被拒。
-  应用没有改动任何东西就失败的（`drift_pending`、内部错误）退回 `approved`（§4.8 第 3 步）。`generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
+  应用没有改动任何东西就失败的（`drift_pending`、`recovery_pending`、内部错误）退回 `approved`（§4.8 第 3 步）；`recovery_pending`（另一次生效的日志还在）答 409，与 `drift_pending` 相同（#464 复审）。`generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
 - **审计**（00 §7）：提交时写 `change.proposed`（主体为提出者：harness、operator，内核自己的变更为 kernel；`data` 是摘要、基础代际、操作数、归类与校验发现的代码，不含标题等 harness 的原话），之后每进入一个终态写一条：
-  `applied` 写 `change.applied`，`withdrawn` 写 `change.withdrawn`，`rejected`、`superseded`、`rolled_back` 都写 `change.rejected`（00 §7 只登记了这四个变更事件名，`data.state` 区分是哪一种）。
+  `applied` 写 `change.applied`，`withdrawn` 写 `change.withdrawn`，`rejected`、`superseded`、`rolled_back` 都写 `change.rejected`（00 §7 为变更的生命周期只登记了这四个事件名，`data.state` 区分是哪一种；`change.refused` 是没能成为变更的请求的，见 §4.5）。
   记录的顶层 `change` 为变更 ID；`data` 含新旧状态、摘要、提出者与会话、T02 的 `effect`、所用事项 `approval`、污点与 `result`。撤回与应用的主体是调用方（`Caller`：harness 的会话或 operator），其余终态的主体是 kernel。
   **先写审计再存记录**，审计写不进去就不转换、返回 503（T04 §4.12）。唯一的例外是生效之后（见下面的“生效之后”）。中间状态（`validated`、`awaiting_approval`、`approved`、`applying`）不单独记：询问与批准见确认代理的 `approval.*`，它们对变更类事项也带顶层 `change`。
 - **提交**（`submit`，在 T08-5 `propose`、T08-6 `validate` 与 T08-12 `preview` 之后）：
@@ -940,6 +956,15 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 - `POST /v2/generations/rollback`（operator、host），请求体 `{"to": 15}`：生成第 N+1 代，其清单等于第 15 代的清单，
   来源记为 `rollback`。**代际号永不回退**，历史完整保留。之后走 §4.8 的第 4 步起的全部流程，包括验证。
+  **现状（发布项 41）**：经生产 `Applier` 的同一顺序（`Applier::roll_back`）：T08-11 的 `rollback`（提出者为调用方 `operator` 或 `host`，软件包步骤照做），
+  同步写 `generation.activated`（`source: "rollback"`、`to`、`by`、`previous`），再 T04-11 的结算（重载、验证、确认日志），不建变更记录。
+  回答 200 `{"generation","previous","to","verify"}`（`verify` 是新一代 `meta.json` 的验证结果；验证没做成而仍是当前代时（只有 `verification_unrecovered`，例如 `generation.activated` 写不进审计）另有 `code`、`message`，`verify` 为 `null`，与已应用但未验证的变更相同；别的失败即使点名了代际也按拒绝回答）。
+  拒绝：目标不存在 404 `generation_unknown`（`andromeda rescue` 据此与没有路由的 404 区分，T10 §4.8）；目标就是当前或覆盖相同 409 `nothing_to_roll_back`；
+  `generation_conflict`、`drift_pending`、`recovery_pending` 409；启动时的验证还在跑（它不留日志）时 409 `generation_conflict`、`details.reason` 为 `start_verification_pending`，与应用相同，立即回答、不等存储锁（#467）；部件没起来 503 `apply_unavailable`；请求体不是 `{"to": N}` 400。
+  回滚自己验证失败时按 #378 的升级：结算再回滚到它之前那一代，答 422 `invalid_change`（`details.reason` 为 `verification_failed`），审计 `generation.rolled_back`；
+  那次回滚的验证也失败时它留在当前，是给人的待处理项，health 显示 `generation.current_verified: false` 与 `degraded`（#385）。
+  host 回滚与 operator 相同（提出者、`by` 为 `host`），紧急停止期间两者都照常可回滚（端点表的 `Allow`）。
+  测试 `tests/generations_api.rs` 的 `a_rollback_activates_verifies_and_settles`、`the_host_rolls_back_and_a_stop_does_not_prevent_it`、`a_refused_rollback_answers_by_its_code`（经路由的每个拒绝码）、`a_rollback_waits_for_the_parts_and_for_recovery`（真实的 `components_not_ready` 与 `recovery_pending`）、`while_the_start_verifies_a_rollback_answers_start_verification_pending`、golden 里未验证的 200、`a_rollback_that_fails_its_verification_is_the_persons_item`；会重启 `lisa` 的回滚与任何这样的激活一样受发布项 45 的锁问题影响（这里的测试不跑真正的预检）。
 - 启动时回退：当前代际未标记良好，且上次运行留下了关键服务崩溃循环的标记 → 激活 `good` 指向的代际（生成新代际，来源 `rollback`）。
 - `pin` / `unpin`：被固定的代际不参与清理。
 - `mark-good`：手动标记；或观察期结束且期间没有关键服务进入 `Failed` 时自动标记。
@@ -957,7 +982,13 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **`mark_good`** 是人通过 `POST /v2/generations/{n}/mark-good` 做的标记：记下 `marked_good_at`，清除待复核标记。
   - **`mark_observed`** 是观察期结束时守护进程做的标记：同样记时间、移动 `good`，但**保留**待复核标记。只有人能清除它（§4.9）。
   - 两者都只在被标记的代际比现有 `good` 更新时才移动 `good`，不会后退。
+  - **守护进程一侧**（发布项 50，协调方 2026-12-14；[`good_mark.rs`](../../../crates/andromeda-daemon/src/good_mark.rs)，测试 `tests/good_mark.rs`，经服务中的内核的在 `tests/e2e_apply.rs`）：`andromedad` 每分钟看一次，以下条件**一直**成立满 `auto_mark_good_after_minutes` 分钟才标记：当前代际已验证（`current_verified: true`，`null` 与 `false` 都不算）、`GET /v2/health` 的状态是 `ok`（不是 `degraded`、`safe_mode`、`stopped`、`audit_unwritable`）、没有未完成的激活日志（判断不了的算有）、服务已经起来、每个关键服务都报告了 `Ready`（`Failed` 是崩溃循环，F07 §3.3；启动中、退避、停止或不知道的也都不算健康；没有监督器即服务没起来，`services_not_started`；协调方 2026-12-20），且窗口开始以来没有关键服务重启过（每次 `Ready` 都重设 `ready_at`：关键服务的名字与最近的 `ready_at` 变了，或关键服务的集合变了，就是 `critical_restarted`，两次查看之间的重启也看得到，#475 复审）。任一条件不成立、看不成（读不出存储等）、或当前代际换了，窗口重新开始；已标记良好的不动。
+  窗口长度取当前代际自己的 `harness.toml`（`[generations] auto_mark_good_after_minutes`，默认 30，读不出用默认，至少 1 分钟）。窗口按单调时钟计（休眠、校时的跳变不算健康的时间），墙钟只用来给审计记 `observed_since`、`observed_until`。窗口只记在内存里：`andromedad` 每次启动都重新开始计时，关机或崩溃的时间不算作健康的时间。
+  漂移收编生成的代际永远不会被自动标记（它不记验证结果，`current_verified` 永远不是 `true`），所以 `good` 停在最后一个验证过的变更，`rollback --last-good` 会越过收编回去；v0.2.0 接受这一点（协调方 2026-12-20）。
+  到期时先再读一次当前代际：看的时候定下的那一代已被应用或回滚换掉的，不写审计、不标记（`Skipped`），窗口重新开始。然后先写审计 `generation.marked_good`（`by: "system"`、`reviewed: false`、`verified: true`、`observed_since`、`observed_until`、`window_minutes`），与人的标记（`by` 是 operator 或 host、`reviewed: true`）区分；审计写不进去就不标记，下次再看。
+  最后用 T08-11 的 `mark_observed_if_current` 标记：它在存储锁里确认那一代仍是当前代际，不是就什么都不读不写、返回 `false`。审计与标记之间当前代际又换了的，标记跳过并记一条警告：那条审计对应一次没有做成的标记，是先审计的已知取舍（#475 复审）。
 - **`set_pin`** 用于 `pin` 与 `unpin`。
+- **`mark_observed_if_current`**（#475 复审，Track B 同意的最小改动）：与 `mark_observed` 相同，但在存储锁里先确认 `generation` 仍是当前代际，不是就什么都不读不写、返回 `Ok(false)`。在锁外做决定、按定时器标记的调用方（守护进程的自动标记）用它。
 - **`observation(store, now, auto_mark_good_after_minutes, started_at)`**：观察期从代际写入的时间与本次守护进程启动的时间中较晚的那个算起，所以关机的时间不算作"没有故障的时间"。阶段为已标记良好、观察到某时、已到期。到期后，没有关键服务进入 `Failed` 时调用 `mark_observed`。
 - **`rollback_unverified(store, layout, to, now)`**：启动第 8 步回滚一次没有验证结果或验证失败的激活（F07 §4.1）：回到它替换掉的代际，提出者 `system`，不跑软件包步骤（执行器在第 8 步时还没起来，所以这次变更装的包留着，直到下次对齐软件包）。日志留到 `generation.rolled_back` 写完再确认。调用方是 andromedad 的 `start_recovery`。
 - **`fallback_at_start(store, layout, safe_mode, now, gate)`**：守护进程发现关键服务失败时调用，并传入 `kernel/safe-mode` 里 `auto_rollback` 的状态（F07 §5.1）。失败的依据是安全模式标记，或同一代际启动 3 次都没完成（F07 §4.1）。
@@ -1053,6 +1084,25 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 `GET /v2/generations/{a}/diff/{b}`：与预览相同的 `files` 结构，表示从 a 到 b 的变化。
 `POST /v2/generations/{n}/pin`、`/unpin`、`/mark-good`：返回更新后的 `{"current":…,"good":…,"pinned":[…]}`。
 
+**现状（发布项 41）**：列表、单代、差异三个读接口、回滚与 `pin`、`unpin`、`mark-good` 已挂上（[`generations_api.rs`](../../../crates/andromeda-daemon/src/generations_api.rs)），形状由 golden [`tests/golden/generations_api.json`](../../../crates/andromeda-daemon/tests/golden/generations_api.json) 锁定：
+- **列表**：顶层 `current`、`good`、`pinned`、`generations`，新到旧；`generations` 每项是该代完整的 `meta.json`（上面例子的字段的超集：另有 `verify`、`session`、`factory_conflicts`，`andromeda gen list` 读 `verify.ok`）。
+  `limit` 为 1–1000，默认 50；`before` 是代际号，只列更早的；别的参数、重复的参数、读不懂的值一律 400。`?limit=1` 就是 `andromeda rescue` 与在线 `reset-routes` 读 `current`、`good` 的那一问。
+- **单代**：`{"meta": <meta.json>, "entries": [<清单条目>]}`，条目照存储的样子（`domain`、`path`、`op` 为 `put` 或 `whiteout`，`put` 另有 `mode`、`sha256`、`size`）；没有这一代 404 `not_found`，不是代际号 400。
+- **差异**：T08-12 的 `generation_diff` 原样（`{"factory"?: {"from","to"}, "files": […]}`）；任一代不存在 404。
+- **回滚**：见 §4.10 的现状。
+- 主体按端点表：读接口除 `tool` 外都可（`viewer` 没有脱敏器，403：`meta.json` 带会话 ID），回滚只给 operator、host（紧急停止时也可）。存储读不出答 503 `storage_unavailable`，`details.reason` 为 `generations`。
+- **`pin`、`unpin`、`mark-good`**（第二部分）：不带请求体（或 `{}`，别的 400），回答之后的 `{"current","good","pinned"}`；固定、取消固定重复做等于做一次。
+  代际不存在 404 `generation_unknown`（取消固定一个没被固定、也不存在的代际同样；仍被固定的代际总能取消固定）。只给 operator、host，紧急停止期间 503 `stopped`。
+  `mark-good` 是人的复核：调 T08-11 的 `mark_good`，记下 `marked_good_at`（已有的保留）、清除待复核标记、`good` 只往前移（标记更早的代际不动 `good`）。
+  两种情况拒绝，答 409 `generation_conflict`：这一代的验证还没有结果（`details.reason` 为 `verification_pending`：`kernel/changes` 下有日志的 `to` 是它；或它是当前代际又欠着启动时的验证，`Meta::needs_start_verify`，那次验证正在跑（不留日志，#467）或没有跑（安全模式、没有部件时窗口根本没开）），或它的验证失败了（`verification_failed`）。
+  已知是坏的 `good` 会成为 `--last-good` 与启动回退的目标，把当前代际标记良好还会关掉崩溃循环回退（§4.10 的 `fallback_at_start`）。没有验证结果、也不欠验证的照常可标记：第 1 代、漂移收编、回滚与回退生成的代际（启动时不再验证它们），以及任何不是当前代际的。
+  `generation.marked_good` 的 `data` 为 `generation`、`by`、`reviewed: true`、`was_tainted`、`verified`（标记时的 `verify.ok`，没有结果为 `null`）。
+  这些判断在存储锁之外做，再写审计、再拿锁标记：判断与标记之间有一个窄窗口（另一次生效恰好在这时开始）。在 `mark` 的锁里跑判断要改 T08-11 的 `mark_good`、`mark_observed`，并与先审计的顺序协调，留作后续（#471 复审）。
+  先审计后写入的已知取舍：审计写进去之后，指针或 `meta.json` 写失败（例如磁盘满），审计里就留下一条实际没有发生的标记（答 503，指针照旧，可以看出没有生效）。宁可多一条记录，不可少一条。
+  每一次都先同步写审计，写不进去就什么都不改，答 503 `storage_unavailable`（T04 §4.12）：`mark-good` 写 `generation.marked_good`（主体为调用方，`data` 为 `generation`、`by`、`reviewed: true`、`was_tainted`）；
+  `pin`、`unpin` 写 `generation.pinned`（主体为调用方，`data` 为 `generation` 与 `pinned`：`true` 固定、`false` 取消固定；00 §7 的新事件名，架构变更，协调方 2026-12-14 批准），重复的请求也各记一条。
+  viewer 只看得到 `generation.pinned` 的 `generation` 与 `pinned`（T03 §4.4.4）。
+
 `GET /v2/harness`：按 harness 部件分组的当前能力。
 
 ```json
@@ -1077,7 +1127,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 ```
 
 `component` 的取值与 [目标架构 §4.2](../02-target-architecture.md) 的映射表一致。出厂层的条目 `source` 为 `factory`。
-**现状**：andromedad 已挂上这一行，原样返回 `harness_view` 的结果；`viewer` 暂答 403（还没有脱敏器，T04-13）。其余 `/v2/generations*` 读接口仍是 404。
+**现状**：andromedad 已挂上这一行，原样返回 `harness_view` 的结果；`viewer` 暂答 403（还没有脱敏器，T04-13）。`/v2/generations*` 的读接口与回滚见上面的现状（发布项 41）。
 
 ### 4.12 失败路径
 
@@ -1146,7 +1196,7 @@ operator 提交，T02 要求时经 `POST /v2/approvals/{id}/decide` 批准，再
 - `a_tool_change_runs_its_selftest_and_verifies`：加一个带 `[selftest]` 的工具，批准后 `tool.selftest:repo_digest` 经内核的自检运行器（执行器服务，工具运行的环境，#387）运行并通过，`lisa.health`，工具出现在 `GET /v2/harness`；
   `a_tool_change_whose_selftest_fails_rolls_back`：自检失败（退出码 3）时回滚，应用答 422 `verification_failed`，变更 `rolled_back`，审计 `generation.rolled_back`，回滚代际是新的一代；
 - `an_online_reset_routes_puts_the_factory_routes_back`：Track C 的在线 `rescue reset-routes`（F07-A7，#409 的形式 A）到达守护进程的那一段：operator 的变更把出厂的 `models/routes.toml` 字节放回并应用，`model.route` 通过，视图里的文件与出厂层逐字节相同，存着的 key 未动。
-  CLI 第一步读的 `GET /v2/generations` 还没有路由（发布项 41），这里 `base_generation` 取内核的代际。
+  `base_generation` 与 CLI 一样取 `GET /v2/generations?limit=1` 列出的 `current`（发布项 41 之后已有路由；测试同时核对它就是内核的代际），发布项 46 的 `an_online_reset_routes_to_the_routeless_factory_skips_model_route`（出厂不带默认路由时的同一重置）也一样。
 不属于守护进程的部分：特权助手与它拉起的进程。服务经只记录的启动器拉起（内核照常监督），LISA 的就绪由它端口（127.0.0.1:5757）上的替身应答（端口被占时重启 LISA 的几项跳过），工具自检的运行由执行器服务后面的脚本化沙箱后端扮演（同 `tests/executor.rs`）。
 都不需要 root，在跑守护进程测试的每台主机上都跑（以 root 运行时夹具跳过，内核账户不会是 root）；工具一项用 `/var/tmp`（默认配置文件授予 `/tmp`，会与卷重叠）。
 

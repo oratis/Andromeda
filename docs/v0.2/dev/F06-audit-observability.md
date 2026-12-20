@@ -46,6 +46,7 @@
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |
 | `disk` | `health.disk` | 剩余 ≥ 2 GiB | < 2 GiB | < 256 MiB |
+| `drift.adoption` | `health.drift.adoption_held`、`adoption_held_since`（T04 §4.6，发布项 37） | 没有扣住，或 `verify_pending` 不到 10 分钟 | `verify_pending` 超过 10 分钟（一直扣住，指向 rescue 回滚）、`current_unverified`、不认识的码 | — |
 | `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读 | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2） |
 | `approval_no_new_privs` | 本地读 `/proc/self/status` 的 `NoNewPrivs` | 为 0 | 为 1 或没有这一行：从这个 shell 做出的每个批准决定都会被拒（F04 §6.2.2 第 4(a) 条），说明常见原因（`--security-opt no-new-privileges` 的容器、带 `NoNewPrivileges=` 的 systemd 单元）并请换一个 shell | — |
 | `operator_tty` | 本地 `fstat` 当前终端 | 组不可写 | 组可写（`mesg y`），建议 `mesg n` | — |
@@ -222,7 +223,8 @@ for 每一行 L（去掉结尾 \n 的字节）:
 在线的 `audit verify` 只校验 `kernel/audit/`（审计日志）：operator 读不了 `kernel/`（0700），会话日志不在它的范围里。
 会话日志由三处校验：启动恢复（每个打开的会话从创世起）、每次完整读取，以及按需的 `sudo andromeda rescue audit-verify --sessions`（v0.2.0 只在 rescue 里，守护进程起着或停着都行，没有端点；协调方裁定）。
 后者把每个会话日志（打开的与已关闭的）从头到尾校验一遍（T03 §4.3.5 的 `verify_session_logs`：链、折叠，以及每个信封与授权的签名，只读，守护进程写着时也安全），
-输出 `{"sessions","records","intact","broken":[{"session","code"}],"torn_tails":[…]}`，`intact` 为假即失败；日常查找不会顺带校验整条会话日志，所以要知道有没有坏的，就跑它。
+输出 `{"sessions","records","intact","broken":[{"session","code"}],"torn_tails":[…],"sidecars_missing","index_mismatches":[{"session","code","block","expected","found"}]}`，`intact` 为假即失败
+（调用索引的附属文件只供参考：缺失只计数，不符报 `index_mismatch`，都不影响 `intact`，T03 §4.3.5）；日常查找不会顺带校验整条会话日志，所以要知道有没有坏的，就跑它。
 **它证明不了什么**：拥有 root 或 `andromeda` 账户的人可以重写整条链（00 §7）；守护进程停止期间从尾部整条删除记录，离线校验发现不了。
 对后者的缓解是把在线校验输出的链尾（`last_seq` 与 `last_hash`）存到机器之外，下次核对它仍在链上。
 
@@ -264,7 +266,9 @@ CSV 会被电子表格打开：以 `=`、`+`、`-`、`@`、制表符、回车开
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
+| `change.refused` | `data` 的键只有 `code`、`ring`、`tainted`、`paths_count`（不是上面 `change.*` 那一行的键；`data` 里的 `paths`、`session`、`proposer` 从不给）；记录顶层的 `session` 与主体和每条记录一样照给 |
 | `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）、出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（是否确切）、`rederived`（之后的启动按元数据补写的记录为 `true`）；`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给（T08 发布项 30） |
+| `generation.pinned` | `generation`、`pinned`（只有这两个；不是上面 `generation.*` 那一行的键） |
 | `secret.*` | `name` |
 
 原则：viewer 是图形桌面里的面板，`agent` 也读得到，所以没有命令行、路径、主机、URL、备注、标题、理由与污点来源；白名单默认拒绝，新事件不登记就什么都不给。

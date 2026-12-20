@@ -1457,6 +1457,43 @@ pub struct SessionsVerifyReport {
     /// cuts. Not damage, and not verified (it is not a record yet); listed
     /// so nothing is dropped silently.
     pub torn_tails: Vec<SessionId>,
+    /// Sealed call-index blocks of intact logs whose sidecar
+    /// (`calls/<block>.idx`, T03 §4.4.6) is missing, counted, not flagged.
+    /// Benign causes: a crash between a block's seal and its file. A
+    /// session with no `calls/` at all (closed before the call index) is
+    /// not counted. An open session's files are written again at the next
+    /// start or when a lookup falls back to a full scan; a closed
+    /// session's never are.
+    pub sidecars_missing: u64,
+    /// Sidecars of intact logs that do not hold what the verified log
+    /// yields for their block (`index_mismatch`). Informational: a sidecar
+    /// is untrusted and never decides, so the log stays intact. Benign
+    /// causes: a failed sync after a block sealed (the writer cut back
+    /// records the file names) and startup recovery trimming records. An
+    /// open session's file is written again at the next start or when a
+    /// lookup falls back to a full scan; a closed session's never is, and
+    /// a file for no sealed block is never removed.
+    pub index_mismatches: Vec<IndexMismatch>,
+}
+
+/// One sidecar that [`verify_session_logs`] found not to match its block:
+/// the session and block, with counts only (never the call IDs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IndexMismatch {
+    pub session: SessionId,
+    pub code: IndexCode,
+    #[serde(flatten)]
+    pub sidecar: super::callindex::SidecarMismatch,
+}
+
+/// What is wrong with a sidecar (stable codes, T03 §4.3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexCode {
+    /// The file holds other IDs than the block's (changed, dropped, added),
+    /// is truncated or not a whole number of IDs, or is a file for no
+    /// sealed block.
+    IndexMismatch,
 }
 
 /// One session whose log failed [`verify_session_logs`].
@@ -1525,31 +1562,7 @@ pub fn verify_session_logs(
     paths: &Paths,
     ring: &andromeda_core::Keyring,
 ) -> Result<SessionsVerifyReport, SessionStoreError> {
-    let dirs = SessionDirs::new(paths);
-    let mut ids: BTreeSet<SessionId> = session_ids(&dirs.open)?.into_iter().collect();
-    ids.extend(session_ids(&dirs.closed)?);
-    let mut report = SessionsVerifyReport {
-        sessions: 0,
-        records: 0,
-        intact: true,
-        broken: Vec::new(),
-        torn_tails: Vec::new(),
-    };
-    for id in ids {
-        let Some(found) = dirs.verify_one(id, ring) else {
-            continue;
-        };
-        report.sessions += 1;
-        report.records += found.records;
-        if let Some(code) = found.problem {
-            report.broken.push(BrokenSession { session: id, code });
-        }
-        if found.torn {
-            report.torn_tails.push(id);
-        }
-    }
-    report.intact = report.broken.is_empty();
-    Ok(report)
+    SessionDirs::new(paths).verify_logs(ring)
 }
 
 /// One session's result in [`verify_session_logs`].
@@ -1557,6 +1570,7 @@ struct Verified {
     records: u64,
     problem: Option<BrokenLogCode>,
     torn: bool,
+    sidecars: super::callindex::Compared,
 }
 
 impl Verified {
@@ -1565,11 +1579,63 @@ impl Verified {
             records,
             problem: Some(code),
             torn: false,
+            sidecars: super::callindex::Compared::default(),
         }
     }
 }
 
 impl SessionDirs {
+    /// [`verify_session_logs`] with this `call_block` (tests use small
+    /// ones; production's sidecars are written with the default).
+    ///
+    /// # Errors
+    /// As [`verify_session_logs`].
+    pub fn verify_logs(
+        &self,
+        ring: &andromeda_core::Keyring,
+    ) -> Result<SessionsVerifyReport, SessionStoreError> {
+        let mut ids: BTreeSet<SessionId> = session_ids(&self.open)?.into_iter().collect();
+        ids.extend(session_ids(&self.closed)?);
+        let mut report = SessionsVerifyReport {
+            sessions: 0,
+            records: 0,
+            intact: true,
+            broken: Vec::new(),
+            torn_tails: Vec::new(),
+            sidecars_missing: 0,
+            index_mismatches: Vec::new(),
+        };
+        for id in ids {
+            let Some(found) = self.verify_one(id, ring) else {
+                continue;
+            };
+            report.sessions += 1;
+            report.records += found.records;
+            if let Some(code) = found.problem {
+                report.broken.push(BrokenSession { session: id, code });
+            }
+            if found.torn {
+                report.torn_tails.push(id);
+            }
+            report.sidecars_missing += found.sidecars.missing;
+            report
+                .index_mismatches
+                .extend(
+                    found
+                        .sidecars
+                        .mismatched
+                        .into_iter()
+                        .map(|sidecar| IndexMismatch {
+                            session: id,
+                            code: IndexCode::IndexMismatch,
+                            sidecar,
+                        }),
+                );
+        }
+        report.intact = report.broken.is_empty();
+        Ok(report)
+    }
+
     /// One session for [`verify_session_logs`], wherever it is when its log
     /// is opened (a close moves it from `open/` to `closed/`: `open/` is
     /// tried first, then `closed/`, so a log moved in between is found
@@ -1579,7 +1645,17 @@ impl SessionDirs {
         for (dir, closed) in &places {
             let events = dir.join(EVENTS);
             match File::open(&events) {
-                Ok(mut file) => return Some(verify_log(&mut file, &events, *closed, ring)),
+                Ok(mut file) => {
+                    // Where its sidecars are if it closes during the walk.
+                    let moved = self.closed_dir(id);
+                    return Some(verify_log(
+                        &mut file,
+                        &events,
+                        *closed,
+                        ring,
+                        (self.call_block, &moved),
+                    ));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Some(Verified::broken(0, BrokenLogCode::Unreadable)),
             }
@@ -1598,6 +1674,7 @@ impl SessionDirs {
                 records: 0,
                 problem: None,
                 torn: false,
+                sidecars: super::callindex::Compared::default(),
             })
     }
 }
@@ -1773,6 +1850,7 @@ fn verify_log(
     events: &Path,
     closed: bool,
     ring: &andromeda_core::Keyring,
+    (call_block, moved): (u64, &Path),
 ) -> Verified {
     let (head, recovery) =
         match chain::verify_open(file, events, &ChainStart::genesis(), valid_line) {
@@ -1798,7 +1876,10 @@ fn verify_log(
     }
     let mut state = None;
     let mut unsigned = false;
-    match each_line_in(file, 0, head.offset, |line, _| {
+    // The call index's blocks from this same verified pass: the reference
+    // the sidecars are compared with (no anchors in memory offline).
+    let mut builder = super::callindex::Builder::new(call_block);
+    match each_line_in(file, 0, head.offset, |line, at| {
         let envelope = match &line.rec {
             SessionRec::Opened(o) => Some(&o.envelope),
             SessionRec::Resigned(r) => Some(&r.envelope),
@@ -1809,6 +1890,7 @@ fn verify_log(
             return Ok(false);
         }
         step(&mut state, &line)?;
+        builder.visit(&line, &at);
         Ok(true)
     }) {
         Ok(()) => {}
@@ -1823,10 +1905,23 @@ fn verify_log(
     if closed && state.is_none_or(|s: SessionState| s.closed.is_none()) {
         return Verified::broken(head.seq, BrokenLogCode::FoldError);
     }
+    // The sidecars where the session is now: a close during the walk
+    // moved its directory to `closed/`.
+    let found_at = events.parent().unwrap_or(events);
+    let dir = if found_at.exists() { found_at } else { moved };
+    let mut sidecars = builder.compare(dir);
+    // Block files past this pass are judged only if the log has not grown
+    // since, its length taken after `calls/` was listed: a block sealed
+    // before the listing shows here as growth (#454 review).
+    let beyond = std::mem::take(&mut sidecars.beyond);
+    if file.metadata().is_ok_and(|m| m.len() == head.offset) {
+        sidecars.mismatched.extend(beyond);
+    }
     Verified {
         records: head.seq,
         problem: None,
         torn,
+        sidecars,
     }
 }
 

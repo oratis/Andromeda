@@ -9,6 +9,7 @@ release notes print pin the certificate identity and issuer of decision Q9.
 """
 
 import contextlib
+import fnmatch
 import hashlib
 import io
 import json
@@ -30,6 +31,7 @@ from workflow_yaml import YamlSubsetError, load
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 RELEASE = WORKFLOWS / "release.yml"
+ACCEPTANCE = WORKFLOWS / "acceptance.yml"
 ACTION = ROOT / ".github/actions/image-checks/action.yml"
 INSTALLER = ROOT / "tests/ci/install-release-tools.sh"
 
@@ -276,7 +278,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(reads[0], names.index("Check what the build jobs handed over"))
 
     def test_every_action_is_pinned_to_a_commit(self):
-        for path in [RELEASE, ACTION]:
+        # acceptance.yml too: the release workflow calls it, so it runs in
+        # the run whose release job signs (T17-15).
+        for path in [RELEASE, ACTION, ACCEPTANCE]:
             for n, line in enumerate(path.read_text().splitlines(), 1):
                 match = re.match(r"\s*(?:-\s+)?uses:\s*(\S+)(.*)$", line)
                 if not match:
@@ -284,15 +288,79 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 with self.subTest(file=path.name, line=n):
                     ref, rest = match.groups()
                     if ref.startswith("./"):
-                        self.assertEqual(ref, "./.github/actions/image-checks")
+                        self.assertIn(ref, ("./.github/actions/image-checks", "./.github/workflows/acceptance.yml"))
                         continue
                     self.assertRegex(ref, r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
                     self.assertRegex(rest, r"^\s+#\s+v?\d+(\.\d+)*$", "a version comment for Dependabot and readers")
         uses = [s["uses"] for job in self.jobs.values() for s in steps(job) if "uses" in s]
         self.assertTrue(uses)
 
+    def test_a_fetch_by_digest_right_after_a_push_retries(self):
+        # ghcr's eventual consistency (main's Images run 50608008580): a
+        # fetch or tag by digest in a step that pushes goes through retry,
+        # defined in that step, bounded (a last try fails the step).
+        for path in [RELEASE, WORKFLOWS / "images.yml"]:
+            doc = workflow(path)
+            checked = 0
+            for job in doc["jobs"].values():
+                for step in steps(job):
+                    run = step.get("run", "")
+                    for line in run.splitlines():
+                        line = line.strip()
+                        if line.startswith(("oras manifest fetch", "retry oras manifest fetch")) or (
+                                "images.yml" in str(path) and "oras tag" in line):
+                            checked += 1
+                            with self.subTest(file=path.name, line=line):
+                                self.assertTrue(line.startswith("retry "), line)
+                                self.assertIn('retry() { local n; for n in 1 2 3 4; do "$@" && return 0;', run)
+                                self.assertIn('done; "$@"; }', run)
+            self.assertGreater(checked, 0, path.name)
+
+    def test_every_enforced_acceptance_part_runs_on_both_architectures_first(self):
+        # G-P1 (T17-15): the release job waits for acceptance.yml, called for
+        # amd64 and arm64, read-only and without secrets, its artifacts
+        # under a prefix none of the release job's downloads match.
+        job = self.jobs["acceptance"]
+        self.assertEqual(job["uses"], "./.github/workflows/acceptance.yml")
+        self.assertEqual(job["needs"], "precheck")
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets", job)
+        self.assertEqual(json.loads(job["with"]["arches"]), ["amd64", "arm64"])
+        prefix = job["with"]["artifact_prefix"]
+        self.assertTrue(prefix)
+        self.assertIn("acceptance", self.jobs["release"]["needs"])
+        downloads = [s.get("with", {}) for name, other in self.jobs.items()
+                     for s in steps(other) if s.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertTrue(downloads)
+        for wanted in downloads:
+            pattern = wanted.get("pattern") or wanted.get("name")
+            self.assertFalse(fnmatch.fnmatchcase(prefix + "image-cli-amd64", pattern), pattern)
+            self.assertFalse(fnmatch.fnmatchcase(prefix + "report-G-S1_agent-arm64", pattern), pattern)
+        called = workflow(ACCEPTANCE)
+        self.assertIn("workflow_call", called["on"])
+        # Called, github.* is the caller's: the group must tell a release's
+        # acceptance from the standalone run's (#483 review), and from the
+        # release's own (groups compare case-insensitively).
+        group = called["concurrency"]["group"]
+        self.assertIn("${{ github.workflow }}", group)
+        self.assertFalse(group.lower().startswith(self.doc["concurrency"]["group"].split("$")[0].lower()))
+        # Called, no build cache, as the release's own builds.
+        self.assertIn("inputs.arches && 'none' || 'registry'", ACCEPTANCE.read_text())
+        self.assertEqual(set(called["on"]["workflow_call"]["inputs"]), {"arches", "artifact_prefix"})
+        # Every artifact name acceptance.yml uploads or downloads takes it.
+        text = ACCEPTANCE.read_text()
+        names = re.findall(r"^\s+name: (.*(?:image-cli|report).*)$", text, re.M)
+        self.assertTrue(names)
+        for name in names:
+            self.assertTrue(name.startswith("${{ inputs.artifact_prefix }}"), name)
+
     def test_every_job_has_a_timeout_of_at_most_120_minutes(self):
         for name, job in self.jobs.items():
+            if "uses" in job:
+                # A called workflow's jobs carry their own (GitHub refuses
+                # timeout-minutes on a job that calls one).
+                self.assertNotIn("timeout-minutes", job)
+                continue
             with self.subTest(job=name):
                 self.assertIsInstance(job.get("timeout-minutes"), int)
                 self.assertTrue(0 < job["timeout-minutes"] <= 120)
@@ -711,6 +779,23 @@ class ReleaseNotesTests(unittest.TestCase):
                 flag = "--certificate-identity-regexp" if command.startswith("cosign") else "--cert-identity-regex"
                 self.assertIn(f" {flag} '{IDENTITY_REGEXP}' ", command)
                 self.assertIn(ISSUER, command)
+
+    def test_known_limitations_are_in_the_notes(self):
+        """Release item 52: web_fetch is a known limitation, said once, after Verify and
+        before what is not in the release yet, with what to use instead."""
+        heading = "\n## Known limitations\n"
+        self.assertEqual(self.notes.count(heading), 1)
+        self.assertLess(self.notes.index("\n## Verify\n"), self.notes.index(heading))
+        self.assertLess(self.notes.index(heading), self.notes.index("\n## Not in this release yet\n"))
+        known = self.notes.split(heading, 1)[1].split("\n## ", 1)[0]
+        for what, why in release_notes.KNOWN_LIMITATIONS:
+            self.assertIn(f"- {what}: {why}\n", known)
+        self.assertTrue(any("web_fetch" in what for what, _ in release_notes.KNOWN_LIMITATIONS))
+        # Remote HTTP MCP is its own limitation (coordinator 2026-12-20).
+        self.assertTrue(any("HTTP MCP" in what for what, _ in release_notes.KNOWN_LIMITATIONS))
+        self.assertIn("stdio MCP server", known)
+        self.assertIn("web_fetch", known)
+        self.assertIn("curl", known)
 
     def test_pending_artifacts_name_their_task(self):
         for what, task in release_notes.PENDING:

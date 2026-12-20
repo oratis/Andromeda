@@ -215,12 +215,17 @@ impl GatewayAudit for NoAudit {
 }
 
 /// A ledger with fixed rows and a day's total.
+#[allow(clippy::struct_excessive_bools)] // one flag per independent fault or gap
 #[derive(Default)]
 struct Rows {
     asked: Mutex<Vec<UsageQuery>>,
     broken: bool,
     /// Answer one total fewer than asked.
     short: bool,
+    /// Rows from a ledger that does not record unpriced requests.
+    no_unpriced: bool,
+    /// Record no sessions ([`UsageLedger::records_sessions`]).
+    no_sessions: bool,
 }
 
 impl UsageLedger for Rows {
@@ -242,6 +247,10 @@ impl UsageLedger for Rows {
             .collect()
     }
 
+    fn records_sessions(&self) -> bool {
+        !self.no_sessions
+    }
+
     fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
         if self.broken {
             return Err(LedgerError("the ledger file is unreadable".to_owned()));
@@ -254,12 +263,15 @@ impl UsageLedger for Rows {
                 tokens_in: 1_800_000,
                 tokens_out: 92_000,
                 cost_usd_micros: 5,
+                unpriced_requests: (!self.no_unpriced).then_some(0),
                 ..UsageRow::default()
             },
+            // Every request booked without a price.
             UsageRow {
                 key: [("provider".to_owned(), "openai".to_owned())].into(),
                 requests: 14,
                 failed: Some(14),
+                unpriced_requests: (!self.no_unpriced).then_some(14),
                 ..UsageRow::default()
             },
         ])
@@ -309,7 +321,7 @@ fn the_usage_view_reports_rows_totals_and_budgets() {
     assert_eq!(
         view["totals"],
         json!({"requests": 212, "failed": null, "tokens_in": 1_800_000, "tokens_out": 92_000,
-               "cost_usd_micros": null})
+               "cost_usd_micros": null, "unpriced_requests": 14, "partial": true})
     );
     let day = &view["budgets"][0];
     assert_eq!(day["scope"], "day");
@@ -355,7 +367,31 @@ fn the_usage_view_reports_rows_totals_and_budgets() {
     .0;
     let view = usage(&metering, &priced, None, Principal::Operator, now()).unwrap();
     assert_eq!(view["rows"][0]["cost_usd_micros"], 5);
+    assert_eq!(view["rows"][0]["partial"], false, "every request priced");
+    // Every request unpriced: no cost known, never $0 (ADR 0007).
+    assert_eq!(view["rows"][1]["cost_usd_micros"], Value::Null);
+    assert_eq!(view["rows"][1]["unpriced_requests"], 14);
+    assert_eq!(
+        view["rows"][1]["partial"], true,
+        "the cost covers none of them"
+    );
+    // The total leaves 14 requests out: a lower bound, said so.
     assert_eq!(view["totals"]["cost_usd_micros"], 5);
+    assert_eq!(view["totals"]["unpriced_requests"], 14);
+    assert_eq!(view["totals"]["partial"], true);
+
+    // A ledger that does not record it: unknown, so the cost is not
+    // confirmed complete.
+    let unknown = self::metering(Arc::new(Rows {
+        no_unpriced: true,
+        ..Rows::default()
+    }));
+    let view = usage(&unknown, &priced, None, Principal::Operator, now()).unwrap();
+    assert_eq!(view["rows"][0]["unpriced_requests"], Value::Null);
+    assert_eq!(view["rows"][0]["cost_usd_micros"], 5);
+    assert_eq!(view["rows"][0]["partial"], true);
+    assert_eq!(view["totals"]["unpriced_requests"], Value::Null);
+    assert_eq!(view["totals"]["partial"], true);
 }
 
 /// §4.11.4: bad parameters are 400; sessions are for the operator and
@@ -444,6 +480,39 @@ fn usage_questions_are_checked() {
         now(),
     );
     assert!(plus.is_ok());
+}
+
+/// A ledger that records no sessions (v0.2.0's kernel ledger): the
+/// operator's and the host's question by session is 400 with
+/// `per_session_usage_not_recorded`, and the ledger is never asked; the
+/// harness's is still 403 first; other questions are answered.
+#[test]
+fn a_ledger_without_sessions_is_not_asked_by_session() {
+    let ledger = Arc::new(Rows {
+        no_sessions: true,
+        ..Rows::default()
+    });
+    let rig = metering(Arc::clone(&ledger));
+    let models = models(ROUTES, None);
+    let session = "session=7979a783-3202-4c37-81e0-5504bb5f6049";
+    for caller in [Principal::Operator, Principal::Host] {
+        for query in ["by=session", session] {
+            let error = usage(&rig, &models, Some(query), caller, now()).unwrap_err();
+            assert_eq!(
+                (error.status, error.code, error.details),
+                (
+                    400,
+                    "bad_request",
+                    Some(json!({"reason": "per_session_usage_not_recorded"}))
+                ),
+                "{caller:?} {query}"
+            );
+        }
+    }
+    assert!(ledger.asked.lock().unwrap().is_empty(), "never asked");
+    let error = usage(&rig, &models, Some("by=session"), Principal::Harness, now()).unwrap_err();
+    assert_eq!(error.status, 403);
+    assert!(usage(&rig, &models, Some("by=day"), Principal::Operator, now()).is_ok());
 }
 
 /// #212 review: a probe recorded under the secret by another provider (an

@@ -156,6 +156,50 @@ pub const VIEWER_REDACTORS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Why a row of [`ENDPOINTS`] has no handler in this build ([`UNSERVED`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unserved {
+    /// Not served in this build, with the document that says so.
+    NotServed(&'static str),
+    /// Mounted by a pull request not on `main` yet; whichever lands second
+    /// removes the entry.
+    Pending(&'static str),
+}
+
+/// The rows of [`ENDPOINTS`] this build does not mount (they answer 404),
+/// each with why (release item 41). `tests/boot.rs`'s
+/// `every_endpoint_row_is_served_or_marked_unserved` fails for a row that
+/// is neither mounted nor listed here, and for one that is both: a row
+/// cannot be left 404 unnoticed, and one that gets a handler leaves the
+/// list.
+pub const UNSERVED: &[(&str, &str, Unserved)] = {
+    use Unserved::NotServed;
+    const SIGNED: Unserved = NotServed(
+        "signed approvals: v0.4, with T16 (T04 §4.5, coordinator 2026-12-06); the rows stay as \
+         00 §4.3 has them",
+    );
+    &[
+        ("POST", "/v2/approvals/{id}/signed-decide", SIGNED),
+        ("GET", "/v2/approvers", SIGNED),
+        ("POST", "/v2/approvers", SIGNED),
+        ("POST", "/v2/approvers/{id}/revoke", SIGNED),
+        (
+            "POST",
+            "/v2/secrets/load",
+            NotServed(
+                "the host app's key injection: macOS in v0.3, Android in v0.4 (00 §4.3; T05's \
+                 host and Keystore backends, M3 and M4; T16-8; README: v0.2.0 is the Linux CLI \
+                 edition)",
+            ),
+        ),
+        (
+            "GET",
+            "/v2/events",
+            NotServed("optional, M3 (v0.3); clients long-poll without it (00 §4.3)"),
+        ),
+    ]
+};
+
 use Principal::{Harness, Host, Kernel, Operator, Tool, Viewer};
 
 const ALL: &[Principal] = &[Operator, Host, Harness, Tool, Kernel, Viewer];

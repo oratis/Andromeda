@@ -481,7 +481,8 @@ andromeda_collect() {
     mkdir -p "$dir"
     docker logs "$name" >"$dir/docker.log" 2>&1 || true
     docker exec "$name" /usr/bin/andromeda doctor --json >"$dir/doctor.json" 2>&1 || true
-    docker exec "$name" /usr/bin/andromeda audit export >"$dir/audit.jsonl" 2>&1 || true
+    # The whole audit log, as NDJSON (`audit export` writes it to stdout).
+    docker exec "$name" /usr/bin/andromeda audit export - >"$dir/audit.jsonl" 2>&1 || true
     docker cp "$name:/var/lib/andromeda/logs" "$dir/logs" >/dev/null 2>&1 || true
     if [[ -n "$mock" ]]; then
         docker logs "$mock" >"$dir/mock.log" 2>&1 || true

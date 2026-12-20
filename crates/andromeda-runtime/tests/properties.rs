@@ -1210,6 +1210,11 @@ fn whitelist(kind: &str) -> &'static [&'static str] {
         ("call.outcome", _) => &["status", "duration_ms"],
         ("model.request", _) => &["provider", "model", "status", "tokens_in", "tokens_out"],
         ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
+        // The code, the ring, the taint and the count; never the paths,
+        // the session or the proposer.
+        ("change.refused", _) => &["code", "ring", "tainted", "paths_count"],
+        // Which generation, and whether it is now pinned; nothing else.
+        ("generation.pinned", _) => &["generation", "pinned"],
         // The family's keys, the update's source and overlay, and the
         // conflict counts; never `conflict_paths` or `overlay_dropped`.
         ("generation.activated", _) => &[
@@ -1269,7 +1274,16 @@ const KEYS: &[&str] = &[
     "overlay_dropped",
     "previous",
     "rederived",
+    "pinned",
+    "pinned ",
     "name",
+    "code",
+    "tainted",
+    "paths_count",
+    "paths_count ",
+    "paths",
+    "proposer",
+    "session",
     "uid",
     "peer_pid",
     "summary",
@@ -1387,6 +1401,8 @@ const OWN_KEYS: &[&str] = &[
     "model.request",
     "session.index_rebuilt",
     "generation.activated",
+    "change.refused",
+    "generation.pinned",
 ];
 
 /// What a record shows a viewer at most.
@@ -1747,6 +1763,7 @@ impl Ledger {
             provider: Some("local".parse().unwrap()),
             model: Some("small".into()),
             usage: bound.clone(),
+            unpriced: false,
         };
         let ticket = self
             .w
