@@ -9,8 +9,12 @@ import tomllib
 
 
 def workflow_budgets(path):
-    """Read literal timeout-minutes from each job mapping, ignoring nested keys."""
+    """Read literal timeout-minutes from each job mapping, ignoring nested keys.
+    A job that calls a reusable workflow (`uses:` at the job's level) has
+    none, as GitHub requires: the called workflow's jobs carry their own,
+    and it is left out of the result."""
     jobs = {}
+    called = set()
     current = None
     in_jobs = False
     for n, line in enumerate(path.read_text().splitlines(), 1):
@@ -29,6 +33,8 @@ def workflow_budgets(path):
             jobs[current] = None
         elif content.startswith("  ") and not content.startswith("   "):
             raise ValueError(f"{path}:{n}: expected job mapping")
+        elif content.startswith("    uses:"):
+            called.add(current)
         elif content.startswith("    timeout-minutes:"):
             value = content.partition(":")[2].strip()
             if current is None or not value.isdigit() or jobs[current] is not None:
@@ -40,6 +46,9 @@ def workflow_budgets(path):
             jobs[current] = minutes
     if not jobs:
         raise ValueError(f"{path}: missing jobs")
+    for name in called:
+        if jobs.pop(name) is not None:
+            raise ValueError(f"{path}#{name}: a job calling a reusable workflow cannot have timeout-minutes")
     for name, minutes in jobs.items():
         if minutes is None:
             raise ValueError(f"{path}#{name}: missing timeout-minutes")
