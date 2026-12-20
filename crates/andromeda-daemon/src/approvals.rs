@@ -401,7 +401,7 @@ fn shown(text: &str, max: usize) -> String {
     let mut out = String::new();
     let mut count = 0;
     for c in text.chars() {
-        let piece = if c.is_control() || hides(c) {
+        let piece = if c.is_control() || andromeda_core::text::is_invisible(c) {
             format!("\\u{{{:x}}}", u32::from(c))
         } else {
             c.to_string()
@@ -415,36 +415,6 @@ fn shown(text: &str, max: usize) -> String {
         out.push_str(&piece);
     }
     out
-}
-
-/// Characters that hide or reorder text (the console's set, T10 §4.4
-/// item 7): bidirectional controls, zero-width and invisible formatting
-/// characters, tag characters, variation selectors, Hangul fillers, line
-/// and paragraph separators.
-fn hides(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x202a..=0x202e
-            | 0x2066..=0x2069
-            | 0x200b..=0x200f
-            | 0x061c
-            | 0x2060..=0x2064
-            | 0xfeff
-            | 0x00ad
-            | 0x180e
-            | 0x034f
-            | 0x17b4
-            | 0x17b5
-            | 0x2028
-            | 0x2029
-            | 0xfe00..=0xfe0f
-            | 0xe0100..=0xe01ef
-            | 0xe0000..=0xe007f
-            | 0x115f
-            | 0x1160
-            | 0x3164
-            | 0xffa0
-    )
 }
 
 /// Why a decision or cancellation was refused (F04 §4.2).
