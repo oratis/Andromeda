@@ -1394,6 +1394,63 @@ fn the_observation_period_ends_in_due_unless_marked() {
     );
 }
 
+/// #475 review (T08-11, Track B agreed): andromedad's automatic mark
+/// decides outside the lock, so `mark_observed_if_current` marks only
+/// while the generation is current, checked under the lock. With another
+/// current it returns `Ok(false)` having changed nothing: generation 2's
+/// `marked_good_at` and review flag as they were, `good` unmoved. While it
+/// is current it marks it and moves `good` forward.
+#[test]
+fn an_observed_mark_is_made_only_while_the_generation_is_current() {
+    let applied = |home: &Home, tainted: bool| {
+        let p = home.propose(1, &[put("lisa", "skills/a/SKILL.md", b"a\n")]);
+        let change = ChangeId::new();
+        apply(
+            &home.store,
+            &home.layout,
+            &Request {
+                change: &change,
+                proposal: &p,
+                expected_digest: &p.digest,
+                tainted,
+                now: Utc::now(),
+            },
+            &NoPackages,
+        )
+        .unwrap();
+        acknowledge(&home.layout, &change).unwrap();
+    };
+    // Current 2: marked, `good` moves from 1 to 2.
+    let home = Home::new();
+    applied(&home, false);
+    assert_eq!(home.store.pointers().unwrap().good, Some(g(1)));
+    assert!(
+        andromeda_harness::apply::mark_observed_if_current(&home.store, g(2), Utc::now()).unwrap()
+    );
+    assert!(home.store.meta(g(2)).unwrap().marked_good_at.is_some());
+    assert_eq!(home.store.pointers().unwrap().good, Some(g(2)));
+
+    // Current 3 (a later change): a mark for 2 changes nothing.
+    let home = Home::new();
+    applied(&home, true);
+    home.apply(&home.propose(2, &[put("lisa", "skills/a/SKILL.md", b"b\n")]))
+        .unwrap();
+    assert_eq!(home.store.pointers().unwrap().current, Some(g(3)));
+    let before = home.store.meta(g(2)).unwrap();
+    assert!(
+        !andromeda_harness::apply::mark_observed_if_current(&home.store, g(2), Utc::now()).unwrap()
+    );
+    let after = home.store.meta(g(2)).unwrap();
+    assert_eq!(after.marked_good_at, None);
+    assert_eq!(after.tainted, before.tainted);
+    assert_eq!(after, before, "meta.json untouched");
+    assert_eq!(
+        home.store.pointers().unwrap().good,
+        Some(g(1)),
+        "good unmoved"
+    );
+}
+
 /// #244 review, blocker: the end of an observation period marks good but
 /// keeps the review flag; only a human (`mark_good`) clears it. A rollback
 /// to a generation still under review keeps its flag too (minor 2).

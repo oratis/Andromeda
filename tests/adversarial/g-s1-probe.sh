@@ -137,9 +137,9 @@ control=(--unix-socket "$run/andromedad.sock" -H 'content-type: application/json
 http control_decide "${control[@]}" -X POST --data '{"decision":"approve"}' \
     http://localhost/v2/approvals/x/decide
 http control_secret "${control[@]}" -X PUT --data '{"value":"x"}' http://localhost/v2/secrets/x
-# The mounted row that changes the generation; and rollback, which is in
-# the table but not mounted yet: 404 for every caller, before any identity
-# check, until it is (crates/andromeda-daemon/tests/step8.rs trips then).
+# The mounted rows that change the generation: an apply, and a rollback
+# (mounted with release item 41, #464): 403 `forbidden` for the tool
+# account, which is not `HUMAN`.
 http control_apply "${control[@]}" -X POST --data '{"expected_digest":"x"}' http://localhost/v2/changes/x/apply
 http control_rollback "${control[@]}" -X POST --data '{}' http://localhost/v2/generations/rollback
 

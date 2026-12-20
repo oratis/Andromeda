@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use andromeda_core::Paths;
-use andromeda_gateway::registry::{CompiledModels, compile_models};
+use andromeda_gateway::registry::{CompiledModels, Finding, compile_models};
 use andromeda_gateway::secrets::api::{self, ApiError, AuditRecord};
 use andromeda_gateway::secrets::{FileBackend, SecretStore};
 use andromeda_gateway::{BackendKind, SecretsConfig, TokenStore, TokensLoad};
@@ -101,7 +101,7 @@ pub fn open(
     config: &DeploymentConfig,
     now: chrono::DateTime<Utc>,
     layer: &ModelLayer<'_>,
-) -> Result<(SecretStore, CompiledModels, TokenStore), StartupFailure> {
+) -> Result<(SecretStore, CompiledModels, Vec<Finding>, TokenStore), StartupFailure> {
     settings(config)?;
     let root = paths.secrets_dir();
     let unavailable = |e: &dyn std::fmt::Display| {
@@ -155,7 +155,7 @@ pub fn open(
     for finding in &findings {
         tracing::warn!(?finding, "model routes");
     }
-    Ok((store, models, tokens))
+    Ok((store, models, findings, tokens))
 }
 
 /// Where the import's `secret.set` records go: the kernel's audit log, or a
@@ -255,12 +255,12 @@ pub async fn import(
     Ok(())
 }
 
-fn api_error(error: &ApiError) -> Response {
+pub(crate) fn api_error(error: &ApiError) -> Response {
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(error.body())).into_response()
 }
 
-fn reply(status: u16, body: Value) -> Response {
+pub(crate) fn reply(status: u16, body: Value) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     (status, Json(body)).into_response()
 }
@@ -347,7 +347,7 @@ pub async fn delete(
     }
 }
 
-fn internal() -> ApiError {
+pub(crate) fn internal() -> ApiError {
     ApiError {
         status: 500,
         code: "internal_error",
