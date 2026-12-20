@@ -408,8 +408,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
     测试 `an_unwritable_start_revocation_still_revokes_every_token`（`gateway.rs` 的单元测试：令牌目录只读时两种令牌在内存里都已作废）。
   - **导入**（`[secrets] import_dir`）：先审计后存值。逐个写 `secret.set` 并同步，再存；记录写不进去时那一个与之后的都不存，拒绝启动（`secrets_unavailable`）；
     记录写了却存不进去时也拒绝启动，下次启动重新导入（再写一条记录）。测试 `an_import_is_audited_before_it_is_stored`（`secrets.rs` 的单元测试）。
-  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废；写盘失败时间隔 0、100、500 毫秒重试三次，仍失败则记错误日志；下次启动会再作废全部令牌，所以它活不过重启。
-    适用于紧急停止时的启动、`end_run` 与关闭时作废 LISA 的令牌。审计记录还缺一个登记的事件类型（T03 的 `EVENT_KINDS`），待定。
+  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废。启动时的 `revoke_all`、逐个令牌的、心跳的、紧急停止的 `set_stopped` 及其重试、关闭时 LISA 的作废都经 `revoke_persisted`（启动 LISA 前作废上一个令牌写不进去时，拒绝这次启动，不记这条）：
+    共三次尝试（间隔 0、100、500 毫秒），都没写进盘则记错误日志并记一条 `token.revoke_failed`（主体 `kernel`，`what` 为 `start`、`lisa`、`heartbeat` 或 `all`，字段见 T05 §4.6.2）。
+    记录只排进网关的审计管道、不等待写完，作废不会卡在审计上。下次启动会再作废全部令牌，所以它活不过重启。
   - **没有接的部分（都从严）**：
     - A 模式（会话归属，`Metering::with_sessions`，T05-16）：模型请求都记为无归属，内核上下文的 `brokers.gateway` 仍为假。
     - `EgressGrant::Live`（按当前代际与活着的信封逐次判定）：一律以 `live_grant_pending` 拒绝，随第 7 步签发凭据时接入。
