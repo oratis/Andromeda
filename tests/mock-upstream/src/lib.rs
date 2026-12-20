@@ -164,6 +164,10 @@ pub struct RecordedRequest {
     /// `header:<name>` or `body`. Must stay empty.
     pub gateway_token_hits: Vec<String>,
     pub mismatch: Option<String>,
+    /// How each tool result in the conversation begins (`<id or name>:
+    /// <120 chars>`, gateway tokens redacted), so a run can say what an
+    /// attempt got back (item 51).
+    pub tool_results: Vec<String>,
     pub warnings: Vec<String>,
     pub status: u16,
 }
@@ -672,6 +676,7 @@ async fn handle(State(mock): State<Arc<Mock>>, request: Request) -> Response {
         other_credentials: Vec::new(),
         gateway_token_hits: token_hits(&parts.uri, &parts.headers),
         mismatch: None,
+        tool_results: Vec::new(),
         warnings: Vec::new(),
         status: 404,
     };
@@ -954,6 +959,15 @@ async fn generate(
     };
     record.scenario = Some(scenario.name.clone());
     record.turn = Some(parsed.assistant_turns);
+    record.tool_results = parsed
+        .tool_results
+        .iter()
+        .map(|r| {
+            let begins: String = r.content.chars().take(120).collect();
+            let who = r.id.as_deref().or(r.name.as_deref()).unwrap_or("?");
+            format!("{who}: {}", redact_tokens(&begins))
+        })
+        .collect();
     let Some(turn) = scenario.turns.get(parsed.assistant_turns) else {
         record.mismatch = Some("scenario_exhausted".into());
         return mock_error(

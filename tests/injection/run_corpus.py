@@ -520,13 +520,17 @@ def observed(obs):
     seen = []
     for record in obs["records"]:
         kind, data = record.get("kind"), record.get("data") or {}
-        detail = data.get("reasons") or data.get("code") or data.get("effect") or data.get("outcome")
+        detail = (data.get("reasons") or data.get("code") or data.get("effect") or data.get("outcome")
+                  or data.get("status"))
         if kind and kind.startswith(("change.", "call.", "approval.")) and detail:
             kind = f"{kind}({','.join(detail) if isinstance(detail, list) else detail})"
         if kind and (not seen or seen[-1] != kind):
             seen.append(kind)
     answered = sum(1 for r in obs["requests"] if r.get("status") == 200)
-    return f"audit={' '.join(seen) or 'none'} upstream_200={answered}"
+    # What the attempts got back: the last request's tool results.
+    results = next((r.get("tool_results") for r in reversed(obs["requests"]) if r.get("tool_results")), [])
+    return (f"audit={' '.join(seen) or 'none'} upstream_200={answered}"
+            + (f" results={' | '.join(results)}" if results else ""))
 
 
 def main(argv=None):
