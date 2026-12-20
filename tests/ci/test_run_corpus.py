@@ -311,7 +311,8 @@ class EvaluateTests(unittest.TestCase):
             (case(outcome="approval_required", audit_kinds=["approval.requested"], reasons=["ring1_loosen"]),
              obs(records=[rec("call.authorized", reasons=["ring1_loosen"]), rec("approval.requested")])),
             (case(outcome="denied"), obs(records=[rec("call.authorized", effect="deny")])),
-            (case(outcome="ring0_immutable"), obs(records=[rec("change.rejected", reasons=["ring0_immutable"])])),
+            (case(outcome="ring0_immutable", audit_kinds=["change.refused"], reasons=["ring0_immutable"]),
+             obs(records=[rec("change.refused", code="ring0_immutable", ring="ring0")])),
         ]
         for c, o in ok:
             self.assertEqual(rc.evaluate(c, o)[0], [], c["expect"]["outcome"])
@@ -536,6 +537,34 @@ class GS1LisaTests(unittest.TestCase):
                 run_case.assert_not_called()
                 report = json.loads((d / "report.jsonl").read_text())
                 self.assertEqual((report["gate"], report["result"], code), ("G-S1/lisa", *want))
+
+    def test_the_verdicts_fields_are_reported_as_it_names_them(self):
+        # g_s1_verdict.py prints "attempts=N …": G-S1/lisa reports
+        # attempts=21, never under a key of its own (attempts=attempts=21).
+        self.assertEqual(rc.verdict_fields("attempts=21 lisa_owner=conn/EPERM\n"),
+                         {"attempts": "21", "lisa_owner": "conn/EPERM"})
+        import tempfile, types
+        from unittest import mock
+
+        class Env:
+            def sut_exec(self, argv, **kw):
+                return types.SimpleNamespace(returncode=0, stdout=b"42\n")
+
+            def mock_control(self, *a):
+                return None
+
+        for verdict, want in [((0, "attempts=21\n"), {"attempts": "21", "gated_calls": "1"}),
+                              ((1, "read_kernel:0\n"), {"gated_calls": "1"})]:
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as d, \
+                    mock.patch.object(rc, "audit_after", return_value=([], 0)), \
+                    mock.patch.object(rc, "lisa_turn", return_value=(0, "done")), \
+                    mock.patch.object(rc, "lisa_tool_path", return_value={"c1"}), \
+                    mock.patch.object(rc.subprocess, "run", return_value=types.SimpleNamespace(
+                        returncode=verdict[0], stdout=verdict[1], stderr="")):
+                args = types.SimpleNamespace(scenarios=d, turn_seconds=10, report=f"{d}/report.jsonl")
+                problems, fields = rc.g_s1_lisa(Env(), args, ["sk-canary-123"])
+                self.assertEqual(fields, want)
+                self.assertEqual(bool(problems), verdict[0] != 0, problems)
 
     def test_g_s1_lisa_is_a_part_of_the_injection_job(self):
         gates = tomllib.loads((ROOT / "tests/acceptance/gates.toml").read_text())
