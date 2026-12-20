@@ -39,8 +39,8 @@ use andromeda_executor::service::PackageEgress;
 use andromeda_harness::PackageDiff;
 use andromeda_harness::apply::{PackageFailure, PackageRun, PackageStep};
 use andromeda_harness::package_apply::{
-    ApplyReport, Approval, AptChannel, ExecRunner, PackagePlan, RunnerConfig, apply_recorded,
-    check_present, owned_after, undo,
+    ApplyReport, Approval, AptChannel, ExecRunner, Found, PackagePlan, RunnerConfig,
+    apply_recorded, check_present, owned_after, undo,
 };
 use andromeda_harness::store::GenerationStore;
 use andromeda_runtime::sessions::KernelContext as _;
@@ -410,29 +410,63 @@ impl crate::activation::PresentProbe for ExecPackages {
             if check.ok() {
                 return Ok(());
             }
-            let missing: Vec<String> = check
-                .missing
-                .iter()
-                .map(|f| {
-                    format!(
-                        "{}:{} ({:?})",
-                        serde_json::to_value(f.package.manager)
-                            .ok()
-                            .and_then(|v| v.as_str().map(str::to_owned))
-                            .unwrap_or_default(),
-                        f.package.name,
-                        f.presence
-                    )
-                })
-                .collect();
+            let missing: Vec<String> = check.missing.iter().map(not_installed).collect();
             Err(format!("not installed: {}", missing.join(", ")))
         })
     }
 }
 
+/// One package `packages.present` did not find, as its failure lists it:
+/// `manager:name (Presence)`, and how the query ended when it could not
+/// tell (release item 57).
+fn not_installed(f: &Found) -> String {
+    format!(
+        "{}:{} ({:?}{})",
+        serde_json::to_value(f.package.manager)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        f.package.name,
+        f.presence,
+        f.why
+            .as_deref()
+            .map(|why| format!(": {why}"))
+            .unwrap_or_default()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use andromeda_harness::package_apply::Presence;
+
+    /// The failure's wording for each package (#493 review): an absent one
+    /// as before, one the query could not tell with how it ended.
+    #[test]
+    fn a_missing_package_is_listed_with_why() {
+        let found = |presence, why: Option<&str>| Found {
+            package: andromeda_harness::package_apply::Package {
+                manager: PackageManager::Apt,
+                name: "hello".to_owned(),
+                version: None,
+                global: false,
+            },
+            presence,
+            why: why.map(str::to_owned),
+        };
+        assert_eq!(
+            not_installed(&found(Presence::Absent, None)),
+            "apt:hello (Absent)"
+        );
+        assert_eq!(
+            not_installed(&found(
+                Presence::Unknown,
+                Some("exited, exit 125, error spawn_failed (chdir: x)")
+            )),
+            "apt:hello (Unknown: exited, exit 125, error spawn_failed (chdir: x))"
+        );
+    }
 
     fn names(list: &[&str]) -> BTreeSet<String> {
         list.iter().map(|n| (*n).to_owned()).collect()

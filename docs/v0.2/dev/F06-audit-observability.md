@@ -41,11 +41,12 @@
 | `sandbox` | `GET /v2/services` 的 `spawner` | `ready` | — | 不可用：执行类请求会得到 `sandbox_unavailable` |
 | `services` | `GET /v2/services` | 全部 `ready` | 非关键服务 `backoff`、`failed` | 关键服务 `failed`，或处于安全模式 |
 | `providers` | `GET /v2/models/providers` 的 `last_probe`（T05） | 全部 `ok` | 部分失败 | 没有任何 `ok` 的服务商 |
-| `generation` | `health.generation` | 当前代际已标记良好 | 未标记良好，或带“待复核” | — |
+| `generation` | `health.generation` | 当前代际已标记良好，`current_verified` 为 `true` 或 `null`（`null` 不附注：第 1 代、离线 `rescue rollback`、启动回退与漂移收编产生的代际从不验证，在线回滚经 settle 验证；启动时还在验证由 `drift.adoption` 报出） | 未标记良好，或带“待复核”；`current_verified` 没报告或既不是布尔也不是 `null`：守护进程没报告验证状态（可能较旧），不当作通过（ADR 0007，协调方 2026-12-20） | `current_verified` 为 `false`（任何来源，含被漂移收编盖住的失败，§3.2）：需要人处理，见 T04 §4.3 第 8 步；说明不猜来源，指向 `andromeda gen show N` 与标出失败代际的 `andromeda gen list`，并分别给出变更或回滚的代际与出厂层更新失败时的出路（后者回滚没用，`sudo andromeda rescue factory-reset --level harness`，F07 §4.1） |
 | `approvals` | `health.approvals` | 没有超过有效期一半的待定事项 | 有（F04 §6.1） | — |
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |
 | `disk` | `health.disk` | 剩余 ≥ 2 GiB | < 2 GiB | < 256 MiB |
+| `drift` | `health.drift`（T08 §4.9） | 最近一次扫描在两个扫描周期之内 | `escalated` 但没有还原不了的（`unreverted` 为 0 或没报告，例如只是扫描停下；列出开始时间与处数，个数没报告时写“未知”）；`checked_at` 为 `null`（启动以来还没完成过扫描），或没报告、读不出；没报告 `interval_seconds`（判断不了是否够新，不当作通过，ADR 0007）；或比 2 × `interval_seconds` 更旧 | `escalated` 且 `unreverted` > 0：受保护的内容改了又还原不了，需要人，与 `current_verified` 为 `false` 同类（协调方 2026-12-20，把 #372 对空值与过期扫描的裁决延伸到升级）。说明列出审计里最近记录到的失败（`drift.reverted` 带 `failed` 的路径或扫描的错误码，从开始时间往前一个扫描周期查起，多于 5 个时只列 5 个和余数，应答被截断时注明可能还有更多；读不到审计时只给个数）、查看它们的命令 `andromeda audit query --kind drift.reverted --since <起点>`，以及两条出路：手工改回去（内核走不了的目录用 `sudo andromeda rescue fix-perms`），下一次扫描即解除；或经 `andromeda change propose --from <DIR> --title <TEXT>` 把改动作为变更收编、经批准 |
 | `drift.adoption` | `health.drift.adoption_held`、`adoption_held_since`（T04 §4.6，发布项 37） | 没有扣住，或 `verify_pending` 不到 10 分钟 | `verify_pending` 超过 10 分钟（一直扣住，指向 rescue 回滚）、`current_unverified`、不认识的码 | — |
 | `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读 | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2） |
 | `approval_no_new_privs` | 本地读 `/proc/self/status` 的 `NoNewPrivs` | 为 0 | 为 1 或没有这一行：从这个 shell 做出的每个批准决定都会被拒（F04 §6.2.2 第 4(a) 条），说明常见原因（`--security-opt no-new-privileges` 的容器、带 `NoNewPrivileges=` 的 systemd 单元）并请换一个 shell | — |
@@ -266,6 +267,7 @@ CSV 会被电子表格打开：以 `=`、`+`、`-`、`@`、制表符、回车开
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
+| `change.refused` | `data` 的键只有 `code`、`ring`、`tainted`、`paths_count`（不是上面 `change.*` 那一行的键；`data` 里的 `paths`、`session`、`proposer` 从不给）；记录顶层的 `session` 与主体和每条记录一样照给 |
 | `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）、出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（是否确切）、`rederived`（之后的启动按元数据补写的记录为 `true`）；`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给（T08 发布项 30） |
 | `generation.pinned` | `generation`、`pinned`（只有这两个；不是上面 `generation.*` 那一行的键） |
 | `secret.*` | `name` |

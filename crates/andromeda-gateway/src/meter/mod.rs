@@ -156,6 +156,10 @@ pub struct ModelUsageRecord {
     pub tokens: Tokens,
     pub source: Source,
     pub outcome: Outcome,
+    /// Booked without a price (no `[[price]]` row for the model, or the
+    /// price table off): `usage.cost_usd_micros` is 0 because no cost is
+    /// known. The ledger counts these per hour (`unpriced_requests`, §4.11.4).
+    pub unpriced: bool,
 }
 
 /// The ledger could not take a record.
@@ -231,7 +235,11 @@ pub struct UsageRow {
     pub cache_write_tokens: Option<u64>,
     /// Requests whose usage was estimated (§4.8.1).
     pub estimated_requests: Option<u64>,
+    /// The priced requests' cost; the unpriced ones add 0.
     pub cost_usd_micros: u64,
+    /// Requests booked without a price ([`ModelUsageRecord::unpriced`]);
+    /// `None` when the ledger does not record it.
+    pub unpriced_requests: Option<u64>,
 }
 
 /// The current time; tests replace it to cross a day or a month.
@@ -853,6 +861,7 @@ impl Settle {
             return;
         }
         in_flight.settle_token(&metered.usage);
+        let unpriced = !metered.exchange.priced;
         let record = ModelUsageRecord {
             at: (self.clock)(),
             request_id: self.request_id,
@@ -864,6 +873,7 @@ impl Settle {
             tokens: metered.tokens,
             source: metered.source,
             outcome: metered.outcome,
+            unpriced,
         };
         // Never blocks, never spawns: this may run in a `Drop`.
         self.ledger_failed.queued();
