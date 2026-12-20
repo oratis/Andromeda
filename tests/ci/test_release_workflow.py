@@ -9,6 +9,7 @@ release notes print pin the certificate identity and issuer of decision Q9.
 """
 
 import contextlib
+import fnmatch
 import hashlib
 import io
 import json
@@ -30,6 +31,7 @@ from workflow_yaml import YamlSubsetError, load
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 RELEASE = WORKFLOWS / "release.yml"
+ACCEPTANCE = WORKFLOWS / "acceptance.yml"
 ACTION = ROOT / ".github/actions/image-checks/action.yml"
 INSTALLER = ROOT / "tests/ci/install-release-tools.sh"
 
@@ -276,7 +278,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(reads[0], names.index("Check what the build jobs handed over"))
 
     def test_every_action_is_pinned_to_a_commit(self):
-        for path in [RELEASE, ACTION]:
+        # acceptance.yml too: the release workflow calls it, so it runs in
+        # the run whose release job signs (T17-15).
+        for path in [RELEASE, ACTION, ACCEPTANCE]:
             for n, line in enumerate(path.read_text().splitlines(), 1):
                 match = re.match(r"\s*(?:-\s+)?uses:\s*(\S+)(.*)$", line)
                 if not match:
@@ -284,15 +288,50 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 with self.subTest(file=path.name, line=n):
                     ref, rest = match.groups()
                     if ref.startswith("./"):
-                        self.assertEqual(ref, "./.github/actions/image-checks")
+                        self.assertIn(ref, ("./.github/actions/image-checks", "./.github/workflows/acceptance.yml"))
                         continue
                     self.assertRegex(ref, r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
                     self.assertRegex(rest, r"^\s+#\s+v?\d+(\.\d+)*$", "a version comment for Dependabot and readers")
         uses = [s["uses"] for job in self.jobs.values() for s in steps(job) if "uses" in s]
         self.assertTrue(uses)
 
+    def test_every_enforced_acceptance_part_runs_on_both_architectures_first(self):
+        # G-P1 (T17-15): the release job waits for acceptance.yml, called for
+        # amd64 and arm64, read-only and without secrets, its artifacts
+        # under a prefix none of the release job's downloads match.
+        job = self.jobs["acceptance"]
+        self.assertEqual(job["uses"], "./.github/workflows/acceptance.yml")
+        self.assertEqual(job["needs"], "precheck")
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets", job)
+        self.assertEqual(json.loads(job["with"]["arches"]), ["amd64", "arm64"])
+        prefix = job["with"]["artifact_prefix"]
+        self.assertTrue(prefix)
+        self.assertIn("acceptance", self.jobs["release"]["needs"])
+        downloads = [s.get("with", {}) for name, other in self.jobs.items()
+                     for s in steps(other) if s.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertTrue(downloads)
+        for wanted in downloads:
+            pattern = wanted.get("pattern") or wanted.get("name")
+            self.assertFalse(fnmatch.fnmatchcase(prefix + "image-cli-amd64", pattern), pattern)
+            self.assertFalse(fnmatch.fnmatchcase(prefix + "report-G-S1_agent-arm64", pattern), pattern)
+        called = workflow(ACCEPTANCE)
+        self.assertIn("workflow_call", called["on"])
+        self.assertEqual(set(called["on"]["workflow_call"]["inputs"]), {"arches", "artifact_prefix"})
+        # Every artifact name acceptance.yml uploads or downloads takes it.
+        text = ACCEPTANCE.read_text()
+        names = re.findall(r"^\s+name: (.*(?:image-cli|report).*)$", text, re.M)
+        self.assertTrue(names)
+        for name in names:
+            self.assertTrue(name.startswith("${{ inputs.artifact_prefix }}"), name)
+
     def test_every_job_has_a_timeout_of_at_most_120_minutes(self):
         for name, job in self.jobs.items():
+            if "uses" in job:
+                # A called workflow's jobs carry their own (GitHub refuses
+                # timeout-minutes on a job that calls one).
+                self.assertNotIn("timeout-minutes", job)
+                continue
             with self.subTest(job=name):
                 self.assertIsInstance(job.get("timeout-minutes"), int)
                 self.assertTrue(0 < job["timeout-minutes"] <= 120)

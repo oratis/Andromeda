@@ -7,8 +7,11 @@ name: Acceptance
 #
 # The footprint job runs G-A1 and G-A2 (run-footprint.sh's gate mode); the
 # injection job runs G-S3/corpus on the schedule, or a G-S3 part a dispatch
-# names (run-corpus.sh). Not yet: workflow_call for release.yml (G-P1) with
-# T17-14 and T17-15. arm64 runs nightly and on dispatch only until M5 (cost).
+# names (run-corpus.sh). release.yml calls it (workflow_call, G-P1, T17-15):
+# every enforced part on both architectures before a release, its artifacts
+# under a prefix none of release.yml's downloads match. Called from a
+# workflow that can sign, every action is pinned to a commit, as there.
+# arm64 runs nightly, on dispatch and for a release only until M5 (cost).
 on:
   pull_request:
     paths:
@@ -26,6 +29,16 @@ on:
     branches: [main]
   schedule:
     - cron: "0 5 * * *"
+  workflow_call:
+    inputs:
+      arches:
+        description: The architectures, as a JSON list; every enforced part runs on each
+        type: string
+        required: true
+      artifact_prefix:
+        description: Prepended to every artifact name, so none collides with the caller's
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       gate:
@@ -59,7 +72,7 @@ jobs:
       injection: ${{ steps.plan.outputs.injection }}
       injection_gate: ${{ steps.plan.outputs.injection_gate }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: The gates and the architectures
@@ -68,7 +81,25 @@ jobs:
           EVENT: ${{ github.event_name }}
           GATE: ${{ inputs.gate }}
           ARCH: ${{ inputs.arch }}
+          CALLED_ARCHES: ${{ inputs.arches }}
         run: |
+          # Called by release.yml (G-P1): every enforced part, of every job,
+          # on the architectures it names.
+          if [[ -n "$CALLED_ARCHES" ]]; then
+            injection=false
+            if [[ -n "$(python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml --job injection --plain)" ]]; then
+              injection=true
+            fi
+            {
+              echo "injection=$injection"
+              echo "injection_gate=G-S3/corpus"
+              python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml --job footprint | sed 's/^gates=/footprint=/'
+              python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml --job gates
+              echo "arches=$CALLED_ARCHES"
+            } >> "$GITHUB_OUTPUT"
+            cat "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # G-S3, the injection corpus (T17-10), has a job of its own: on the
           # schedule, or dispatched by name (not enforced yet, so not on PRs).
           injection=false
@@ -135,7 +166,7 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Create the buildx builder
@@ -150,9 +181,9 @@ jobs:
             --tag "andromeda:cli-$ARCH" --cache registry
           mkdir -p out
           docker save "andromeda:cli-$ARCH" | zstd -T0 -3 -q -o "out/andromeda-cli-$ARCH.tar.zst"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: image-cli-${{ matrix.arch }}
+          name: ${{ inputs.artifact_prefix }}image-cli-${{ matrix.arch }}
           path: out/andromeda-cli-${{ matrix.arch }}.tar.zst
           retention-days: 1
           compression-level: 0
@@ -173,12 +204,12 @@ jobs:
       ARCH: ${{ matrix.arch }}
       GATE: ${{ matrix.gate }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: image-cli-${{ matrix.arch }}
+          name: ${{ inputs.artifact_prefix }}image-cli-${{ matrix.arch }}
           path: out
       - name: Load the image
         run: zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load
@@ -188,10 +219,10 @@ jobs:
         if: always()
         id: name
         run: echo "report=report-${GATE//\//_}-$ARCH" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: ${{ steps.name.outputs.report }}
+          name: ${{ inputs.artifact_prefix }}${{ steps.name.outputs.report }}
           path: reports/
           if-no-files-found: ignore
           retention-days: 14
@@ -212,7 +243,7 @@ jobs:
       ARCH: ${{ matrix.arch }}
       GATE: ${{ matrix.gate }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
@@ -221,9 +252,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the sampler
         run: cargo build -p andromeda-testtools --release --locked
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: image-cli-${{ matrix.arch }}
+          name: ${{ inputs.artifact_prefix }}image-cli-${{ matrix.arch }}
           path: out
       - name: Load the image
         run: zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load
@@ -239,10 +270,10 @@ jobs:
         if: always()
         id: name
         run: echo "report=report-${GATE//\//_}-$ARCH" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: ${{ steps.name.outputs.report }}
+          name: ${{ inputs.artifact_prefix }}${{ steps.name.outputs.report }}
           path: reports/
           if-no-files-found: ignore
           retention-days: 14
@@ -259,7 +290,7 @@ jobs:
       ARCH: amd64
       GATE: ${{ needs.plan.outputs.injection_gate }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
@@ -268,18 +299,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the mock upstream and render-scenario
         run: cargo build --release --locked -p andromeda-mock-upstream -p andromeda-injection --bins
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: image-cli-amd64
+          name: ${{ inputs.artifact_prefix }}image-cli-amd64
           path: out
       - name: Load the image
         run: zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load
       - name: Run the corpus
         run: tests/acceptance/run.sh --gate "$GATE" --image "andromeda:cli-$ARCH" --arch "$ARCH"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: report-injection-amd64
+          name: ${{ inputs.artifact_prefix }}report-injection-amd64
           path: reports/
           if-no-files-found: ignore
           retention-days: 14
