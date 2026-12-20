@@ -14,11 +14,15 @@ name: Release
 #
 # Not built yet, each with the task that adds it (T17 §4.8.5): the gui image
 # (T12-9), VM images and their sources (T12-10..13, T17-11), the DMG (T14),
-# FreeBSD (T15), the APK (T16), acceptance on both architectures (T17-8,
-# T17-15).
+# FreeBSD (T15), the APK (T16).
+#
+# A pushed v* tag runs every enforced acceptance part on both architectures
+# first (G-P1, T17-15): acceptance.yml, called, and the release job waits for
+# it.
 #
 # Every action, first-party ones included, is pinned to a full commit SHA:
-# the release job can sign as this repository.
+# the release job can sign as this repository. acceptance.yml, which runs
+# in this workflow's run, is pinned the same way.
 on:
   push:
     tags: ["v*"]
@@ -298,9 +302,25 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  acceptance:
+    # G-P1 (T17-15): every enforced acceptance part, on both architectures,
+    # before anything is published. Dry runs run it too, like every build
+    # job, so the call is proven before a tag needs it. acceptance.yml builds the
+    # image again from the same commit with the same build.sh; testing the
+    # release's own OCI archives is a follow-up. Its artifacts carry a
+    # prefix none of the release job's downloads match, and it is read-only
+    # like every build job (no secrets are passed).
+    needs: precheck
+    permissions:
+      contents: read
+    uses: ./.github/workflows/acceptance.yml
+    with:
+      arches: '["amd64", "arm64"]'
+      artifact_prefix: acceptance-
+
   release:
     name: Publish (push, sign, attest, release)
-    needs: [precheck, cli, images, sources]
+    needs: [precheck, cli, images, sources, acceptance]
     # Only a pushed v* tag of this repository publishes. Manual runs and pull
     # requests stop after the builds.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'oratis/Andromeda'
@@ -396,13 +416,18 @@ jobs:
       - name: Push the GPL sources by digest
         working-directory: sources
         run: |
+          # ghcr may not serve a digest for a few seconds after the push
+          # that returned it (eventual consistency: main's Images run
+          # 50608008580 failed "not found" 3 s after its push). Four tries
+          # with backoff, then a last one whose failure fails the step.
+          retry() { local n; for n in 1 2 3 4; do "$@" && return 0; sleep $((2 ** n)); done; "$@"; }
           layout="$RUNNER_TEMP/sources-layout"
           digest=$(oras push --oci-layout "$layout:sources" --artifact-type application/vnd.oratis.andromeda.sources.v1+tar \
             --annotation-file "$RUNNER_TEMP/annotations.json" --format go-template='{{.digest}}' \
             sources.tar:application/vnd.oratis.andromeda.sources.layer.v1.tar \
             manifest.json:application/vnd.oratis.andromeda.sources.manifest.v1+json)
           oras cp --from-oci-layout "$layout@$digest" "$REPOSITORY"
-          oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
+          retry oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
           jq -n --arg ref "$REPOSITORY:$VERSION-sources" --arg digest "$digest" '{ref: $ref, digest: $digest}' \
             | tee "$RUNNER_TEMP/sources.json"
       # GPL sources (coordinator, 2026-12-06): a final release needs them
@@ -411,15 +436,25 @@ jobs:
       - name: A final release carries its published GPL sources
         if: env.PRERELEASE != 'true'
         run: |
+          # ghcr may not serve a digest for a few seconds after the push
+          # that returned it (eventual consistency: main's Images run
+          # 50608008580 failed "not found" 3 s after its push). Four tries
+          # with backoff, then a last one whose failure fails the step.
+          retry() { local n; for n in 1 2 3 4; do "$@" && return 0; sleep $((2 ** n)); done; "$@"; }
           if [[ ! -s $RUNNER_TEMP/sources.json ]]; then
             echo "::error::no GPL sources artifact was published for this final release (T12-14)"
             exit 1
           fi
-          oras manifest fetch "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")" > /dev/null
+          retry oras manifest fetch "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")" > /dev/null
       # Pushed by digest and left untagged until the signatures exist and the
       # notes' verification commands pass.
       - name: Push the images and their multi-architecture index by digest
         run: |
+          # ghcr may not serve a digest for a few seconds after the push
+          # that returned it (eventual consistency: main's Images run
+          # 50608008580 failed "not found" 3 s after its push). Four tries
+          # with backoff, then a last one whose failure fails the step.
+          retry() { local n; for n in 1 2 3 4; do "$@" && return 0; sleep $((2 ** n)); done; "$@"; }
           mkdir -p out
           for profile in $PROFILES; do
             archives=()
@@ -427,7 +462,7 @@ jobs:
               base="images/andromeda-$profile-$arch"
               digest=$(cat "$base.digest")
               oras cp --from-oci-layout "$base.oci.tar@$digest" "$REPOSITORY"
-              oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
+              retry oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
               archives+=("$base.oci.tar")
             done
             index=$(python3 tests/ci/oci_archive.py index "${archives[@]}" --output "out/index-$profile.json")

@@ -33,6 +33,10 @@ pub(crate) struct DoctorArgs {
     /// Count warnings as failures (exit 8).
     #[arg(long)]
     strict: bool,
+    /// Print T07's environment report as andromedad collected it (operator
+    /// and host only) instead of the checks; replaces `hardware probe`.
+    #[arg(long, conflicts_with = "strict")]
+    probe: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -65,6 +69,10 @@ const DISK_WARN_BYTES: u64 = 2 << 30;
 const DISK_FAIL_BYTES: u64 = 256 << 20;
 /// An approval older than half its default 10 minutes warns (F04 §6.1).
 const APPROVAL_WARN_SECONDS: u64 = 300;
+/// How long `drift.adoption_held: "verify_pending"` may last before doctor
+/// warns (release item 37): a start verifies within minutes, so a hold
+/// older than this is T04 §4.6's stuck case, which never ends on its own.
+const ADOPTION_HELD_WARN_SECONDS: i64 = 600;
 /// How long `andromedad --check` may take in the offline branch.
 const CHECK_SECONDS: u64 = 10;
 
@@ -177,6 +185,29 @@ fn integrity_known(report: &Value, message: Option<&str>) -> bool {
     }
 }
 
+/// `posture.limits`: whether the helper has a cgroup subtree of its own
+/// to delegate. Its handshake says so (`report.sandbox.cgroup_delegated`,
+/// the operator's view); without it, the posture's prediction
+/// (`cgroup_limits`). A `cgroup_not_delegated` degradation always counts.
+/// Not delegated (default Docker: the helper's base is the cgroup root)
+/// is a warning, never a failure: commands still run, under rlimits, but
+/// per-execution cgroup limits and the approval origin check's cgroup
+/// test (F04 §6.2.2 row 2) are unavailable.
+fn limits(report: &Value, predicted: bool, degraded: bool) -> Check {
+    let delegated = report["sandbox"]["cgroup_delegated"]
+        .as_bool()
+        .unwrap_or(predicted);
+    if delegated && !degraded {
+        check("posture.limits", Status::Pass, DoctorMsg::LimitsDelegated)
+    } else {
+        check(
+            "posture.limits",
+            Status::Warn,
+            DoctorMsg::LimitsNotDelegated,
+        )
+    }
+}
+
 /// T07 §4.10's `posture.*` checks from `GET /v2/posture` (T07 §4.9). A
 /// security property that is missing or degraded fails: no boundary, no
 /// separation of principals, no sandbox, no egress control, personal data
@@ -273,15 +304,11 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
         },
         DoctorMsg::Egress { value: egress },
     ));
-    checks.push(if has("cgroup_limits") {
-        check("posture.limits", Status::Pass, DoctorMsg::LimitsDelegated)
-    } else {
-        check(
-            "posture.limits",
-            Status::Warn,
-            DoctorMsg::LimitsNotDelegated,
-        )
-    });
+    checks.push(limits(
+        &body["report"],
+        has("cgroup_limits"),
+        reason("cgroup_not_delegated").is_some(),
+    ));
     let cpu = posture["cpu_limit_millis"].as_u64();
     let memory = posture["memory_limit_bytes"].as_u64();
     checks.push(check(
@@ -329,7 +356,15 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
     } else {
         check("posture.harness", Status::Warn, DoctorMsg::HarnessUnknown)
     });
-    // T11 §4.11: tools can reach LISA's loopback-trusting web server.
+    // T11 §4.11, Q3 (release item 36): can tools reach LISA's
+    // loopback-trusting web server? T07 raises `lisa_web_loopback_trusted`
+    // when nothing closes the owner port, and says what does in
+    // `explain.owner_isolation`: the packet filter (`nft`) or Landlock's
+    // connect rule (`landlock_port`, which binds only the tools the
+    // executor starts; the message says so). Only a named mechanism passes; an
+    // answer without the field (an older andromedad), or `none` or an
+    // unknown value without the reason, confirms nothing (ADR 0007).
+    let isolation = body["explain"]["owner_isolation"].as_str();
     checks.push(if !listed {
         check("posture.lisa_web", Status::Fail, DoctorMsg::DegradedMissing)
     } else if reason("lisa_web_loopback_trusted").is_some() {
@@ -338,9 +373,15 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
             Status::Fail,
             DoctorMsg::LisaWebReachable,
         )
+    } else if let Some(mechanism @ ("nft" | "landlock_port")) = isolation {
+        check(
+            "posture.lisa_web",
+            Status::Pass,
+            DoctorMsg::LisaWebClosed {
+                mechanism: mechanism.to_owned(),
+            },
+        )
     } else {
-        // Nothing reports the code yet (T07 gains it with T11-10): its
-        // absence proves nothing, so this is not a pass (#245 review).
         check(
             "posture.lisa_web",
             Status::Skip,
@@ -623,6 +664,57 @@ fn from_health(health: &Value) -> Vec<Check> {
     vec![generation, approvals, stopped, audit, disk]
 }
 
+/// `drift.adoption` (release item 37, T04 §4.6's adoption gate): why
+/// skill-text drift is not adopted now, from `GET /v2/health`'s
+/// `drift.adoption_held` (the hold's code, or `null`) and
+/// `adoption_held_since`. Held while the start verifies the generation in
+/// force (`verify_pending`) passes for [`ADOPTION_HELD_WARN_SECONDS`], then
+/// warns with T04's way out: a drift generation on top of the one awaiting
+/// its verification means that verification never comes. A failed
+/// generation in force (`current_unverified`), or a code this CLI does not
+/// know, warns too. An andromedad without the field is skipped; a hold
+/// whose start cannot be read is taken as stuck (ADR 0007).
+fn drift_adoption(health: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
+    let drift = &health["drift"];
+    let Some(held) = drift.get("adoption_held") else {
+        return check("drift.adoption", Status::Skip, DoctorMsg::NotReported);
+    };
+    let since = drift["adoption_held_since"]
+        .as_str()
+        .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
+        .map(|since| since.with_timezone(&chrono::Utc));
+    let shown = since.map(|since| since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    match held {
+        Value::Null => check("drift.adoption", Status::Pass, DoctorMsg::AdoptionNotHeld),
+        Value::String(code) if code == "verify_pending" => match since {
+            Some(since) if (now - since).num_seconds() < ADOPTION_HELD_WARN_SECONDS => check(
+                "drift.adoption",
+                Status::Pass,
+                DoctorMsg::AdoptionVerifying {
+                    since: shown.unwrap_or_default(),
+                },
+            ),
+            _ => check(
+                "drift.adoption",
+                Status::Warn,
+                DoctorMsg::AdoptionStuck { since: shown },
+            ),
+        },
+        Value::String(code) if code == "current_unverified" => check(
+            "drift.adoption",
+            Status::Warn,
+            DoctorMsg::AdoptionFailedInForce,
+        ),
+        other => check(
+            "drift.adoption",
+            Status::Warn,
+            DoctorMsg::AdoptionUnknown {
+                code: text(other).unwrap_or_else(|| sanitize_line(&other.to_string())),
+            },
+        ),
+    }
+}
+
 /// `cli_path`: where `andromeda` resolves on `PATH`, against the install
 /// layout's `expected` (T10 §4.12).
 fn cli_path(path: Option<&std::ffi::OsStr>, expected: &Path) -> Check {
@@ -674,6 +766,23 @@ fn approval_provenance(mountinfo: Option<&str>) -> Check {
     }
 }
 
+/// `approval_no_new_privs` (F04 §6.2.2 check 4(a)): andromedad refuses every
+/// approval decision from a process with `no_new_privs`, the flag every
+/// process the agent starts has. This shell has it only when its own
+/// environment sets it; a warning, since everything else still works.
+/// `chain` is this process and its ancestors, as andromedad reads them;
+/// what cannot be read is unknown, a warning (only no `/proc` skips).
+fn approval_no_new_privs(chain: crate::privs::Chain) -> Check {
+    use crate::privs::Chain;
+    let name = "approval_no_new_privs";
+    match chain {
+        Chain::NoProc => check(name, Status::Skip, DoctorMsg::NoProc),
+        Chain::Clear => check(name, Status::Pass, DoctorMsg::NoNewPrivsClear),
+        Chain::Set => check(name, Status::Warn, DoctorMsg::NoNewPrivsSet),
+        Chain::Unknown => check(name, Status::Warn, DoctorMsg::NoNewPrivsUnknown),
+    }
+}
+
 /// `operator_tty`: a terminal its group may write to lets another process
 /// type into it (`mesg y`).
 fn operator_tty(mode: Option<u32>) -> Check {
@@ -719,6 +828,7 @@ fn local_checks() -> Vec<Check> {
     vec![
         cli_path(std::env::var_os("PATH").as_deref(), &expected),
         approval_provenance(mountinfo.as_deref()),
+        approval_no_new_privs(crate::privs::chain()),
         operator_tty(terminal_mode()),
     ]
 }
@@ -932,8 +1042,170 @@ fn finish(status: u8, output: Output) -> Result<(), CliError> {
     })
 }
 
+/// `andromeda doctor --probe` (T10 §4.6.2): T07's environment report as
+/// andromedad collected it, the `report` of `GET /v2/posture` (T07 §4.9),
+/// printed whole and in the order sent: `--json` prints its bytes as they
+/// came; the human form re-indents them ([`indented`]) with the characters
+/// a terminal would act on written as `\uXXXX` (the report holds host
+/// paths and names). Only the operator and the host see it (mount roots
+/// can name host users). It needs andromedad: the report carries the
+/// privileged helper's sandbox facts and the deployment's posture, which
+/// the CLI alone does not have.
+fn probe(context: &Context) -> Result<(), CliError> {
+    #[derive(serde::Deserialize)]
+    struct Answer<'a> {
+        #[serde(borrow, default)]
+        report: Option<&'a serde_json::value::RawValue>,
+    }
+    let output = context.output;
+    let client = context.client();
+    let refused = |exit: u8, code: Option<&str>, message: DoctorMsg| CliError {
+        exit,
+        code: code.map(str::to_owned),
+        message: output.render(&Msg::Doctor(message)),
+        causes: Vec::new(),
+    };
+    let unreachable = |error: &ClientError| {
+        refused(
+            exit::UNREACHABLE,
+            None,
+            DoctorMsg::ProbeUnreachable {
+                detail: sanitize_line(&output.render(&local_message(error))),
+            },
+        )
+    };
+    let body = match client.send_raw(Method::Get, "/v2/posture", None) {
+        Ok(body) => body,
+        Err(error) if error.may_be_restart() => return Err(unreachable(&error)),
+        Err(error) if error.status() == Some(404) => {
+            return Err(refused(
+                exit::NOT_FOUND,
+                Some("not_found"),
+                DoctorMsg::ProbeNotServed,
+            ));
+        }
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    let answer: Answer<'_> = serde_json::from_slice(&body)
+        .map_err(|e| CliError::runtime(format!("GET /v2/posture: {e}")))?;
+    if let Some(report) = answer
+        .report
+        .filter(|r| r.get().trim_start().starts_with('{'))
+    {
+        return if output.json {
+            Output::raw(report.get().as_bytes())
+        } else {
+            Output::raw(indented(report.get()).as_bytes())
+        };
+    }
+    // Not this caller's to see, or not collected yet: who is asking says
+    // which. A failed `whoami` is that failure, never a refusal.
+    let whoami = match client.send(Method::Get, "/v2/whoami", None) {
+        Ok(whoami) => whoami,
+        Err(error) if error.may_be_restart() => return Err(unreachable(&error)),
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    match text(&whoami["principal"]).as_deref() {
+        Some("operator" | "host") => {
+            Err(refused(exit::RUNTIME, None, DoctorMsg::ProbeNotCollected))
+        }
+        other => Err(refused(
+            exit::PRINCIPAL,
+            Some("forbidden"),
+            DoctorMsg::ProbeHidden {
+                principal: other.unwrap_or("unknown").to_owned(),
+            },
+        )),
+    }
+}
+
+/// Characters a terminal acts on that JSON leaves unescaped: DEL and C1
+/// (U+009B is CSI), the zero-width and bidirectional marks, and the line
+/// and paragraph separators. C0 controls are never raw in valid JSON.
+fn acts_on_terminal(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// `json` (valid; the daemon sends it compact) indented two spaces, the
+/// keys in the order they came, and every character [`acts_on_terminal`]
+/// inside a string written as `\uXXXX`: the same JSON, safe to print.
+fn indented(json: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(json.len() * 2);
+    let mut depth = 0usize;
+    let (mut in_string, mut escaped) = (false, false);
+    let newline = |out: &mut String, depth: usize| {
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    };
+    let mut chars = json.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                out.push(c);
+            } else if c == '\\' {
+                escaped = true;
+                out.push(c);
+            } else if c == '"' {
+                in_string = false;
+                out.push(c);
+            } else if acts_on_terminal(c) {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            } else {
+                out.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                let close = if c == '{' { '}' } else { ']' };
+                while chars.peek().is_some_and(|n| n.is_whitespace()) {
+                    chars.next();
+                }
+                out.push(c);
+                if chars.peek() == Some(&close) {
+                    chars.next();
+                    out.push(close);
+                } else {
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(',');
+                newline(&mut out, depth);
+            }
+            ':' => out.push_str(": "),
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// `andromeda doctor`.
 pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> {
+    if args.probe {
+        return probe(context);
+    }
     let output = context.output;
     let client = context.client();
     let health = match client.send(Method::Get, "/v2/health", None) {
@@ -967,6 +1239,7 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
     checks.extend(from_health(&health));
+    checks.push(drift_adoption(&health, chrono::Utc::now()));
     checks.extend(local_checks());
     let mut bodies = Map::new();
     for (key, answer) in [
@@ -1560,6 +1833,93 @@ mod tests {
         assert_eq!(from_health(&low)[4].status, Status::Warn);
     }
 
+    /// Release item 37: `drift.adoption` passes with no hold, and while the
+    /// start verifies for less than the threshold; warns past it (or with
+    /// an unreadable start), for a failed generation in force, and for an
+    /// unknown code; an andromedad without the field is skipped.
+    #[test]
+    fn a_drift_adoption_hold_that_does_not_end_warns() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-14T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let of = |drift: Value| {
+            let found = drift_adoption(&json!({"drift": drift}), now);
+            assert_eq!(found.name, "drift.adoption");
+            (found.status, found.message)
+        };
+        assert_eq!(
+            of(json!({"escalated": false})),
+            (Status::Skip, DoctorMsg::NotReported)
+        );
+        assert_eq!(
+            drift_adoption(&json!({"drift": null}), now).status,
+            Status::Skip
+        );
+        assert_eq!(
+            of(json!({"adoption_held": null, "adoption_held_since": null})),
+            (Status::Pass, DoctorMsg::AdoptionNotHeld)
+        );
+        let pending = |since: Value| {
+            of(json!({"adoption_held": "verify_pending", "adoption_held_since": since}))
+        };
+        assert_eq!(
+            pending(json!("2026-12-14T09:51:00Z")),
+            (
+                Status::Pass,
+                DoctorMsg::AdoptionVerifying {
+                    since: "2026-12-14T09:51:00Z".to_owned()
+                }
+            )
+        );
+        assert_eq!(
+            pending(json!("2026-12-14T09:50:00+00:00")),
+            (
+                Status::Warn,
+                DoctorMsg::AdoptionStuck {
+                    since: Some("2026-12-14T09:50:00Z".to_owned())
+                }
+            )
+        );
+        for unreadable in [Value::Null, json!("yesterday"), json!(5)] {
+            assert_eq!(
+                pending(unreadable.clone()),
+                (Status::Warn, DoctorMsg::AdoptionStuck { since: None }),
+                "{unreadable}"
+            );
+        }
+        assert_eq!(
+            of(
+                json!({"adoption_held": "current_unverified", "adoption_held_since": "2026-12-14T09:59:00Z"})
+            ),
+            (Status::Warn, DoctorMsg::AdoptionFailedInForce)
+        );
+        assert_eq!(
+            of(json!({"adoption_held": "checks_pending"})),
+            (
+                Status::Warn,
+                DoctorMsg::AdoptionUnknown {
+                    code: "checks_pending".to_owned()
+                }
+            )
+        );
+    }
+
+    /// `doctor --probe`'s human form: indented, keys in the order sent,
+    /// empty containers kept, what a terminal acts on escaped, and the
+    /// same JSON as the input.
+    #[test]
+    fn the_raw_report_is_indented_in_order_and_escaped() {
+        let raw = "{\"b\":1,\"a\":[],\"c\":{\"x\":\"q\\\"\u{202e}\",\"y\":{}},\"d\":[1,2]}";
+        let shown = super::indented(raw);
+        assert_eq!(
+            shown,
+            "{\n  \"b\": 1,\n  \"a\": [],\n  \"c\": {\n    \"x\": \"q\\\"\\u202e\",\n    \"y\": {}\n  },\n  \"d\": [\n    1,\n    2\n  ]\n}"
+        );
+        let before: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(before, after);
+    }
+
     #[test]
     fn providers_need_a_key_and_a_passing_probe() {
         let list = |providers: Value| Answer::Body(json!({"providers": providers}));
@@ -1655,6 +2015,16 @@ mod tests {
             Status::Fail
         );
         assert_eq!(approval_provenance(None).status, Status::Skip);
+        // F04 §6.2.2 check 4(a): warn, never fail; unknown warns too.
+        let nnp = |chain| approval_no_new_privs(chain).status;
+        assert_eq!(nnp(crate::privs::Chain::Set), Status::Warn);
+        assert_eq!(nnp(crate::privs::Chain::Clear), Status::Pass);
+        assert_eq!(
+            nnp(crate::privs::Chain::Unknown),
+            Status::Warn,
+            "unknown is not a skip"
+        );
+        assert_eq!(nnp(crate::privs::Chain::NoProc), Status::Skip);
         assert_eq!(operator_tty(Some(0o620)).status, Status::Warn);
         assert_eq!(operator_tty(Some(0o600)).status, Status::Pass);
         assert_eq!(operator_tty(None).status, Status::Skip);
@@ -1693,6 +2063,45 @@ mod tests {
 
     fn status_in(checks: &[(&'static str, Status)], name: &str) -> Status {
         checks.iter().find(|(found, _)| *found == name).unwrap().1
+    }
+
+    /// Cgroups not delegated (default Docker) warn and never fail, in both
+    /// the handshake's word and the posture's prediction; the warning says
+    /// what is missing and how to delegate.
+    #[test]
+    fn undelegated_cgroups_warn_with_the_fix() {
+        let limits_of = |body: &Value| status_in(&posture_of(body), "posture.limits");
+        let mut delegated = healthy();
+        delegated["report"]["sandbox"]["cgroup_delegated"] = json!(true);
+        assert_eq!(limits_of(&delegated), Status::Pass);
+        let mut docker = healthy();
+        docker["report"]["sandbox"]["cgroup_delegated"] = json!(false);
+        assert_eq!(limits_of(&docker), Status::Warn, "the handshake wins");
+        // No handshake reported: the posture's prediction decides.
+        assert_eq!(limits_of(&healthy()), Status::Pass);
+        let mut predicted = healthy();
+        predicted["posture"]["sandbox_features"] = json!([{"feature": "landlock"}]);
+        assert_eq!(limits_of(&predicted), Status::Warn);
+        // A degradation saying so counts whatever else is reported.
+        delegated["posture"]["degraded"] = json!([{"code": "cgroup_not_delegated"}]);
+        assert_eq!(limits_of(&delegated), Status::Warn);
+        let all = posture_of(&docker);
+        assert!(
+            all.iter().all(|(_, status)| *status != Status::Fail),
+            "{all:?}"
+        );
+        for language in [crate::messages::Lang::En, crate::messages::Lang::Zh] {
+            let text = Msg::Doctor(DoctorMsg::LimitsNotDelegated).render(language);
+            let check_two = match language {
+                crate::messages::Lang::En => "check 2",
+                crate::messages::Lang::Zh => "第 2 条",
+            };
+            assert!(text.contains(check_two), "{text}");
+            for fix in ["Delegate=yes", "cgroup_base"] {
+                assert!(text.contains(fix), "{fix}: {text}");
+            }
+            assert!(!text.contains("--cgroupns"), "an untested fix: {text}");
+        }
     }
 
     /// #245 review blocker: T07 §4.10's failure rows fail.
@@ -1880,9 +2289,52 @@ mod tests {
         assert!(unknown(with("integrity"), report("integrity_unknown")));
     }
 
-    /// #245 re-review: nothing produces `lisa_web_loopback_trusted` yet,
-    /// so its absence is a skip, not a pass; a posture without a
-    /// `degraded` list fails the checks that read it.
+    /// Q3 (release item 36): LISA's owner port passes only when T07 names
+    /// what closes it (`explain.owner_isolation`: `nft` or `landlock_port`)
+    /// and does not raise `lisa_web_loopback_trusted`; the reason fails
+    /// whatever the field says; without the field, or with `none` or an
+    /// unknown value and no reason, nothing is confirmed (skip).
+    #[test]
+    fn the_owner_port_passes_only_when_a_mechanism_closes_it() {
+        let with = |isolation: Value, degraded: Value| {
+            let mut body = healthy();
+            body["explain"] = json!({"owner_isolation": isolation});
+            body["posture"]["degraded"] = degraded;
+            let checks = posture(&Answer::Body(body), "operator", "/x-sandbox/withdrawn.json");
+            let found = checks
+                .into_iter()
+                .find(|c| c.name == "posture.lisa_web")
+                .expect("the check");
+            (found.status, found.message)
+        };
+        let reason = json!([{"code": "lisa_web_loopback_trusted", "message": "x"}]);
+        for mechanism in ["nft", "landlock_port"] {
+            assert_eq!(
+                with(json!(mechanism), json!([])),
+                (
+                    Status::Pass,
+                    DoctorMsg::LisaWebClosed {
+                        mechanism: mechanism.to_owned()
+                    }
+                ),
+                "{mechanism}"
+            );
+            assert_eq!(with(json!(mechanism), reason.clone()).0, Status::Fail);
+        }
+        assert_eq!(with(json!("none"), reason.clone()).0, Status::Fail);
+        for unconfirmed in [json!("none"), json!("smoke"), Value::Null, json!(4)] {
+            assert_eq!(
+                with(unconfirmed.clone(), json!([])),
+                (Status::Skip, DoctorMsg::LisaWebNotReported),
+                "{unconfirmed}"
+            );
+        }
+    }
+
+    /// #245 re-review: without T07's `explain.owner_isolation` the absence of
+    /// `lisa_web_loopback_trusted` proves nothing, so it is a skip, not a
+    /// pass; a posture without a `degraded` list fails the checks that read
+    /// it.
     #[test]
     fn unobserved_and_unlisted_degradations_do_not_pass() {
         let checks = posture_of(&healthy());

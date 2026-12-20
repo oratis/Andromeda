@@ -345,12 +345,17 @@ fn tracked(manifest: &Manifest, system: &BTreeMap<String, Vec<u8>>) -> BTreeMap<
 
 /// The factory's system skills (T11 §4.4.5: `system-skills/andromeda-*/`
 /// in the LISA plugin's factory directory, read-only and the kernel's),
-/// by the paths P3 gives them under `skills/`.
+/// by the paths P3 gives them under `skills/`. A missing directory is a
+/// broken install, never "no system skills": the scan, a revert and the
+/// rescue's tracked paths all refuse ([`ApplyError::SystemSkillsMissing`])
+/// rather than delete what P3 wrote (#370 review).
 fn system_skills(factory_lisa: &Path) -> Result<BTreeMap<String, Vec<u8>>, ApplyError> {
     let mut out = BTreeMap::new();
     let top = factory_lisa.join("system-skills");
     let entries = match std::fs::read_dir(&top) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApplyError::SystemSkillsMissing(top));
+        }
         other => other.map_err(io_at(&top))?,
     };
     for entry in entries {
@@ -418,18 +423,46 @@ fn unfinished(layout: &ApplyLayout) -> Result<(), ApplyError> {
     super::no_journal(layout)
 }
 
+/// [`unfinished`], except for the journal of the activation that made
+/// `current` current and waits only for its verification: phase
+/// `Switched` (written after step 7, its LISA domain aligned in step 6)
+/// with `to` current, so the tracked content is `current`'s. The scan and
+/// the reverts may run then (item 45, T08 §4.8: verification releases the
+/// store's lock while a restarted `lisa`'s preflight runs P4); adoption and
+/// the view's repair never do (they keep [`unfinished`]). Any other journal
+/// (a crash before the switch, or before `Switched` was written) still asks
+/// for recovery first.
+fn unsettled(store: &GenerationStore, layout: &ApplyLayout) -> Result<(), ApplyError> {
+    let pending = super::journal::pending(&layout.changes).map_err(|e| ApplyError::Io {
+        path: layout.changes.clone(),
+        source: e,
+    })?;
+    match pending.as_slice() {
+        [] => Ok(()),
+        [(_, j)]
+            if j.phase == super::journal::Phase::Switched
+                && store.pointers()?.current == Some(j.to) =>
+        {
+            Ok(())
+        }
+        _ => unfinished(layout),
+    }
+}
+
 /// Compare the tracked content on disk, and the view, with the current
 /// generation. Holds the store's lock (an apply is never seen half done)
 /// and writes nothing.
 ///
 /// # Errors
-/// An apply's journal is pending (`RecoveryPending`: call
-/// [`super::recover`]); the store, the view or `LISA_HOME` cannot be read;
+/// An apply's journal is pending, other than the one of the activation
+/// that made `current` current and awaits its verification
+/// (`RecoveryPending`: call [`super::recover`]); the store, the view or
+/// `LISA_HOME` cannot be read;
 /// `skills/` or `plugins/` is not a directory (`lisa_tree_unsafe`: T04's
 /// preflight keeps them).
 pub fn scan(store: &GenerationStore, layout: &ApplyLayout) -> Result<Drift, ApplyError> {
     let _lock = store.lock()?;
-    unfinished(layout)?;
+    unsettled(store, layout)?;
     let generation = current(store)?;
     let manifest = store.manifest(generation)?;
     let want = tracked(&manifest, &system_skills(&layout.view.factory_lisa)?);
@@ -872,6 +905,7 @@ pub fn adopt(
             layout,
             generation: previous,
             manifest: &base,
+            damaged: false,
         },
         &ChangeId::new(),
         &manifest,
@@ -958,7 +992,7 @@ pub fn revert(
         lisa::check_revertable(path)?;
     }
     let _lock = store.lock()?;
-    unfinished(layout)?;
+    unsettled(store, layout)?;
     let manifest = store.manifest(current(store)?)?;
     let want = tracked(&manifest, &system_skills(&layout.view.factory_lisa)?);
     let mut job = Revert {
@@ -993,7 +1027,7 @@ pub fn remove_unnamed(
     entries: &[UnnamedEntry],
 ) -> Result<Reverts, ApplyError> {
     let _lock = store.lock()?;
-    unfinished(layout)?;
+    unsettled(store, layout)?;
     let mut out = Reverts::default();
     for entry in entries {
         let shown = format!("{}/{}", entry.parent, String::from_utf8_lossy(&entry.name));

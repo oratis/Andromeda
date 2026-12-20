@@ -11,15 +11,30 @@ rust-version.workspace = true
 name = "andromeda"
 path = "src/main.rs"
 
+[features]
+default = ["console"]
+# The console TUI (T10 §4.7).
+console = ["dep:ratatui", "dep:crossterm"]
+
 [dependencies]
 andromeda-core.workspace = true
 andromeda-env.workspace = true
+# rescue's direct mode works on the capability store through T08's offline
+# entry points (`apply::rescue`, T10 §4.8): no format is reimplemented. The
+# generation's tools as LISA calls them (T09 §4.6, T09-7): the gate and
+# `mcp serve` build a tool's call with the one function,
+# `andromeda_harness::tool_call`. Adds andromeda-executor, andromeda-lisa,
+# bytes and similar to the tree; no HTTP client or runtime
+# (tests/ci/check-cli-deps.sh).
+andromeda-harness.workspace = true
 # The MCP server of T09 (`andromeda mcp serve`, T10-10). It has no transport,
 # HTTP or async dependency (serde_json, andromeda-core, sha2), so the CLI
 # gains none (tests/ci/check-cli-deps.sh).
 andromeda-mcp.workspace = true
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
+# `andromeda state export|import` (T10-18): the volume's archive.
+andromeda-state.workspace = true
 chrono.workspace = true
 # `string`: the completions rebuild the command without its hidden entry
 # points, with names that are not `'static` (no extra crate).
@@ -32,7 +47,7 @@ clap_complete = "=4.6.12"
 # `thread`: rescue's direct mode becomes the kernel account (T10-17).
 rustix = { version = "1.1.6", features = ["fs", "process", "termios", "thread"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 # Wipes the buffers that hold a key in `keys add` (T10-5); already in the
 # lockfile (andromeda-core, andromedad).
 zeroize = "1.9.0"
@@ -45,6 +60,13 @@ sha2.workspace = true
 # exit code 2, because LISA counts a signal-killed hook as "allow" (T11 F2,
 # §4.5.3). Builds on signal-hook-registry, already in the lockfile via tokio.
 signal-hook = "0.4"
+# `andromeda console` (T10 §4.7, T10-15/16), behind the default `console`
+# feature so a space-constrained build can leave it out. ratatui draws, crossterm
+# reads keys and drives the terminal; no async runtime, no mouse capture. The
+# versions are the ones the owner approved for download (coordinator,
+# 2026-12-12), pinned.
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"], optional = true }
+crossterm = { version = "=0.29.0", optional = true }
 
 # The control-interface client (`src/client/`) speaks HTTP/1.1 to andromedad
 # over its UNIX socket (and, for v0.1 `task --connect`, over loopback TCP)
@@ -59,10 +81,27 @@ signal-hook = "0.4"
 # header included) rather than a stub that could agree with a wrong client.
 # Every entry below is already in the lockfile, so this adds no package.
 andromeda-daemon.workspace = true
+# rescue's store steps (T10-17) are tested on a real capability store, laid
+# out as andromedad's preflight lays out LISA_HOME.
+andromeda-lisa.workspace = true
+# The rescue tests build volumes through the runtime's fault hooks
+# (`volume::{Faults, Options, ensure_volume_with}`), which are compiled only
+# with `fault-injection` (T03-12). Test builds only: the shipped CLI keeps
+# the plain dependency above.
+andromeda-runtime = { workspace = true, features = ["fault-injection"] }
+# `state import`'s tests cut an import short as a crash would
+# (`go_live_interrupted`); a feature, no new package.
+andromeda-state = { workspace = true, features = ["fault-injection"] }
 axum.workspace = true
 # A pseudo-terminal for the `keys add` echo test (T10-5) and `exec`'s
-# exit-time input flush (T10-8).
-rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios"] }
+# exit-time input flush (T10-8); `thread`: a test thread sets
+# `no_new_privs` to start the CLI as a hardened shell would (F04 §6.2.2).
+# `net`: tests make a socket file that is bound but never listens.
+rustix = { version = "1.1.6", features = ["fs", "net", "process", "pty", "termios", "thread"] }
+# `setup`'s wizard test builds the preview andromedad would show from the
+# real factory `models/providers.toml`, with the diff T08's preview uses
+# (#435 re-review). Already in the lockfile (andromeda-harness).
+similar.workspace = true
 tempfile = "3.20.0"
 tokio.workspace = true
 

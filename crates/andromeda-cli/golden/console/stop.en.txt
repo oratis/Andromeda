@@ -1,0 +1,12 @@
+ Andromeda console · operator alice · generation ? · posture ? · ■ stopped   15:21:44Z
+ 1 Pending ?  2 Tasks  3 Audit  4 Budget  5 Generations  6 Services  [7 Stop]   ? help  q quit
+ State: ■ stopped since 15:02Z by operator
+ A stop kills every process of the agent account, stops lisa and the resident services, makes the model gatewa
+y refuse every request and pauses the schedules.
+ It does not delete data, roll back a generation or take back requests already sent. The stop holds across res
+tarts.
+
+
+
+
+ U resume (type the code)

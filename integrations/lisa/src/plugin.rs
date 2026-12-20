@@ -65,8 +65,70 @@ pub struct HookTiming {
     wait_seconds: u64,
 }
 
-/// Longest supported confirmation lifetime (one week).
+/// Longest confirmation lifetime the hook timings are worked out for (one
+/// week). Wider than [`CALL_TTL_SECONDS_RANGE`] on purpose: this bounds
+/// [`HookTiming::from_call_ttl`]'s arithmetic (its timeouts must still fit
+/// LISA's timer, `MAX_TIMER_MS`), not what andromedad accepts, which
+/// [`P3Inputs::from_deployment`] checks first against the range.
 const MAX_CALL_TTL_SECONDS: u64 = 7 * 24 * 3600;
+
+/// `[approvals] call_ttl_seconds` when the deployment configuration does
+/// not set it: the daemon's default (F04 §3.5), and what `andromeda state
+/// import` renders the plugin with (#424).
+pub const DEFAULT_CALL_TTL_SECONDS: u64 = 600;
+
+/// The bounds of `[approvals] call_ttl_seconds`: the values andromedad
+/// accepts (F04 §3.5), as opposed to [`DEFAULT_CALL_TTL_SECONDS`], the
+/// value it takes when the field is unset.
+pub const CALL_TTL_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 60..=3600;
+
+/// `[approvals] call_ttl_seconds` as andromedad accepts it (F04 §3.5): its
+/// configuration check and approval broker take it from here, and so does
+/// `andromeda state import` reading the same configuration (#424 review),
+/// so a TTL the daemon refuses is never rendered.
+///
+/// # Errors
+/// Outside [`CALL_TTL_SECONDS_RANGE`]: why, naming the field.
+pub fn check_call_ttl_seconds(seconds: u64) -> Result<u64, String> {
+    if CALL_TTL_SECONDS_RANGE.contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(format!(
+            "approvals.call_ttl_seconds must be within {}–{}, not {seconds}",
+            CALL_TTL_SECONDS_RANGE.start(),
+            CALL_TTL_SECONDS_RANGE.end()
+        ))
+    }
+}
+
+/// What P3 renders `lisa/` with, from the deployment configuration: T11's
+/// default hook profile until the configuration has `[lisa] hook_profile`
+/// (T11 §12 item 8), and the hook timing from `[approvals]
+/// call_ttl_seconds`. andromedad's P3 (`DriftGuard`) and `andromeda state
+/// import`'s target check both take theirs from here, so the two cannot
+/// render differently (#424 review); `[lisa] hook_profile` belongs here
+/// when it comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P3Inputs {
+    pub profile: HookProfile,
+    pub timing: HookTiming,
+}
+
+impl P3Inputs {
+    /// The inputs for a deployment whose `[approvals] call_ttl_seconds` is
+    /// `call_ttl_seconds`.
+    ///
+    /// # Errors
+    /// [`PluginError::Timing`] for a TTL andromedad refuses
+    /// ([`check_call_ttl_seconds`]).
+    pub fn from_deployment(call_ttl_seconds: u64) -> Result<Self, PluginError> {
+        let seconds = check_call_ttl_seconds(call_ttl_seconds).map_err(PluginError::Timing)?;
+        Ok(Self {
+            profile: HookProfile::default(),
+            timing: HookTiming::from_call_ttl(seconds)?,
+        })
+    }
+}
 
 impl HookTiming {
     /// `<T> = (ttl + 60) × 1000`, `<W> = ttl + 30` (T11 §4.4.2).
@@ -495,6 +557,57 @@ pub fn materialize(
     Ok(report)
 }
 
+/// P3 (T11 §4.2.4) as `andromedad` runs it before every start of `lisa`,
+/// after [`crate::prepare_lisa_home`]: the plugin rendered from the
+/// installed templates (`Paths::defaults_lisa_plugin`) and written with
+/// [`materialize`], then the system skills with [`materialize_skills`].
+/// Returns what was reverted. [`p3_files`] is what it writes.
+///
+/// # Errors
+/// A template cannot be read, the timing or binary path is refused, or a
+/// file cannot be written.
+pub fn p3(
+    lisa_home: &Path,
+    paths: &Paths,
+    profile: HookProfile,
+    timing: HookTiming,
+    version: &str,
+    owners: &Owners,
+) -> Result<Vec<PathBuf>, PluginError> {
+    let templates = PluginTemplates::load(&paths.defaults_lisa_plugin())?;
+    let files = render(&templates, profile, timing, paths, version)?;
+    let plugin = materialize(lisa_home, &files, owners)?;
+    let skills = materialize_skills(lisa_home, owners)?;
+    Ok([plugin.reverted, skills.reverted].concat())
+}
+
+/// What [`p3`] writes, with the same inputs: every file, relative to
+/// `LISA_HOME`, with its exact bytes (the plugin under
+/// `plugins/andromeda/`, the system skills under `skills/`). `andromeda
+/// state import` compares a target's `lisa/` with it (#424).
+///
+/// # Errors
+/// A template cannot be read, or the timing or binary path is refused.
+pub fn p3_files(
+    paths: &Paths,
+    profile: HookProfile,
+    timing: HookTiming,
+    version: &str,
+) -> Result<Vec<(String, Vec<u8>)>, PluginError> {
+    let templates = PluginTemplates::load(&paths.defaults_lisa_plugin())?;
+    let mut out: Vec<(String, Vec<u8>)> = render(&templates, profile, timing, paths, version)?
+        .into_iter()
+        .map(|file| (format!("{ANDROMEDA_PLUGIN}/{}", file.path), file.content))
+        .collect();
+    out.extend(SYSTEM_SKILLS.iter().map(|(name, content)| {
+        (
+            format!("skills/{name}/SKILL.md"),
+            content.as_bytes().to_vec(),
+        )
+    }));
+    Ok(out)
+}
+
 /// The six system skills (T11 §4.4.5): name and `SKILL.md`, compiled in.
 /// They go into `LISA_HOME/skills/andromeda-<name>/`, not the plugin: LISA
 /// indexes skills only from there (F6).
@@ -694,6 +807,7 @@ fn remove_extras(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use andromeda_core::paths::{InstallLayout, PathsConfig};
@@ -798,6 +912,26 @@ mod tests {
             wait_seconds: u64::MAX,
         };
         assert!(overflow.check().is_err());
+    }
+
+    /// #424 review: P3's inputs come from the deployment's TTL only within
+    /// what andromedad accepts (F04 §3.5), with T11's default profile and
+    /// the TTL's own timing; anything else is refused, never clamped.
+    #[test]
+    fn p3_inputs_take_only_a_ttl_andromedad_accepts() {
+        for seconds in [60, 600, 900, 3600] {
+            let inputs = P3Inputs::from_deployment(seconds).unwrap();
+            assert_eq!(inputs.profile, HookProfile::Minimal);
+            assert_eq!(inputs.timing, HookTiming::from_call_ttl(seconds).unwrap());
+        }
+        for seconds in [0, 59, 3601, 7 * 24 * 3600] {
+            let error = P3Inputs::from_deployment(seconds).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!("approvals.call_ttl_seconds must be within 60–3600, not {seconds}")
+            );
+            assert_eq!(check_call_ttl_seconds(seconds).unwrap_err(), error);
+        }
     }
 
     /// 00 §8: the whole rendered output of both profiles, byte for byte.
@@ -1013,6 +1147,105 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    /// `from`'s tree copied to `to`, directories and files.
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// Every regular file below `dir`, by path relative to `home`.
+    fn files_below(home: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                files_below(home, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(home)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    /// #424 follow-up (Track C's review): [`p3_files`] is exactly what [`p3`]
+    /// writes. P3 is run into a prepared `LISA_HOME`, with the shipped
+    /// templates installed where the image puts them; every file it leaves
+    /// under `plugins/andromeda/` and `skills/` equals the listed one byte
+    /// for byte, and neither side has a file the other lacks.
+    #[test]
+    fn p3_files_is_what_p3_writes() {
+        let temp = TempDir::new().unwrap();
+        let owners = owners(&temp);
+        let paths = Paths::resolve(
+            &InstallLayout::LinuxFhs,
+            &PathsConfig {
+                home: Some(temp.path().join("home")),
+                lib_dir: Some(temp.path().join("lib")),
+                ..PathsConfig::default()
+            },
+        )
+        .unwrap();
+        // The whole shipped `plugin/` directory, as the image installs it
+        // (`stage-andromeda.sh`): a template added there is in the test too.
+        let installed = paths.defaults_lisa_plugin();
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin"),
+            &installed,
+        );
+        let home = temp.path().join("lisa");
+        crate::prepare::prepare_lisa_home(&home, &owners).unwrap();
+        let inputs = P3Inputs::from_deployment(DEFAULT_CALL_TTL_SECONDS).unwrap();
+        p3(
+            &home,
+            &paths,
+            inputs.profile,
+            inputs.timing,
+            "0.2.0",
+            &owners,
+        )
+        .unwrap();
+        let mut written = BTreeMap::new();
+        files_below(&home, &home.join(ANDROMEDA_PLUGIN), &mut written);
+        files_below(&home, &home.join("skills"), &mut written);
+        let listed: BTreeMap<String, Vec<u8>> =
+            p3_files(&paths, inputs.profile, inputs.timing, "0.2.0")
+                .unwrap()
+                .into_iter()
+                .collect();
+        let missing: Vec<&String> = written
+            .keys()
+            .filter(|k| !listed.contains_key(*k))
+            .collect();
+        let extra: Vec<&String> = listed
+            .keys()
+            .filter(|k| !written.contains_key(*k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "written by p3, not in p3_files: {missing:?}"
+        );
+        assert!(
+            extra.is_empty(),
+            "in p3_files, not written by p3: {extra:?}"
+        );
+        for (path, bytes) in &written {
+            assert!(listed[path] == *bytes, "{path} differs");
+        }
+        assert!(!written.is_empty());
     }
 
     /// T11 §4.4.5: the six system skills, kernel-owned and read-only to
