@@ -63,7 +63,7 @@ warden = "write"
 [[tool]]
 names = ["apply_patch"]
 translate = "apply_patch"
-field = "patch"
+field = "patches"
 warden = "write"
 
 [[tool]]
@@ -194,6 +194,6 @@ warden = "draft"
 [[tool]]
 names = ["transcribe"]
 translate = "read_file"
-field = "path"
+field = "audio_path"
 warden = "read"
 taint = "file"

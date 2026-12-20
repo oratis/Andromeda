@@ -1,4 +1,4 @@
-//! The wire of the six session endpoints (T03 §4.8, T03-10): request
+//! The wire of the session endpoints (T03 §4.8, T03-10): request
 //! bodies and queries as they arrive, the responses as they leave, and the
 //! error mapping of §4.7.3. `andromedad` (T04) mounts handlers that parse
 //! with these types, call [`SessionService`](super::SessionService) and
@@ -14,6 +14,7 @@
 //! [`parse`] answers a body that does not parse with 400 `bad_request`.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use andromeda_core::{
     CallId, Evidence, OutcomeStatus, PermissionMode, SessionId, SessionOrigin, TaintKind,
@@ -23,10 +24,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::claims::{ClaimMatch, ClaimRequest};
 use super::record::CloseReason;
 use super::service::{
-    CloseAck, CreateSession, FullView, OutcomeReport, SessionError, SessionView, StoreError,
-    TaintInput,
+    CloseAck, CreateSession, FullView, ListedSession, OutcomeCall, OutcomeReport, SessionError,
+    SessionView, StoreError, TaintInput,
 };
 use andromeda_core::Principal;
 
@@ -82,11 +84,15 @@ impl SessionQuery {
     }
 }
 
-/// `POST /v2/sessions/{id}/outcomes`.
+/// `POST /v2/sessions/{id}/outcomes`: exactly one of `call` and `match`
+/// (the gate's `PostToolUse` hook sends `match`, T11 §4.5.4).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutcomeBody {
-    pub call: CallId,
+    #[serde(default)]
+    pub call: Option<CallId>,
+    #[serde(default, rename = "match")]
+    pub matched: Option<ToolMatchBody>,
     pub status: OutcomeStatus,
     #[serde(default)]
     pub started_at: Option<DateTime<Utc>>,
@@ -104,6 +110,15 @@ pub struct OutcomeBody {
     pub error: Option<String>,
     #[serde(default)]
     pub evidence: Vec<EvidenceBody>,
+}
+
+/// An outcome's `match`, and the MCP server's claim: the hook's tool name
+/// and its digest of the tool input.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolMatchBody {
+    pub tool: String,
+    pub input_digest: String,
 }
 
 /// One item of an outcome's `evidence`: the fields of v1 `Evidence`, but
@@ -127,10 +142,25 @@ impl From<EvidenceBody> for Evidence {
     }
 }
 
-impl From<OutcomeBody> for OutcomeReport {
-    fn from(b: OutcomeBody) -> Self {
-        Self {
-            call: b.call,
+/// 400 unless exactly one of `call` and `match` is given.
+impl TryFrom<OutcomeBody> for OutcomeReport {
+    type Error = WireError;
+
+    fn try_from(b: OutcomeBody) -> Result<Self, WireError> {
+        let call = match (b.call, b.matched) {
+            (Some(call), None) => OutcomeCall::Id(call),
+            (None, Some(m)) => OutcomeCall::Match {
+                tool: m.tool,
+                input_digest: m.input_digest,
+            },
+            _ => {
+                return Err(WireError::from(&SessionError::BadRequest(
+                    "exactly one of call and match".into(),
+                )));
+            }
+        };
+        Ok(Self {
+            call,
             status: b.status,
             started_at: b.started_at,
             finished_at: b.finished_at,
@@ -140,8 +170,73 @@ impl From<OutcomeBody> for OutcomeReport {
             output_digest: b.output_digest,
             evidence: b.evidence.into_iter().map(Evidence::from).collect(),
             error: b.error,
-        }
+        })
     }
+}
+
+/// `POST /v2/sessions/claim` (T03 §4.8, T11 §4.5.4 and §12 item 18).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimBody {
+    #[serde(rename = "match")]
+    pub matched: ClaimMatchBody,
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    #[serde(default)]
+    pub lisa_session_hint: Option<String>,
+}
+
+/// A claim's `match`: `{tool, input_digest}` (the MCP server) or
+/// `{exec: {argv, cwd}}` (the shim), never both.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimMatchBody {
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub input_digest: Option<String>,
+    #[serde(default)]
+    pub exec: Option<ExecMatchBody>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecMatchBody {
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+}
+
+/// 400 unless `match` is exactly one of its two forms.
+impl TryFrom<ClaimBody> for ClaimRequest {
+    type Error = WireError;
+
+    fn try_from(b: ClaimBody) -> Result<Self, WireError> {
+        let m = b.matched;
+        let matched = match (m.tool, m.input_digest, m.exec) {
+            (Some(tool), Some(input_digest), None) => ClaimMatch::Tool { tool, input_digest },
+            (None, None, Some(e)) => ClaimMatch::Exec {
+                argv: e.argv,
+                cwd: e.cwd,
+            },
+            _ => {
+                return Err(WireError::from(&SessionError::BadRequest(
+                    "match: {tool, input_digest} or {exec: {argv, cwd}}".into(),
+                )));
+            }
+        };
+        Ok(Self {
+            matched,
+            session: b.session,
+            lisa_session_hint: b.lisa_session_hint,
+        })
+    }
+}
+
+/// `GET /v2/sessions` (T03 §10 item 4): `{"sessions": […]}`, the open
+/// sessions oldest first, each a [`ListedSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionList {
+    pub sessions: Vec<ListedSession>,
 }
 
 /// One source of `POST /v2/sessions/{id}/taint`; `at` is the kernel's.
@@ -279,6 +374,7 @@ impl From<&SessionError> for WireError {
             SessionError::Forbidden => Self::new(403, "forbidden", m, None),
             SessionError::NotFound(_) => Self::new(404, "not_found", m, reason("session")),
             SessionError::CallNotFound(_) => Self::new(404, "not_found", m, reason("call")),
+            SessionError::NoMatch => Self::new(404, "not_found", m, reason("no_match")),
             // One reason, whether closed or never seen: telling the two
             // apart would say whether someone else's session exists.
             SessionError::ParentUnavailable(_) => {

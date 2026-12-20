@@ -180,12 +180,20 @@ impl SecretValues for Secrets {
     }
 }
 
-/// T05's registry, cut down: `[[provider]] host, secret`; `broken` fails.
+/// T05's registry, cut down: `[[provider]] host, secret`; `broken` fails;
+/// a default route is `[routes] chat`.
 struct Models;
 
 impl ModelRegistry for Models {
     fn compile(&self, files: ModelsText<'_>) -> Result<ModelFacts, String> {
         let mut facts = ModelFacts::default();
+        if let Some(routes) = files.routes {
+            let table: toml::Table = routes.parse().map_err(|e| format!("{e}"))?;
+            facts.default_route = table
+                .get("routes")
+                .and_then(|routes| routes.get("chat"))
+                .is_some();
+        }
         let Some(text) = files.providers else {
             return Ok(facts);
         };
@@ -1032,6 +1040,147 @@ fn v10_lists_the_secret_references_a_change_adds() {
     // Stored, so only T05's own warning.
     assert_eq!(v.findings.len(), 1);
     assert_eq!(v.findings[0].code, "route_without_key");
+}
+
+/// Release item 46: a change that leaves the generation without the default
+/// (`chat`) route its base has is warned of (`removes_default_route`, on
+/// `models/routes.toml`), since `model.route` does not apply without one;
+/// it stays valid. Keeping a default route (another model), or a base that
+/// has none, carries no such warning.
+#[test]
+fn removing_the_default_route_is_warned_of() {
+    let (_dir, layout, store) = home();
+    let w = World::default();
+    // The constant T02's `ChangeFacts` is set from is the code V5 writes.
+    assert_eq!(
+        andromeda_harness::change::REMOVES_DEFAULT_ROUTE,
+        "removes_default_route"
+    );
+    let removes = |v: &Validation| {
+        v.findings
+            .iter()
+            .filter(|f| f.code == andromeda_harness::change::REMOVES_DEFAULT_ROUTE)
+            .count()
+    };
+    // The base has no route (the factory state): nothing removed.
+    let (_, v) = run(
+        &store,
+        &layout,
+        &w,
+        vec![put("models/routes.toml", "0644", b"schema = 1\n[routes]\n")],
+    );
+    assert!(v.ok && removes(&v) == 0, "{:?}", v.findings);
+
+    let routed = b"schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"m1\" }\n";
+    commit(
+        &store,
+        vec![entry(
+            &store,
+            Domain::Andromeda,
+            "models/routes.toml",
+            0o644,
+            routed,
+        )],
+    );
+    for ops in [
+        vec![put("models/routes.toml", "0644", b"schema = 1\n[routes]\n")],
+        vec![put(
+            "models/routes.toml",
+            "0644",
+            b"schema = 1\n[routes]\ntriage = { provider = \"anthropic\", model = \"m2\" }\n",
+        )],
+        vec![delete("andromeda", "models/routes.toml")],
+    ] {
+        let (_, v) = run(&store, &layout, &w, ops);
+        assert!(v.ok, "a warning, not a refusal: {:?}", v.findings);
+        assert_eq!(removes(&v), 1, "{:?}", v.findings);
+        let finding = v
+            .findings
+            .iter()
+            .find(|f| f.code == "removes_default_route")
+            .unwrap();
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(finding.path.as_deref(), Some("models/routes.toml"));
+    }
+    let (_, v) = run(
+        &store,
+        &layout,
+        &w,
+        vec![put(
+            "models/routes.toml",
+            "0644",
+            b"schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"m2\" }\n",
+        )],
+    );
+    assert!(v.ok && removes(&v) == 0, "{:?}", v.findings);
+}
+
+/// Release item 46, ADR 0007: when the base's model files do not compile,
+/// V5 cannot tell whether a change without a default route removes one,
+/// and says so (`default_route_unknown`, a warning on
+/// `models/routes.toml`) rather than nothing; T02 asks about it. A result
+/// that has a default route over the same uncompilable base removed
+/// nothing: it carries neither warning, so T02 asks for nothing (Track C's
+/// condition).
+#[test]
+fn a_base_that_does_not_compile_cannot_tell_and_says_so() {
+    let (_dir, layout, store) = home();
+    let w = World::default();
+    let codes = |v: &Validation| {
+        v.findings
+            .iter()
+            .filter(|f| f.code.contains("default_route"))
+            .map(|f| (f.code.clone(), f.severity, f.path.clone()))
+            .collect::<Vec<_>>()
+    };
+    let routed = b"schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"m1\" }\n";
+    commit(
+        &store,
+        vec![
+            entry(
+                &store,
+                Domain::Andromeda,
+                "models/routes.toml",
+                0o644,
+                routed,
+            ),
+            entry(
+                &store,
+                Domain::Andromeda,
+                "models/providers.toml",
+                0o644,
+                b"broken = true\n",
+            ),
+        ],
+    );
+    let (_, v) = run(
+        &store,
+        &layout,
+        &w,
+        vec![
+            put("models/providers.toml", "0644", b""),
+            put("models/routes.toml", "0644", b"schema = 1\n[routes]\n"),
+        ],
+    );
+    assert!(v.ok, "a warning, not a refusal: {:?}", v.findings);
+    assert_eq!(
+        codes(&v),
+        [(
+            "default_route_unknown".to_owned(),
+            Severity::Warning,
+            Some("models/routes.toml".to_owned())
+        )],
+        "{:?}",
+        v.findings
+    );
+    // The base is still the uncompilable one; the result keeps `chat`.
+    let (_, v) = run(
+        &store,
+        &layout,
+        &w,
+        vec![put("models/providers.toml", "0644", b"")],
+    );
+    assert!(v.ok && codes(&v).is_empty(), "{:?}", v.findings);
 }
 
 /// V11: the packages the difference installs or removes.
