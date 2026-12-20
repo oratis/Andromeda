@@ -9,7 +9,12 @@
 //! budgets and the ledger as an unattributed request. Route admission
 //! (G11) is skipped for the operator, the host and the kernel, since
 //! `keys add` and T08's `model.route` check probe models no route names
-//! yet; the harness's probes are admitted like its requests.
+//! yet; the harness's probes are admitted like its requests. A `models`
+//! probe's list request names no model of its own, so for a caller that
+//! is admitted as a route it carries the probed model, and G11 judges it
+//! as it judges a chat probe's (refused before anything is sent, audited
+//! as the caller's): without that, any model name would have been
+//! reported `model_listed` to the harness, routed or not.
 //!
 //! The answer is data, HTTP 200 whatever the provider said; only a body
 //! that cannot be read (400) or a provider that is not registered (422)
@@ -217,16 +222,20 @@ impl Prober {
             .as_ref()
             .and_then(|name| self.secrets.meta(name))
             .map(|meta| meta.updated_at);
+        let routed = crate::meter::probe_admits_as_route(caller);
         let key: CacheKey = (
             Arc::as_ptr(models) as usize,
             provider.id.clone(),
-            if listing {
+            // One list for every model, but only for a caller that is not
+            // admitted as a route: the harness's list probe is admitted
+            // per model, so a list fetched for one model is never another's.
+            if listing && !routed {
                 None
             } else {
                 model.map(str::to_owned)
             },
             key_at,
-            crate::meter::probe_admits_as_route(caller),
+            routed,
         );
         if let Some(cached) = self
             .cache
@@ -366,7 +375,8 @@ impl Prober {
         model: Option<&str>,
         caller: Principal,
     ) -> Result<Answer, (ProbeErrorRecord, bool)> {
-        let admitted = admitted(models, provider, model).map_err(|error| (error, false))?;
+        let routed = crate::meter::probe_admits_as_route(caller);
+        let admitted = admitted(models, provider, model, routed).map_err(|error| (error, false))?;
         let started = Instant::now();
         let exchanged = tokio::time::timeout(self.timeout, async {
             let response = self.metering.probe(admitted, caller).await;
@@ -511,10 +521,13 @@ fn listed_in(names: Option<&[String]>, model: Option<&str>) -> Option<bool> {
 }
 
 /// The probe as an admitted request: a model list, or one output token.
+/// `routed`: the caller is admitted as a route, so a list request carries
+/// the probed model for G11 to judge (it names none of its own).
 fn admitted(
     models: &Arc<CompiledModels>,
     provider: &Provider,
     model: Option<&str>,
+    routed: bool,
 ) -> Result<Admitted, ProbeErrorRecord> {
     let base = provider.gateway_path();
     let (method, path, body) = match &provider.probe {
@@ -555,8 +568,11 @@ fn admitted(
     let providers = models.providers();
     let target = parse_target(method, &path, providers)
         .map_err(|refusal| failure(ProbeErrorKind::NotFound, &refusal.message))?;
-    let prepared = prepare(&target, body, providers)
+    let mut prepared = prepare(&target, body, providers)
         .map_err(|refusal| failure(ProbeErrorKind::NotFound, &refusal.message))?;
+    if routed && matches!(provider.probe, ProbeSpec::Models {}) {
+        prepared.model = model.map(str::to_owned);
+    }
     let mut headers = HeaderMap::new();
     if method == "POST" {
         headers.insert(

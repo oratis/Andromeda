@@ -303,7 +303,7 @@ v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名
 | 409 | `approval_digest_mismatch` | 批准时回传的摘要与待确认事项不符 |
 | 409 | `nothing_to_roll_back` | 回滚的目标就是当前代际，或覆盖与当前代际相同（`POST /v2/generations/rollback`，T08 §4.10） |
 | 409 | `drift_pending` | 有尚未收编或还原的管线外修改，生效与回滚都先等它处理（`POST /v2/changes/{id}/apply`、`POST /v2/generations/rollback`，T08 §4.8、T08-13） |
-| 409 | `recovery_pending` | 上一次生效中断、日志还没有处理，要先由启动恢复（同上两个端点，T08 §4.8 第 8 步） |
+| 409 | `recovery_pending` | 另一次生效的日志还在：它正在结算，或上一次生效中断了。稍后再试；一直如此时由下次启动恢复（同上两个端点，T08 §4.8 第 8 步） |
 | 422 | `invalid_task` | 沿用 v0.1 |
 | 422 | `invalid_change` | 变更未通过校验 |
 | 422 | `approval_required` | 该操作需要先获批准 |
