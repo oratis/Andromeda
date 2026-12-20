@@ -368,6 +368,37 @@ fn offered(unit: &Action, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Option<R
     })
 }
 
+/// `no_grant`'s message for LISA's own request to `host` (#492 review M1):
+/// the advice that helps in this case, before the host, so the gate's
+/// 300-character cut (`gate::denied`) never takes it off a long host name.
+fn lisa_off_message(off: crate::egress::LisaOff, host: &str) -> String {
+    use crate::egress::LisaOff;
+    let advice = match off {
+        LisaOff::Personal => {
+            "on a personal posture LISA's own connections reach only the hosts the \
+             generation's harness manifests declare, so no approval is offered and adding \
+             the host to [[egress]] does not help"
+        }
+        LisaOff::EntryConfirms => {
+            "the generation's [[egress]] entry for this host asks for a confirmation, which \
+             LISA's own proxied connection cannot get, so no approval is offered: set the \
+             entry's confirmation to never with an approved change (andromeda change propose)"
+        }
+        LisaOff::TemplateConfirms => {
+            "a session template of this posture asks to confirm @egress, so the generation's \
+             [[egress]] entries are not on LISA's own list and no approval is offered: make \
+             that template's egress_confirmation never with an approved change (andromeda \
+             change propose)"
+        }
+        LisaOff::NotListed => {
+            "allow the host in the generation's egress with an approved change (andromeda \
+             change propose): LISA's own connection reaches only the hosts the generation \
+             allows it, so no approval is offered"
+        }
+    };
+    format!("{advice}; host {host}")
+}
+
 struct Evaluator<'a> {
     rules: &'a Compiled,
     env: &'a Envelope,
@@ -1118,7 +1149,8 @@ impl<'a> Evaluator<'a> {
         if let Action::NetworkRequest { host, port } = action
             && self.ctx.principal == Principal::Harness
             && !out.deny
-            && !crate::egress::lisa_reaches(self.rules, self.ctx.posture.kind, host, *port)
+            && let Some(off) =
+                crate::egress::lisa_off(self.rules, self.ctx.posture.kind, host, *port)
         {
             out.ask = false;
             out.offered.clear();
@@ -1126,14 +1158,7 @@ impl<'a> Evaluator<'a> {
             out.keys.clear();
             out.reasons
                 .retain(|(code, _)| code.effect() == Effect::Deny);
-            out.hit(
-                ReasonCode::NoGrant,
-                format!(
-                    "LISA's own connection reaches only the hosts the generation allows it, \
-                     so no approval is offered for {host}: allow the host in the generation's \
-                     egress with an approved change (andromeda change propose)"
-                ),
-            );
+            out.hit(ReasonCode::NoGrant, lisa_off_message(off, host));
         }
         if self.env.mode == PermissionMode::ReadOnly && out.ask && class != Class::Read {
             out.hit(

@@ -259,3 +259,116 @@ fn the_rule_is_the_harness_principals() {
         "{v:?}"
     );
 }
+
+/// The factory rules with the interactive disposable template asking to
+/// confirm `@egress`: the generation's `[[egress]]` entries are then off
+/// LISA's own list on a disposable posture (T06 §4.9.3).
+fn rules_with_disposable_egress_confirmed() -> andromeda_policy::RuleSet {
+    use andromeda_policy::{PathVars, RuleSet, RuleSource};
+    let templates = include_str!("../builtin/defaults/40-templates.toml");
+    let edited = templates.replacen(
+        "posture = \"disposable\"\nmode = \"auto\"\n",
+        "posture = \"disposable\"\nmode = \"auto\"\negress_confirmation = \"once_per_session\"\n",
+        1,
+    );
+    assert_ne!(edited, templates);
+    let vars = PathVars {
+        andromeda_home: "/vol".into(),
+        workspace: "/workspace".into(),
+        lisa_home: "/vol/lisa".into(),
+        aliases: vec![("/vol/workspace".into(), "/workspace".into())],
+    };
+    let sources = [
+        ("10", include_str!("../builtin/defaults/10-egress.toml")),
+        ("20", include_str!("../builtin/defaults/20-packages.toml")),
+        ("30", include_str!("../builtin/defaults/30-exec.toml")),
+        ("40", edited.as_str()),
+        ("50", include_str!("../builtin/defaults/50-confirm.toml")),
+    ]
+    .map(|(name, text)| RuleSource { name, text });
+    RuleSet::compile(
+        RuleSource {
+            name: "builtin",
+            text: include_str!("../builtin/builtin.toml"),
+        },
+        &sources,
+        &vars,
+    )
+    .unwrap()
+}
+
+/// `no_grant`'s message names what would help (#492 review M1), and puts
+/// it before the host, so the gate's 300-character cut never takes it off:
+/// - not in the generation's `[[egress]]`: an approved change adding it;
+/// - a personal posture: LISA's own connections reach only the harness
+///   manifests' hosts there, so `[[egress]]` does not help (no change
+///   advice);
+/// - in `[[egress]]` with an entry that asks for a confirmation: set it to
+///   `never`;
+/// - in `[[egress]]` while a template of this posture asks to confirm
+///   `@egress`: that template's `egress_confirmation`.
+#[test]
+fn no_grant_says_what_would_help() {
+    let message = |v: &andromeda_policy::Verdict| {
+        assert_eq!(
+            (v.effect, codes(v)),
+            (Effect::Deny, vec!["no_grant"]),
+            "{v:?}"
+        );
+        v.reasons[0].message.clone()
+    };
+    let not_listed = message(&fixture().one(net("example.com", Some(443))));
+    assert!(
+        not_listed.starts_with("allow the host in the generation's egress with an approved change (andromeda change propose)"),
+        "{not_listed}"
+    );
+    assert!(not_listed.ends_with("host example.com"), "{not_listed}");
+
+    let personal = message(
+        &fixture()
+            .with_posture(posture_json("personal", "enforced", &[]))
+            .one(net("github.com", Some(443))),
+    );
+    assert!(
+        personal.starts_with("on a personal posture LISA's own connections reach only the hosts the generation's harness manifests declare"),
+        "{personal}"
+    );
+    assert!(!personal.contains("change propose"), "{personal}");
+
+    let mut confirmed = fixture();
+    confirmed.rules = rules_with(
+        "schema = 1\negress = [{ id = \"asks\", hosts = [\"example.net\"], ports = [443], confirmation = \"once_per_session\" }]\n",
+    );
+    let entry = message(&confirmed.one(net("example.net", Some(443))));
+    assert!(
+        entry
+            .starts_with("the generation's [[egress]] entry for this host asks for a confirmation"),
+        "{entry}"
+    );
+    assert!(entry.contains("confirmation to never"), "{entry}");
+
+    let mut template = fixture();
+    template.rules = rules_with_disposable_egress_confirmed();
+    let asks = message(&template.one(net("github.com", Some(443))));
+    assert!(
+        asks.starts_with("a session template of this posture asks to confirm @egress"),
+        "{asks}"
+    );
+    assert!(asks.contains("egress_confirmation never"), "{asks}");
+
+    // A host over 200 characters: the advice is still within the first
+    // 300 the gate keeps (`gate::denied`).
+    let long = [
+        "a".repeat(60),
+        "b".repeat(60),
+        "c".repeat(60),
+        "example.com".to_owned(),
+    ]
+    .join(".");
+    assert!(long.len() > 190);
+    for case in [&fixture(), &confirmed] {
+        let m = message(&case.one(net(&long, Some(443))));
+        let kept: String = m.chars().take(300).collect();
+        assert!(kept.contains("andromeda change propose"), "{m}");
+    }
+}

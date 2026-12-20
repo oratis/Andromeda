@@ -243,6 +243,68 @@ fn harness_hosts(
     hosts
 }
 
+/// Why LISA's own proxied connection cannot reach a host: what would help,
+/// for `no_grant`'s message (#492 review M1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LisaOff {
+    /// A personal posture: LISA's own connections reach only the hosts the
+    /// generation's harness manifests declare; `[[egress]]` never helps.
+    Personal,
+    /// The host is in the generation's `[[egress]]`, but the entry asks for
+    /// a confirmation (`confirmation` is not `never`).
+    EntryConfirms,
+    /// The host is in the generation's `[[egress]]`, but a template of this
+    /// posture asks for a confirmation of `@egress`.
+    TemplateConfirms,
+    /// Not in the generation's `[[egress]]`: an approved change can add it.
+    NotListed,
+}
+
+/// [`lisa_reaches`]'s answer with why not: `None` when LISA's own
+/// connection reaches `host` on `port`.
+pub(crate) fn lisa_off(
+    compiled: &Compiled,
+    posture: PostureKind,
+    host: &str,
+    port: Option<u16>,
+) -> Option<LisaOff> {
+    if lisa_reaches(compiled, posture, host, port) {
+        return None;
+    }
+    if posture == PostureKind::Personal {
+        return Some(LisaOff::Personal);
+    }
+    let port = port.or_else(|| andromeda_core::default_port("https"));
+    let in_entry = |rule: &crate::rules::schema::Egress| {
+        rule.hosts.iter().any(|text| {
+            let pattern = if text.starts_with('.') {
+                HostPattern::suffix(text)
+            } else {
+                HostPattern::exact(text)
+            };
+            pattern.is_ok_and(|pattern| match &rule.ports {
+                None => pattern.covers(None, host, port),
+                Some(ports) => ports.iter().any(|p| pattern.covers(Some(*p), host, port)),
+            })
+        })
+    };
+    let entries: Vec<&crate::rules::schema::Egress> = compiled
+        .egress
+        .iter()
+        .filter(|rule| in_entry(rule))
+        .collect();
+    if entries.is_empty() {
+        Some(LisaOff::NotListed)
+    } else if entries
+        .iter()
+        .all(|rule| rule.confirmation != ConfirmationPolicy::Never)
+    {
+        Some(LisaOff::EntryConfirms)
+    } else {
+        Some(LisaOff::TemplateConfirms)
+    }
+}
+
 /// Whether LISA's own proxied connection to `host` on `port` is in the
 /// generation's part of its `harness-*` list, without
 /// the manifest hosts (T08 V9), which policy never sees: `evaluate` uses it
