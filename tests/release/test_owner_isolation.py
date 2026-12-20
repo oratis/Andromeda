@@ -100,6 +100,29 @@ class OwnerIsolationTests(unittest.TestCase):
         with listener() as (pid, port), self.assertRaises(FileNotFoundError):
             guard.observe(pid, self.tool.pid, port)
 
+    def test_port_mode_takes_a_shared_namespace_and_records_it(self):
+        # Release item 36: the port path shares LISA's namespace by design.
+        with listener() as (pid, port), running("/usr/bin/sleep", "30") as same:
+            evidence = guard.observe(pid, same.pid, port, mode="port")
+            self.assertTrue(evidence["same_netns"])
+            self.assertEqual(evidence["health_status"], 200)
+
+    def test_port_facts_need_a_refusal_by_a_known_mechanism(self):
+        facts = guard.port_facts("EACCES", "landlock_port", 6)
+        self.assertEqual((facts["connect_result"], facts["mechanism"], facts["landlock_abi"]),
+                         ("EACCES", "landlock_port", 6))
+        self.assertEqual(facts["kernel"], os.uname().release)
+        self.assertEqual(guard.port_facts("EPERM", "nft", None)["mechanism"], "nft")
+        # The packet filter's reset: a refusal only under nft.
+        self.assertEqual(guard.port_facts("ECONNREFUSED", "nft", None)["connect_result"], "ECONNREFUSED")
+        for args, why in [(("ECONNREFUSED", "landlock_port", 6), "not refused"),
+                          (("connected", "nft", None), "not refused"),
+                          (("EACCES", "landlock_port", 3), "ABI 4"),
+                          (("EACCES", "landlock_port", None), "ABI 4"),
+                          (("EACCES", "netns", None), "unknown")]:
+            with self.subTest(args=args), self.assertRaisesRegex(guard.EvidenceError, why):
+                guard.port_facts(*args)
+
     def test_unrelated_process_cannot_prove_spawner_lineage(self):
         with listener() as (pid, _), self.assertRaisesRegex(guard.EvidenceError, "ancestor"):
             guard.ancestry(self.tool.pid, pid)

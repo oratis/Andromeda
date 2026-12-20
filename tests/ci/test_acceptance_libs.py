@@ -361,6 +361,8 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(
             names, ["audit.jsonl", "docker.log", "doctor.json", "logs/gateway.log", "mock-requests.json", "mock.log"]
         )
+        # The whole audit log: `andromeda audit export -` (#460 review).
+        self.assertIn(["exec", "c1", "/usr/bin/andromeda", "audit", "export", "-"], self.calls())
         self.assertEqual(json.loads((out_dir / "mock-requests.json").read_text())["path"], "/_mock/requests")
         for path in out_dir.rglob("*"):
             if path.is_file():
