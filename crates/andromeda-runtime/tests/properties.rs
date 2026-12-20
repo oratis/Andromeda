@@ -1210,6 +1210,9 @@ fn whitelist(kind: &str) -> &'static [&'static str] {
         ("call.outcome", _) => &["status", "duration_ms"],
         ("model.request", _) => &["provider", "model", "status", "tokens_in", "tokens_out"],
         ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
+        // The code, the ring, the taint and the count; never the paths,
+        // the session or the proposer.
+        ("change.refused", _) => &["code", "ring", "tainted", "paths_count"],
         // Which generation, and whether it is now pinned; nothing else.
         ("generation.pinned", _) => &["generation", "pinned"],
         // The family's keys, the update's source and overlay, and the
@@ -1274,6 +1277,13 @@ const KEYS: &[&str] = &[
     "pinned",
     "pinned ",
     "name",
+    "code",
+    "tainted",
+    "paths_count",
+    "paths_count ",
+    "paths",
+    "proposer",
+    "session",
     "uid",
     "peer_pid",
     "summary",
@@ -1391,6 +1401,7 @@ const OWN_KEYS: &[&str] = &[
     "model.request",
     "session.index_rebuilt",
     "generation.activated",
+    "change.refused",
     "generation.pinned",
 ];
 

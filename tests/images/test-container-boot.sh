@@ -802,12 +802,10 @@ PENDING_FAILS = {
 # Unless something closes the LISA owner port for the tools the executor
 # starts (Q3, release item 36: the packet filter, or the Landlock connect
 # rule on a kernel with ABI 4 and seccomp): T07 then raises no
-# lisa_web_loopback_trusted, and doctor skips the check until it reads
-# explain.owner_isolation (T10-6, #458), which then passes it and clears
-# this entry.
+# lisa_web_loopback_trusted, and doctor reads explain.owner_isolation
+# (T10-6, #458) and passes the check, so nothing is pending.
 if sys.argv[4] in ("nft", "landlock_port"):
     del PENDING_FAILS["posture.lisa_web"]
-    PENDING_SKIPS["posture.lisa_web"] = "T10-6:doctor-reads-owner-isolation"
 # Skips that are not a pending step: docker exec gives doctor no terminal.
 ALLOWED_SKIPS = {"operator_tty"}
 def problem(text):
