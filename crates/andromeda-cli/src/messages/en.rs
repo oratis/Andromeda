@@ -520,6 +520,30 @@ fn list_or_none(items: Option<&[String]>) -> String {
     }
 }
 
+/// The note on a factory update's count when it had no earlier list.
+fn inexact(exact: bool) -> &'static str {
+    if exact {
+        ""
+    } else {
+        " (the update had no earlier factory list, so this may count files it did not change)"
+    }
+}
+
+/// The note when a later generation is current: what the update did then.
+fn later(since: Option<u64>) -> String {
+    since.map_or_else(String::new, |now| {
+        format!(
+            "; that was then: generation {now} is current now, and whether they still differ is \
+             not checked"
+        )
+    })
+}
+
+/// A number, or "unknown".
+fn known(value: Option<u64>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |v| v.to_string())
+}
+
 fn or_unknown(value: Option<&str>) -> &str {
     value.unwrap_or("unknown")
 }
@@ -1850,6 +1874,30 @@ fn doctor(message: &DoctorMsg) -> String {
             Some(service) => format!("in safe mode (because of {service})"),
             None => "in safe mode".to_owned(),
         },
+        DoctorMsg::SafeModeNeedsPerson {
+            service,
+            from,
+            to,
+            why,
+        } => {
+            let number = |n: &Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let held = service.as_deref().unwrap_or("its service");
+            format!(
+                "in safe mode{}: going back from generation {} to generation {} needs a \
+                 person{}. Online: `andromeda gen rollback {to}`; with andromedad stopped: \
+                 `sudo andromeda rescue rollback --to {to}`, then `sudo andromeda rescue \
+                 clear-safe-mode`, then start andromedad; to retry the current generation: \
+                 `andromeda services restart {held}`",
+                service
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!(" (because of {s})")),
+                number(from),
+                number(to),
+                why.as_deref()
+                    .map_or_else(String::new, |why| format!(": {why}")),
+                to = number(to),
+            )
+        }
         DoctorMsg::ProvidersOk { providers } => {
             format!("the last probe passed: {}", list(providers))
         }
@@ -1877,6 +1925,76 @@ fn doctor(message: &DoctorMsg) -> String {
                 line.push_str(", awaiting review");
             }
             line
+        }
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+            since,
+            exact,
+        } => {
+            let more = if *unlisted == 0 {
+                String::new()
+            } else {
+                format!(" and {unlisted} more")
+            };
+            format!(
+                "the image update to generation {} kept the overlay's content in {count} file(s) \
+                 over the newer factory version: {}{more}{}{}; review them against the new defaults \
+                 (`andromeda rescue reset-routes` takes the factory's model routes)",
+                known(*generation),
+                paths.join(", "),
+                inexact(*exact),
+                later(*since)
+            )
+        }
+        DoctorMsg::FactoryCounted {
+            generation,
+            count,
+            since,
+            exact,
+        } => format!(
+            "the image update to generation {} kept the overlay's content in {count} file(s) over \
+             the newer factory version{}{}; the operator's `andromeda doctor` names them",
+            known(*generation),
+            inexact(*exact),
+            later(*since)
+        ),
+        DoctorMsg::FactoryOverlayDropped {
+            generation,
+            previous,
+            reason,
+        } => {
+            let why = reason
+                .as_ref()
+                .map_or_else(String::new, |r| format!(": {r}"));
+            let earlier = previous.map_or_else(
+                || "an earlier generation".to_owned(),
+                |p| format!("generation {p}"),
+            );
+            format!(
+                "the image update (generation {}) dropped the overlay, which did not pass the \
+                 check on the new factory layer{why}; every overlay file is the factory's now. \
+                 The overlay is still in {earlier}: once what failed is fixed, roll back to it",
+                known(*generation)
+            )
+        }
+        DoctorMsg::FactoryKept { generation } => format!(
+            "the latest factory layer (generation {}) kept no overlay over a file it changed",
+            known(*generation)
+        ),
+        DoctorMsg::FactoryNoUpdate => "no image update recorded".to_owned(),
+        DoctorMsg::FactoryPruned => "neither an image update nor the first start is in what the \
+                                     audit log still holds: older records were pruned, so what an \
+                                     image update kept is not known"
+            .to_owned(),
+        DoctorMsg::FactoryNotRecent { looked } => format!(
+            "no image update among the latest {looked} generation activations; older ones were \
+             not read"
+        ),
+        DoctorMsg::FactoryNotRecorded => {
+            "this andromedad does not record what an image update kept".to_owned()
         }
         DoctorMsg::GenerationUnverified { current } => format!(
             "generation {current}, or a failed generation it was built on, did not pass \
@@ -2996,6 +3114,65 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::AuditBroken { error } => {
             format!("The audit chain does not verify: {error}. Nothing was changed.")
         }
+        RescueMsg::SessionsChecked {
+            sessions,
+            records,
+            broken,
+        } => {
+            if *broken == 0 {
+                format!("Session logs: {sessions} session(s), {records} record(s) verified: intact.")
+            } else {
+                format!(
+                    "Session logs: {sessions} session(s), {records} record(s) verified; {broken} \
+                     log(s) broken:"
+                )
+            }
+        }
+        RescueMsg::SessionBroken { session, code } => format!(
+            "  session {session}: {} ({})",
+            super::broken_log_code(*code),
+            session_code_en(*code)
+        ),
+        RescueMsg::SessionsTorn { sessions } => format!(
+            "{} log(s) end with an incomplete record, a write in progress or a torn tail startup \
+             recovery cuts (not damage, not verified): {}",
+            sessions.len(),
+            sessions.join(", ")
+        ),
+        RescueMsg::SidecarsMissing { count } => format!(
+            "{count} call-index file(s) missing (informational): an open session's are \
+             rewritten at its next start or when a lookup falls back to a full scan; a closed \
+             session's are not. Sessions closed before the call index never had them and are \
+             not counted."
+        ),
+        RescueMsg::IndexMismatch {
+            session,
+            block,
+            expected,
+            found,
+        } => {
+            let found = found.map_or_else(
+                || "the file holds no whole number of IDs or cannot be read".to_owned(),
+                |f| format!("{f} found"),
+            );
+            format!(
+                "The call index of session {session}, block {block}, does not match its log \
+                 ({expected} ID(s) expected, {found}). Informational: the log is intact. An open \
+                 session's file is rewritten at its next start or when a lookup falls back to a \
+                 full scan; a closed session's is never rewritten, and a file for no block is \
+                 never removed."
+            )
+        }
+        RescueMsg::SessionsKeyUnreadable { error } => format!(
+            "Cannot read the kernel's verifying key (kernel/keys/signing.key): {error}. No session \
+             log was verified."
+        ),
+        RescueMsg::SessionsUnreadable { error } => {
+            format!("Cannot list the session logs: {error}. No session log was verified.")
+        }
+        RescueMsg::SessionsNotIntact { broken, sessions } => {
+            format!("{broken} of {sessions} session log(s) do not verify. Nothing was changed.")
+        }
         RescueMsg::NothingToClear {
             target: RescueTarget::Stop,
         } => "There is no emergency stop to clear.".to_owned(),
@@ -3828,5 +4005,20 @@ fn console_act(message: &ConsoleMsg) -> String {
             " No confirmation code could be made: nothing can be approved".to_owned()
         }
         _ => String::new(),
+    }
+}
+
+pub(super) fn session_code_en(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "a record does not hash the one before it",
+        C::SeqGap => "records are missing, repeated or out of order",
+        C::InvalidRecord => "a line continues the chain but is not a session record",
+        C::UnreadableLine => "a line that is not JSON has records after it",
+        C::FoldError => "the records do not make one session",
+        C::MissingLog => "its checkpoint is there and its log is not",
+        C::SetAside => "it was set aside as corrupt earlier (kept as events.corrupt.jsonl)",
+        C::Unreadable => "the log could not be read",
+        C::SignatureInvalid => "an envelope or grant does not carry this kernel's signature",
     }
 }

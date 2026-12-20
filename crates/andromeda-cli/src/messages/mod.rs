@@ -650,6 +650,50 @@ pub(crate) enum RescueMsg {
     AuditBroken {
         error: String,
     },
+    /// `audit-verify --sessions`: how many session logs and records were
+    /// verified, and how many logs are broken.
+    SessionsChecked {
+        sessions: u64,
+        records: u64,
+        broken: usize,
+    },
+    /// One broken session log, by its stable code (T03 §4.3.5).
+    SessionBroken {
+        session: String,
+        code: andromeda_runtime::sessions::BrokenLogCode,
+    },
+    /// Logs ending with an incomplete record: a write in progress or a
+    /// torn tail startup recovery cuts (informational).
+    SessionsTorn {
+        sessions: Vec<String>,
+    },
+    /// Call-index files missing (informational: an open session's are
+    /// rewritten at its next start or on a lookup fallback, a closed
+    /// session's never).
+    SidecarsMissing {
+        count: u64,
+    },
+    /// A call-index file that does not match its log (informational: the
+    /// log is intact; an open session's file is rewritten at its next start
+    /// or on a lookup fallback, a closed session's never, and a file for no
+    /// block is never removed).
+    IndexMismatch {
+        session: String,
+        block: u64,
+        expected: u64,
+        found: Option<u64>,
+    },
+    SessionsKeyUnreadable {
+        error: String,
+    },
+    SessionsUnreadable {
+        error: String,
+    },
+    /// The error `--sessions` ends with when a log is broken.
+    SessionsNotIntact {
+        broken: usize,
+        sessions: u64,
+    },
     NothingToClear {
         target: RescueTarget,
     },
@@ -2496,6 +2540,13 @@ pub(crate) enum DoctorMsg {
     SafeMode {
         service: Option<String>,
     },
+    /// Safe mode's rollback waits for a person (`safe_mode.needs_person`).
+    SafeModeNeedsPerson {
+        service: Option<String>,
+        from: Option<u64>,
+        to: Option<u64>,
+        why: Option<String>,
+    },
     ProvidersOk {
         providers: Vec<String>,
     },
@@ -2511,6 +2562,48 @@ pub(crate) enum DoctorMsg {
         good: Option<u64>,
         tainted: bool,
     },
+    /// `factory_update` (release item 30): the latest image update kept
+    /// the overlay's content in `count` files it also changed.
+    FactoryPinned {
+        generation: Option<u64>,
+        count: u64,
+        paths: Vec<String>,
+        unlisted: u64,
+        /// The current generation, when it is a later one than the update's.
+        since: Option<u64>,
+        /// `false` when the update had no earlier factory list (#410).
+        exact: bool,
+    },
+    /// The same counted, for a principal not shown the paths (a viewer).
+    FactoryCounted {
+        generation: Option<u64>,
+        count: u64,
+        since: Option<u64>,
+        exact: bool,
+    },
+    /// The image update dropped the overlay: it did not pass the check on
+    /// the new factory layer, so every overlay file is the factory's.
+    FactoryOverlayDropped {
+        generation: Option<u64>,
+        previous: Option<u64>,
+        /// The operator's only.
+        reason: Option<String>,
+    },
+    /// The latest factory layer activated kept no overlay over a file it
+    /// changed.
+    FactoryKept {
+        generation: Option<u64>,
+    },
+    FactoryNoUpdate,
+    /// No image update and no first start in what the log still holds.
+    FactoryPruned,
+    /// Not among the latest `looked` generation activations.
+    FactoryNotRecent {
+        looked: u64,
+    },
+    /// The image update's record does not say what it kept (an
+    /// andromedad before release item 30).
+    FactoryNotRecorded,
     /// `current_verified: false`, from any source (a change or rollback
     /// generation whose verification failed, a failed factory update, or
     /// drift adopted on top of one): a person must act.
@@ -2774,6 +2867,24 @@ impl FootprintNote {
             Self::Restarted => "restarted",
             Self::Unreadable { .. } => "unreadable",
         }
+    }
+}
+
+/// A broken session log's stable code as `--json` writes it (T03 §4.3.5).
+/// Exhaustive, so a new code does not compile until it is named here and
+/// explained in both languages (#457 review).
+pub(crate) fn broken_log_code(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "chain_break",
+        C::SeqGap => "seq_gap",
+        C::InvalidRecord => "invalid_record",
+        C::UnreadableLine => "unreadable_line",
+        C::FoldError => "fold_error",
+        C::MissingLog => "missing_log",
+        C::SetAside => "set_aside",
+        C::Unreadable => "unreadable",
+        C::SignatureInvalid => "signature_invalid",
     }
 }
 
@@ -5987,7 +6098,7 @@ mod tests {
     }
 
     /// The doctor variant's name, for the coverage test.
-    #[allow(clippy::too_many_lines)] // One arm per variant.
+    #[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
             DoctorMsg::ProbeUnreachable { .. } => "ProbeUnreachable",
@@ -6044,11 +6155,20 @@ mod tests {
             DoctorMsg::ServicesNotReady { .. } => "ServicesNotReady",
             DoctorMsg::ServicesFailed { .. } => "ServicesFailed",
             DoctorMsg::SafeMode { .. } => "SafeMode",
+            DoctorMsg::SafeModeNeedsPerson { .. } => "SafeModeNeedsPerson",
             DoctorMsg::ProvidersOk { .. } => "ProvidersOk",
             DoctorMsg::ProvidersFailed { .. } => "ProvidersFailed",
             DoctorMsg::ProvidersNotProbed { .. } => "ProvidersNotProbed",
             DoctorMsg::ProvidersNoKey => "ProvidersNoKey",
             DoctorMsg::Generation { .. } => "Generation",
+            DoctorMsg::FactoryPinned { .. } => "FactoryPinned",
+            DoctorMsg::FactoryCounted { .. } => "FactoryCounted",
+            DoctorMsg::FactoryOverlayDropped { .. } => "FactoryOverlayDropped",
+            DoctorMsg::FactoryKept { .. } => "FactoryKept",
+            DoctorMsg::FactoryNoUpdate => "FactoryNoUpdate",
+            DoctorMsg::FactoryPruned => "FactoryPruned",
+            DoctorMsg::FactoryNotRecent { .. } => "FactoryNotRecent",
+            DoctorMsg::FactoryNotRecorded => "FactoryNotRecorded",
             DoctorMsg::GenerationUnverified { .. } => "GenerationUnverified",
             DoctorMsg::GenerationUnreported { .. } => "GenerationUnreported",
             DoctorMsg::DriftUnreverted { .. } => "DriftUnreverted",
@@ -6135,6 +6255,14 @@ mod tests {
         "DriftUnreadable",
         "DriftUnreverted",
         "Egress",
+        "FactoryCounted",
+        "FactoryKept",
+        "FactoryNoUpdate",
+        "FactoryNotRecent",
+        "FactoryNotRecorded",
+        "FactoryOverlayDropped",
+        "FactoryPinned",
+        "FactoryPruned",
         "FootprintBudgets",
         "FootprintColumns",
         "FootprintHeader",
@@ -6196,6 +6324,7 @@ mod tests {
         "RequestFailed",
         "Resources",
         "SafeMode",
+        "SafeModeNeedsPerson",
         "Sandbox",
         "SandboxReady",
         "SandboxUnavailable",
@@ -6215,6 +6344,18 @@ mod tests {
     fn doctor_samples() -> Vec<DoctorMsg> {
         let names = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         vec![
+            DoctorMsg::SafeModeNeedsPerson {
+                service: Some("lisa".into()),
+                from: Some(17),
+                to: Some(15),
+                why: Some("generation 17 was proposed by the operator".into()),
+            },
+            DoctorMsg::SafeModeNeedsPerson {
+                service: None,
+                from: None,
+                to: None,
+                why: None,
+            },
             DoctorMsg::ProbeUnreachable {
                 detail: "cannot connect to /srv/andromeda/andromedad.sock".to_owned(),
             },
@@ -6566,6 +6707,54 @@ mod tests {
                 pending: 2,
                 oldest_seconds: Some(301),
             },
+            DoctorMsg::FactoryPinned {
+                generation: Some(7),
+                count: 34,
+                paths: vec![
+                    "andromeda:models/routes.toml".into(),
+                    "lisa:skills/demo/SKILL.md".into(),
+                ],
+                unlisted: 2,
+                since: None,
+                exact: true,
+            },
+            DoctorMsg::FactoryPinned {
+                generation: Some(7),
+                count: 1,
+                paths: vec!["andromeda:models/routes.toml".into()],
+                unlisted: 0,
+                since: Some(9),
+                exact: false,
+            },
+            DoctorMsg::FactoryCounted {
+                generation: Some(7),
+                count: 3,
+                since: None,
+                exact: true,
+            },
+            DoctorMsg::FactoryCounted {
+                generation: Some(7),
+                count: 3,
+                since: Some(9),
+                exact: false,
+            },
+            DoctorMsg::FactoryOverlayDropped {
+                generation: Some(7),
+                previous: Some(6),
+                reason: Some("harness.toml: unknown key `loop.max`".into()),
+            },
+            DoctorMsg::FactoryOverlayDropped {
+                generation: Some(7),
+                previous: None,
+                reason: None,
+            },
+            DoctorMsg::FactoryKept {
+                generation: Some(7),
+            },
+            DoctorMsg::FactoryNoUpdate,
+            DoctorMsg::FactoryPruned,
+            DoctorMsg::FactoryNotRecent { looked: 5000 },
+            DoctorMsg::FactoryNotRecorded,
             DoctorMsg::NotStopped,
             DoctorMsg::Stopped {
                 since: Some("2026-12-04T10:00:00Z".into()),
@@ -6796,6 +6985,14 @@ mod tests {
             RescueMsg::AuditUnreadable { .. } => "AuditUnreadable",
             RescueMsg::AuditIntact { .. } => "AuditIntact",
             RescueMsg::AuditBroken { .. } => "AuditBroken",
+            RescueMsg::SessionsChecked { .. } => "SessionsChecked",
+            RescueMsg::SessionBroken { .. } => "SessionBroken",
+            RescueMsg::SessionsTorn { .. } => "SessionsTorn",
+            RescueMsg::SidecarsMissing { .. } => "SidecarsMissing",
+            RescueMsg::IndexMismatch { .. } => "IndexMismatch",
+            RescueMsg::SessionsKeyUnreadable { .. } => "SessionsKeyUnreadable",
+            RescueMsg::SessionsUnreadable { .. } => "SessionsUnreadable",
+            RescueMsg::SessionsNotIntact { .. } => "SessionsNotIntact",
             RescueMsg::NothingToClear { .. } => "NothingToClear",
             RescueMsg::Cleared { .. } => "Cleared",
             RescueMsg::FileFailed { .. } => "FileFailed",
@@ -6869,6 +7066,7 @@ mod tests {
         "Generations",
         "Header",
         "Hung",
+        "IndexMismatch",
         "KernelDir",
         "LisaCleared",
         "LisaLeft",
@@ -6899,6 +7097,7 @@ mod tests {
         "ResetEmpties",
         "ResetHarnessDone",
         "ResetHarnessPrompt",
+        "ResetImportPending",
         "ResetKeepIgnored",
         "ResetKeeps",
         "ResetLeft",
@@ -6912,7 +7111,6 @@ mod tests {
         "RestoreNeedsYes",
         "RestoreNext",
         "RestoreOnline",
-        "ResetImportPending",
         "RestorePrompt",
         "Restored",
         "RollbackAlready",
@@ -6940,6 +7138,13 @@ mod tests {
         "SafeModeNoService",
         "SafeModeStays",
         "SafeModeUnknown",
+        "SessionBroken",
+        "SessionsChecked",
+        "SessionsKeyUnreadable",
+        "SessionsNotIntact",
+        "SessionsTorn",
+        "SessionsUnreadable",
+        "SidecarsMissing",
         "StartupFailure",
         "Stopped",
         "StoreLeaves",
@@ -7268,6 +7473,50 @@ mod tests {
             RescueMsg::AuditBroken {
                 error: text("hash mismatch at seq 812"),
             },
+            RescueMsg::SessionsChecked {
+                sessions: 14,
+                records: 9_412,
+                broken: 0,
+            },
+            RescueMsg::SessionsChecked {
+                sessions: 14,
+                records: 9_412,
+                broken: 2,
+            },
+            RescueMsg::SessionBroken {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0001"),
+                code: andromeda_runtime::sessions::BrokenLogCode::ChainBreak,
+            },
+            RescueMsg::SessionBroken {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0002"),
+                code: andromeda_runtime::sessions::BrokenLogCode::SignatureInvalid,
+            },
+            RescueMsg::SessionsTorn {
+                sessions: vec![text("7979a783-3202-4c37-81e0-5504bb5f0003")],
+            },
+            RescueMsg::SidecarsMissing { count: 3 },
+            RescueMsg::IndexMismatch {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0004"),
+                block: 2,
+                expected: 4_096,
+                found: Some(4_090),
+            },
+            RescueMsg::IndexMismatch {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0004"),
+                block: 3,
+                expected: 120,
+                found: None,
+            },
+            RescueMsg::SessionsKeyUnreadable {
+                error: text("not a regular file"),
+            },
+            RescueMsg::SessionsUnreadable {
+                error: text("permission denied"),
+            },
+            RescueMsg::SessionsNotIntact {
+                broken: 2,
+                sessions: 14,
+            },
             RescueMsg::NothingToClear {
                 target: RescueTarget::Stop,
             },
@@ -7315,6 +7564,35 @@ mod tests {
     fn every_rescue_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = rescue_samples().iter().map(rescue_variant).collect();
         assert_eq!(sampled, name_set(RESCUE_NAMES));
+    }
+
+    /// #457 review: every broken-log code is named as `--json` writes it and
+    /// explained in both languages, each differently.
+    #[test]
+    fn every_broken_log_code_is_named_and_explained() {
+        use andromeda_runtime::sessions::BrokenLogCode as C;
+        let all = [
+            C::ChainBreak,
+            C::SeqGap,
+            C::InvalidRecord,
+            C::UnreadableLine,
+            C::FoldError,
+            C::MissingLog,
+            C::SetAside,
+            C::Unreadable,
+            C::SignatureInvalid,
+        ];
+        let mut en = BTreeSet::new();
+        let mut zh = BTreeSet::new();
+        for code in all {
+            assert_eq!(
+                serde_json::to_value(code).unwrap(),
+                serde_json::Value::from(broken_log_code(code)),
+                "{code:?}"
+            );
+            assert!(en.insert(super::en::session_code_en(code)), "{code:?}");
+            assert!(zh.insert(super::zh::session_code_zh(code)), "{code:?}");
+        }
     }
 
     #[test]

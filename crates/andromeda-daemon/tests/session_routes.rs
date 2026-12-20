@@ -63,6 +63,24 @@ fn sandboxed(kernel: &Booted) {
         });
 }
 
+/// A harness that attests a sandbox (as the runtime's tests have it), so a
+/// write outside the workspace is asked about rather than refused for the
+/// isolation this host lacks (a harness write is checked against the
+/// harness's isolation, T02 step 7).
+fn harness_sandboxed(kernel: &Booted) {
+    let attestation: andromeda_core::IsolationAttestation = serde_json::from_value(
+        json!({"level":"sandbox","features":[],"boundary":"vm","backend":"linux-landlock"}),
+    )
+    .unwrap();
+    let snap = kernel.context.snapshot();
+    kernel
+        .context
+        .replace(andromeda_runtime::sessions::ContextSnapshot {
+            harness: std::sync::Arc::new(attestation),
+            ..(*snap).clone()
+        });
+}
+
 /// `POST /v2/sessions` as LISA for `client_ref`: the status and session.
 async fn open(f: &Fixture, router: &axum::Router, client_ref: &str) -> (u16, Value) {
     let body = json!({"origin": {"origin": "interactive"}, "client_ref": client_ref});
@@ -77,10 +95,13 @@ async fn open(f: &Fixture, router: &axum::Router, client_ref: &str) -> (u16, Val
     (status, value["session"].clone())
 }
 
-fn fetch(call: &str) -> String {
-    json!({"call": call, "tool": "web_fetch", "summary": "fetch the page",
+/// A call that asks: a write outside the workspace that no grant covers.
+/// A harness `network_request` to a host off LISA's list is refused
+/// `no_grant` instead (release item 56 (c)), so it no longer asks.
+fn uncovered_write(call: &str) -> String {
+    json!({"call": call, "tool": "write_file", "summary": "write the report",
         "input_digest": "e".repeat(64),
-        "actions": [{"kind": "network_request", "host": "api.example.com", "port": 443}]})
+        "actions": [{"kind": "write_file", "path": "/srv/api"}]})
     .to_string()
 }
 
@@ -187,19 +208,20 @@ async fn sessions_decide_their_calls_through_the_router() {
     assert_eq!(denied["effect"], "deny", "{denied}");
 
     isolated(&kernel);
+    harness_sandboxed(&kernel);
     let (status, allowed) =
         call(&router, harness(&f), "POST", &authorize, &read(&new_call())).await;
     assert_eq!(status, 200, "{allowed}");
     assert_eq!(allowed["effect"], "allow", "{allowed}");
 
     // Asked, approved, then allowed.
-    let fetch_call = new_call();
+    let write_call = new_call();
     let (status, asked) = call(
         &router,
         harness(&f),
         "POST",
         &authorize,
-        &fetch(&fetch_call),
+        &uncovered_write(&write_call),
     )
     .await;
     assert_eq!(status, 200, "{asked}");
@@ -210,7 +232,7 @@ async fn sessions_decide_their_calls_through_the_router() {
         harness(&f),
         "POST",
         &authorize,
-        &fetch(&fetch_call),
+        &uncovered_write(&write_call),
     )
     .await;
     assert_eq!(after["effect"], "allow", "{after}");
@@ -222,7 +244,7 @@ async fn sessions_decide_their_calls_through_the_router() {
         harness(&f),
         "POST",
         &authorize,
-        &fetch(&refused_call),
+        &uncovered_write(&refused_call),
     )
     .await;
     assert_eq!(asked["effect"], "ask", "{asked}");
@@ -232,7 +254,7 @@ async fn sessions_decide_their_calls_through_the_router() {
         harness(&f),
         "POST",
         &authorize,
-        &fetch(&refused_call),
+        &uncovered_write(&refused_call),
     )
     .await;
     assert_eq!(after["effect"], "deny", "{after}");

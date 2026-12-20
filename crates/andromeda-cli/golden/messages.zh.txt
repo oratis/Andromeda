@@ -533,6 +533,8 @@
 [Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
 [Exec::Ended] 命令已结束：rebooted（SIGTERM）
 [Exec::Ended] 命令被信号终止
+[Doctor::SafeModeNeedsPerson] 处于安全模式（因为 lisa）：从第 17 代回到第 15 代需要人来决定：generation 17 was proposed by the operator。在线：`andromeda gen rollback 15`；停掉 andromedad 时：`sudo andromeda rescue rollback --to 15`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart lisa`
+[Doctor::SafeModeNeedsPerson] 处于安全模式：从第 ? 代回到第 ? 代需要人来决定。在线：`andromeda gen rollback ?`；停掉 andromedad 时：`sudo andromeda rescue rollback --to ?`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart 它扣住的服务`
 [Doctor::ProbeUnreachable] andromedad 不应答（cannot connect to /srv/andromeda/andromedad.sock）。环境报告由 andromedad 采集，带着特权助手的沙箱事实与部署姿态；不经它能查的内容请用 `andromeda doctor`。
 [Doctor::ProbeNotServed] 这个 andromedad 还不提供 GET /v2/posture，没有环境报告可显示
 [Doctor::ProbeHidden] 环境报告只给 operator 与 host 看（挂载的根路径里可能有宿主的用户名）；你是 agent 主体
@@ -636,6 +638,17 @@
 [Doctor::DriftChecked] 最近一次扫描 2026-12-13T10:00:00Z
 [Doctor::Approvals] 没有待确认事项
 [Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
+[Doctor::FactoryPinned] 镜像更新到代际 7 时，34 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml、lisa:skills/demo/SKILL.md 等，另有 2 个；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
+[Doctor::FactoryPinned] 镜像更新到代际 7 时，1 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
+[Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本；operator 的 `andromeda doctor` 会列出它们
+[Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；operator 的 `andromeda doctor` 会列出它们
+[Doctor::FactoryOverlayDropped] 镜像更新（代际 7）丢弃了覆盖，它在新的出厂层上没有通过检查：harness.toml: unknown key `loop.max`；覆盖的文件现在都是出厂的内容。覆盖仍在代际 6里：修好失败的原因后可以回滚过去
+[Doctor::FactoryOverlayDropped] 镜像更新（代际 7）丢弃了覆盖，它在新的出厂层上没有通过检查；覆盖的文件现在都是出厂的内容。覆盖仍在更早的代际里：修好失败的原因后可以回滚过去
+[Doctor::FactoryKept] 最近的出厂层（代际 7）没有在它改过的文件上保留覆盖
+[Doctor::FactoryNoUpdate] 没有记录到镜像更新
+[Doctor::FactoryPruned] 审计日志现存的记录里既没有镜像更新，也没有首次启动：更早的记录已被清理，镜像更新保留了什么无从知道
+[Doctor::FactoryNotRecent] 最近 5000 次代际激活里没有镜像更新；更早的没有读
+[Doctor::FactoryNotRecorded] 这个 andromedad 不记录镜像更新保留了什么
 [Doctor::NotStopped] 未处于紧急停止
 [Doctor::Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
 [Doctor::Stopped] 系统处于紧急停止状态。恢复：`andromeda resume`
@@ -917,6 +930,17 @@
 [Rescue::AuditUnreadable] 读不了审计日志：No such file or directory (os error 2)
 [Rescue::AuditIntact] 审计哈希链完整：记录 1–48231，3 个分段，0 处隔离桥接
 [Rescue::AuditBroken] 审计哈希链校验不通过：hash mismatch at seq 812。什么都没有改动。
+[Rescue::SessionsChecked] 会话日志：校验了 14 个会话、9412 条记录，完好。
+[Rescue::SessionsChecked] 会话日志：校验了 14 个会话、9412 条记录；2 个日志损坏：
+[Rescue::SessionBroken]   会话 7979a783-3202-4c37-81e0-5504bb5f0001：chain_break（有记录的 prev 不是前一条的哈希）
+[Rescue::SessionBroken]   会话 7979a783-3202-4c37-81e0-5504bb5f0002：signature_invalid（有信封或授权不带本内核的签名）
+[Rescue::SessionsTorn] 1 个日志以不完整的记录结尾（正在写入，或启动恢复会截掉的残尾；不算损坏，也不校验）：7979a783-3202-4c37-81e0-5504bb5f0003
+[Rescue::SidecarsMissing] 缺少 3 个调用索引文件（仅供参考）：打开的会话在下次启动或查找回退到整条扫描时重写；已关闭的会话不会重写。调用索引出现之前就关闭的会话从来没有这些文件，不计在内。
+[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 2 块的调用索引与日志不符（应有 4096 个 ID，实有 4090 个）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。
+[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 3 块的调用索引与日志不符（应有 120 个 ID，文件不是整数个 ID 或读不了）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。
+[Rescue::SessionsKeyUnreadable] 读不了内核的验证密钥（kernel/keys/signing.key）：not a regular file。没有校验任何会话日志。
+[Rescue::SessionsUnreadable] 列不出会话日志：permission denied。没有校验任何会话日志。
+[Rescue::SessionsNotIntact] 14 个会话日志中有 2 个校验不通过。什么都没有改动。
 [Rescue::NothingToClear] 没有需要清除的紧急停止。
 [Rescue::NothingToClear] 没有需要清除的安全模式标记。
 [Rescue::Cleared] 紧急停止已清除（删除了 kernel/stopped 与 kernel/stopped.resuming）。
