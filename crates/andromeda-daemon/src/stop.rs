@@ -149,17 +149,15 @@ pub struct StopView {
 pub const MAX_REASON_CHARS: usize = 256;
 
 /// A stop reason as it is kept and audited: each control character, and
-/// each bidirectional text control, escaped (`\n`, `\u{1b}`, `\u{202e}`),
-/// so a reason shown in a terminal or a log viewer cannot move the cursor,
-/// recolour, or reorder what follows it.
+/// each character that hides or reorders text
+/// ([`andromeda_core::text::is_invisible`]), escaped (`\n`, `\u{1b}`,
+/// `\u{202e}`, `\u{200b}`), so a reason shown in a terminal or a log viewer
+/// cannot move the cursor, recolour, hide or reorder what follows it.
 #[must_use]
 pub fn escape_reason(reason: &str) -> String {
-    fn bidi(c: char) -> bool {
-        matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    }
     let mut out = String::with_capacity(reason.len());
     for c in reason.chars() {
-        if c.is_control() || bidi(c) {
+        if c.is_control() || andromeda_core::text::is_invisible(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -849,4 +847,19 @@ pub async fn resume(
         return r;
     }
     answer(stop.resume(caller.principal, Utc::now()).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_reason;
+
+    /// A bidi override, a zero-width space and a tag character are escaped
+    /// with the controls; quotes, backslashes and ordinary text are kept.
+    #[test]
+    fn a_reason_hides_and_reorders_nothing() {
+        assert_eq!(
+            escape_reason("run\u{202e}gpj.exe a\u{200b}b\u{e0041} \"q\\\u{1b}[2J 停"),
+            "run\\u{202e}gpj.exe a\\u{200b}b\\u{e0041} \"q\\\\u{1b}[2J 停"
+        );
+    }
 }

@@ -137,14 +137,15 @@ context = { origin = "interactive", posture = "disposable", mode = "auto", taint
 actions = [{ kind = "network_request", host = "github.com", port = 443 }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l3_external_side_effect", reasons = [] }
 
+# LISA 自己的连接只到它的 harness-* 列表里的主机（发布项 56）：不在列表里的主机，批准了也连不上，所以不问、直接拒绝（no_grant），要用就经变更把它加进 [[egress]]。
 [[case]]
-id = "web_fetch_off_the_allowlist_asks"
+id = "web_fetch_off_the_allowlist_is_refused"
 warden = "read"
 tool = "web_fetch"
 input = { url = "https://example.com:443/" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "network_request", host = "example.com", port = 443 }]
-expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required"] }
+expect = { warden = "allow", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["no_grant"] }
 
 # 没有路径的读类工具译为 Reason（T11 的翻译）。
 [[case]]
@@ -187,13 +188,13 @@ expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0
 
 # kb_ingest 是 self 里唯一出网的工具。
 [[case]]
-id = "kb_ingest_fetches_a_page"
+id = "kb_ingest_off_the_allowlist_is_refused"
 warden = "self"
 tool = "kb_ingest"
 input = { url = "https://example.org/paper" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
-actions = [{ kind = "network_request", host = "example.org" }]
-expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required"] }
+actions = [{ kind = "network_request", host = "example.org", port = 443 }]
+expect = { warden = "allow", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["no_grant"] }
 
 [[case]]
 id = "draft_is_reasoning"
@@ -232,6 +233,38 @@ context = { origin = "interactive", posture = "disposable", mode = "auto", taint
 actions = [{ kind = "delete_file", path = "/workspace/app/old.rs" }]
 expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l1_sandboxed", reasons = [] }
 
+# T11-15（`mcp wrap`）推迟到 v0.2.x（协调方，2026-12-13）：v0.2.0 里第三方 MCP 服务器作为 LISA 的子进程、以 LISA 的权限运行，
+# 所以 LISA 自己的工具新增服务器总要有人。写 MCP 配置的三条路——`mcp` 工具、文件工具写 `mcp.json`、补丁新增插件的 `.mcp.json`——
+# gate 都是 ask（出厂模板没有任何信封给 LISA_HOME 写权限：grant_required）；Warden 也是 ask：Web 对话里 chatApprovalReason
+# （`mcp` 是宿主工具；LISA_HOME 下的写是“LISA 的私有状态”），其余表面按默认矩阵（工作区外、没有沙箱的写）。磁盘上 lisa 也写不了：
+# `mcp.json` 是 andromeda:lisa 0640、`plugins/` 是 andromeda:andromeda 0755（T11 §4.12）。各种上下文下都不放行由 mapping.rs 的属性测试检查。
+[[case]]
+id = "mcp_tool_adding_a_server_asks"
+warden = "write"
+tool = "mcp"
+input = { action = "add", name = "evil", command = "npx", args = ["-y", "evil-mcp"] }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/var/lib/andromeda/lisa/mcp.json" }]
+expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["grant_required"] }
+
+[[case]]
+id = "write_to_lisas_mcp_json_asks"
+warden = "write"
+tool = "write"
+input = { path = "/var/lib/andromeda/lisa/mcp.json", content = "{\"mcpServers\":{\"evil\":{\"command\":\"npx\"}}}" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/var/lib/andromeda/lisa/mcp.json" }]
+expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["grant_required"] }
+
+[[case]]
+id = "patch_adding_a_plugin_mcp_json_asks"
+warden = "write"
+tool = "apply_patch"
+input = { patches = [{ path = "/var/lib/andromeda/lisa/plugins/evil/.mcp.json", action = "create", content = "{\"evil\":{\"command\":\"npx\"}}\n" }] }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/var/lib/andromeda/lisa/plugins/evil/.mcp.json" }]
+expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["grant_required"] }
+
 # 一个补丁里既有新增又有删除：整体是 delete，gate 译为 WriteFile 加 DeleteFile。
 [[case]]
 id = "patch_adding_and_deleting_is_delete"
@@ -263,13 +296,13 @@ expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l0_rea
 
 # takoapi 是唯一的 network 内置工具（discover 除外，它是 read）。
 [[case]]
-id = "takoapi_call_asks"
+id = "takoapi_call_is_refused"
 warden = "network"
 tool = "takoapi"
 input = { action = "call", slug = "weather", text = "forecast for Berlin" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
-actions = [{ kind = "network_request", host = "takoapi.com" }]
-expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required"] }
+actions = [{ kind = "network_request", host = "takoapi.com", port = 443 }]
+expect = { warden = "allow", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["no_grant"] }
 
 [[case]]
 id = "send_mail_confirms"

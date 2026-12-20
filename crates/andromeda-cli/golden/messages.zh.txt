@@ -81,6 +81,7 @@
 [Code budget_exhausted] 预算已用尽：参见 `andromeda usage`。
 [Code limit_exceeded] 达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。
 [Code sandbox_unavailable] 没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。
+[Code tool_home_unavailable] 工具账户的家目录（<workspace>/.home）不可用，执行器的运行都无法开始：`andromeda doctor` 会说明原因与修法。
 [Code apply_unavailable] 已批准的变更暂时无法生效，变更保持已批准。
 [Code storage_unavailable] 状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。
 [Code internal_error] andromedad 内部出错：查看它的日志，或运行 `andromeda doctor`。
@@ -150,15 +151,15 @@
 [Keys::SetupModelNotListed] claude-mock-x 不在 anthropic 返回的模型列表中：key 已保存，路由不变（激活时的 model.route 验证会失败）。
 [Keys::SetupRoutesKept] 已有路由，没给 --model：只录入了 key，路由不变。
 [Keys::SetupActivated] 已激活代际 2（变更 0b6f2c1e）：chat · plan · execute · triage · summarize → anthropic claude-mock-x。验证通过。
-[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更：已撤回它。key 已保存，路由不变。
-[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更：没能撤回，它在等待批准，但批准它什么都不会应用。key 已保存，路由不变。
-[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（ring1_loosen），这个 CLI 还不能批准变更：已撤回它。启用 local 是 Ring 1 的放宽，只有主体分离为 full 时 T02 才不问就允许。路由不变。
+[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress）；变更留着等待批准。请用 `andromeda approvals approve 7d1e` 批准它，再用 `andromeda change apply 0b6f2c1e` 应用它。key 已保存；变更应用之后路由才改变。
+[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress）；变更留着等待批准。之前一次运行提交的同样变更已在等待批准，这次的副本已撤回。请批准该变更的审批项（`andromeda approvals list` 可以看到），再用 `andromeda change apply 0b6f2c1e` 应用它。key 已保存；变更应用之后路由才改变。
+[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（ring1_loosen）；变更留着等待批准。启用 local 是 Ring 1 的放宽，只有主体分离为 full 时 T02 才不问就允许。请用 `andromeda approvals approve 7d1e` 批准它，再用 `andromeda change apply 0b6f2c1e` 应用它。变更应用之后路由才改变。
 [Keys::SetupRefused] andromedad 拒绝了变更 0b6f2c1e（manifest_invalid）：key 已保存，路由不变。
 [Keys::SetupRefused] andromedad 拒绝了变更 0b6f2c1e（manifest_invalid）：路由不变。
 [Keys::SetupRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。key 已保存，路由保持原样。
 [Keys::SetupRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。路由保持原样。
-[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。已撤回该变更，什么都没有应用。key 已保存。
-[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。没能撤回该变更：它仍是已批准、未应用（POST /v2/changes/0b6f2c1e/withdraw 可撤回），什么都没有应用。
+[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。已撤回该变更，什么都没有应用。key 已保存。要启用该服务商，请用 `andromeda change propose` 修改 models/providers.toml。
+[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。没能撤回该变更：它仍是已批准、未应用（POST /v2/changes/0b6f2c1e/withdraw 可撤回），什么都没有应用。要启用该服务商，请用 `andromeda change propose` 修改 models/providers.toml。
 [Keys::SetupSuperseded] 变更 0b6f2c1e 等待期间有别的代际生效：它没有被应用。请再运行一次。
 [Keys::SetupUnverified] 代际 2（变更 0b6f2c1e）已应用，但没有通过验证，也没能回滚（verification_unrecovered）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。
 [Keys::SetupUnknown] 变更 0b6f2c1e 已提交，但结果不知道（the connection closed）：`andromeda doctor` 显示当前代际。
@@ -173,7 +174,7 @@
 [Keys::WizardStep] 第 1 步 / 共 4 步  选择服务商（之后可用 andromeda keys add 继续添加）
 [Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   当前未启用；在第 3 步设为默认服务商时，第 4 步一并启用
 [Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   当前未启用；录入 key 不会启用它（菜单 2 设为默认时一并启用）
-[Keys::WizardEnableNeedsApproval] 主体分离为 degraded 时，启用服务商需要批准，而 setup 还不能给：启用服务商的变更会被撤回（退出码 5）。
+[Keys::WizardEnableNeedsApproval] 主体分离为 degraded 时，启用服务商需要批准：setup 让这个变更留着等待批准，并说明如何批准与应用（退出码 6）。
 [Keys::WizardKeepsKey] anthropic_api_key 保持不变。
 [Keys::WizardKeyNotDeleted] andromedad 没有删除 anthropic_api_key：它仍然保存着。
 [Keys::WizardChooseProviders] 输入编号，多个用逗号分隔: 
@@ -202,8 +203,8 @@
 [Keys::WizardActivated] 已激活代际 2（变更 0b6f2c1e），验证通过。
 [Keys::WizardDone] 完成。查看用量：andromeda usage。管理 key：andromeda keys list。
 [Keys::WizardEnded] 已中止：已录入的 key 保留（anthropic_api_key）；没有写路由。再运行 andromeda setup 选择默认模型。
-[Keys::WizardCannotEnable] 无法在这里启用 local：models/providers.toml 已有别的覆盖，向导不改写它们。
-[Keys::WizardCannotEnablePriced] 无法在这里启用 local：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。
+[Keys::WizardCannotEnable] 无法在这里启用 local：models/providers.toml 已有别的覆盖，向导不改写它们。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。
+[Keys::WizardCannotEnablePriced] 无法在这里启用 local：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。
 [Keys::WizardViewsDiffer] andromedad 的服务商（代际 3）与路由（代际 4）来自不同的代际：请再运行 andromeda setup。
 [Keys::WizardMenu] 1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出
 [Keys::WizardMenuPrompt] 选择: 
@@ -358,6 +359,12 @@
 [Session::ClosedNow] 会话 7c3e0000 已关闭；andromedad 没有说明是否由这次请求关闭。
 [Session::MessageTooLong] 说明最多 200 个字符
 [Session::NoSession] 无法读取 andromedad 的应答：其中没有 `session` 对象
+[Session::ListHeader] 会话	来源	模式	污点	父会话	代际	创建于	过期于
+[Session::NoneOpen] 没有打开的会话。
+[Session::NoSessionList] 无法读取 andromedad 的应答：其中没有 `sessions` 列表
+[Session::TaintCell] 有污点
+[Session::TaintCell] 无
+[Session::TaintCell] ?
 [Ops::ServicesHeader] 名称	账户	状态	PID	已运行	窗口内重启	内存
 [Ops::ServicesFooter] 共 1 个被管进程。内部组件：gateway ready · spawner ready · scheduler ready
 [Ops::Restarting] 正在重启 lisa（starting）
@@ -419,6 +426,7 @@
 [Approvals::Approved] 已批准（session）。
 [Approvals::Denied] 已拒绝。审计序号 48232。
 [Approvals::Denied] 已拒绝。
+[Approvals::Withdrawn] 已撤销 a1b2c3d4：没有做出决定就撤回了它，等待它的一方被拒绝，什么都没有授予（审计为 approval.cancelled）。
 [Approvals::Replaced] 该事项在显示之后变了（andromedad 记的摘要不同）；请重新查看。
 [Approvals::AgentSurface] andromedad 拒绝了：这个终端属于 agent 的桌面（controlling tty /dev/pts/3 owned by agent）。请在操作员自己的终端里决定。
 [Approvals::AgentSurfaceNoNewPrivs] andromedad 拒绝了：当前 shell 带着 no_new_privs，与 agent 起的每个进程一样，所以不接受从这里做出的决定（process 4242 runs with no_new_privs, as every spawn of the privileged helper does）。常见原因：容器以 --security-opt no-new-privileges 启动（docker exec 进来的 shell 会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。请换一个不带它的 shell 来批准。
@@ -537,6 +545,8 @@
 [Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
 [Exec::Ended] 命令已结束：rebooted（SIGTERM）
 [Exec::Ended] 命令被信号终止
+[Doctor::SafeModeNeedsPerson] 处于安全模式（因为 lisa）：从第 17 代回到第 15 代需要人来决定：generation 17 was proposed by the operator。在线：`andromeda gen rollback 15`；停掉 andromedad 时：`sudo andromeda rescue rollback --to 15`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart lisa`
+[Doctor::SafeModeNeedsPerson] 处于安全模式：从第 ? 代回到第 ? 代需要人来决定。在线：`andromeda gen rollback ?`；停掉 andromedad 时：`sudo andromeda rescue rollback --to ?`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart 它扣住的服务`
 [Doctor::ProbeUnreachable] andromedad 不应答（cannot connect to /srv/andromeda/andromedad.sock）。环境报告由 andromedad 采集，带着特权助手的沙箱事实与部署姿态；不经它能查的内容请用 `andromeda doctor`。
 [Doctor::ProbeNotServed] 这个 andromedad 还不提供 GET /v2/posture，没有环境报告可显示
 [Doctor::ProbeHidden] 环境报告只给 operator 与 host 看（挂载的根路径里可能有宿主的用户名）；你是 agent 主体
@@ -626,8 +636,45 @@
 [Doctor::Generation] 17（已标记良好）
 [Doctor::Generation] 17（最近已知良好 15），待复核
 [Doctor::Generation] 1（还没有标记良好的代际）
+[Doctor::GenerationUnverified] 代际 18（或它所基于的某个失败代际）没通过验证：需要人处理。`andromeda gen show 18` 显示它的来源与没通过的检查项，`andromeda gen list` 标出哪一代没通过验证。变更或回滚产生的代际：`andromeda gen rollback --last-good`，或批准一个修好它的变更。出厂层（镜像）更新失败时回滚没用：在当前代际上批准修正，或按 F07 §4.1 处理（`sudo andromeda rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）
+[Doctor::GenerationUnreported] 代际 18：andromedad 没有报告它的验证状态（可能是较旧的 andromedad）
+[Doctor::DriftUnreverted] 漂移处理已升级（自 2026-12-13T10:00:00Z 起）：2 处受保护的内容没能还原或检查不了；最近记录到的失败：mcp.json、plugins/x/.mcp.json。需要人处理：`andromeda audit query --kind drift.reverted --since 2026-12-13T09:59:30Z` 列出它们（带 `failed` 的记录与原因；记录的是错误码而不是路径时，是一次没能运行的扫描，需要什么见 andromedad 的日志）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准
+[Doctor::DriftUnreverted] 漂移处理已升级（自 2026-12-13T10:00:00Z 起）：7 处受保护的内容没能还原或检查不了；最近记录到的失败：a、b、c、d、e 等 7 处（审计里可能还有更多）。需要人处理：`andromeda audit query --kind drift.reverted --since 2026-12-13T09:59:30Z` 列出它们（带 `failed` 的记录与原因；记录的是错误码而不是路径时，是一次没能运行的扫描，需要什么见 andromedad 的日志）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准
+[Doctor::DriftUnreverted] 漂移处理已升级：1 处受保护的内容没能还原或检查不了。需要人处理：`andromeda audit query --kind drift.reverted` 列出它们（带 `failed` 的记录与原因；记录的是错误码而不是路径时，是一次没能运行的扫描，需要什么见 andromedad 的日志）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准
+[Doctor::DriftEscalated] 漂移处理已升级（自 2026-12-13T10:00:00Z 起）：0 处没能还原或检查不了，上一次扫描在 1 处停下。还原失败的路径见 drift.reverted 记录，原因见 andromedad 的日志
+[Doctor::DriftEscalated] 漂移处理已升级：数目未知的处没能还原或检查不了，上一次扫描在数目未知的处停下。还原失败的路径见 drift.reverted 记录，原因见 andromedad 的日志
+[Doctor::DriftNotVerified] andromedad 启动以来还没有完成过一次漂移扫描：它刚启动，或扫描一直失败（查看它的日志）
+[Doctor::DriftUnreadable] andromedad 没有以本 CLI 读得懂的形式报告最近一次漂移扫描的时间
+[Doctor::DriftPeriodUnknown] 最近一次扫描 2026-12-13T10:00:00Z，但 andromedad 没有报告扫描周期，判断不了它是否够新
+[Doctor::DriftStale] 漂移扫描自 2026-12-13T10:00:00Z 起就没有更新：超过两个扫描周期（30 秒）没有完成过扫描；查看 andromedad 的日志
+[Doctor::DriftChecked] 最近一次扫描 2026-12-13T10:00:00Z
+[Doctor::ToolHomeReady] 工具账户的家目录就绪：是目录，属 agent，同组与其他账户不可写
+[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）不存在：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。要创建它，重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：工作区挂上之后，andromeda-init 会创建它，属 agent，权限 0700（只重启 andromedad 不会）。不运行 andromeda-init 的部署，以工具账户创建：`sudo -u agent mkdir -m 0700 <workspace>/.home`（不用 root，遇到链接会失败而不会跟过去）
+[Doctor::ToolHomeUnusable] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）不是目录（是文件或链接）：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。andromeda-init 会因它拒绝启动：删掉或改名那个路径上的文件或链接，再重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器），andromeda-init 会创建目录
+[Doctor::ToolHomeUnusable] andromedad 检查不了工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）（权限或读写错误）：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。只重启解决不了：检查工作区卷的权限与挂载（andromedad 的账户要能搜索工作区；错误见它的日志）
+[Doctor::ToolHomeWrongOwner] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的（它只接管空的，有文件的会拒绝）。不要 chown：那样会留下被放进去的文件
+[Doctor::ToolHomeInsecureMode] 工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）同组或其他账户可写，它们可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的，权限 0700。不要 chmod：那样会留下被放进去的文件
+[Doctor::ToolHomeUnknown] andromedad 报告工具账户的家目录为 gone，本 CLI 不认识
+[Doctor::ToolHomeExecutorClosed] 执行器没有打开：执行器的运行都无法开始，工具账户的家目录也没有检查（原因见 andromedad 的日志）
+[Doctor::ToolHomeNotReported] andromedad 没有报告工具账户的家目录（早于发布清单第 57 项，那时家目录缺失会出错）：请更新它
 [Doctor::Approvals] 没有待确认事项
 [Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
+[Doctor::McpServersNone] LISA 没有配置第三方 MCP 服务器
+[Doctor::McpServersUnsandboxed] 2 个第三方 MCP 服务器：github、notes-db (plugin notes)。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限、网络与环境（模型网关令牌与 LISA_WEB_TOKEN 在内），直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点
+[Doctor::McpServersUnsandboxed] 1 个第三方 MCP 服务器：github；另在 plugins/broken（这里列不出服务器名）；andromedad 没有说 plugins/old。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限、网络与环境（模型网关令牌与 LISA_WEB_TOKEN 在内），直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点
+[Doctor::McpServersUnsandboxed] LISA 有第三方 MCP 配置，在 mcp.json（这里列不出服务器名）。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限、网络与环境（模型网关令牌与 LISA_WEB_TOKEN 在内），直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点
+[Doctor::McpServersUnreported] andromedad 没有说 plugins/notes、plugins/quiet 是否配置了 MCP 服务器（`mcp_servers` 之前的 andromedad）
+[Doctor::FactoryPinned] 镜像更新到代际 7 时，34 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml、lisa:skills/demo/SKILL.md 等，另有 2 个；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
+[Doctor::FactoryPinned] 镜像更新到代际 7 时，1 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
+[Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本；operator 的 `andromeda doctor` 会列出它们
+[Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；operator 的 `andromeda doctor` 会列出它们
+[Doctor::FactoryOverlayDropped] 镜像更新（代际 7）丢弃了覆盖，它在新的出厂层上没有通过检查：harness.toml: unknown key `loop.max`；覆盖的文件现在都是出厂的内容。覆盖仍在代际 6里：修好失败的原因后可以回滚过去
+[Doctor::FactoryOverlayDropped] 镜像更新（代际 7）丢弃了覆盖，它在新的出厂层上没有通过检查；覆盖的文件现在都是出厂的内容。覆盖仍在更早的代际里：修好失败的原因后可以回滚过去
+[Doctor::FactoryKept] 最近的出厂层（代际 7）没有在它改过的文件上保留覆盖
+[Doctor::FactoryNoUpdate] 没有记录到镜像更新
+[Doctor::FactoryPruned] 审计日志现存的记录里既没有镜像更新，也没有首次启动：更早的记录已被清理，镜像更新保留了什么无从知道
+[Doctor::FactoryNotRecent] 最近 5000 次代际激活里没有镜像更新；更早的没有读
+[Doctor::FactoryNotRecorded] 这个 andromedad 不记录镜像更新保留了什么
 [Doctor::NotStopped] 未处于紧急停止
 [Doctor::Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
 [Doctor::Stopped] 系统处于紧急停止状态。恢复：`andromeda resume`
@@ -638,7 +685,7 @@
 [Doctor::AdoptionVerifying] 启动时正在验证生效的代际，漂移收编暂时扣住（自 2026-12-14T09:30:00Z 起）
 [Doctor::AdoptionStuck] 漂移收编自 2026-12-14T09:30:00Z 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 "adoption" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good
 [Doctor::AdoptionStuck] 漂移收编自 某个不知道的时间 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 "adoption" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good
-[Doctor::AdoptionFailedInForce] 漂移收编被扣住：验证失败的代际在生效（回滚它，或批准修正）
+[Doctor::AdoptionFailedInForce] 漂移收编被扣住：验证失败的代际在生效（出路见 generation 一项）
 [Doctor::AdoptionUnknown] 漂移收编因这个 CLI 不认识的原因被扣住：checks_pending
 [Doctor::CliPath] /opt/andromeda/bin/andromeda（已安装的位置）
 [Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda，不是 /opt/andromeda/bin/andromeda：请确认它是已安装的版本
@@ -829,8 +876,8 @@
 [Rescue::RoutesOnlineUnclear] andromedad 关于变更 0b6f2c1e 的应答里没有 change.digest：什么都没有应用；`andromeda rescue status` 显示当前代际。
 [Rescue::RoutesOnlineUnclear] andromedad 对变更的应答里没有 change.id：不知道它是否已提交，什么都没有应用。
 [Rescue::RoutesOnlineUnclear] andromedad 的应答里没有 current：什么都没有提交。
-[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更（它无法核对变更的摘要）：已撤回它。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
-[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更（它无法核对变更的摘要）：没能撤回，它在等待批准，但批准它什么都不会应用。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
+[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress）；变更留着等待批准，什么都还没有应用。请用 `andromeda approvals approve 7d1e` 批准它，再用 `andromeda change apply 0b6f2c1e` 应用它。或者停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
+[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress）；变更留着等待批准，什么都还没有应用。之前一次运行提交的同样变更已在等待批准，这次的副本已撤回。请批准该变更的审批项（`andromeda approvals list` 可以看到），再用 `andromeda change apply 0b6f2c1e` 应用它。或者停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
 [Rescue::RoutesOnlineMoved] 生效中的视图是代际 17，andromedad 的当前代际是 18：有代际正在激活。什么都没有提交；请再运行一次。
 [Rescue::RoutesPinned] 在线完成：这两个文件保留着等于今天出厂内容的覆盖，所以之后镜像更新若改了它们，仍保留这份内容（记作出厂更新的冲突项）。停掉 andromedad 后运行 `andromeda rescue reset-routes` 则会去掉覆盖。
 [Rescue::ChangesNotServed] 这个 andromedad 还不提供 /v2/changes：什么都没有改动。
@@ -909,6 +956,17 @@
 [Rescue::AuditUnreadable] 读不了审计日志：No such file or directory (os error 2)
 [Rescue::AuditIntact] 审计哈希链完整：记录 1–48231，3 个分段，0 处隔离桥接
 [Rescue::AuditBroken] 审计哈希链校验不通过：hash mismatch at seq 812。什么都没有改动。
+[Rescue::SessionsChecked] 会话日志：校验了 14 个会话、9412 条记录，完好。
+[Rescue::SessionsChecked] 会话日志：校验了 14 个会话、9412 条记录；2 个日志损坏：
+[Rescue::SessionBroken]   会话 7979a783-3202-4c37-81e0-5504bb5f0001：chain_break（有记录的 prev 不是前一条的哈希）
+[Rescue::SessionBroken]   会话 7979a783-3202-4c37-81e0-5504bb5f0002：signature_invalid（有信封或授权不带本内核的签名）
+[Rescue::SessionsTorn] 1 个日志以不完整的记录结尾（正在写入，或启动恢复会截掉的残尾；不算损坏，也不校验）：7979a783-3202-4c37-81e0-5504bb5f0003
+[Rescue::SidecarsMissing] 缺少 3 个调用索引文件（仅供参考）：打开的会话在下次启动或查找回退到整条扫描时重写；已关闭的会话不会重写。调用索引出现之前就关闭的会话从来没有这些文件，不计在内。
+[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 2 块的调用索引与日志不符（应有 4096 个 ID，实有 4090 个）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。
+[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 3 块的调用索引与日志不符（应有 120 个 ID，文件不是整数个 ID 或读不了）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。
+[Rescue::SessionsKeyUnreadable] 读不了内核的验证密钥（kernel/keys/signing.key）：not a regular file。没有校验任何会话日志。
+[Rescue::SessionsUnreadable] 列不出会话日志：permission denied。没有校验任何会话日志。
+[Rescue::SessionsNotIntact] 14 个会话日志中有 2 个校验不通过。什么都没有改动。
 [Rescue::NothingToClear] 没有需要清除的紧急停止。
 [Rescue::NothingToClear] 没有需要清除的安全模式标记。
 [Rescue::Cleared] 紧急停止已清除（删除了 kernel/stopped 与 kernel/stopped.resuming）。

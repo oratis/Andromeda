@@ -4,18 +4,23 @@ on synthetic archives, and the shell scripts against a stand-in `docker`.
 None of them needs Docker or a built image.
 """
 
+import base64
 import fnmatch
 import gzip
+import http.server
 import importlib.util
 import io
 import json
 import os
 import re
 import shlex
+import shutil
+import socketserver
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path
@@ -692,6 +697,26 @@ class SbomTests(unittest.TestCase):
 #   FAKE_PROC_STATUS='{"<pid>": {"<field>": "<value>"}}'  /proc/<pid>/status
 #   FAKE_PROC_LIMITS='{"<pid>": {"<row>": "<soft> <hard> <units>"}}'  /proc/<pid>/limits
 #   FAKE_STAT='{"<path>": "<type>|<mode>|<owner>|<group>"}'  stat answers
+#   FAKE_APT_VERDICT='<line>'  what item 11's change in the container prints
+#       (`applied <generation> <codes>`, `asked <approval>`, `no-package-step
+#       <part>`, `problem <text>`); `applied 2 -` by default, as a real run
+#       prints it: under full principal separation the operator's change is
+#       allowed outright (T02 §4.10 row 3), and with the package channel
+#       available it has no package_next_start finding
+#   FAKE_APT_AT=restart  the change leaves the package for the next start
+#       (package_next_start): not installed until the restart, whose
+#       andromeda-init installs it; by default the apply installs it, as in CI
+#   FAKE_APT_BASELINE=installed  the package is there before the change
+#   FAKE_APT_RESTART=missing  not installed after the restart that follows the change
+#   FAKE_APT_RESTART_REPORT=listed|unlisted|stale|failed|absent  andromeda-init's
+#       packages-apply.json at that restart: it installed the package, or not,
+#       names another build id, failed, or is missing (by default it installed
+#       the package exactly when the change left it for the next start)
+#   FAKE_APT_UPDATED=installed  the image item 11 builds already has the package
+#   FAKE_APT_IMAGE=missing  not installed in the container of that image
+#   FAKE_APT_REPORT=stale|failed|absent  andromeda-init's packages-apply.json there
+#   FAKE_PACKAGES_TOML='<text>'  the current generation's packages.toml (absent if unset)
+#   FAKE_BUILD_FAIL=1  docker build fails
 #   FAKE_DOCTOR=crash|garbage|audit|identity  how `andromeda --json doctor`
 #       goes wrong (it answers its T10-6 report otherwise)
 #   FAKE_OWNER_ISOLATION=nft|landlock_port|none  explain.owner_isolation in
@@ -821,6 +846,15 @@ if command == "logs":
     say(logs(args[-1]))
 if command in ("restart", "start"):
     count("starts-" + args[-1], 1)
+if command == "restart":
+    count("restarts-" + args[-1], 1)
+if command == "build":
+    sys.stdin.read()
+    build_arg = [a for a in args if a.startswith("BUILD_ID=")][0].split("=", 1)[1]
+    open(os.path.join(state, "build-id"), "w").write(build_arg)
+    say("sha256:0123\n", 1 if env("FAKE_BUILD_FAIL") else 0)
+if args[:2] == ["image", "rm"]:
+    say()
 if command in ("create", "rm", "start") or args[:2] == ["volume", "rm"]:
     say()
 if args[:2] == ["volume", "create"]:
@@ -843,6 +877,35 @@ if command == "cp":
 if command == "export":
     sys.stdout.buffer.write(open(env("FAKE_EXPORT"), "rb").read())
     sys.exit(0)
+APT = "hello"
+BUILD_ID = "20261213.1"
+
+
+def built():
+    """The BUILD_ID of the image item 11 built."""
+    return open(os.path.join(state, "build-id")).read()
+
+
+def restarted_since_the_change(name):
+    applied = os.path.join(state, "applied-" + name)
+    return os.path.exists(applied) and count("restarts-" + name) > int(open(applied).read())
+
+
+def has_package(name):
+    """Whether dpkg has item 11's package in that container."""
+    if name.endswith("-b"):  # the container of the image item 11 built
+        return env("FAKE_APT_IMAGE") != "missing"
+    if not os.path.exists(os.path.join(state, "applied-" + name)):
+        return env("FAKE_APT_BASELINE") == "installed"
+    if restarted_since_the_change(name):
+        return env("FAKE_APT_RESTART") != "missing"
+    # Installed by the apply, or left for the next start (package_next_start).
+    return env("FAKE_APT_AT") != "restart"
+
+
+if command == "run" and "--entrypoint" in args and args[args.index("--entrypoint") + 1] == "dpkg-query":
+    has = env("FAKE_APT_UPDATED") == "installed"
+    say("install ok installed" if has else "", 0 if has else 1)
 if command == "run":
     if "--detach" in args:
         count("starts-" + args[args.index("--name") + 1], 1)
@@ -869,8 +932,39 @@ if command == "diff":
     probe = "C /var/tmp\nA /var/tmp/andromeda-probe-1\n" if count("ps-" + args[-1]) < len(SEQUENCE) else ""
     say("C /run\nA /run/andromeda\nC /tmp\nA /tmp/x\nC /var\nC /var/lib\n" + probe + env("FAKE_DIFF_EXTRA", ""))
 if command == "exec":
-    name, cmd = args[1], args[2:]
+    rest = args[1:]
+    if rest[0] == "-i":
+        rest = rest[1:]
+    name, cmd = rest[0], rest[1:]
     ISOLATION = env("FAKE_OWNER_ISOLATION", "")
+    if cmd[:2] == ["/usr/bin/python3", "-"]:
+        sys.stdin.read()
+        verdict = env("FAKE_APT_VERDICT", "applied 2 -")
+        if verdict.startswith("applied"):
+            open(os.path.join(state, "applied-" + name), "w").write(str(count("restarts-" + name)))
+        say(verdict + "\n")
+    if cmd[:2] == ["/usr/bin/python3", "-c"] and "image.json" in cmd[2]:
+        say((built() if name.endswith("-b") else BUILD_ID) + "\n")
+    if cmd[:3] == ["dpkg-query", "-W", "-f"]:
+        has = has_package(name)
+        say("install ok installed" if has else "", 0 if has else 1)
+    if cmd == ["cat", HOME + "/generations/current"]:
+        say("1\n")
+    if cmd == ["test", "-e", HOME + "/harness/packages.toml"]:
+        say("", 0 if env("FAKE_PACKAGES_TOML") is not None else 1)
+    if cmd == ["cat", HOME + "/harness/packages.toml"]:
+        say(env("FAKE_PACKAGES_TOML", ""))
+    if cmd == ["cat", "/run/andromeda/packages-apply.json"]:
+        if name.endswith("-b"):  # the start of the image item 11 built
+            report, own, listed = env("FAKE_APT_REPORT", ""), built(), True
+        else:  # the restart after the change
+            report, own = env("FAKE_APT_RESTART_REPORT", ""), BUILD_ID
+            listed = {"listed": True, "unlisted": False}.get(report, env("FAKE_APT_AT") == "restart")
+        if report == "absent":
+            sys.stderr.write("cat: /run/andromeda/packages-apply.json: No such file or directory\n")
+            sys.exit(1)
+        say(json.dumps({"build_id": "20261101.9" if report == "stale" else own, "installed": [APT] if listed else [],
+                        "failed": [{"name": APT, "error": "x"}] if report == "failed" else []}))
     m2 = env("FAKE_M2") == "1"
     if cmd[:3] == ["andromeda", "--quiet", "whoami"]:
         say("", 0 if DAEMON else 1)
@@ -1021,7 +1115,8 @@ class ScriptTests(unittest.TestCase):
                         FAKE_LISA_VERSION=lock["lisa"]["version"], ANDROMEDA_TEST_PREFIX="unit",
                         ANDROMEDA_BOOT_DEADLINE_ARMED="1", FAKE_DAEMON="present")
         # The image once every boot step has landed, checked as hard as it will be.
-        self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present"}
+        self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present",
+                         "FAKE_APT_VERDICT": "applied 2 -"}
 
     def run_script(self, name, *args, **env):
         return subprocess.run([str(IMAGES / name), *args], capture_output=True, text=True,
@@ -1041,7 +1136,9 @@ class ScriptTests(unittest.TestCase):
         script = (IMAGES / "test-container-boot.sh").read_text()
         waiting = script
         for step, task in entries.items():
-            waiting = re.sub(rf"(?m)^WAITING_{step}=.*$", f"WAITING_{step}={task}", waiting, count=1)
+            # Each entry is there exactly once and takes the task.
+            waiting, replaced = re.subn(rf"(?m)^WAITING_{step}=''$", f"WAITING_{step}={task}", waiting)
+            self.assertEqual(replaced, 1, f"WAITING_{step}")
         self.assertNotEqual(waiting, script)
         copy = IMAGES / f".test-container-boot-waiting-{os.getpid()}.sh"
         copy.write_text(waiting)
@@ -1113,6 +1210,11 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("STATE_LAYOUT_HARNESS", result.stdout)
         self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending="
                       "RESTART_GENERATION,AUDIT_VERIFY," + DOCTOR_PENDING + ",STOP_AUDIT\n", result.stdout)
+        # Item 11 is a hard check: the package step (#378, #380) has landed,
+        # and the operator's change is allowed outright (T02 §4.10 row 3).
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_OK package=hello generation=2 asked=no installed_at=apply "
+                      "findings=-\n", result.stdout)
+        self.assertNotIn("APT_PACKAGES_PENDING", result.stdout)
         calls = self.calls()
         # The socket T04 §4.4 names, checked as a 0666 socket.
         self.assertTrue(any("/run/andromeda/andromedad.sock" in c and " stat " in f" {c} " for c in calls),
@@ -1170,7 +1272,8 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 "
                                         r"pending=STARTUP,HEALTH,DAEMON,STATE_LAYOUT_DAEMON,RESTART_GENERATION,"
-                                        r"AUDIT_VERIFY,STOP_EXIT,STOP_AUDIT$")
+                                        r"AUDIT_VERIFY,STOP_EXIT,STOP_AUDIT,APT_PACKAGES$")
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T06-15:no-andromedad\n", result.stdout)
         calls = self.calls()
         # Nothing asks andromedad while it waits, but doctor (offline).
         asked = [c.split(maxsplit=2)[2] for c in calls if c.startswith("exec") and c.split()[2:3] == ["andromeda"]]
@@ -1189,7 +1292,7 @@ class ScriptTests(unittest.TestCase):
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **self.complete)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for item in ["INIT", "STARTUP", "HEALTH", "PROCESSES", "DAEMON", "ACCOUNTS", "STATE_LAYOUT", "WORKSPACE",
-                     "STATELESS", "LISA_VERSION", "RESTART", "DOCTOR", "STOP"]:
+                     "STATELESS", "LISA_VERSION", "RESTART", "DOCTOR", "STOP", "APT_PACKAGES"]:
             self.assertRegex(result.stdout, rf"(?m)^ANDROMEDA_TEST_{item}_OK")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_OK status=8$")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_STARTUP_OBSERVED form=container seconds=[0-9.]+ "
@@ -1201,12 +1304,177 @@ class ScriptTests(unittest.TestCase):
         calls = self.calls()
         started = {call.split("--name ")[1].split()[0] for call in calls if call.startswith("run --detach")}
         volumes = {call.split()[-1] for call in calls if call.startswith("volume create")}
-        self.assertEqual(len(started), 3)
+        # a, the single-volume and the fresh container, and item 11's
+        # container of the image it built, on a's volumes.
+        self.assertEqual(len(started), 4)
         self.assertEqual(len(volumes), 5)
         for name in started:
             self.assertTrue(any(call.startswith("rm") and name in call for call in calls), name)
         for name in volumes:
             self.assertIn(f"volume rm --force {name}", calls)
+        built = [call.split(" -t ")[1].split()[0] for call in calls if call.startswith("build ")]
+        self.assertEqual(len(built), 1)
+        self.assertIn(f"image rm --force {built[0]}", calls)
+
+    # --- item 11: an [[apt]] package outlives the root filesystem ------------------
+
+    def boot_fails(self, needle, **env):
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(needle, result.stderr)
+        self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
+        return result
+
+    def test_apt_packages_restart_and_image_change(self):
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **self.complete)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_OK package=hello generation=2 asked=no installed_at=apply "
+                      "findings=-\n", result.stdout)
+        calls = self.calls()
+        # The change went in through the container's Python, with the
+        # current generation as its base and packages.toml naming hello.
+        change = next(c for c in calls if " /usr/bin/python3 - /run/andromeda/andromedad.sock " in c)
+        _, base, content = change.rsplit(" ", 2)
+        self.assertEqual(base, "1")
+        self.assertEqual(base64.b64decode(content).decode(), 'schema = 1\n\n[[apt]]\nname = "hello"\n')
+        # Restarted, then an image of another BUILD_ID started on a's volumes.
+        build = next(c for c in calls if c.startswith("build "))
+        self.assertIn("--network none", build)
+        self.assertIn("BUILD_ID=20261213.1-item11-", build)
+        b = next(c for c in calls if c.startswith("run --detach --name unit-boot-") and "-b " in c)
+        self.assertIn("unit-boot-", b.split()[-1])
+        self.assertTrue(b.split()[-1].endswith("-updated"), b)
+        for volume in ("-a-state:/var/lib/andromeda", "-a-ws:/workspace"):
+            self.assertIn(volume, b)
+        # a stops after the build and before b starts: never two on the volumes.
+        built_at, b_at = calls.index(build), calls.index(b)
+        self.assertTrue(any(c.startswith("stop ") and c.endswith("-a") for c in calls[built_at:b_at]))
+
+    def test_apt_packages_keeps_the_manifest_it_finds(self):
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64",
+                                 FAKE_PACKAGES_TOML='schema = 1\n\n[[apt]]\nname = "jq"\n', **self.complete)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        change = next(c for c in self.calls() if " /usr/bin/python3 - " in c)
+        self.assertEqual(base64.b64decode(change.rsplit(" ", 1)[1]).decode(),
+                         'schema = 1\n\n[[apt]]\nname = "jq"\n\n[[apt]]\nname = "hello"\n')
+        self.boot_fails("cannot make item 11's packages.toml",
+                        FAKE_PACKAGES_TOML='schema = 1\n[[apt]]\nname = "hello"\n', **self.complete)
+
+    def test_apt_packages_left_for_the_next_start(self):
+        # The package channel unavailable: the change leaves the package for
+        # the next start (package_next_start), so the restart's andromeda-init
+        # installs it; container b proves the reinstall again.
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **dict(
+            self.complete, FAKE_APT_AT="restart", FAKE_APT_VERDICT="applied 2 package_next_start"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_OK package=hello generation=2 asked=no installed_at=restart "
+                      "findings=package_next_start\n", result.stdout)
+
+    def test_apt_packages_installed_where_the_validation_said(self):
+        # No package_next_start, yet the apply left the package for the next
+        # start (a package step deferring with the channel available); and
+        # package_next_start, yet the apply installed it. Both fail, though
+        # the restart and container b would install the package all the same.
+        self.boot_fails("item 11's package was installed at restart (the apply did not install it), yet its "
+                        "validation findings (-) have no package_next_start, which says apply",
+                        **dict(self.complete, FAKE_APT_AT="restart", FAKE_APT_VERDICT="applied 2 -"))
+        result = self.boot_fails("item 11's package was installed at apply (the apply installed it), yet its "
+                                 "validation findings (package_next_start) have package_next_start, which says "
+                                 "restart", **dict(self.complete, FAKE_APT_VERDICT="applied 2 package_next_start"))
+        self.assertIn("the package channel changed between the propose", result.stderr)
+        # It fails before the image change.
+        self.assertFalse(any(c.startswith("build ") for c in self.calls()))
+        # Another finding beside it counts too.
+        self.boot_fails("have no package_next_start", **dict(
+            self.complete, FAKE_APT_AT="restart", FAKE_APT_VERDICT="applied 2 package_network"))
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **dict(
+            self.complete, FAKE_APT_AT="restart", FAKE_APT_VERDICT="applied 2 package_network,package_next_start"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def assert_partial(self, result):
+        """Exit 0, never OK: the last line is _PARTIAL."""
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.splitlines()[-1].startswith("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL "),
+                        result.stdout)
+
+    def test_apt_packages_pending_while_the_package_step_waits(self):
+        # The table before #378 and #380, on a copy: the apply of the approved
+        # change refused not_wired, by the applier or by its package part.
+        for part in ("applier", "packages"):
+            self.forget()
+            result = self.run_with_waiting({"PACKAGE_STEP": "T08-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                           FAKE_APT_VERDICT=f"no-package-step {part}")
+            self.assert_partial(result)
+            self.assertIn(f"ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T08-10:no-package-step:{part}\n",
+                          result.stdout)
+            self.assertIn("APT_PACKAGES", result.stdout.splitlines()[-1])
+            self.assertFalse(any(c.startswith("build ") for c in self.calls()))
+
+    def test_apt_packages_entries_never_outlive_their_steps(self):
+        # On a copy with the entry restored: the change applied while
+        # WAITING_PACKAGE_STEP is set.
+        self.forget()
+        result = self.run_with_waiting({"PACKAGE_STEP": "T08-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="applied 2 -")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("the package change applied, yet WAITING_PACKAGE_STEP is set", result.stderr)
+        self.assertIn("clear WAITING_PACKAGE_STEP", result.stderr)
+        self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
+
+    def test_apt_packages_a_change_that_asks_fails(self):
+        # Under full principal separation the operator's change is allowed
+        # outright (T02 §4.10 row 3); one that asks is not this posture's, so
+        # it fails, waiting entry or not, instead of being approved.
+        self.boot_fails("item 11's change asks a person (approval a1)", **dict(self.complete, FAKE_APT_VERDICT="asked a1"))
+        self.forget()
+        result = self.run_with_waiting({"PACKAGE_STEP": "T08-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="asked a1")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("T02 §4.10 row 3", result.stderr)
+        self.assertIn("approve the change (andromeda approvals)", result.stderr)
+
+    def test_apt_packages_fails_once_the_steps_are_cleared(self):
+        # Cleared in the script itself (#378, #380), not only by
+        # ANDROMEDA_BOOT_WAITING=none.
+        self.boot_fails("andromedad has no package step", FAKE_DAEMON="present",
+                        FAKE_APT_VERDICT="no-package-step applier")
+        self.boot_fails("andromedad has no package step", **dict(self.complete, FAKE_APT_VERDICT="no-package-step packages"))
+        self.boot_fails("item 11's change failed: POST /v2/changes/c1/apply applied generation 2 unverified "
+                        "(verification_unrecovered)", **dict(self.complete, FAKE_APT_VERDICT=(
+                            "problem POST /v2/changes/c1/apply applied generation 2 unverified "
+                            "(verification_unrecovered): packages.present: not installed")))
+        self.boot_fails("item 11's change gave no verdict", **dict(self.complete, FAKE_APT_VERDICT="huh"))
+        # A verdict of the approval path this test no longer takes.
+        self.boot_fails("item 11's change gave no verdict", **dict(self.complete, FAKE_APT_VERDICT="no-approvals-api"))
+
+    def test_apt_packages_adversarial(self):
+        self.boot_fails("hello is installed before item 11's change", FAKE_APT_BASELINE="installed", **self.complete)
+        self.boot_fails("hello is not installed after the restart", FAKE_APT_RESTART="missing", **self.complete)
+        self.boot_fails("already has hello: the image change would prove nothing",
+                        FAKE_APT_UPDATED="installed", **self.complete)
+        self.boot_fails("hello is not installed after starting", FAKE_APT_IMAGE="missing", **self.complete)
+        for report in ("stale", "failed"):
+            self.boot_fails("-b does not show this start's install of hello", FAKE_APT_REPORT=report, **self.complete)
+        self.boot_fails("wrote no /run/andromeda/packages-apply.json", FAKE_APT_REPORT="absent", **self.complete)
+        self.boot_fails("build unit-boot-", FAKE_BUILD_FAIL="1", **self.complete)
+        # The restart after an apply that installed the package: andromeda-init
+        # found it there (the root filesystem kept it), for this image.
+        for report in ("listed", "stale", "failed"):
+            self.boot_fails("-a does not show this start finding hello already installed",
+                            FAKE_APT_RESTART_REPORT=report, **self.complete)
+        self.boot_fails("wrote no /run/andromeda/packages-apply.json in unit-boot-",
+                        FAKE_APT_RESTART_REPORT="absent", **self.complete)
+        # Left for the next start: that start's andromeda-init installed it.
+        later = dict(self.complete, FAKE_APT_AT="restart", FAKE_APT_VERDICT="applied 2 package_next_start")
+        for report in ("unlisted", "stale", "failed"):
+            self.boot_fails("-a does not show this start's install of hello", FAKE_APT_RESTART_REPORT=report, **later)
+        self.boot_fails("hello is not installed after the restart (generation 2, installed at restart)",
+                        FAKE_APT_RESTART="missing", **later)
 
     def test_boot_with_the_m2_commands(self):
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1", **self.complete)
@@ -1612,6 +1880,149 @@ class ContainerStartGateTests(unittest.TestCase):
             container_start_problem(cleared.replace("WAITING_DAEMON=''", "WAITING_STEP5=T06-15"), enforced)
         with self.assertRaisesRegex(ValueError, "container-start wired to"):
             container_start_problem(self.script, enforced.replace('name = "container-start"', 'name = "start"'))
+
+
+
+class AptChangeTests(unittest.TestCase):
+    """Item 11's change as the container's Python makes it (APT_CHANGE in
+    test-container-boot.sh), against a fake control socket that answers the
+    apply as main does: by the change's state first (an `awaiting_approval`
+    change is refused 422 approval_required), then by the applier (503
+    not_wired), changes.rs `apply`."""
+
+    # Under full principal separation the operator's change is allowed
+    # outright (T02 §4.10 row 3): proposed `approved`.
+    CHANGE = {"id": "c1", "digest": "d1", "state": "approved", "decision": {"effect": "allow"}}
+    APPLIED = {"change": {"state": "applied", "result": {"generation": 2, "previous": 1}, "validation": {"findings": []}}}
+    NOT_WIRED = {"error": "apply_unavailable", "details": {"reason": "not_wired"}}
+    WANTS_APPROVAL = {"error": "approval_required"}
+
+    @classmethod
+    def setUpClass(cls):
+        script = (IMAGES / "test-container-boot.sh").read_text()
+        cls.code = re.search(r"(?ms)^APT_CHANGE='\n(.*?)\n'$", script).group(1)
+
+    def serve(self, routes):
+        """A control socket answering `routes`: {(method, path): (status,
+        body) or a list of them, one per call}; anything else is 404."""
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self):
+                length = int(self.headers.get("content-length") or 0)
+                seen.append((self.command, self.path, json.loads(self.rfile.read(length)) if length else None))
+                found = routes.get((self.command, self.path), (404, {"error": "not_found"}))
+                status, doc = found.pop(0) if isinstance(found, list) else found
+                data = json.dumps(doc).encode()
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = answer
+
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "s")
+        server = socketserver.ThreadingUnixStreamServer(path, Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(shutil.rmtree, tmp)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return path, seen
+
+    def change(self, routes):
+        path, seen = self.serve(routes)
+        content = base64.b64encode(b'schema = 1\n\n[[apt]]\nname = "hello"\n').decode()
+        out = subprocess.run([sys.executable, "-", path, "1", content], input=self.code, capture_output=True,
+                             text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.strip(), seen
+
+    def routes(self, change=None, apply=None):
+        """The change as proposed, and the apply's answer for an approved
+        one; an `awaiting_approval` change's apply is refused 422 first."""
+        change = dict(self.CHANGE) if change is None else change
+        record = change.get("change", change)
+        if record.get("state") == "awaiting_approval":
+            apply = (422, self.WANTS_APPROVAL)
+        return {("POST", "/v2/changes"): (201, change if "change" in change else {"change": change}),
+                ("POST", "/v2/changes/c1/apply"): apply or (200, self.APPLIED)}
+
+    def test_allowed_outright_and_applied(self):
+        verdict, seen = self.change(self.routes())
+        self.assertEqual(verdict, "applied 2 -")
+        self.assertEqual([(m, p) for m, p, _ in seen], [("POST", "/v2/changes"), ("POST", "/v2/changes/c1/apply")])
+        proposal = seen[0][2]
+        self.assertEqual(proposal["base_generation"], 1)
+        self.assertEqual(proposal["operations"], [{
+            "op": "put", "domain": "andromeda", "path": "packages.toml", "mode": "0644",
+            "content_b64": base64.b64encode(b'schema = 1\n\n[[apt]]\nname = "hello"\n').decode()}])
+        # The apply route's field (change_routes::ApplyBody).
+        self.assertEqual(seen[1][2], {"expected_digest": "d1"})
+
+    def test_the_findings_are_printed(self):
+        later = {"change": dict(self.APPLIED["change"], validation={"findings": [
+            {"code": "package_next_start"}, {"code": "package_network"}]})}
+        verdict, _ = self.change(self.routes(apply=(200, later)))
+        self.assertEqual(verdict, "applied 2 package_next_start,package_network")
+
+    def test_a_change_that_asks(self):
+        # Not applied, and no approval looked at: the shell fails it. The
+        # fake socket would refuse its apply 422 before the applier, as main.
+        asks = dict(self.CHANGE, state="awaiting_approval", decision={"effect": "ask", "approval": "a1"})
+        verdict, seen = self.change(self.routes(change=asks, apply=(503, self.NOT_WIRED)))
+        self.assertEqual(verdict, "asked a1")
+        self.assertEqual([(m, p) for m, p, _ in seen], [("POST", "/v2/changes")])
+
+    def test_no_package_step(self):
+        # Only an approved change gets as far as the applier (changes.rs).
+        verdict, _ = self.change(self.routes(apply=(503, self.NOT_WIRED)))
+        self.assertEqual(verdict, "no-package-step applier")
+        part = dict(self.NOT_WIRED, details={"reason": "not_wired", "part": "packages"})
+        verdict, seen = self.change(self.routes(apply=(503, part)))
+        self.assertEqual(verdict, "no-package-step packages")
+        self.assertEqual([(m, p) for m, p, _ in seen], [("POST", "/v2/changes"), ("POST", "/v2/changes/c1/apply")])
+
+    def test_applied_unverified_is_a_problem(self):
+        # changes.rs `activated`: applied, its generation current but not
+        # verified (verification_unrecovered).
+        unverified = {"change": {"state": "applied", "validation": {"findings": []}, "result": {
+            "generation": 2, "previous": 1, "verified": False, "code": "verification_unrecovered",
+            "message": "packages.present: not installed: apt:hello"}}}
+        verdict, _ = self.change(self.routes(apply=(200, unverified)))
+        self.assertEqual(verdict, "problem POST /v2/changes/c1/apply applied generation 2 unverified "
+                                  "(verification_unrecovered): packages.present: not installed: apt:hello")
+        # `verified: true` (or absent) is the verified case.
+        verified = {"change": dict(unverified["change"], result={"generation": 2, "previous": 1, "verified": True})}
+        verdict, _ = self.change(self.routes(apply=(200, verified)))
+        self.assertEqual(verdict, "applied 2 -")
+
+    def test_the_record_unwrapped_or_not(self):
+        # The route wraps the record ({"change": ...}); a bare one is read too.
+        path, seen = self.serve({("POST", "/v2/changes"): (201, self.CHANGE),
+                                 ("POST", "/v2/changes/c1/apply"): (200, self.APPLIED)})
+        content = base64.b64encode(b"x").decode()
+        out = subprocess.run([sys.executable, "-", path, "1", content], input=self.code, capture_output=True,
+                             text=True, timeout=60)
+        self.assertEqual(out.stdout.strip(), "applied 2 -", out.stderr)
+        self.assertEqual(len(seen), 2)
+
+    def test_problems(self):
+        for routes, needle in [
+            ({("POST", "/v2/changes"): (422, {"error": "invalid_change"})}, "POST /v2/changes answered 422"),
+            (self.routes(change=dict(self.CHANGE, state="rejected")), "POST /v2/changes answered 201"),
+            (self.routes(apply=(409, {"error": "recovery_pending"})), "POST /v2/changes/c1/apply answered 409"),
+            (self.routes(apply=(422, {"error": "invalid_change", "details": {"reason": "verification_failed"}})),
+             "POST /v2/changes/c1/apply answered 422"),
+            (self.routes(apply=(200, {"change": {"state": "applying"}})), "POST /v2/changes/c1/apply answered 200"),
+        ]:
+            verdict, _ = self.change(routes)
+            self.assertTrue(verdict.startswith("problem "), verdict)
+            self.assertIn(needle, verdict)
 
 
 if __name__ == "__main__":

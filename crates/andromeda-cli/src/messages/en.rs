@@ -142,6 +142,10 @@ fn code(code: Code) -> &'static str {
             "No sandbox backend is available and degrading is not allowed: see `andromeda \
              doctor`."
         }
+        Code::ToolHomeUnavailable => {
+            "The tool account's home (<workspace>/.home) is not usable, so no executor run can \
+             start: `andromeda doctor` says why and how to fix it."
+        }
         Code::ApplyUnavailable => {
             "The approved change cannot take effect right now; it stays approved."
         }
@@ -520,6 +524,30 @@ fn list_or_none(items: Option<&[String]>) -> String {
     }
 }
 
+/// The note on a factory update's count when it had no earlier list.
+fn inexact(exact: bool) -> &'static str {
+    if exact {
+        ""
+    } else {
+        " (the update had no earlier factory list, so this may count files it did not change)"
+    }
+}
+
+/// The note when a later generation is current: what the update did then.
+fn later(since: Option<u64>) -> String {
+    since.map_or_else(String::new, |now| {
+        format!(
+            "; that was then: generation {now} is current now, and whether they still differ is \
+             not checked"
+        )
+    })
+}
+
+/// A number, or "unknown".
+fn known(value: Option<u64>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |v| v.to_string())
+}
+
 fn or_unknown(value: Option<&str>) -> &str {
     value.unwrap_or("unknown")
 }
@@ -751,16 +779,21 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::SetupNeedsApproval {
             change,
             reasons,
-            withdrawn,
+            approval,
+            again,
             stored,
             enabling,
         } => {
-            let state = if *withdrawn {
-                "it was withdrawn"
+            let earlier = if *again {
+                " The same change was already waiting from an earlier run, so this run's copy was \
+                 withdrawn."
             } else {
-                "it could not be withdrawn and waits for an approval, but approving it applies \
-                 nothing"
+                ""
             };
+            let approve = approval.as_ref().map_or_else(
+                || "the change's approval (`andromeda approvals list` shows it)".to_owned(),
+                |approval| format!("it with `andromeda approvals approve {approval}`"),
+            );
             let why = enabling.as_ref().map_or_else(String::new, |provider| {
                 format!(
                     " Enabling {provider} is a Ring 1 loosening, which T02 lets through without \
@@ -768,13 +801,14 @@ fn keys(message: &KeysMsg) -> String {
                 )
             });
             let kept = if *stored {
-                "The key is stored; the routes are unchanged."
+                "The key is stored; the routes change once the change is applied."
             } else {
-                "The routes are unchanged."
+                "The routes change once the change is applied."
             };
             format!(
-                "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
-                 does not give a change yet: {state}.{why} {kept}"
+                "andromedad asks for an approval of change {change} ({reasons}); the change is left \
+                 waiting.{earlier}{why} Approve {approve}, then apply it with `andromeda change apply \
+                 {change}`. {kept}"
             )
         }
         KeysMsg::SetupRefused {
@@ -822,7 +856,8 @@ fn keys(message: &KeysMsg) -> String {
                 "Enabling the provider replaces the whole of models/providers.toml, and the \
                  preview of change {change} would remove settings from it, not only comments (or could not be read): \
                  setup does not replace a file that holds more than the factory's. {state}; \
-                 nothing was applied.{kept}"
+                 nothing was applied.{kept} To enable the provider, change models/providers.toml \
+                 with `andromeda change propose`."
             )
         }
         KeysMsg::SetupSuperseded { change } => format!(
@@ -868,8 +903,8 @@ fn keys(message: &KeysMsg) -> String {
             format!("  {index}) {display:<24} {id}{hint}")
         }
         KeysMsg::WizardEnableNeedsApproval { separation } => format!(
-            "With principal separation {separation}, enabling a provider needs an approval, which \
-             setup cannot give yet: a change that enables one is withdrawn (exit 5)."
+            "With principal separation {separation}, enabling a provider needs an approval: setup \
+             leaves that change waiting and says how to approve and apply it (exit 6)."
         ),
         KeysMsg::WizardKeepsKey { name } => format!("{name} is kept as it is."),
         KeysMsg::WizardKeyNotDeleted { name } => {
@@ -925,13 +960,14 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::WizardEnded { stored } => if stored.is_empty() { "Stopped: nothing was stored and no routes were written. Run andromeda setup again to continue.".to_owned() } else { format!("Stopped: the keys stored stay ({}); no routes were written. Run andromeda setup again to choose the default model.", stored.join(", ")) },
         KeysMsg::WizardCannotEnablePriced { provider } => format!(
             "{provider} cannot be enabled here: models/providers.toml turns pricing on \
-             ([pricing]), and setup would replace that whole file."
+             ([pricing]), and setup would replace that whole file. Enable it with a change to \
+             models/providers.toml instead (`andromeda change propose`)."
         ),
         KeysMsg::WizardViewsDiffer { providers, routes } => format!(
             "andromedad's providers (generation {providers}) and routes (generation {routes}) come \
              from different generations: run andromeda setup again."
         ),
-        KeysMsg::WizardCannotEnable { provider } => format!("{provider} cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite."),
+        KeysMsg::WizardCannotEnable { provider } => format!("{provider} cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite. Enable it with a change to models/providers.toml instead (`andromeda change propose`)."),
         KeysMsg::WizardMenuPrompt => "Choose: ".to_owned(),
         KeysMsg::WizardMenu => "1) add a provider  2) change the default model  3) test every key  q) quit".to_owned(),
         KeysMsg::WizardCurrentProvider { id, key, enabled } => format!("  {id:<12} {}{}", if *key { "key stored" } else { "no key" }, if *enabled { "" } else { " · not enabled" }),
@@ -1214,6 +1250,10 @@ fn approvals(message: &ApprovalsMsg) -> String {
         }
         ApprovalsMsg::Approved { scope, seq } => format!("Approved ({scope}).{}", seq_text(*seq)),
         ApprovalsMsg::Denied { seq } => format!("Denied.{}", seq_text(*seq)),
+        ApprovalsMsg::Withdrawn { id } => format!(
+            "Cancelled {id}: withdrawn without a decision, so whatever waited for it is refused \
+             and nothing was granted (audited as approval.cancelled)."
+        ),
         ApprovalsMsg::Replaced => "The approval changed after it was shown (andromedad has \
                                    another digest for it); look at it again."
             .to_owned(),
@@ -1860,6 +1900,30 @@ fn doctor(message: &DoctorMsg) -> String {
             Some(service) => format!("in safe mode (because of {service})"),
             None => "in safe mode".to_owned(),
         },
+        DoctorMsg::SafeModeNeedsPerson {
+            service,
+            from,
+            to,
+            why,
+        } => {
+            let number = |n: &Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let held = service.as_deref().unwrap_or("its service");
+            format!(
+                "in safe mode{}: going back from generation {} to generation {} needs a \
+                 person{}. Online: `andromeda gen rollback {to}`; with andromedad stopped: \
+                 `sudo andromeda rescue rollback --to {to}`, then `sudo andromeda rescue \
+                 clear-safe-mode`, then start andromedad; to retry the current generation: \
+                 `andromeda services restart {held}`",
+                service
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!(" (because of {s})")),
+                number(from),
+                number(to),
+                why.as_deref()
+                    .map_or_else(String::new, |why| format!(": {why}")),
+                to = number(to),
+            )
+        }
         DoctorMsg::ProvidersOk { providers } => {
             format!("the last probe passed: {}", list(providers))
         }
@@ -1888,6 +1952,285 @@ fn doctor(message: &DoctorMsg) -> String {
             }
             line
         }
+        DoctorMsg::McpServersNone => "no third-party MCP server is configured for LISA".to_owned(),
+        DoctorMsg::McpServersUnreported { plugins } => format!(
+            "andromedad did not say whether {} configure(s) MCP servers (an andromedad from \
+             before `mcp_servers`)",
+            plugins.join(", ")
+        ),
+        DoctorMsg::McpServersUnsandboxed {
+            servers,
+            unnamed,
+            unreported,
+        } => {
+            let mut line = if servers.is_empty() {
+                String::from("LISA has third-party MCP configuration")
+            } else {
+                format!(
+                    "{} third-party MCP server(s): {}",
+                    servers.len(),
+                    servers.join(", ")
+                )
+            };
+            if !unnamed.is_empty() {
+                let _ = write!(
+                    line,
+                    "{} {} (servers not named here)",
+                    if servers.is_empty() {
+                        " in"
+                    } else {
+                        "; also in"
+                    },
+                    unnamed.join(", ")
+                );
+            }
+            if !unreported.is_empty() {
+                let _ = write!(
+                    line,
+                    "; andromedad did not say about {}",
+                    unreported.join(", ")
+                );
+            }
+            line.push_str(
+                ". In this version they are not sandboxed by the executor: a local server runs \
+                 as LISA's own child with LISA's privileges, network and environment, the model \
+                 gateway token and LISA_WEB_TOKEN included, until `andromeda mcp wrap` (v0.2.x); \
+                 their results taint the session",
+            );
+            line
+        }
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+            since,
+            exact,
+        } => {
+            let more = if *unlisted == 0 {
+                String::new()
+            } else {
+                format!(" and {unlisted} more")
+            };
+            format!(
+                "the image update to generation {} kept the overlay's content in {count} file(s) \
+                 over the newer factory version: {}{more}{}{}; review them against the new defaults \
+                 (`andromeda rescue reset-routes` takes the factory's model routes)",
+                known(*generation),
+                paths.join(", "),
+                inexact(*exact),
+                later(*since)
+            )
+        }
+        DoctorMsg::FactoryCounted {
+            generation,
+            count,
+            since,
+            exact,
+        } => format!(
+            "the image update to generation {} kept the overlay's content in {count} file(s) over \
+             the newer factory version{}{}; the operator's `andromeda doctor` names them",
+            known(*generation),
+            inexact(*exact),
+            later(*since)
+        ),
+        DoctorMsg::FactoryOverlayDropped {
+            generation,
+            previous,
+            reason,
+        } => {
+            let why = reason
+                .as_ref()
+                .map_or_else(String::new, |r| format!(": {r}"));
+            let earlier = previous.map_or_else(
+                || "an earlier generation".to_owned(),
+                |p| format!("generation {p}"),
+            );
+            format!(
+                "the image update (generation {}) dropped the overlay, which did not pass the \
+                 check on the new factory layer{why}; every overlay file is the factory's now. \
+                 The overlay is still in {earlier}: once what failed is fixed, roll back to it",
+                known(*generation)
+            )
+        }
+        DoctorMsg::FactoryKept { generation } => format!(
+            "the latest factory layer (generation {}) kept no overlay over a file it changed",
+            known(*generation)
+        ),
+        DoctorMsg::FactoryNoUpdate => "no image update recorded".to_owned(),
+        DoctorMsg::FactoryPruned => "neither an image update nor the first start is in what the \
+                                     audit log still holds: older records were pruned, so what an \
+                                     image update kept is not known"
+            .to_owned(),
+        DoctorMsg::FactoryNotRecent { looked } => format!(
+            "no image update among the latest {looked} generation activations; older ones were \
+             not read"
+        ),
+        DoctorMsg::FactoryNotRecorded => {
+            "this andromedad does not record what an image update kept".to_owned()
+        }
+        DoctorMsg::GenerationUnverified { current } => format!(
+            "generation {current}, or a failed generation it was built on, did not pass \
+             verification: a person must act. `andromeda gen show {current}` shows its source and \
+             the failed checks, and `andromeda gen list` marks which generation failed \
+             verification. After a change or a rollback: `andromeda gen rollback \
+             --last-good`, or approve a change that fixes it. After a factory (image) update a \
+             rollback does not help: approve a fix on the current generation, or follow F07 \
+             §4.1 (`sudo andromeda rescue factory-reset --level harness` and reapply the fix, or \
+             go back to the previous image)"
+        ),
+        DoctorMsg::GenerationUnreported { current } => format!(
+            "generation {current}: andromedad did not report its verification state (possibly an \
+             older andromedad)"
+        ),
+        DoctorMsg::DriftUnreverted {
+            since,
+            from,
+            count,
+            recorded,
+            more,
+        } => {
+            let mut shown = match recorded.len() {
+                0 => String::new(),
+                n if n <= 5 => format!(
+                    "; the most recent recorded failures: {}",
+                    recorded.join(", ")
+                ),
+                n => format!(
+                    "; the most recent recorded failures: {} and {} more",
+                    recorded[..5].join(", "),
+                    n - 5
+                ),
+            };
+            if *more && !recorded.is_empty() {
+                shown.push_str(" (the audit may hold more)");
+            }
+            format!(
+                "drift handling escalated{}: {count} protected place(s) could not be put back or \
+                 checked{shown}. A person must act. `andromeda audit query --kind \
+                 drift.reverted{}` lists them (the records with `failed`, and why; a code rather \
+                 than a path is a scan that could not run, and andromedad's log says what it \
+                 needs). Put them back by hand (a tree the kernel cannot walk: `sudo andromeda \
+                 rescue fix-perms`) and the next drift scan clears this, or adopt the change \
+                 through `andromeda change propose --from <DIR> --title <TEXT>` and its approval",
+                since
+                    .as_deref()
+                    .map(|since| format!(" since {since}"))
+                    .unwrap_or_default(),
+                from.as_deref()
+                    .map(|from| format!(" --since {from}"))
+                    .unwrap_or_default()
+            )
+        }
+        DoctorMsg::DriftEscalated {
+            since,
+            unreverted,
+            truncated,
+        } => {
+            let count = |n: &Option<u64>| {
+                n.map_or_else(|| "an unknown number of".to_owned(), |n| n.to_string())
+            };
+            format!(
+                "drift handling escalated{}: {} place(s) could not be put back or checked, and \
+                 the last scan stopped at {} place(s). The drift.reverted records name the paths \
+                 that failed to revert; andromedad's log says why",
+                since
+                    .as_deref()
+                    .map(|since| format!(" since {since}"))
+                    .unwrap_or_default(),
+                count(unreverted),
+                count(truncated)
+            )
+        }
+        DoctorMsg::DriftNotVerified => "no drift scan has completed since andromedad started: \
+                                        it started moments ago, or its scans fail (see its log)"
+            .to_owned(),
+        DoctorMsg::DriftUnreadable => "andromedad does not report when it last scanned for \
+                                       drift in a form this CLI reads"
+            .to_owned(),
+        DoctorMsg::DriftPeriodUnknown { at } => format!(
+            "last scan {at}, but andromedad does not report its scan period, so whether that is \
+             recent cannot be judged"
+        ),
+        DoctorMsg::DriftStale {
+            since,
+            interval_seconds,
+        } => format!(
+            "drift scan stale since {since}: none completed for over two scan periods \
+             ({interval_seconds}s); see andromedad's log"
+        ),
+        DoctorMsg::DriftChecked { at } => format!("last scan {at}"),
+        DoctorMsg::ToolHomeReady => {
+            "the tool account's home is in place: a directory owned by agent, not writable by \
+             its group or by others"
+                .to_owned()
+        }
+        DoctorMsg::ToolHomeUnusable { reason } => {
+            let refused = "every executor run (agent commands, `andromeda exec`, package \
+                           steps) is refused with 503 tool_home_unavailable";
+            let home = "the tool account's home (<workspace>/.home; /workspace/.home by default)";
+            let restart = "restart the container (in a VM, `systemctl restart \
+                           andromeda-prepare.service`, or reboot)";
+            match reason.as_str() {
+                "missing" => format!(
+                    "{home} is missing: {refused}. To create it, {restart}: andromeda-init \
+                     creates it, owned by agent, mode 0700, once the workspace is mounted \
+                     (restarting andromedad alone does not). Where nothing runs andromeda-init, \
+                     create it as the tool account: `sudo -u agent mkdir -m 0700 \
+                     <workspace>/.home` (no root, and it fails rather than follow a link)"
+                ),
+                "not_a_directory" => format!(
+                    "{home} is not a directory (a file or a link): {refused}. andromeda-init \
+                     refuses to start with it: remove or rename the file or link at that path, \
+                     then {restart}, and andromeda-init creates the directory"
+                ),
+                _ => format!(
+                    "andromedad cannot inspect {home} (a permission or I/O error): {refused}. A \
+                     restart alone does not fix this: check the permissions and mounts of the \
+                     workspace volume (andromedad's account must be able to search the \
+                     workspace; its log has the error)"
+                ),
+            }
+        }
+        DoctorMsg::ToolHomeWrongOwner => "the tool account's home (<workspace>/.home; \
+                                          /workspace/.home by default) is owned by another \
+                                          account, which could plant files tool runs read: \
+                                          every executor run (agent commands, `andromeda \
+                                          exec`, package steps) is refused with 503 \
+                                          tool_home_unavailable. Inspect it, then move it \
+                                          aside or remove it, and restart the container (in \
+                                          a VM, `systemctl restart \
+                                          andromeda-prepare.service`, or reboot): \
+                                          andromeda-init creates a fresh one (it takes over \
+                                          only an empty \
+                                          one and refuses a non-empty one). Do not chown it: \
+                                          that would keep any files planted inside"
+            .to_owned(),
+        DoctorMsg::ToolHomeInsecureMode => "the tool account's home (<workspace>/.home; \
+                                       /workspace/.home by default) is writable by its group \
+                                       or by others, who could plant files tool runs read: \
+                                       every executor run (agent commands, `andromeda exec`, \
+                                       package steps) is refused with 503 \
+                                       tool_home_unavailable. Inspect it, then move it aside \
+                                       or remove it, and restart the container (in a VM, \
+                                       `systemctl restart andromeda-prepare.service`, or \
+                                       reboot): andromeda-init creates a fresh one, mode \
+                                       0700. Do not chmod it: that would keep \
+                                       any files planted inside"
+            .to_owned(),
+        DoctorMsg::ToolHomeUnknown { code } => {
+            format!(
+                "andromedad reports the tool account's home as {code}, which this CLI does not know"
+            )
+        }
+        DoctorMsg::ToolHomeExecutorClosed => "the executor is not open: no executor run can \
+                                              start, and the tool account's home was not \
+                                              checked (andromedad's log says why)"
+            .to_owned(),
+        DoctorMsg::ToolHomeNotReported => "andromedad does not report the tool account's home \
+                                           (older than release item 57, which a missing home \
+                                           broke): update it"
+            .to_owned(),
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,
@@ -1920,8 +2263,8 @@ fn doctor(message: &DoctorMsg) -> String {
             since.as_deref().unwrap_or("an unknown time")
         ),
         DoctorMsg::AdoptionFailedInForce => "drift adoption is held: a generation whose \
-                                             verification failed is in force (roll it back or \
-                                             approve a fix)"
+                                             verification failed is in force (the generation \
+                                             check says what to do)"
             .to_owned(),
         DoctorMsg::AdoptionUnknown { code } => {
             format!("drift adoption is held for a reason this CLI does not know: {code}")
@@ -2668,6 +3011,19 @@ fn session(message: &SessionMsg) -> String {
         SessionMsg::NoSession => {
             "cannot read andromedad's answer: it has no `session` object".to_owned()
         }
+        SessionMsg::ListHeader => {
+            "SESSION\tORIGIN\tMODE\tTAINT\tPARENT\tGENERATION\tCREATED\tEXPIRES".to_owned()
+        }
+        SessionMsg::NoneOpen => "No session is open.".to_owned(),
+        SessionMsg::NoSessionList => {
+            "cannot read andromedad's answer: it has no `sessions` list".to_owned()
+        }
+        SessionMsg::TaintCell { tainted } => match tainted {
+            Some(true) => "tainted",
+            Some(false) => "clean",
+            None => "?",
+        }
+        .to_owned(),
     }
 }
 
@@ -2915,6 +3271,65 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::AuditBroken { error } => {
             format!("The audit chain does not verify: {error}. Nothing was changed.")
         }
+        RescueMsg::SessionsChecked {
+            sessions,
+            records,
+            broken,
+        } => {
+            if *broken == 0 {
+                format!("Session logs: {sessions} session(s), {records} record(s) verified: intact.")
+            } else {
+                format!(
+                    "Session logs: {sessions} session(s), {records} record(s) verified; {broken} \
+                     log(s) broken:"
+                )
+            }
+        }
+        RescueMsg::SessionBroken { session, code } => format!(
+            "  session {session}: {} ({})",
+            super::broken_log_code(*code),
+            session_code_en(*code)
+        ),
+        RescueMsg::SessionsTorn { sessions } => format!(
+            "{} log(s) end with an incomplete record, a write in progress or a torn tail startup \
+             recovery cuts (not damage, not verified): {}",
+            sessions.len(),
+            sessions.join(", ")
+        ),
+        RescueMsg::SidecarsMissing { count } => format!(
+            "{count} call-index file(s) missing (informational): an open session's are \
+             rewritten at its next start or when a lookup falls back to a full scan; a closed \
+             session's are not. Sessions closed before the call index never had them and are \
+             not counted."
+        ),
+        RescueMsg::IndexMismatch {
+            session,
+            block,
+            expected,
+            found,
+        } => {
+            let found = found.map_or_else(
+                || "the file holds no whole number of IDs or cannot be read".to_owned(),
+                |f| format!("{f} found"),
+            );
+            format!(
+                "The call index of session {session}, block {block}, does not match its log \
+                 ({expected} ID(s) expected, {found}). Informational: the log is intact. An open \
+                 session's file is rewritten at its next start or when a lookup falls back to a \
+                 full scan; a closed session's is never rewritten, and a file for no block is \
+                 never removed."
+            )
+        }
+        RescueMsg::SessionsKeyUnreadable { error } => format!(
+            "Cannot read the kernel's verifying key (kernel/keys/signing.key): {error}. No session \
+             log was verified."
+        ),
+        RescueMsg::SessionsUnreadable { error } => {
+            format!("Cannot list the session logs: {error}. No session log was verified.")
+        }
+        RescueMsg::SessionsNotIntact { broken, sessions } => {
+            format!("{broken} of {sessions} session log(s) do not verify. Nothing was changed.")
+        }
         RescueMsg::NothingToClear {
             target: RescueTarget::Stop,
         } => "There is no emergency stop to clear.".to_owned(),
@@ -3053,19 +3468,24 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RoutesOnlineNeedsApproval {
             change,
             reasons,
-            withdrawn,
+            approval,
+            again,
         } => {
-            let state = if *withdrawn {
-                "it was withdrawn"
+            let earlier = if *again {
+                " The same change was already waiting from an earlier run, so this run's copy was \
+                 withdrawn."
             } else {
-                "it could not be withdrawn and waits for an approval, but approving it applies \
-                 nothing"
+                ""
             };
+            let approve = approval.as_ref().map_or_else(
+                || "the change's approval (`andromeda approvals list` shows it)".to_owned(),
+                |approval| format!("it with `andromeda approvals approve {approval}`"),
+            );
             format!(
-                "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
-                 does not give a change yet (it cannot check a change's digest): {state}. Nothing \
-                 was applied. To reset the routes, stop andromedad (restart the container, or \
-                 `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`."
+                "andromedad asks for an approval of change {change} ({reasons}); the change is left \
+                 waiting and nothing was applied.{earlier} Approve {approve}, then apply it with \
+                 `andromeda change apply {change}`. Or stop andromedad (restart the container, or \
+                 `systemctl stop andromedad`) and run `sudo andromeda rescue reset-routes`."
             )
         }
         RescueMsg::RoutesOnlineUnclear {
@@ -3747,5 +4167,20 @@ fn console_act(message: &ConsoleMsg) -> String {
             " No confirmation code could be made: nothing can be approved".to_owned()
         }
         _ => String::new(),
+    }
+}
+
+pub(super) fn session_code_en(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "a record does not hash the one before it",
+        C::SeqGap => "records are missing, repeated or out of order",
+        C::InvalidRecord => "a line continues the chain but is not a session record",
+        C::UnreadableLine => "a line that is not JSON has records after it",
+        C::FoldError => "the records do not make one session",
+        C::MissingLog => "its checkpoint is there and its log is not",
+        C::SetAside => "it was set aside as corrupt earlier (kept as events.corrupt.jsonl)",
+        C::Unreadable => "the log could not be read",
+        C::SignatureInvalid => "an envelope or grant does not carry this kernel's signature",
     }
 }

@@ -861,6 +861,7 @@ pub enum SessionError {
   判定时刻、判定时信封的代际与姿态摘要、`consumed_by`、`granted_personal`、`egress_hosts`，`envelope_valid` 要求会话打开且信封此刻有效（已关闭的会话照样能查到，但 `envelope_valid = false`）。
   `consume_execute(session, call, exec, now) -> bool` 在会话锁内写一条同步的 `executed` 记录，同一调用只能成功一次，重启后仍然有效。
   `andromedad` 的 [`calls.rs`](../../../crates/andromeda-daemon/src/calls.rs) 用它们实现执行器的 `CallStore`（T06 §4.12.3）；执行器的 `AuthorizedExecute` 加上 `egress_hosts`（T06 #158）后由适配器一并传过去。
+  信封里的 `Network` 授权（经审批加进来的也一样）只经 `egress_hosts` 进 `exec-*` 的快照；LISA 进程自己的出网（`harness-*`）在 v0.2.0 不读任何会话的信封（发布项 56，T06 §4.9.3；按会话限定是 v0.2.x 的目标，[ADR 0014](../../adr/0014-harness-egress-per-session.md)）。
 
 **变更的判定（T08-7 第二部分 a）**：`SessionService::judge_change(session, &ChangeFacts, now) -> ChangeJudgement { verdict, tainted, taint_sources }`。
 以提出变更的会话的信封、模式、授权与污点，带上 T08 给的变更事实（从不取请求自报的），调用 T02 `evaluate` 判定 `HarnessChange`。
