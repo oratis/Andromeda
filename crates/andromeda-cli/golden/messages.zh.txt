@@ -401,6 +401,9 @@
 [Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：链从已清理的记录之后开始，但没有 audit.pruned 记录确认这个锚点；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
 [Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：导出跨越了一次隔离：序号在那里跳过，之后的链没有检查；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
 [View::UsagePerSessionUnrecorded] 这个版本的 andromedad 不记录按会话的用量历史，所以 --by session 与 --session 无法回答；请看 andromeda usage 的合计（按服务商、模型或天）
+[View::CostUnknown] 花费未知（14 次未定价）
+[View::CostAtLeast] ≥ $3.12（14 次未定价）
+[View::CostAtLeast] ≥ $3.12（未定价次数未记录）
 [View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：未归属（LISA 尚未声明会话） · 价格表：未启用
 [View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：按会话 · 价格表：已启用
 [View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：per_hook · 价格表：未启用

@@ -751,6 +751,9 @@ $ andromeda audit verify
   `origin_day`（取 `origin`）、`session`（ID 前 8 位）各一行，请求、输入与输出 token、花费写成“已用/上限”，token 有上限时加 8 格的条，用尽的维度另起一列；
   然后是按 `by` 分组的行与合计（列：请求、失败、输入、其中缓存、输出、估算、花费，账本没记的值写 `—`）；末行是各预算的重置时间。数字：请求用千分位，token 取三位有效数字（`1.84M`、`96k`）。
 - 与 F05 的示例不同的地方：按会话分组时没有调用、执行墙钟与出网三列（T05 §4.11.4 的行里没有这些维度，它们在会话预算的 `used` 里）；各种分组共用一套列。
+- 发布项 48（T05 §4.11.4 的 `unpriced_requests` 与 `partial`）：价格表启用时，行与合计的花费一栏在一个请求都没有价格时写“cost unknown (N unpriced calls)”（中文“花费未知（N 次未定价）”），绝不写 `$0.00`；
+  花费只覆盖一部分请求（`partial`）时写“≥ $X (N unpriced calls)”，账本不记录次数时写“unpriced calls not recorded”；全部有价格时就是金额；价格表关闭时仍是 `—`；没有这两个字段的旧守护进程照旧显示金额。
+  测试 `tests/views.rs` 的 `unpriced_calls_are_cost_unknown_never_zero`。
 - #263 评审后：价格表关闭时预算表的花费一栏写 `—`（与行、合计一致；没人记录过的值不写成 `$0.00`，ADR 0007）；进度条在 `u128` 里算，上限接近 `u64::MAX` 也不溢出；
   `harness describe --component` 在 `--json` 时同样生效（只输出该组件的条目，未知组件退出 7）。谁能调用以守护进程为准（见上表）。
 - **按会话的用量**（协调方 2026-12-14 裁定）：v0.2.0 的内核账本不按会话、按小时保存数据，`--by session` 与 `--session` 得到 400 `bad_request`、`details.reason` 为 `per_session_usage_not_recorded`。

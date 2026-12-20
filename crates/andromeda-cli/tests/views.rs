@@ -322,6 +322,100 @@ fn per_session_usage_is_said_to_be_unrecorded() {
     assert!(stderr.contains("since is in the future"), "{stderr}");
 }
 
+/// Release item 48 (T05 §4.11.4): with pricing on, a row nothing could
+/// price says "cost unknown (N unpriced calls)", never `$0.00`; a sum that
+/// leaves calls out (`partial`) says "≥ $X (N unpriced calls)"; a fully
+/// priced one is the amount. Pricing off stays `—`, and an andromedad that
+/// sends neither field shows the amount as before.
+#[test]
+fn unpriced_calls_are_cost_unknown_never_zero() {
+    let mut answer = usage_answer();
+    answer["pricing_enabled"] = json!(true);
+    answer["budgets"] = json!([]);
+    answer["rows"] = json!([
+        {"key": {"provider": "anthropic"}, "requests": 198, "failed": 0, "tokens_in": 1_800_000,
+         "tokens_out": 92_000, "cache_read_tokens": null, "cache_write_tokens": null,
+         "estimated_requests": 0, "cost_usd_micros": 3_120_000, "unpriced_requests": 0, "partial": false},
+        {"key": {"provider": "openai"}, "requests": 14, "failed": 0, "tokens_in": 41_000,
+         "tokens_out": 4000, "cache_read_tokens": null, "cache_write_tokens": null,
+         "estimated_requests": 0, "cost_usd_micros": null, "unpriced_requests": 14, "partial": true},
+    ]);
+    answer["totals"] = json!({"requests": 212, "failed": 0, "tokens_in": 1_841_000, "tokens_out": 96_000,
+        "cost_usd_micros": 3_120_000, "unpriced_requests": 14, "partial": true});
+    let server = serve(Daemon::default().answer("/v2/usage", &answer));
+    let stdout = text(&andromeda(&server.path, &["usage"]).stdout);
+    let line = |name: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with(name))
+            .unwrap_or_else(|| panic!("{name}: {stdout}"))
+            .to_owned()
+    };
+    assert!(line("anthropic").ends_with("$3.12"), "{stdout}");
+    assert!(
+        line("openai").ends_with("cost unknown (14 unpriced calls)"),
+        "{stdout}"
+    );
+    assert!(!line("openai").contains("$0.00"), "{stdout}");
+    assert!(
+        line("total").ends_with("≥ $3.12 (14 unpriced calls)"),
+        "{stdout}"
+    );
+
+    let zh = text(&andromeda(&server.path, &["--lang", "zh", "usage"]).stdout);
+    assert!(zh.contains("花费未知（14 次未定价）"), "{zh}");
+    assert!(zh.contains("≥ $3.12（14 次未定价）"), "{zh}");
+
+    // The ledger cannot say how many: a lower bound all the same.
+    let mut unknown = answer.clone();
+    unknown["totals"]["unpriced_requests"] = Value::Null;
+    let server = serve(Daemon::default().answer("/v2/usage", &unknown));
+    let stdout = text(&andromeda(&server.path, &["usage"]).stdout);
+    assert!(
+        stdout.contains("≥ $3.12 (unpriced calls not recorded)"),
+        "{stdout}"
+    );
+
+    // An andromedad before item 48: no such fields, the amount as before.
+    let mut older = answer;
+    let strip = |cell: &mut Value| {
+        let cell = cell.as_object_mut().unwrap();
+        cell.remove("partial");
+        cell.remove("unpriced_requests");
+    };
+    older["rows"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .for_each(strip);
+    strip(&mut older["totals"]);
+    older["rows"][1]["cost_usd_micros"] = json!(0);
+    let server = serve(Daemon::default().answer("/v2/usage", &older));
+    let stdout = text(&andromeda(&server.path, &["usage"]).stdout);
+    assert!(stdout.contains("$3.12"), "{stdout}");
+    assert!(!stdout.contains("unpriced"), "{stdout}");
+
+    // Pricing off: every call is unpriced and partial, and the cost column
+    // stays `—` (no price table, so no cost to be unknown).
+    let mut off = usage_answer();
+    off["budgets"] = json!([]);
+    for cell in off["rows"].as_array_mut().unwrap() {
+        cell["unpriced_requests"] = cell["requests"].clone();
+        cell["partial"] = json!(true);
+    }
+    off["totals"]["unpriced_requests"] = json!(212);
+    off["totals"]["partial"] = json!(true);
+    let server = serve(Daemon::default().answer("/v2/usage", &off));
+    let stdout = text(&andromeda(&server.path, &["usage"]).stdout);
+    assert!(!stdout.contains("unpriced"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("total") && l.ends_with('—')),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn usage_with_no_rows_says_so() {
     let mut answer = usage_answer();

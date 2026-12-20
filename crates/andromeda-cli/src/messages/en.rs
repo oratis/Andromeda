@@ -1465,6 +1465,11 @@ fn chain_problem(problem: ChainProblem) -> &'static str {
 
 fn view(message: &ViewMsg) -> String {
     match message {
+        ViewMsg::CostUnknown { unpriced } => format!("cost unknown ({unpriced} unpriced calls)"),
+        ViewMsg::CostAtLeast { cost, unpriced } => match unpriced {
+            Some(n) => format!("≥ {cost} ({n} unpriced calls)"),
+            None => format!("≥ {cost} (unpriced calls not recorded)"),
+        },
         ViewMsg::UsagePerSessionUnrecorded => "per-session usage history isn't recorded in this \
                                                version of andromedad, so --by session and \
                                                --session cannot be answered; see the totals of \

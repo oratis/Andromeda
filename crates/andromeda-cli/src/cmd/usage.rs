@@ -111,6 +111,7 @@ pub(crate) fn usage(
         by: sanitize_line(&by_wire),
     }));
     let found = answer["rows"].as_array().cloned().unwrap_or_default();
+    let cell = |row: &Value| cost(&render, priced, row);
     if found.is_empty() {
         lines.push(render(ViewMsg::NoRows));
     } else {
@@ -118,10 +119,11 @@ pub(crate) fn usage(
             by: sanitize_line(&by_wire),
         }))];
         for row in &found {
-            rows.push(usage_row(key(&by_wire, &row["key"]), row));
+            rows.push(usage_row(key(&by_wire, &row["key"]), row, &cell));
         }
-        if answer["totals"].is_object() {
-            rows.push(usage_row(render(ViewMsg::Total), &answer["totals"]));
+        let totals = &answer["totals"];
+        if totals.is_object() {
+            rows.push(usage_row(render(ViewMsg::Total), totals, &cell));
         }
         lines.extend(table(&rows));
     }
@@ -222,7 +224,30 @@ fn key(by: &str, key: &Value) -> String {
     named.unwrap_or_else(|| sanitize_line(&key.to_string()))
 }
 
-fn usage_row(name: String, row: &Value) -> Vec<String> {
+/// A row's or the totals' cost cell (T05 §4.11.4, release item 48): `—`
+/// with pricing off; with it on, "cost unknown (N unpriced calls)" when no
+/// request was priced, "≥ $X (N unpriced calls)" for a sum that leaves some
+/// out (`partial`), and the amount when it covers them all. Never `$0.00`
+/// for what no price could count.
+fn cost(render: &dyn Fn(ViewMsg) -> String, priced: bool, row: &Value) -> String {
+    if !priced {
+        return "—".to_owned();
+    }
+    let unpriced = row["unpriced_requests"].as_u64();
+    match row["cost_usd_micros"].as_u64() {
+        Some(micros) if row["partial"] == Value::Bool(true) => render(ViewMsg::CostAtLeast {
+            cost: dollars(micros),
+            unpriced,
+        }),
+        Some(micros) => dollars(micros),
+        None => match unpriced {
+            Some(n) if n > 0 => render(ViewMsg::CostUnknown { unpriced: n }),
+            _ => "—".to_owned(),
+        },
+    }
+}
+
+fn usage_row(name: String, row: &Value, cost: &dyn Fn(&Value) -> String) -> Vec<String> {
     let count = |value: &Value| value.as_u64().map_or_else(|| "—".to_owned(), thousands);
     let tokens = |value: &Value| value.as_u64().map_or_else(|| "—".to_owned(), compact);
     vec![
@@ -233,9 +258,7 @@ fn usage_row(name: String, row: &Value) -> Vec<String> {
         tokens(&row["cache_read_tokens"]),
         tokens(&row["tokens_out"]),
         count(&row["estimated_requests"]),
-        row["cost_usd_micros"]
-            .as_u64()
-            .map_or_else(|| "—".to_owned(), dollars),
+        cost(row),
     ]
 }
 

@@ -401,6 +401,9 @@
 [Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the chain starts after pruned records, but no audit.pruned record confirms the anchor; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
 [Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the export crosses a quarantine: the sequence skips there, and the chain past it was not checked; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
 [View::UsagePerSessionUnrecorded] per-session usage history isn't recorded in this version of andromedad, so --by session and --session cannot be answered; see the totals of andromeda usage (by provider, model or day)
+[View::CostUnknown] cost unknown (14 unpriced calls)
+[View::CostAtLeast] ≥ $3.12 (14 unpriced calls)
+[View::CostAtLeast] ≥ $3.12 (unpriced calls not recorded)
 [View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: unattributed (LISA has not declared sessions) · pricing: off
 [View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: per session · pricing: on
 [View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: per_hook · pricing: off

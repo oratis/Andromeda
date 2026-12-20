@@ -964,6 +964,17 @@ pub(crate) enum ViewMsg {
     /// `--by session` or `--session`: andromedad keeps no per-session
     /// history in this version (400 `per_session_usage_not_recorded`).
     UsagePerSessionUnrecorded,
+    /// A cost cell with no price for any of its requests (T05 §4.11.4,
+    /// release item 48): never `$0.00`.
+    CostUnknown {
+        unpriced: u64,
+    },
+    /// A cost that leaves requests out: a lower bound, with how many
+    /// (`None`: the ledger does not record it).
+    CostAtLeast {
+        cost: String,
+        unpriced: Option<u64>,
+    },
     /// The budgets' header, tab-separated.
     BudgetsHeader,
     BudgetToday,
@@ -2493,6 +2504,8 @@ mod tests {
             Msg::View(view) => match view {
                 ViewMsg::UsageHeader { .. } => "View::UsageHeader",
                 ViewMsg::UsagePerSessionUnrecorded => "View::UsagePerSessionUnrecorded",
+                ViewMsg::CostUnknown { .. } => "View::CostUnknown",
+                ViewMsg::CostAtLeast { .. } => "View::CostAtLeast",
                 ViewMsg::BudgetsHeader => "View::BudgetsHeader",
                 ViewMsg::BudgetToday => "View::BudgetToday",
                 ViewMsg::BudgetMonth => "View::BudgetMonth",
@@ -3279,6 +3292,8 @@ mod tests {
         "View::BudgetToday",
         "View::BudgetUnattributedToday",
         "View::BudgetsHeader",
+        "View::CostAtLeast",
+        "View::CostUnknown",
         "View::Exhausted",
         "View::Generation",
         "View::HarnessHeader",
@@ -3839,6 +3854,15 @@ mod tests {
         }));
         let mut views = vec![
             ViewMsg::UsagePerSessionUnrecorded,
+            ViewMsg::CostUnknown { unpriced: 14 },
+            ViewMsg::CostAtLeast {
+                cost: "$3.12".into(),
+                unpriced: Some(14),
+            },
+            ViewMsg::CostAtLeast {
+                cost: "$3.12".into(),
+                unpriced: None,
+            },
             ViewMsg::UsageHeader {
                 since: "2026-12-03 00:00 UTC".into(),
                 attribution: "unattributed".into(),
