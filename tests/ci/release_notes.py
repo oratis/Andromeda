@@ -63,9 +63,7 @@ KNOWN_LIMITATIONS = [
     ("LISA's `web_fetch`, `kb_ingest` and `watch_create` are disabled",
      "Andromeda's gate refuses them (release item 52): LISA 0.34.0 fetches by resolving the name "
      "itself and connecting directly, outside the proxy, so a URL by host name never worked. In "
-     "the web chat each call first shows LISA's approval card and is refused once allowed. LISA's "
-     "connectors and remote HTTP MCP servers use the same fetch path, so they cannot reach a host "
-     "by name either. To "
+     "the web chat each call first shows LISA's approval card and is refused once allowed. To "
      "read a page, run `curl` in the executor (`andromeda_exec` or `bash`; the proxy resolves "
      "the name) under the usual allowlist and approvals. `web_search` works once an approved "
      "egress change allows `html.duckduckgo.com` on a posture that is not personal. Without the "
@@ -75,6 +73,11 @@ KNOWN_LIMITATIONS = [
      "IP address directly, outside the proxy (whether LISA's scheduled reflection calls tools is "
      "not yet checked): give the container CAP_NET_ADMIN before it handles untrusted content. "
      "Lifted once a LISA with upstream L13 is pinned."),
+    ("LISA's remote HTTP MCP servers and connectors (Notion, Slack, Linear, Drive and the like) "
+     "cannot connect",
+     "They fetch through the same path as `web_fetch` (release item 52), so a server given by host "
+     "name is not reached in any posture. Use a stdio MCP server, or `andromeda_exec`. Lifted with "
+     "upstream L13 or an Andromeda-side HTTP bridge, in v0.2.x."),
 ]
 
 # What release.yml cannot build yet, with the task that brings it (T17 §4.8.5).

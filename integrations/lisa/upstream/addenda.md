@@ -205,8 +205,10 @@ Proposal:
   and pinning and sends each hop with the ambient dispatcher (the global
   `ProxyAgent`), so `web_fetch`, `kb_ingest` and the watchers all follow.
   Connectors that call the pinned transport and resolver directly should
-  take the same switch (or route through `fetchFollowingSafeRedirects`).
-  The hosted edition keeps the guarded path.
+  take the same switch (or route through `fetchFollowingSafeRedirects`),
+  and so should the HTTP MCP client's transport: under the opt-in, every
+  request to a remote MCP server also goes through the proxy. The hosted
+  edition keeps the guarded path.
 - **Keep the URL checks.**
   - `assertAllowedUrl` (:143) still runs on the initial URL and on every
     redirect hop.

@@ -770,6 +770,9 @@ class ReleaseNotesTests(unittest.TestCase):
         for what, why in release_notes.KNOWN_LIMITATIONS:
             self.assertIn(f"- {what}: {why}\n", known)
         self.assertTrue(any("web_fetch" in what for what, _ in release_notes.KNOWN_LIMITATIONS))
+        # Remote HTTP MCP is its own limitation (coordinator 2026-12-20).
+        self.assertTrue(any("HTTP MCP" in what for what, _ in release_notes.KNOWN_LIMITATIONS))
+        self.assertIn("stdio MCP server", known)
         self.assertIn("web_fetch", known)
         self.assertIn("curl", known)
 
