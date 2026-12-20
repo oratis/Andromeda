@@ -717,7 +717,7 @@ operator 直接提交（只有主体完全分离时才是第 3 行，否则同�
 T03 随授权的调用存为 `AuthorizedExecute.egress_hosts`，`allowlist` 执行的凭据整次运行都按它判定。`ctx` 是批准这次执行时的同一个 `EvalContext`；
 代理连接没有人能确认，所以只收同一上下文里的 `NetworkRequest` **不经询问就能用**的授权，与 `candidates` 和第 6–9 步一致：
 发给 `ctx.principal` 且属于本会话、当时有效、预算未用完、`confirmation = never` 或本会话已确认过的 `once_per_session`，会话被污染时只收代际来源的授权（污点下限对其他来源一律询问）；
-信封本身不是发给 `ctx.principal` 的则为空。它不是 `harness-*` 的列表（那里只取 `Approval` 来源）。`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
+信封本身不是发给 `ctx.principal` 的则为空。它不是 `harness-*` 的列表（那里不取任何信封授权，发布项 56）。`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
 （代理连接没有人能确认，`once_per_session`、`always` 的条目不进），供 `svc-*` 与 operator 的执行逐次判定。
 `harness_egress_hosts(rules, posture, manifest)` 是 `harness-*` 列表里来自代际的部分（§9 第 14 条的决定）：`manifest` 是当前代际 harness 清单声明的主机
 （T08 V9：服务商上游、通道、工具的 `requires.network`、HTTP 类 MCP 服务器；它们随引入它们的变更经人批准）总在其中；
