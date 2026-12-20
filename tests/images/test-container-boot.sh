@@ -1104,6 +1104,15 @@ PY
             # at apply time and packages.present verified it; otherwise the
             # change leaves it for the next start (package_next_start).
             if installed "${a}"; then at=apply; else at=restart; fi
+            # The validation said which it would be: package_next_start when
+            # the channel is unavailable. A package step that defers with the
+            # channel there (or installs while saying it would not) fails here,
+            # though the restart and container b would install it all the same.
+            local due=apply have='have no' did='installed it'
+            if [[ ",${findings}," == *,package_next_start,* ]]; then due=restart have=have; fi
+            [[ "${at}" == apply ]] || did='did not install it'
+            [[ "${at}" == "${due}" ]] || fail "item 11's package was installed at ${at} (the apply ${did}), yet its validation findings (${findings}) ${have} package_next_start, which says ${due}" \
+                "Legitimate only if the package channel changed between the propose (whose validation the findings are) and the apply; otherwise the package step does not do what the validation said."
             require "restart ${a} for item 11" docker restart "${a}" >/dev/null
             ready_limit="${APT_READY_SECONDS}"
             wait_ready "${a}" "$(now)"

@@ -798,7 +798,7 @@ cloud_final_modules: []
 只读根下 `[[apt]]` 非空时第 3 步失败并由姿态说明）、`image.json` 的 `build_id`（F07 §4.4 据此识别“换了镜像”）。
 镜像变化后首次启动要补装全部 apt 包，这段时间不计入 02 §10 的启动时间预算。
 
-现状（T12-8）：镜像侧条件都已满足：最终阶段换回滚动源（`apt-sources.sh rolling`）、根文件系统可写、`image.json` 带 `build_id`；`andromeda-init --apply-apt` 已由 T04 实现。容器测试第 11 项（§6.2）在 `test-container-boot.sh` 里，是硬检查：变更管线与生产 `Applier`（T08-7，#378）、软件包步骤（T08-10，#380）、`/v2/approvals`（T04-10，#287）与激活（T04-4 第 3 部分，#274）都已进 main，见下文“第 11 项的现状”。
+现状（T12-8）：镜像侧条件都已满足：最终阶段换回滚动源（`apt-sources.sh rolling`）、根文件系统可写、`image.json` 带 `build_id`；`andromeda-init --apply-apt` 已由 T04 实现。容器测试第 11 项（§6.2）在 `test-container-boot.sh` 里，是硬检查：变更管线与生产 `Applier`（T08-7，#378）、软件包步骤（T08-10，#380）与激活（T04-4 第 3 部分，#274）都已进 main（不经 `/v2/approvals`：`DOCTOR` 要求完全主体分离，这时操作员自己的变更直接允许），见下文“第 11 项的现状”。
 
 ### 4.13 SBOM 与许可义务
 
@@ -1083,7 +1083,7 @@ v0.2.0 的 `andromedad` 本身也默认不开它（协调方决定，2026-12-06�
 - 以 `$ANDROMEDA_HOME/generations/current` 为基础代际，在当前的 `packages.toml` 末尾加一个 `[[apt]]`（GNU `hello`：小，只依赖 libc，镜像里没有；改之前已安装即失败）。
 - 批准：`DOCTOR` 的硬检查要求 `posture.principal_separation` 为 `full`，这时操作员自己的变更按 T02 §4.10 第 3 行直接允许：提出时就是 `approved`，不经过 `/v2/approvals`（CI 日志里也没有批准）。提出后还在等批准（`awaiting_approval`）就失败：那不是这个姿态该有的结果；T02 若改成询问，第 11 项要先批准再应用（#389 评审 M1）。
 - `apply` 先看变更的状态，再看应用器：`awaiting_approval` 的变更在看软件包步骤之前就答 422 `approval_required`（`changes.rs` 的 `apply`）；只有 `approved` 的变更才可能答 503 `apply_unavailable`（`not_wired`，没有应用器或没有软件包部分，T08-7 #378）。要求 200 `applied`；记录的 `result` 写着 `verified: false`（代际成了当前却没通过验证，`verification_unrecovered`）是失败，报出 `code` 与 `message`，不算通过（#389 评审 M2、M3）。
-- 包装在哪儿，看通道：软件包通道可用时（CI 里出网代理在跑），软件包步骤在 `apply` 时就装，`packages.present` 验证过；通道不可用时变更留到下次启动由 `andromeda-init` 装（校验结果 `package_next_start`）。脚本按 `apply` 之后包在不在区分两种情况，`OK` 行写 `installed_at=apply|restart`。`docker restart` 之后都要求已安装，但证明的东西不同：`apply` 时装的，重启只证明根文件系统熬过了 `docker restart`，这次启动 init 的 `packages-apply.json` 必须是本镜像的 `build_id`、没有失败、也没有装这个包；留到下次启动的，这次启动的报告必须装了它。这次启动与下面那次的就绪时限是 `APT_READY_SECONDS`（300 秒），因为 init 在特权助手之前先跑 `apt-get update` 与安装（#389 评审 M4）。
+- 包装在哪儿，看通道：软件包通道可用时（CI 里出网代理在跑），软件包步骤在 `apply` 时就装，`packages.present` 验证过；通道不可用时变更留到下次启动由 `andromeda-init` 装（校验结果 `package_next_start`）。脚本按 `apply` 之后包在不在区分两种情况，`OK` 行写 `installed_at=apply|restart`；它必须与校验结果一致：没有 `package_next_start` 就得是 `apply`，有就得是 `restart`，不一致即失败并写明两者（唯一正当的情形是通道在提出与应用之间变了）。`docker restart` 之后都要求已安装，但证明的东西不同：`apply` 时装的，重启只证明根文件系统熬过了 `docker restart`，这次启动 init 的 `packages-apply.json` 必须是本镜像的 `build_id`、没有失败、也没有装这个包；留到下次启动的，这次启动的报告必须装了它。这次启动与下面那次的就绪时限是 `APT_READY_SECONDS`（300 秒），因为 init 在特权助手之前先跑 `apt-get update` 与安装（#389 评审 M4）。
 - 证明 init 会补装的是换镜像那一步：以 `--network none` 构建一个只改了 `image.json` 的 `build_id` 与标签的镜像（先确认它本身没有这个包），停下原容器，用它挂同一组卷再启动：已安装，而且 init 这次启动的 `packages-apply.json` 写的是新的 `build_id`、装了这个包、没有失败。
 - 等待条目：没有软件包步骤（`not_wired`）在 `PACKAGE_STEP` 列着时报待定，否则失败；条目不会比步骤活得更久：变更应用了而 `PACKAGE_STEP` 还列着就失败并提示清掉条目。条目已清空（#378、#380 已进 main），第 11 项是硬检查；待定与绊线改在恢复了条目的脚本副本上测（`run_with_waiting`，每个条目必须恰好替换一次）。
 - 整次运行的时限 `BOOT_DEADLINE_SECONDS` 从 600 秒放宽到 900 秒（`tests/ci/timeout-chains.toml` 仍在两条链的预算之内）。

@@ -1374,6 +1374,28 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_OK package=hello generation=2 asked=no installed_at=restart "
                       "findings=package_next_start\n", result.stdout)
 
+    def test_apt_packages_installed_where_the_validation_said(self):
+        # No package_next_start, yet the apply left the package for the next
+        # start (a package step deferring with the channel available); and
+        # package_next_start, yet the apply installed it. Both fail, though
+        # the restart and container b would install the package all the same.
+        self.boot_fails("item 11's package was installed at restart (the apply did not install it), yet its "
+                        "validation findings (-) have no package_next_start, which says apply",
+                        **dict(self.complete, FAKE_APT_AT="restart", FAKE_APT_VERDICT="applied 2 -"))
+        result = self.boot_fails("item 11's package was installed at apply (the apply installed it), yet its "
+                                 "validation findings (package_next_start) have package_next_start, which says "
+                                 "restart", **dict(self.complete, FAKE_APT_VERDICT="applied 2 package_next_start"))
+        self.assertIn("the package channel changed between the propose", result.stderr)
+        # It fails before the image change.
+        self.assertFalse(any(c.startswith("build ") for c in self.calls()))
+        # Another finding beside it counts too.
+        self.boot_fails("have no package_next_start", **dict(
+            self.complete, FAKE_APT_AT="restart", FAKE_APT_VERDICT="applied 2 package_network"))
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **dict(
+            self.complete, FAKE_APT_AT="restart", FAKE_APT_VERDICT="applied 2 package_network,package_next_start"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def assert_partial(self, result):
         """Exit 0, never OK: the last line is _PARTIAL."""
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
