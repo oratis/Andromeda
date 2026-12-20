@@ -1196,7 +1196,7 @@ operator 提交，T02 要求时经 `POST /v2/approvals/{id}/decide` 批准，再
 - `a_tool_change_runs_its_selftest_and_verifies`：加一个带 `[selftest]` 的工具，批准后 `tool.selftest:repo_digest` 经内核的自检运行器（执行器服务，工具运行的环境，#387）运行并通过，`lisa.health`，工具出现在 `GET /v2/harness`；
   `a_tool_change_whose_selftest_fails_rolls_back`：自检失败（退出码 3）时回滚，应用答 422 `verification_failed`，变更 `rolled_back`，审计 `generation.rolled_back`，回滚代际是新的一代；
 - `an_online_reset_routes_puts_the_factory_routes_back`：Track C 的在线 `rescue reset-routes`（F07-A7，#409 的形式 A）到达守护进程的那一段：operator 的变更把出厂的 `models/routes.toml` 字节放回并应用，`model.route` 通过，视图里的文件与出厂层逐字节相同，存着的 key 未动。
-  CLI 第一步读的 `GET /v2/generations` 还没有路由（发布项 41），这里 `base_generation` 取内核的代际。
+  `base_generation` 与 CLI 一样取 `GET /v2/generations?limit=1` 列出的 `current`（发布项 41 之后已有路由；测试同时核对它就是内核的代际），发布项 46 的 `an_online_reset_routes_to_the_routeless_factory_skips_model_route`（出厂不带默认路由时的同一重置）也一样。
 不属于守护进程的部分：特权助手与它拉起的进程。服务经只记录的启动器拉起（内核照常监督），LISA 的就绪由它端口（127.0.0.1:5757）上的替身应答（端口被占时重启 LISA 的几项跳过），工具自检的运行由执行器服务后面的脚本化沙箱后端扮演（同 `tests/executor.rs`）。
 都不需要 root，在跑守护进程测试的每台主机上都跑（以 root 运行时夹具跳过，内核账户不会是 root）；工具一项用 `/var/tmp`（默认配置文件授予 `/tmp`，会与卷重叠）。
 
