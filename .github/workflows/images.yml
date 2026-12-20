@@ -239,6 +239,11 @@ jobs:
         if: env.PUSH_SOURCES == 'true'
         working-directory: out/sources
         run: |
+          # ghcr may not serve a digest for a few seconds after the push
+          # that returned it (eventual consistency: main's Images run
+          # 50608008580 failed "not found" 3 s after its push). Four tries
+          # with backoff, then a last one whose failure fails the step.
+          retry() { local n; for n in 1 2 3 4; do "$@" && return 0; sleep $((2 ** n)); done; "$@"; }
           # The manifest names exactly the digests merge tags (#267 review).
           expect=()
           for file in ../merge-digests/*; do
@@ -252,8 +257,8 @@ jobs:
             --annotation-file "$RUNNER_TEMP/annotations.json" --format go-template='{{.digest}}' \
             sources.tar:application/vnd.oratis.andromeda.sources.layer.v1.tar \
             manifest.json:application/vnd.oratis.andromeda.sources.manifest.v1+json)
-          oras manifest fetch --descriptor "$REPOSITORY@$digest"
-          oras tag "$REPOSITORY@$digest" edge-sources
+          retry oras manifest fetch --descriptor "$REPOSITORY@$digest"
+          retry oras tag "$REPOSITORY@$digest" edge-sources
           echo "$REPOSITORY:$tag@$digest" >> "$GITHUB_STEP_SUMMARY"
 
   merge:
