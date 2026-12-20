@@ -4,8 +4,9 @@ use std::fmt::Write as _;
 
 use super::{
     ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, ChangeMsg, Code, ConsoleMsg, ConsoleState,
-    DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg, OpsMsg, RescueMsg,
-    RescueTarget, SessionMsg, StateMsg, StateResumed, Step, ViewMsg, Who, grouped,
+    DoctorMsg, ExecEnd, ExecMsg, FootprintItem, FootprintNote, GenMsg, GenSource, KeysMsg,
+    Membership, Msg, OpsMsg, RescueMsg, RescueTarget, SessionMsg, StateMsg, StateResumed, Step,
+    ViewMsg, Who, bytes, grouped,
 };
 
 fn who(who: &Who) -> String {
@@ -1768,11 +1769,26 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::HarnessUnsandboxed => "LISA runs without a sandbox".to_owned(),
         DoctorMsg::LisaWebReachable => "tools can reach LISA's web server on the loopback, \
                                          which LISA trusts as its owner: a tool could approve \
-                                         its own requests (give the container CAP_NET_ADMIN)"
+                                         its own requests (give the container CAP_NET_ADMIN, \
+                                         or run on a kernel with Landlock ABI 4, Linux 6.7 or \
+                                         later)"
             .to_owned(),
-        DoctorMsg::LisaWebNotReported => "not reported yet: andromedad does not say whether \
-                                           tools can reach LISA's web server on the loopback"
+        DoctorMsg::LisaWebNotReported => "not reported: andromedad does not say what keeps \
+                                           tools from LISA's web server on the loopback"
             .to_owned(),
+        // What each mechanism covers (#458 review): the packet filter
+        // rejects the tool account's every connection to the port; Landlock
+        // binds only the processes the executor starts.
+        DoctorMsg::LisaWebClosed { mechanism } => match mechanism.as_str() {
+            "nft" => "LISA's owner port is closed to the tool account (agent): the packet \
+                      filter (nft) rejects its connections"
+                .to_owned(),
+            "landlock_port" => "LISA's owner port is closed to tools the executor starts: \
+                                Landlock's connect rule (a process it did not start, such as \
+                                docker exec -u agent, is not covered)"
+                .to_owned(),
+            other => format!("LISA's owner port is closed to tools: {other}"),
+        },
         DoctorMsg::DegradedMissing => {
             "the posture lists no degradations at all, so this cannot be confirmed".to_owned()
         }
@@ -1979,6 +1995,93 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("check    andromedad --check {status}: {output}")
             }
         }
+        DoctorMsg::FootprintSampling { seconds } => {
+            format!("measuring the footprint for {seconds} s…")
+        }
+        DoctorMsg::FootprintHeader {
+            profile,
+            form,
+            cpus,
+            memory,
+            machine,
+            idle,
+            window_seconds,
+            calibrated,
+        } => {
+            let machine = machine
+                .as_ref()
+                .map(|machine| format!(" · this machine {machine}"))
+                .unwrap_or_default();
+            let idle = match idle {
+                Some(true) => "idle ✔",
+                Some(false) => "not idle: results for reference only",
+                None => "idle ?",
+            };
+            let window = if *window_seconds == 0 {
+                "one sample".to_owned()
+            } else {
+                format!("window {window_seconds} s")
+            };
+            let calibrated = if *calibrated {
+                "budgets calibrated"
+            } else {
+                "budgets not calibrated (targets, 02 §10)"
+            };
+            format!(
+                "Footprint · profile {profile} · {form} · budget limits {cpus} CPUs / {memory}\
+                 {machine} · {idle} · {window} · {calibrated}"
+            )
+        }
+        DoctorMsg::FootprintColumns => "ITEM\tMEASURED\tBUDGET\tRESULT".to_owned(),
+        DoctorMsg::FootprintItemName { item } => footprint_item(item),
+        DoctorMsg::FootprintNoteText { note } => footprint_note(note),
+        DoctorMsg::FootprintOver {
+            item,
+            measured,
+            budget,
+        } => format!(
+            "{} is {measured}, over its budget ({budget})",
+            footprint_item(item)
+        ),
+        DoctorMsg::FootprintSkipped { item, note } => match note {
+            Some(note) => format!(
+                "{} was not judged ({})",
+                footprint_item(item),
+                footprint_note(note)
+            ),
+            None => format!("{} was not judged", footprint_item(item)),
+        },
+        DoctorMsg::FootprintBudgets { error } => {
+            format!("the footprint budgets could not be read, so nothing was measured: {error}")
+        }
+    }
+}
+
+fn footprint_item(item: &FootprintItem) -> String {
+    match item {
+        FootprintItem::Pss(group) => format!("{group} PSS"),
+        FootprintItem::WorkingSet => "working set".to_owned(),
+        FootprintItem::IdleCpu => "idle CPU".to_owned(),
+        FootprintItem::AuthorizeP99 => "authorization p99".to_owned(),
+        FootprintItem::Startup => "start to chat".to_owned(),
+    }
+}
+
+fn footprint_note(note: &FootprintNote) -> String {
+    match note {
+        FootprintNote::NeedsRoot => "needs root".to_owned(),
+        FootprintNote::VmNotMeasured => "not measured in a VM yet".to_owned(),
+        FootprintNote::NotIdle => "not idle".to_owned(),
+        FootprintNote::Settling => "still settling after start".to_owned(),
+        FootprintNote::NotReported => "andromedad does not report it".to_owned(),
+        FootprintNote::NoBudget => "no budget in budgets.toml".to_owned(),
+        FootprintNote::FewSamples { count } => format!("only {count} samples"),
+        FootprintNote::Samples { count } => format!("{} samples", grouped(*count)),
+        FootprintNote::Headroom { bytes: left } => format!("{} left", bytes(*left)),
+        FootprintNote::ExcludesRuntime => "without the container runtime".to_owned(),
+        FootprintNote::IdleUnknown => "idle could not be told".to_owned(),
+        FootprintNote::Restarted => "lisa restarted since".to_owned(),
+        FootprintNote::Unreadable { error } => format!("could not read: {error}"),
     }
 }
 
@@ -3140,6 +3243,7 @@ fn state(message: &StateMsg) -> String {
             "the audit record cannot be written: {error}; nothing was done (--without-audit writes it to logs/rescue.log instead)"
         ),
         StateMsg::Refused { error } => format!("refused: {error}"),
+        StateMsg::Unfinished { error } => format!("not finished: {error}"),
         StateMsg::Verify { error } => format!("verification failed: {error}"),
         StateMsg::Version { error } => format!("not an archive this release can import: {error}"),
         StateMsg::Target { error } => format!("this volume cannot take an import: {error}"),

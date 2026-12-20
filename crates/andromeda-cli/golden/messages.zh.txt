@@ -592,8 +592,10 @@
 [Doctor::HarnessSandboxed] LISA 在沙箱中运行
 [Doctor::HarnessUnsandboxed] LISA 没有在沙箱中运行
 [Doctor::HarnessUnknown] 没有报告 LISA 的隔离（未运行，或不向当前主体显示）
-[Doctor::LisaWebReachable] 工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN）
-[Doctor::LisaWebNotReported] 尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务
+[Doctor::LisaWebReachable] 工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN，或在 Landlock ABI 4、即 Linux 6.7 及以上的内核上运行）
+[Doctor::LisaWebNotReported] 未报告：andromedad 没有说明是什么挡住工具进程经回环连到 LISA 的 Web 服务
+[Doctor::LisaWebClosed] 工具账户（agent）连不到 LISA 的机主端口：数据包过滤（nft）拒绝它的连接
+[Doctor::LisaWebClosed] 执行器启动的工具连不到 LISA 的机主端口：由 Landlock 的连接规则挡住（执行器没有启动的进程，如 docker exec -u agent，不在其内）
 [Doctor::DegradedMissing] 姿态里没有降级列表，无法确认这一项
 [Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity unknown）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
 [Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
@@ -657,6 +659,33 @@
 [Doctor::OfflineStartupFailure] 启动     最近一次启动失败：config_invalid：bad toml。
 [Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
 [Doctor::OfflineCheck] 自检     andromedad --check 未结束
+[Doctor::FootprintSampling] 正在测量足迹，需要 120 秒……
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 预算限额 2 核 / 6.0 GiB · 本机 2.0 GiB · 空闲 ✔ · 窗口 120 s · 预算未校准（目标值，02 §10）
+[Doctor::FootprintHeader] 足迹自检 · profile cli · vm · 预算限额 1.5 核 / 4.0 GiB · 当前不空闲，结果仅供参考 · 单次采样 · 预算已校准
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 预算限额 2 核 / 6.0 GiB · 本机 6.0 GiB · 空闲 ? · 窗口 120 s · 预算已校准
+[Doctor::FootprintColumns] 项	实测	预算	结果
+[Doctor::FootprintOver] harness 组 PSS 实测 402.0 MiB，超出预算（≤ 350.0 MiB）
+[Doctor::FootprintBudgets] 无法读取足迹预算，未做测量：No such file or directory (os error 2)
+[Doctor::FootprintSkipped] kernel 组 PSS 未判定（需要 root）
+[Doctor::FootprintSkipped] 启动到可对话 未判定
+[Doctor::FootprintItemName] kernel 组 PSS
+[Doctor::FootprintItemName] 工作集
+[Doctor::FootprintItemName] 空闲 CPU
+[Doctor::FootprintItemName] 授权判定 p99
+[Doctor::FootprintItemName] 启动到可对话
+[Doctor::FootprintNoteText] 需要 root
+[Doctor::FootprintNoteText] 虚拟机形态暂不测量
+[Doctor::FootprintNoteText] 当前不空闲
+[Doctor::FootprintNoteText] 启动后尚未稳定
+[Doctor::FootprintNoteText] andromedad 没有给出
+[Doctor::FootprintNoteText] budgets.toml 里没有预算
+[Doctor::FootprintNoteText] 只有 12 次
+[Doctor::FootprintNoteText] 9,822 次
+[Doctor::FootprintNoteText] 余量 5.7 GiB
+[Doctor::FootprintNoteText] 不含容器运行时
+[Doctor::FootprintNoteText] 无法判断是否空闲
+[Doctor::FootprintNoteText] lisa 之后重启过
+[Doctor::FootprintNoteText] 无法读取：/sys/fs/cgroup/memory.peak: No such file or directory
 [Console::NotOperator] console 只给 operator 用；这个账户是 viewer 主体（见 `andromeda whoami`）
 [Console::NotTerminal] console 需要 stdin 与 stdout 都是终端
 [Console::DumbTerminal] TERM=dumb 时 console 无法绘制
@@ -910,6 +939,7 @@
 [State::Unaudited] 审计记录写不进去（disk full）；因为给了 --without-audit，已改写到 logs/rescue.log
 [State::AuditRefused] 审计记录写不进去：disk full；什么都没做（--without-audit 会改写到 logs/rescue.log）
 [State::Refused] 拒绝：lisa/x is a Symlink
+[State::Unfinished] 尚未完成：the import is in place, but its leftovers in /tmp/t/home/.import-5e0c.done could not be removed (busy); clear the cause, then run `sudo andromeda state import --resume`
 [State::Verify] 校验未通过：the tree digest is 1; EXPORT.json says 2
 [State::Version] 不是本版本能导入的导出包：export format 2 (this release reads 1)
 [State::Target] 这个卷不能接受导入：the target volume has usage records

@@ -65,7 +65,11 @@ pub struct HookTiming {
     wait_seconds: u64,
 }
 
-/// Longest supported confirmation lifetime (one week).
+/// Longest confirmation lifetime the hook timings are worked out for (one
+/// week). Wider than [`CALL_TTL_SECONDS_RANGE`] on purpose: this bounds
+/// [`HookTiming::from_call_ttl`]'s arithmetic (its timeouts must still fit
+/// LISA's timer, `MAX_TIMER_MS`), not what andromedad accepts, which
+/// [`P3Inputs::from_deployment`] checks first against the range.
 const MAX_CALL_TTL_SECONDS: u64 = 7 * 24 * 3600;
 
 /// `[approvals] call_ttl_seconds` when the deployment configuration does
@@ -1176,6 +1180,20 @@ mod tests {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
     }
 
+    /// `from`'s tree copied to `to`, directories and files.
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
     /// Every regular file below `dir`, by path relative to `home`.
     fn files_below(home: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in fs::read_dir(dir).unwrap() {
@@ -1212,19 +1230,13 @@ mod tests {
             },
         )
         .unwrap();
+        // The whole shipped `plugin/` directory, as the image installs it
+        // (`stage-andromeda.sh`): a template added there is in the test too.
         let installed = paths.defaults_lisa_plugin();
-        for relative in [
-            ".lisa-plugin/plugin.json",
-            "hooks/hooks.minimal.json",
-            "hooks/hooks.full.json",
-            ".mcp.json",
-        ] {
-            let from = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("plugin")
-                .join(relative);
-            fs::create_dir_all(installed.join(relative).parent().unwrap()).unwrap();
-            fs::copy(from, installed.join(relative)).unwrap();
-        }
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin"),
+            &installed,
+        );
         let home = temp.path().join("lisa");
         crate::prepare::prepare_lisa_home(&home, &owners).unwrap();
         let inputs = P3Inputs::from_deployment(DEFAULT_CALL_TTL_SECONDS).unwrap();
