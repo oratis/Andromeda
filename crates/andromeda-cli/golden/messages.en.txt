@@ -547,6 +547,12 @@
 [Doctor::AuditWritable] the audit log is writable
 [Doctor::AuditUnwritable] the audit log cannot be written: nothing that must be audited can run
 [Doctor::Disk] 41.2 GiB free
+[Doctor::AdoptionNotHeld] skill-text drift is not held from adoption
+[Doctor::AdoptionVerifying] drift adoption is held while the start verifies the generation in force (since 2026-12-14T09:30:00Z)
+[Doctor::AdoptionStuck] drift adoption has been held since 2026-12-14T09:30:00Z, waiting for a start verification that will not come on its own (a drift generation sits on the one awaiting it): stop andromedad, then run sudo andromeda rescue rollback --to <G>, G being the generation of the latest drift.reverted record with held "adoption" (andromeda audit query --kind drift.reverted), or --last-good
+[Doctor::AdoptionStuck] drift adoption has been held since an unknown time, waiting for a start verification that will not come on its own (a drift generation sits on the one awaiting it): stop andromedad, then run sudo andromeda rescue rollback --to <G>, G being the generation of the latest drift.reverted record with held "adoption" (andromeda audit query --kind drift.reverted), or --last-good
+[Doctor::AdoptionFailedInForce] drift adoption is held: a generation whose verification failed is in force (roll it back or approve a fix)
+[Doctor::AdoptionUnknown] drift adoption is held for a reason this CLI does not know: checks_pending
 [Doctor::CliPath] /opt/andromeda/bin/andromeda
 [Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda, not /opt/andromeda/bin/andromeda: check it is the installed version
 [Doctor::CliPathMissing] andromeda is not on PATH

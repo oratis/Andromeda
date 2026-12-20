@@ -880,6 +880,9 @@ async fn every_served_viewer_row_is_redacted_or_refused() {
     // 00 §4.3 opens it to every principal but `tool`; no redactor yet
     // (T04-13, v0.3), so `viewer` is refused.
     assert!(bare.contains(&"/v2/harness"), "{bare:?}");
+    // T05 §4.11.1–§4.11.2's reads: listed for `viewer`, no redactor.
+    assert!(bare.contains(&"/v2/models/providers"), "{bare:?}");
+    assert!(bare.contains(&"/v2/models/routes"), "{bare:?}");
     let viewer = kernel.router_on(andromeda_daemon::peer::ListenerKind::Viewer);
     for path in bare {
         let path = path.replace("{id}", "7979a783-3202-4c37-81e0-5504bb5f6049");

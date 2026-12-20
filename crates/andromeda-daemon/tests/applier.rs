@@ -255,6 +255,48 @@ async fn an_approved_change_applies_end_to_end() {
     k.booted.stop("test").await;
 }
 
+/// #453 review: `GET /v2/models/providers` and `/v2/models/routes` name the
+/// generation in force after any activation, not only after one that
+/// reloads the model gateway. A schedule change (no model file, so no
+/// `reload.gateway`) is applied and settled; both views then name its
+/// generation, and a change posted with that number as its
+/// `base_generation`, as `andromeda setup` does, is accepted.
+#[tokio::test]
+async fn the_model_views_name_the_generation_an_activation_settled() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let before = k.generation();
+    let change = k.submit(SCHEDULE, BEAT).await;
+    let (status, answer) = k.apply(&change).await;
+    assert_eq!(status, 200, "{answer}");
+    let made = before + 1;
+    assert_eq!(answer["change"]["result"]["generation"], made);
+    let mut named = Vec::new();
+    for path in ["/v2/models/providers", "/v2/models/routes"] {
+        let (status, view) = call(&k.router, k.operator(), "GET", path, "").await;
+        assert_eq!(status, 200, "{path}: {view}");
+        assert_eq!(view["generation"], made, "{path}: {view}");
+        named.push(view["generation"].clone());
+    }
+    let body = json!({
+        "base_generation": named[1],
+        "title": "routes, as setup writes them",
+        "rationale": "asked for",
+        "operations": [{"op": "put", "domain": "andromeda", "path": SCHEDULE, "mode": "0644",
+                        "content_b64": b64(BEAT.replace("1h", "2h").as_bytes())}],
+    });
+    let (status, answer) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        "/v2/changes",
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "accepted on the views' generation: {answer}");
+    k.booted.stop("test").await;
+}
+
 /// A verification that fails rolls the change back: here the scheduler is
 /// not running, so reloading the schedules fails. The change is
 /// `rolled_back` with `verification_failed`; the previous content is
