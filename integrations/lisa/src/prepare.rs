@@ -204,7 +204,9 @@ pub fn seed_files() -> Vec<(&'static str, &'static [u8], Seeded)> {
 ///
 /// # Panics
 /// Never in practice: every path prepared here has an ownership row in
-/// [`crate::layout`], which `a_fresh_home_gets_the_documented_layout` checks.
+/// [`crate::layout`], which `a_fresh_home_gets_the_documented_layout` checks;
+/// and the Warden seed of [`seed_files`] is in a directory below `home`
+/// (`warden/rules.json`), which the same test checks.
 ///
 /// # Errors
 /// Returns [`PrepareError::NotADirectory`] when `home` exists but is not a
@@ -222,13 +224,19 @@ pub fn prepare_lisa_home(home: &Path, owners: &Owners) -> Result<PrepareReport, 
     };
 
     ensure_dir(home, &layout(""), owners, &mut report, true)?;
-    // `warden/` is made by `seed_warden`, private until its seed is in.
-    for dir in SEED_DIRS.iter().filter(|d| **d != "warden") {
-        ensure_dir(&home.join(dir), &layout(dir), owners, &mut report, false)?;
-    }
     // Everything written comes from `seed_files`, the list `state import`
     // compares against.
     let seeds = seed_files();
+    // The Warden seed's directory (`warden/`) is made by `seed_warden`,
+    // private until its seed is in: derived from the seed, as `seed_warden`
+    // derives it, so the two cannot drift apart.
+    let warden = seeds
+        .iter()
+        .find(|s| s.2 == Seeded::Warden)
+        .and_then(|s| Path::new(s.0).parent());
+    for dir in SEED_DIRS.iter().filter(|d| Some(Path::new(d)) != warden) {
+        ensure_dir(&home.join(dir), &layout(dir), owners, &mut report, false)?;
+    }
     let dotfile = layout(".home/.profile");
     for (path, bytes, _) in seeds.iter().filter(|s| s.0.starts_with(".home/")) {
         ensure_file(

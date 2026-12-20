@@ -1538,7 +1538,10 @@ fn doctor(message: &DoctorMsg) -> String {
         }
         DoctorMsg::Egress { value } => match value.as_str() {
             "enforced" => "出网控制 enforced".to_owned(),
-            "cooperative" => "出网控制 cooperative：允许清单不由内核强制".to_owned(),
+            "cooperative" => "出网控制 cooperative：允许清单不由内核强制，LISA 的子代理、任务引擎运行与\
+                              定时心跳可以绕过代理直连 IP 字面量的 URL（处理不可信内容之前请给容器加 \
+                              CAP_NET_ADMIN）"
+                .to_owned(),
             other => format!("出网控制 {other}：出站流量不受控制"),
         },
         DoctorMsg::LimitsDelegated => "cgroup 限额已委派".to_owned(),
@@ -1768,6 +1771,71 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::FactoryNotRecorded => {
             "这个 andromedad 不记录镜像更新保留了什么".to_owned()
         }
+        DoctorMsg::GenerationUnverified { current } => format!(
+            "代际 {current}（或它所基于的某个失败代际）没通过验证：需要人处理。`andromeda gen show {current}` 显示它的来源与没通过的检查项，`andromeda gen list` 标出哪一代没通过验证。变更或回滚产生的代际：`andromeda gen rollback --last-good`，或批准一个修好它的变更。出厂层（镜像）更新失败时回滚没用：在当前代际上批准修正，或按 F07 §4.1 处理（`sudo andromeda rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）"
+        ),
+        DoctorMsg::GenerationUnreported { current } => {
+            format!("代际 {current}：andromedad 没有报告它的验证状态（可能是较旧的 andromedad）")
+        }
+        DoctorMsg::DriftUnreverted {
+            since,
+            from,
+            count,
+            recorded,
+            more,
+        } => {
+            let mut shown = match recorded.len() {
+                0 => String::new(),
+                n if n <= 5 => format!("；最近记录到的失败：{}", recorded.join("、")),
+                n => format!("；最近记录到的失败：{} 等 {n} 处", recorded[..5].join("、")),
+            };
+            if *more && !recorded.is_empty() {
+                shown.push_str("（审计里可能还有更多）");
+            }
+            format!(
+                "漂移处理已升级{}：{count} 处受保护的内容没能还原或检查不了{shown}。需要人处理：`andromeda audit query --kind drift.reverted{}` 列出它们（带 `failed` 的记录与原因；记录的是错误码而不是路径时，是一次没能运行的扫描，需要什么见 andromedad 的日志）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准",
+                since
+                    .as_deref()
+                    .map(|since| format!("（自 {since} 起）"))
+                    .unwrap_or_default(),
+                from.as_deref()
+                    .map(|from| format!(" --since {from}"))
+                    .unwrap_or_default()
+            )
+        }
+        DoctorMsg::DriftEscalated {
+            since,
+            unreverted,
+            truncated,
+        } => {
+            let count = |n: &Option<u64>| n.map_or_else(|| "数目未知的".to_owned(), |n| format!("{n} "));
+            let at = |n: &Option<u64>| n.map_or_else(|| "数目未知的".to_owned(), |n| format!(" {n} "));
+            format!(
+                "漂移处理已升级{}：{}处没能还原或检查不了，上一次扫描在{}处停下。还原失败的路径见 drift.reverted 记录，原因见 andromedad 的日志",
+                since
+                    .as_deref()
+                    .map(|since| format!("（自 {since} 起）"))
+                    .unwrap_or_default(),
+                count(unreverted),
+                at(truncated)
+            )
+        }
+        DoctorMsg::DriftNotVerified => {
+            "andromedad 启动以来还没有完成过一次漂移扫描：它刚启动，或扫描一直失败（查看它的日志）".to_owned()
+        }
+        DoctorMsg::DriftUnreadable => {
+            "andromedad 没有以本 CLI 读得懂的形式报告最近一次漂移扫描的时间".to_owned()
+        }
+        DoctorMsg::DriftPeriodUnknown { at } => {
+            format!("最近一次扫描 {at}，但 andromedad 没有报告扫描周期，判断不了它是否够新")
+        }
+        DoctorMsg::DriftStale {
+            since,
+            interval_seconds,
+        } => format!(
+            "漂移扫描自 {since} 起就没有更新：超过两个扫描周期（{interval_seconds} 秒）没有完成过扫描；查看 andromedad 的日志"
+        ),
+        DoctorMsg::DriftChecked { at } => format!("最近一次扫描 {at}"),
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,
@@ -1792,7 +1860,7 @@ fn doctor(message: &DoctorMsg) -> String {
             since.as_deref().unwrap_or("某个不知道的时间")
         ),
         DoctorMsg::AdoptionFailedInForce => {
-            "漂移收编被扣住：验证失败的代际在生效（回滚它，或批准修正）".to_owned()
+            "漂移收编被扣住：验证失败的代际在生效（出路见 generation 一项）".to_owned()
         }
         DoctorMsg::AdoptionUnknown { code } => {
             format!("漂移收编因这个 CLI 不认识的原因被扣住：{code}")
@@ -2974,6 +3042,7 @@ fn state(message: &StateMsg) -> String {
             "审计记录写不进去：{error}；什么都没做（--without-audit 会改写到 logs/rescue.log）"
         ),
         StateMsg::Refused { error } => format!("拒绝：{error}"),
+        StateMsg::Unfinished { error } => format!("尚未完成：{error}"),
         StateMsg::Verify { error } => format!("校验未通过：{error}"),
         StateMsg::Version { error } => format!("不是本版本能导入的导出包：{error}"),
         StateMsg::Target { error } => format!("这个卷不能接受导入：{error}"),

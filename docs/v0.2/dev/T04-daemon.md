@@ -408,8 +408,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
     测试 `an_unwritable_start_revocation_still_revokes_every_token`（`gateway.rs` 的单元测试：令牌目录只读时两种令牌在内存里都已作废）。
   - **导入**（`[secrets] import_dir`）：先审计后存值。逐个写 `secret.set` 并同步，再存；记录写不进去时那一个与之后的都不存，拒绝启动（`secrets_unavailable`）；
     记录写了却存不进去时也拒绝启动，下次启动重新导入（再写一条记录）。测试 `an_import_is_audited_before_it_is_stored`（`secrets.rs` 的单元测试）。
-  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废；写盘失败时间隔 0、100、500 毫秒重试三次，仍失败则记错误日志；下次启动会再作废全部令牌，所以它活不过重启。
-    适用于紧急停止时的启动、`end_run` 与关闭时作废 LISA 的令牌。审计记录还缺一个登记的事件类型（T03 的 `EVENT_KINDS`），待定。
+  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废。启动时的 `revoke_all`、逐个令牌的、心跳的、紧急停止的 `set_stopped` 及其重试、关闭时 LISA 的作废都经 `revoke_persisted`（启动 LISA 前作废上一个令牌写不进去时，拒绝这次启动，不记这条）：
+    共三次尝试（间隔 0、100、500 毫秒），都没写进盘则记错误日志并记一条 `token.revoke_failed`（主体 `kernel`，`what` 为 `start`、`lisa`、`heartbeat` 或 `all`，字段见 T05 §4.6.2）。
+    记录只排进网关的审计管道、不等待写完，作废不会卡在审计上。下次启动会再作废全部令牌，所以它活不过重启。
   - **没有接的部分（都从严）**：
     - A 模式（会话归属，`Metering::with_sessions`，T05-16）：模型请求都记为无归属，内核上下文的 `brokers.gateway` 仍为假。
     - `EgressGrant::Live`（按当前代际与活着的信封逐次判定）：一律以 `live_grant_pending` 拒绝，随第 7 步签发凭据时接入。
@@ -867,9 +868,9 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   - `HarnessParam` 与模型的变更现在可以生效并通过验证（测试 `a_harness_and_model_change_reloads_and_verifies`）。`Tool` 变更可以生效，声明了自检的跑过 `tool.selftest` 才算通过；但 LISA 还看不到代际的工具（T09-7：经 MCP 暴露并调用代际工具，授权按 T02 §4.5 预置，T02-15 待做）。
     `Channel` 的变更因本构建不运行通道服务而回滚。
   - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不另建待处理项：待处理项就是当前代际自己失败的验证记录，不论来源（含回滚产生的代际）；生产 `Applier`（#378）留在当前、验证失败的代际就这样交给人（T04-12 负责方 2026-12-13）。
-    健康状态把它显示为 `generation.current_verified = false` 与 `degraded`，见 **T04-16（v0.2.0 发布阻塞**，协调方 2026-12-13）；落地之前 `generation` 为 `null`，doctor 跳过这项检查，这个待处理项看不见。
+    健康状态把它显示为 `generation.current_verified = false` 与 `degraded`，见 **T04-16（v0.2.0 发布阻塞**，协调方 2026-12-13）；doctor 的 `generation` 一项因此 `fail`，指向 `andromeda gen show N` 并分别给出出路（T10-6，#381；T10 §4.6.2）。
     另外：一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
-    下次启动时：第 8 步的 `failed_current` 把验证失败的**变更**代际回滚（能回滚时），但那个变更的记录仍写着 `applied`，这是已知的缺口，由第 8 步的 PR 补上（经 `ChangeService::recovered` 记为 `rolled_back`）；回滚自己验证失败时，那个回滚代际不是变更的代际，`failed_current` 不管它，它留在当前，在 Track A 的健康检查（`generation.current_verified`，v0.2.0 的发布阻塞项）之前没有地方显示它。
+    下次启动时：第 8 步的 `failed_current` 把验证失败的**变更**代际回滚（能回滚时），但那个变更的记录仍写着 `applied`，这是已知的缺口，由第 8 步的 PR 补上（经 `ChangeService::recovered` 记为 `rolled_back`）；回滚自己验证失败时，那个回滚代际不是变更的代际，`failed_current` 不管它，它留在当前；健康检查的 `generation.current_verified = false`（T04-16）与 doctor 的 `generation` fail（T10-6，#381）显示它。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
   - ~~`settle` 在 `restart_lisa` 期间持有 `generations/.lock`~~：发布项 45（协调方 2026-12-14）起验证在重载与检查期间放开锁、记录前持锁复查（T08 §4.8“锁”），重启的 `lisa` 的预检 P4 不再等它；P4 的 `scan` 容忍正在验证的那份日志（T08 §4.9）。复现与回归测试在 `tests/e2e_apply.rs`（LISA 的预检是真的）。
   - 运行中安全模式的回滚端口仍是 `NoRollback`（第 13 步的 `Entry`；启动时是 #336 的 `FallbackToGood`）：#311 与 #336 的潜在问题（运行中回滚无条件删标记；`Verified{lisa_health: false}` 留下没人结束的 `rolled_back`）因此仍在休眠，运行中换成能回滚的端口（可以用本节的端口验证）时必须先修掉。

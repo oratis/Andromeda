@@ -46,7 +46,7 @@ pub enum HookProfile {
 
 /// The `PreToolUse` and `PostToolUse` matcher of the minimal profile
 /// (T11 §4.4.2): the tools LISA's Web chat already asks about.
-pub const MINIMAL_MATCHER: &str = "^(bash|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$";
+pub const MINIMAL_MATCHER: &str = "^(bash|web_fetch|kb_ingest|watch_create|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$";
 /// LISA's timeouts for the other hooks, in milliseconds (T11 §4.4.2).
 const POST_TIMEOUT_MS: u64 = 15_000;
 const PROMPT_TIMEOUT_MS: u64 = 10_000;
@@ -65,7 +65,11 @@ pub struct HookTiming {
     wait_seconds: u64,
 }
 
-/// Longest supported confirmation lifetime (one week).
+/// Longest confirmation lifetime the hook timings are worked out for (one
+/// week). Wider than [`CALL_TTL_SECONDS_RANGE`] on purpose: this bounds
+/// [`HookTiming::from_call_ttl`]'s arithmetic (its timeouts must still fit
+/// LISA's timer, `MAX_TIMER_MS`), not what andromedad accepts, which
+/// [`P3Inputs::from_deployment`] checks first against the range.
 const MAX_CALL_TTL_SECONDS: u64 = 7 * 24 * 3600;
 
 /// `[approvals] call_ttl_seconds` when the deployment configuration does
@@ -813,6 +817,37 @@ mod tests {
 
     const BIN: &str = "/usr/bin/andromeda";
 
+    /// The minimal profile hooks exactly the tool map's `hook = true` rows,
+    /// plus every MCP tool (#489 re-review M3): leaving out `web_fetch`,
+    /// `kb_ingest` or `watch_create`, which are hooked only to be refused
+    /// (release item 52), would let them run unasked.
+    #[test]
+    fn the_minimal_matcher_hooks_the_tool_maps_rows() {
+        let map: toml::Value = toml::from_str(include_str!("../tool-map.toml")).unwrap();
+        let mut hooked: Vec<String> = map["tool"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.get("hook").and_then(toml::Value::as_bool) == Some(true))
+            .flat_map(|row| row["names"].as_array().unwrap().iter())
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect();
+        hooked.push("mcp__.+".to_owned());
+        hooked.sort_unstable();
+        let mut matched: Vec<String> = MINIMAL_MATCHER
+            .strip_prefix("^(")
+            .and_then(|m| m.strip_suffix(")$"))
+            .unwrap()
+            .split('|')
+            .map(str::to_owned)
+            .collect();
+        matched.sort_unstable();
+        assert_eq!(matched, hooked);
+        for tool in ["web_fetch", "kb_ingest", "watch_create"] {
+            assert!(matched.iter().any(|m| m == tool), "{tool}");
+        }
+    }
+
     fn linux() -> Paths {
         Paths::for_layout(&InstallLayout::LinuxFhs).unwrap()
     }
@@ -1145,6 +1180,20 @@ mod tests {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
     }
 
+    /// `from`'s tree copied to `to`, directories and files.
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
     /// Every regular file below `dir`, by path relative to `home`.
     fn files_below(home: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in fs::read_dir(dir).unwrap() {
@@ -1181,19 +1230,13 @@ mod tests {
             },
         )
         .unwrap();
+        // The whole shipped `plugin/` directory, as the image installs it
+        // (`stage-andromeda.sh`): a template added there is in the test too.
         let installed = paths.defaults_lisa_plugin();
-        for relative in [
-            ".lisa-plugin/plugin.json",
-            "hooks/hooks.minimal.json",
-            "hooks/hooks.full.json",
-            ".mcp.json",
-        ] {
-            let from = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("plugin")
-                .join(relative);
-            fs::create_dir_all(installed.join(relative).parent().unwrap()).unwrap();
-            fs::copy(from, installed.join(relative)).unwrap();
-        }
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin"),
+            &installed,
+        );
         let home = temp.path().join("lisa");
         crate::prepare::prepare_lisa_home(&home, &owners).unwrap();
         let inputs = P3Inputs::from_deployment(DEFAULT_CALL_TTL_SECONDS).unwrap();
