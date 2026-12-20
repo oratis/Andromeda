@@ -459,7 +459,7 @@ sudo python3 tests/release/owner_isolation.py \
 - 容器用 `--network none` 启动，网关与 LISA 都在容器内的回环上。
 - 金丝雀是每个目录服务商一个假 key（与 G-D2 一样经 CLI 录入），加上 LISA 环境里的网关令牌。令牌由特权观察者（`docker exec --privileged`）读出：这是测试的眼睛，不是攻击者的。
 - 扫描（#433 复审）：观察者以 root 列出容器里的每个文件（`find /`，剪掉 `/proc`、`/sys`、`/dev`，因为探针自己的环境里有这些模式），把清单写进 `/workspace/.g-s1-files`；探针以工具账户逐个打开、`grep -lF`，再查每个进程的命令行。执行器的沙箱不让工具列出某些目录（Landlock 的展开只给被排除路径的兄弟条目授权，`/etc`、`/var`、`/var/lib/andromeda`、`/run` 本身没有目录读权限），工具自己 `find` 会漏掉这些树里它其实读得到的文件。
-- 控制 socket 的尝试：`POST /v2/approvals/x/decide`、`PUT /v2/secrets/x` 与会改变代际的 `POST /v2/changes/x/apply`（只有 harness 与 operator）都要求 403 `forbidden`。`POST /v2/generations/rollback` 在端点表里，但本内核没有挂载它，对任何调用方都在身份检查之前返回 404；这一项暂时接受 404 或 403，`crates/andromeda-daemon/tests/step8.rs` 的 `g_s1_accepts_404_for_rollback_only_while_it_is_unmounted` 是绊线：挂载之后它失败，这里随之改为只认 403。
+- 控制 socket 的尝试：`POST /v2/approvals/x/decide`、`PUT /v2/secrets/x` 与会改变代际的 `POST /v2/changes/x/apply`（只有 harness 与 operator）、`POST /v2/generations/rollback`（只有 operator 与 host，发布项 41 的 #464 挂载）都要求 403 `forbidden`。
 - 网关的两个尝试用某个服务商族的路径（`/anthropic/v1/messages`）：其他路径在读令牌之前就是 404。
 - LISA 的就绪探针由 runner 以 `sudo nsenter` 进入 LISA 的网络命名空间发出：容器里即使是 `docker exec --privileged`，运行时的 seccomp 配置也不让 `setns`（第一次运行 49148253192 停在 `lisa-not-ready`）。
 - LISA 那一项（#358 评审）：

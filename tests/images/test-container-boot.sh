@@ -127,10 +127,11 @@ WAITING_DAEMON=''
 WAITING_GENERATION=''
 #   GENERATIONS_ROUTE  andromedad serves GET /v2/generations (T08 §4.11,
 #           with T08-11's rollback, pin and mark-good). The CLI's `gen`
-#           (T10-13, #299) came first. While it waits, the restart's
-#           generation check is pending and the route must answer 404 (the
-#           tripwire in section 9).
-WAITING_GENERATIONS_ROUTE=T08-11
+#           (T10-13, #299) came first. Landed (release item 41, #464):
+#           cleared, so the restart's generation check is a hard one. While
+#           an entry waits the route must answer 404 (the tripwire in
+#           section 9, still tested on a copy that restores it).
+WAITING_GENERATIONS_ROUTE=''
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in
@@ -786,7 +787,6 @@ import json, sys
 # since startup step 7 (T07-9, T07-10): its checks are hard ones.
 PENDING_SKIPS = {
     "sandbox": "T04-6:spawner-not-reported",
-    "providers": "T05-13:providers-not-served",
     "approvals": "T04-3:health-approvals-null",
     "disk": "T04-3:health-disk-null",
 }
@@ -842,7 +842,12 @@ else:
         problem(f"exit {status}, not 0 or 8")
     elif passed:
         problem("not passed: " + ", ".join(passed))
-    elif failed not in ([], ["providers"]):
+    elif checks.get("providers") != "fail":
+        # GET /v2/models/providers is served (T05-12, #453): a new container
+        # has no provider key, so doctor says so (ProvidersNoKey).
+        problem("providers: a new container has no key, so expected fail; got "
+                + str(checks.get("providers")))
+    elif failed != ["providers"]:
         problem("failed: " + ", ".join(failed))
     elif unexplained:
         problem("skipped without a pending step: " + ", ".join(unexplained))

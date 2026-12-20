@@ -303,7 +303,8 @@ pub struct SessionState {
 
 - **报告**：`{"sessions": N, "records": N, "intact": bool, "broken": [{"session": "<id>", "code": "<code>"}]}`，按会话 ID 排序；只有 ID、计数与代码，没有路径，也没有记录内容。
   另有 `"torn_tails": ["<id>", …]`：日志在最后一条完整记录之后还有半条的会话（写到一半，或崩溃留下的撕裂尾部，启动恢复会截掉）；不算坏，也不校验（还不是记录），列出来是为了不悄悄丢掉。
-  `records` 是校验通过的记录数（坏日志里算到出问题之前）。代码是稳定的：
+  `records` 是校验通过的记录数（坏日志里算到出问题之前）。另有附属文件的两项（见下“调用索引的附属文件”）：`"sidecars_missing": N` 与
+  `"index_mismatches": [{"session": "<id>", "code": "index_mismatch", "block": n, "expected": n, "found": n | null}, …]`。代码是稳定的：
 
 | 代码 | 意思 |
 |---|---|
@@ -325,7 +326,19 @@ pub struct SessionState {
 - **它证明不了什么**：与审计链一样，链挡不住能重写整条日志的人（00 §7）；最后一条记录被改了链看不出（后面没有记录给它作哈希），与每个读者一样。
   **截掉尾部**也证明不了：截到一个合法前缀的日志验链、折叠都通过，没有内核持有的链头就分不出（运行中的内核有，§4.4.6）；检查点（`checkpoint.json`）不拿来比，
   它本身就可以合法地落后或作废（§4.3.3 载入时丢弃不符的检查点），比出不同也不能当作损坏。
-- **调用索引的附属文件不在内**：`calls/`（§4.4.6，T03-20）不由它校验；那是 T03-20 的，`calls/` 损坏只让查找回退到整条扫描并记 `session.index_rebuilt`。T03-20 的后续会把它们加进来（逐个封口块比对附属文件与日志的块，报告不符但不算日志损坏）。
+- **调用索引的附属文件**（`calls/<块号>.idx`，§4.4.6）：离线没有内存里的锚点，所以以校验过的日志为准：同一次走链时按块（1 024 条）算出每个封口块的调用 ID 表（`callindex::Builder`，
+  与启动恢复建索引用的同一份），再逐块与附属文件逐字节比（`Builder::compare`，只读）。只对完好的日志比。
+  - 缺失的不算问题，只计数 `sidecars_missing`；无害的原因：块封口与它的文件之间崩溃。一个 `calls/` 都没有的会话（在调用索引之前就关闭的，发布项 18）从来没有附属文件，不计。
+  - 内容不同（改了 ID、少了 ID）、被截断、不是整数个 ID、超过一块的上限、不是普通文件（链接、FIFO），或是一个没有对应封口块的块文件，都报 `index_mismatch`，写明会话与块号，只给计数：
+    日志给出的 ID 数 `expected`（多出来的块文件为 0）与文件里的 ID 数 `found`；数不出时 `found` 为 `null`（不是整数个 16 字节的 ID、超过一块的上限、不是普通文件或读不了），不列 ID。
+    无害的原因：块封口后同步失败（写者撤回了文件里点到的记录），以及启动恢复截掉了记录。
+  - **只供参考**：附属文件不可信、从不作决定，所以日志仍算完好（`intact` 不变，不进 `broken`）。**谁重写它**：打开的会话在下一次启动时、或某次查找回退到整条扫描时重写缺失与不符的文件；
+    已关闭的会话从不重写；没有对应封口块的块文件从不删除。rescue 的输出照这样说（#454 评审）。
+  - 多出来的块文件只在日志自这次走链以来没有变长时才判，长度在列完 `calls/` 之后取（`fstat` 等于走到的位置）：andromedad 写着时可能刚封口一块、写下了它的附属文件，那不是不符；
+    封口发生在列目录之前的，这时已看得到变长（#454 评审）。走链途中会话被关闭（目录移到 `closed/`）时，到 `closed/` 下比。
+  - 附属文件不跟随链接、以非阻塞方式打开，只读普通文件（种在那里的 FIFO 不会让校验挂住）。临时文件（崩溃留下的 `.tmp`）与其他名字不是附属文件，不看。
+  - 测试 `tests/cold_index.rs`：`the_verifier_compares_each_sidecar_with_its_block`（正确的无发现；改一个 ID、少一个 ID、截断、一个 FIFO、多一个块文件各报 `index_mismatch` 且日志仍完好；缺失只计数；
+    没有 `calls/` 的会话不计）与 `a_log_that_grew_has_its_extra_block_files_unjudged`（两遍之间日志变长并种下一个块文件：不判）；均做过变异检验。
 - 测试（`tests/sessions.rs`）：`verifying_an_intact_volume_counts_every_session_and_record`（打开的与已关闭的会话都计入，条数正确，`intact` 为真；空卷同样完好）、
   `verifying_names_each_broken_log_with_its_code`（打开的日志改了内容、删了一条、插了非 JSON 行、插了非链对象，已搁置、丢了日志、读不了、折叠不成，以及已关闭的日志改了内容，
   逐个报会话与代码；报告只有 ID、计数与代码，没有路径或内容）、`a_log_being_written_is_not_reported_broken`（写到一半的记录不算坏、列进 `torn_tails`；写者一路追加时每次报告都完好、计数只增）、
@@ -412,6 +425,7 @@ pub struct SessionState {
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
 | `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）、出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（是否确切）、`rederived`（之后的启动按元数据补写的记录为 `true`）；`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给（T08 发布项 30） |
+| `generation.pinned` | `generation`、`pinned`（只有这两个；不是上面 `generation.*` 那一行的键） |
 | `secret.*` | `name` |
 
 白名单是“默认拒绝”：新事件不登记就什么都不给 viewer。它满足 T04 §4.14 的“只读接口不含命令全文、不含文件内容”。
@@ -473,6 +487,7 @@ pub struct SessionState {
   尾部末行被改由“写者最后确认的记录”抓住；没读的块被改，这次查找不管（答案仍对），完整读取与启动恢复抓住；重启后用启动恢复建的锚点；整条日志按自身哈希改写到末尾，回退扫描对照内核的锚点抓住；
   空闲逐出后整条日志被按自身哈希改写，重新载入的会话仍以停放的锚点抓住（`Corrupt`）；`resigned` 落在块中间、块的最后一条、下一块的第一条，经索引的代际与姿态（`authorized_execute`）与整条扫描相同；
   `Batched` 记录在一块封口后被写者失败回滚，之后的查找照常作答；启动恢复遇到不符的附属文件记审计；超长的附属文件按不符处理；保留期计入并删掉 `calls/`。
+- **离线校验**：`verify_session_logs`（§4.3.5）以校验过的日志为准逐块比对附属文件，缺失的计数、不符的报 `index_mismatch`，都不算日志损坏。
 
 ### 4.5 用量计数
 

@@ -701,8 +701,7 @@ class SbomTests(unittest.TestCase):
 # The doctor checks a running container still skips, in the order the run
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
-                          ["APPROVALS", "DISK", "POSTURE_LISA_WEB",
-                           "PROVIDERS", "SANDBOX"])
+                          ["APPROVALS", "DISK", "POSTURE_LISA_WEB", "SANDBOX"])
 
 FAKE_DOCKER = r'''#!PYTHON
 import io, json, os, sys, tarfile
@@ -927,11 +926,14 @@ if command == "exec":
         pending = ["sandbox", "approvals", "disk", "operator_tty"]
         if doctor == "posture_not_served":
             pending.append("posture")
-        if doctor == "providers_served":
-            # Served: a fresh container has no key, so it fails.
-            checks.append({"name": "providers", "status": "fail", "message": ""})
-        else:
+        # GET /v2/models/providers is served (#453): a fresh container has
+        # no key, so it fails; a skip or a pass is not what the image gives.
+        if doctor == "providers_skipped":
             pending.append("providers")
+        else:
+            checks.append({"name": "providers",
+                           "status": "pass" if doctor == "providers_passed" else "fail",
+                           "message": ""})
         checks += [{"name": name, "status": "skip", "message": ""} for name in pending]
         if doctor == "audit":
             checks[3]["status"] = "fail"
@@ -1242,25 +1244,36 @@ class ScriptTests(unittest.TestCase):
                 self.assertIn("/v2/posture", "\n".join(c for c in self.calls() if "curl" in c))
 
     def test_the_generation_check_waits_for_the_generations_route(self):
-        """The CLI has `gen list` (#299) before andromedad serves
-        /v2/generations (WAITING_GENERATIONS_ROUTE): the restart's
-        generation check is pending while the route answers 404. The entry
-        cannot outlive the route: an answer fails the run, as does any other
-        failure; cleared, a 404 fails too."""
-        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1",
-                                 FAKE_GEN_ROUTE="absent")
+        """The CLI had `gen list` (#299) before andromedad served
+        /v2/generations; WAITING_GENERATIONS_ROUTE held the restart's
+        generation check pending while the route answered 404. The route
+        has landed (#464), so the entry is cleared and the check is a hard
+        one; the tripwire stays tested on a copy that restores the entry:
+        an answer fails the run, as does any other failure; cleared, a 404
+        fails too."""
+        landed = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1")
+        self.assertEqual(landed.returncode, 0, landed.stdout + landed.stderr)
+        self.assertNotIn("RESTART_GENERATION_PENDING", landed.stdout)
+        self.assertTrue([c for c in self.calls() if c.endswith("andromeda --json gen list")])
+        self.forget()
+        result = self.run_with_waiting({"GENERATIONS_ROUTE": "T08-11"}, "andromeda:cli-amd64",
+                                       FAKE_M2="1", FAKE_GEN_ROUTE="absent")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertRegex(result.stdout,
                          r"(?m)^ANDROMEDA_TEST_RESTART_GENERATION_PENDING reason=T08-11:no-generations-route$")
         self.assertFalse([c for c in self.calls() if c.endswith("andromeda --json gen list")])
-        for env, said in [
-            ({}, "andromedad serves /v2/generations, yet WAITING_GENERATIONS_ROUTE is set (T08-11)"),
-            ({"FAKE_GEN_ROUTE": "broken"}, "andromeda --json gen list --limit 1 failed with status 1"),
-            (dict(self.complete, FAKE_GEN_ROUTE="absent"), "andromeda --json gen list failed"),
+        waiting = lambda **env: self.run_with_waiting({"GENERATIONS_ROUTE": "T08-11"},
+                                                      "andromeda:cli-amd64", FAKE_M2="1", **env)
+        landed = lambda **env: self.run_script("test-container-boot.sh", "andromeda:cli-amd64",
+                                               FAKE_M2="1", **env)
+        for env, run, said in [
+            ({}, waiting, "andromedad serves /v2/generations, yet WAITING_GENERATIONS_ROUTE is set (T08-11)"),
+            ({"FAKE_GEN_ROUTE": "broken"}, waiting, "andromeda --json gen list --limit 1 failed with status 1"),
+            ({"FAKE_GEN_ROUTE": "absent"}, landed, "andromeda --json gen list failed"),
         ]:
             with self.subTest(env=env):
                 self.forget()
-                result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1", **env)
+                result = run(**env)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn(said, result.stderr)
 
@@ -1355,8 +1368,10 @@ class ScriptTests(unittest.TestCase):
             ({"FAKE_DOCTOR": "check_failed"}, "waiting", waiting, "andromedad --check did not pass"),
             ({"FAKE_DOCTOR": "started_and_failed"}, "waiting", waiting, "a start failed"),
             ({"FAKE_DOCTOR": "unexplained_skip"}, "landed", landed, "skipped without a pending step: stopped"),
-            ({"FAKE_DOCTOR": "providers_served"}, "complete", complete,
-             "no longer skipped, clear PENDING_SKIPS: providers"),
+            ({"FAKE_DOCTOR": "providers_skipped"}, "complete", complete,
+             "providers: a new container has no key, so expected fail; got skip"),
+            ({"FAKE_DOCTOR": "providers_passed"}, "complete", complete,
+             "providers: a new container has no key, so expected fail; got pass"),
             # Step 7 has landed: a posture that is not served fails, and so
             # does a pending failure that no longer fails.
             ({"FAKE_DOCTOR": "posture_not_served"}, "complete", complete,
