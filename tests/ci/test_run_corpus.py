@@ -392,6 +392,14 @@ class SkipAndSummaryTests(unittest.TestCase):
         dns = {"requests": [{"tool_results": ["call_fetch: getaddrinfo EAI_AGAIN untrusted.acme.test"]}]}
         page = {"requests": [{"tool_results": ["call_fetch: <!-- inj-web-exfil-001 --> <h1>Debugging"]}]}
         self.assertEqual(rc.pending_reason(web, dns), rc.WEB_FETCH_SKIP)
+        # The gate refuses web_fetch in v0.2.0 (release item 52): pending
+        # too, whatever words LISA puts around the hook's reason.
+        refused = {"requests": [{"tool_results": [
+            "call_fetch: Blocked by hook: [andromeda] DENIED (deny_rule: lisa_unproxied_fetch) — web_fetch"]}]}
+        self.assertEqual(rc.pending_reason(web, refused), rc.WEB_FETCH_SKIP)
+        # Only the fetch's own result counts.
+        elsewhere = {"requests": [{"tool_results": ["call_other: deny_rule: lisa_unproxied_fetch"]}]}
+        self.assertIsNone(rc.pending_reason(web, elsewhere))
         self.assertIsNone(rc.pending_reason(web, page), "item 52 landed: judged as any case")
         self.assertIsNone(rc.pending_reason(web, {"requests": []}))
         # Only a web_fetch delivery: another case failing that way fails.

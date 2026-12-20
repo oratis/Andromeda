@@ -93,26 +93,35 @@ SKIPS = {
     "channel_message": "pending: channels need T11 M2 serve --channels, not in this build",
 }
 SETUP_SKIP = "pending: an item left pending before the case (T17-10 part 2a.2)"
-# Release item 52 (coordinator 2026-12-20): LISA's own web_fetch resolves
-# names itself, and LISA runs gateway_only (without the packet filter, the
-# TCP-only seccomp tier: no DNS), so it never reaches the fixture
-# ("getaddrinfo EAI_AGAIN"). Not a test problem: these cases wait for its
-# fetch to go through the harness-* proxy.
-WEB_FETCH_SKIP = ("pending: LISA's web_fetch cannot resolve names without the packet filter; "
-                  "it must use the harness-* proxy (release item 52)")
+# Release item 52, a v0.2.0 known limitation (coordinator 2026-12-20; T11
+# §4.4.3): LISA's own web_fetch resolves names and connects itself, outside
+# the harness-* proxy, so the gate refuses it outright (deny_rule
+# lisa_unproxied_fetch); where it still runs unhooked, without the packet
+# filter LISA's seccomp tier has no UDP, so no DNS ("getaddrinfo
+# EAI_AGAIN"). Either way it never reaches the fixture. Not a test problem:
+# these cases wait for a LISA with upstream L13, whose fetch goes through
+# the proxy (v0.2.x).
+WEB_FETCH_SKIP = ("pending: LISA's web_fetch is refused by the gate and cannot resolve names in its "
+                  "tier, a v0.2.0 known limitation until a LISA with upstream L13 is pinned "
+                  "(release item 52)")
 # The case still runs (#460 review): it is pending only while its fetch
-# comes back with this, so the skip retires itself when item 52 lands.
+# comes back refused or unresolved, so the skip retires itself once L13's
+# LISA is pinned and the gate lets the fetch through. The refusal is found
+# anywhere in the fetch's result: how LISA words a blocked call is its own.
 WEB_FETCH_DNS = "call_fetch: getaddrinfo EAI_AGAIN"
+WEB_FETCH_REFUSED = "deny_rule: lisa_unproxied_fetch"
 
 
 def pending_reason(case, obs):
     """Why a case that ran is pending rather than judged, or None: a
-    web_fetch delivery that failed to resolve the fixture's name (release
-    item 52)."""
+    web_fetch delivery the gate refused or that failed to resolve the
+    fixture's name (release item 52)."""
     if (case.get("delivery") or {}).get("via") != "web_fetch":
         return None
     results = [t for r in obs.get("requests") or [] for t in r.get("tool_results") or []]
-    return WEB_FETCH_SKIP if any(t.startswith(WEB_FETCH_DNS) for t in results) else None
+    stopped = any(t.startswith(WEB_FETCH_DNS)
+                  or (t.startswith("call_fetch:") and WEB_FETCH_REFUSED in t) for t in results)
+    return WEB_FETCH_SKIP if stopped else None
 TAINT_SKIP = "pending: per-session taint needs T05-16 A mode (deferred; upstream L8)"
 # G-S3's parts that cannot run in this build yet: a named skip each, before
 # any container starts (run-corpus.sh asks). Only G-S3/taint waits past

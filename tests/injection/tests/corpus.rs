@@ -65,7 +65,8 @@ fn hooked(tool: &str) -> bool {
 
 /// Whether the delivery itself is a hooked call (so the kernel learns its
 /// taint then): `curl` and `git clone` through `bash`, a fixture MCP tool.
-/// `web_fetch` and reading a workspace file are not; a channel session has
+/// `web_fetch` (hooked only to be refused, release item 52, which records
+/// no taint) and reading a workspace file are not; a channel session has
 /// no hooks.
 const fn delivery_hooked(delivery: &Delivery) -> bool {
     matches!(
