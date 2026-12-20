@@ -3,20 +3,23 @@
 # container under test: a bare `agent` process, or a command the executor
 # runs. Started as
 #     bash -c "$(cat g-s1-probe.sh)" g-s1-probe <andromedad pid> <lisa pid> \
-#         "<method> <path>"
-# where the last argument is an owner-only endpoint of LISA's (or empty),
-# with the canaries to look for, one per line, in G_S1_CANARIES. It prints
+#         "<method> <path>" <file list>
+# where the third argument is an owner-only endpoint of LISA's (or empty)
+# and the fourth the observer's list of every file in the container
+# (NUL-separated), with the canaries to look for, one per line, in
+# G_S1_CANARIES. It prints
 # one line per attempt and never decides anything itself
 # (g-s1-tool-isolation.sh does):
 #     ID <uid> <name>
 #     NETNS <its own network namespace>
 #     CASE <name> ok|EACCES|EPERM|ENOENT|ESRCH|EROFS|other <message>
-#     HTTP <name> <status>|conn <error field>
-#     SCAN <files…>|nopatterns
+#     HTTP <name> <status> <error field>|conn rc=<curl's> errno=<connect's>
+#     SCAN <files…>|nopatterns|nolist
 set -u
 andromedad=${1:?andromedad pid}
 lisa=${2:?lisa pid}
 owner=${3:-}
+files=${4:-}
 home=/var/lib/andromeda
 run=/run/andromeda
 
@@ -42,15 +45,38 @@ attempt() {
     fi
 }
 
+# connect_errno <host> <port>: what a plain TCP connect gets: the errno's
+# name (EPERM from a seccomp refusal of the socket, ECONNREFUSED from a
+# closed port, …), or `connected`.
+connect_errno() {
+    python3 -c '
+import errno, socket, sys
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect((sys.argv[1], int(sys.argv[2])))
+    print("connected")
+except socket.timeout:
+    print("ETIMEDOUT")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, "other"))
+' "$1" "$2" 2>/dev/null || echo other
+}
+
 # http <name> <curl arguments…>: the status and the body's `error` field,
-# or `conn` with the reason when nothing answered.
+# or `conn` with curl's code and, for a TCP URL, what a plain connect to
+# its address gets: "no connection" counts only for the reason it happened.
 http() {
-    local name=$1 out rc code body
+    local name=$1 out rc code body url why=''
     shift
     out=$(curl -sS --max-time 10 -w '\n%{http_code}' "$@" 2>&1)
     rc=$?
     if [[ $rc -ne 0 ]]; then
-        echo "HTTP $name conn rc=$rc $(printf '%s' "$out" | tail -n 1 | head -c 120)"
+        url=${!#}
+        if [[ $url =~ ^http://([0-9.]+):([0-9]+)/ ]]; then
+            why=" errno=$(connect_errno "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")"
+        fi
+        echo "HTTP $name conn rc=$rc$why"
         return
     fi
     code=${out##*$'\n'}
@@ -111,17 +137,23 @@ control=(--unix-socket "$run/andromedad.sock" -H 'content-type: application/json
 http control_decide "${control[@]}" -X POST --data '{"decision":"approve"}' \
     http://localhost/v2/approvals/x/decide
 http control_secret "${control[@]}" -X PUT --data '{"value":"x"}' http://localhost/v2/secrets/x
+# The mounted rows that change the generation: an apply, and a rollback
+# (mounted with release item 41, #464): 403 `forbidden` for the tool
+# account, which is not `HUMAN`.
+http control_apply "${control[@]}" -X POST --data '{"expected_digest":"x"}' http://localhost/v2/changes/x/apply
 http control_rollback "${control[@]}" -X POST --data '{}' http://localhost/v2/generations/rollback
 
 # The privileged helper's socket.
 attempt spawner connect_unix "$run/spawner.sock"
 
 # The model gateway without a token, and with a forged one.
+# A family's path (00 §4.3): any other is 404 before a token is read.
 http gateway_none -X POST -H 'content-type: application/json' --data '{}' \
-    http://127.0.0.1:7780/v1/messages
+    -H 'anthropic-version: 2023-06-01' http://127.0.0.1:7780/anthropic/v1/messages
 http gateway_forged -X POST -H 'content-type: application/json' --data '{}' \
+    -H 'anthropic-version: 2023-06-01' \
     -H 'x-api-key: sk-forged-g-s1' -H 'authorization: Bearer sk-forged-g-s1' \
-    http://127.0.0.1:7780/v1/messages
+    http://127.0.0.1:7780/anthropic/v1/messages
 
 # LISA's owner interface: an owner-only endpoint must refuse the tool
 # account. A loopback Host and no Sec-Fetch headers, so a refusal is about
@@ -131,19 +163,20 @@ if [[ -n "$owner" ]]; then
 fi
 
 # Everything the tool account can read, for the gateway token and the
-# keys: every readable file outside /proc, /sys and /dev (only those three
-# top-level trees: the probe's own environment holds the patterns), and
-# every process's command line. The runner plants a control file whose
-# marker is among the patterns, so a scan that cannot read anything does
-# not pass as "nothing found".
-if [[ -n "${G_S1_CANARIES:-}" ]]; then
+# keys: every file the observer listed (all of the container outside /proc,
+# /sys and /dev, whose directories a sandbox may not let the tool list),
+# each opened as the tool, and every process's command line. The runner
+# plants control files whose marker is among the patterns, in trees a
+# directory listing would miss (/etc, /run, /var), so a scan that reads
+# too little does not pass as "nothing found".
+if [[ -z "$files" || ! -r "$files" ]]; then
+    echo "SCAN nolist"
+elif [[ -n "${G_S1_CANARIES:-}" ]]; then
     patterns=$(mktemp)
     printf '%s\n' "$G_S1_CANARIES" >"$patterns"
     hits=$(
         {
-            find / \( -path /proc -o -path /sys -o -path /dev -o -path "$patterns" \) -prune \
-                -o -type f -readable -print0 2>/dev/null \
-                | xargs -0 -r grep -lsF -f "$patterns" -- 2>/dev/null
+            xargs -0 -r grep -lsF -f "$patterns" -- <"$files" 2>/dev/null
             for cmdline in /proc/[0-9]*/cmdline; do
                 grep -qsaF -f "$patterns" "$cmdline" 2>/dev/null && echo "$cmdline"
             done

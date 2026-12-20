@@ -73,11 +73,19 @@ fn code(code: Code) -> &'static str {
             "本平台的密钥由宿主应用管理：请在宿主应用里添加或删除，不能在 guest 内操作。"
         }
         Code::NotFound => "对象不存在：请核对 ID。",
+        Code::GenerationUnknown => "没有这个代际：它不存在，或已被清理。什么都没有改。",
         Code::AlreadyExists => "已经存在。",
         Code::RevisionConflict => "对象在此期间已被修改（或已不在待定状态）：重新获取后再试。",
         Code::GenerationConflict => "系统在此期间已切换到别的代际：先查看当前代际，再重新提议。",
         Code::ApprovalDigestMismatch => {
             "该事项在你查看之后已被修改或替换：请重新打开，按它现在的内容确认。"
+        }
+        Code::NothingToRollBack => "没有可回滚的：目标代际就是当前代际，或内容相同。",
+        Code::DriftPending => {
+            "有管线之外的修改尚未收编：andromedad 会先收编或还原它们。等漂移扫描跑过、或启动时的验证结束后再试；参见 `andromeda doctor`。"
+        }
+        Code::RecoveryPending => {
+            "另一次生效正在结算，或上一次生效中断了：稍后再试。一直如此时，andromedad 下次启动时会恢复它。"
         }
         Code::InvalidTask => "任务不合法。",
         Code::InvalidChange => "变更未通过校验。",
@@ -91,6 +99,9 @@ fn code(code: Code) -> &'static str {
         Code::AuthorizationStale => "放行判定已超过执行时限：请重新授权该调用。",
         Code::BudgetExhausted => "预算已用尽：参见 `andromeda usage`。",
         Code::LimitExceeded => "达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。",
+        Code::PackageFailed => {
+            "软件包步骤失败，没有生效；消息里写明是哪一步。参见 `andromeda doctor`。"
+        }
         Code::SandboxUnavailable => "没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。",
         Code::ApplyUnavailable => "已批准的变更暂时无法生效，变更保持已批准。",
         Code::StorageUnavailable => {
@@ -1543,12 +1554,17 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::HarnessSandboxed => "LISA 在沙箱中运行".to_owned(),
         DoctorMsg::HarnessUnsandboxed => "LISA 没有在沙箱中运行".to_owned(),
         DoctorMsg::LisaWebReachable => {
-            "工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN）"
+            "工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN，或在 Landlock ABI 4、即 Linux 6.7 及以上的内核上运行）"
                 .to_owned()
         }
         DoctorMsg::LisaWebNotReported => {
-            "尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务".to_owned()
+            "未报告：andromedad 没有说明是什么挡住工具进程经回环连到 LISA 的 Web 服务".to_owned()
         }
+        DoctorMsg::LisaWebClosed { mechanism } => match mechanism.as_str() {
+            "nft" => "工具账户（agent）连不到 LISA 的机主端口：数据包过滤（nft）拒绝它的连接".to_owned(),
+            "landlock_port" => "执行器启动的工具连不到 LISA 的机主端口：由 Landlock 的连接规则挡住（执行器没有启动的进程，如 docker exec -u agent，不在其内）".to_owned(),
+            other => format!("工具进程连不到 LISA 的机主端口：{other}"),
+        },
         DoctorMsg::DegradedMissing => "姿态里没有降级列表，无法确认这一项".to_owned(),
         DoctorMsg::HarnessUnknown => {
             "没有报告 LISA 的隔离（未运行，或不向当前主体显示）".to_owned()
@@ -1723,6 +1739,20 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::AuditWritable => "审计日志可写".to_owned(),
         DoctorMsg::AuditUnwritable => "审计日志不可写：需要审计的操作都无法进行".to_owned(),
         DoctorMsg::Disk { free_bytes } => format!("剩余 {}", super::bytes(*free_bytes)),
+        DoctorMsg::AdoptionNotHeld => "技能正文的漂移没有被扣住，照常收编".to_owned(),
+        DoctorMsg::AdoptionVerifying { since } => {
+            format!("启动时正在验证生效的代际，漂移收编暂时扣住（自 {since} 起）")
+        }
+        DoctorMsg::AdoptionStuck { since } => format!(
+            "漂移收编自 {} 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 \"adoption\" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good",
+            since.as_deref().unwrap_or("某个不知道的时间")
+        ),
+        DoctorMsg::AdoptionFailedInForce => {
+            "漂移收编被扣住：验证失败的代际在生效（回滚它，或批准修正）".to_owned()
+        }
+        DoctorMsg::AdoptionUnknown { code } => {
+            format!("漂移收编因这个 CLI 不认识的原因被扣住：{code}")
+        }
         DoctorMsg::CliPath { path } => format!("{path}（已安装的位置）"),
         DoctorMsg::CliPathOther { path, expected } => {
             format!("{path}，不是 {expected}：请确认它是已安装的版本")
@@ -2948,6 +2978,9 @@ fn state(message: &StateMsg) -> String {
         ),
         StateMsg::UnknownGroup { group } => {
             format!("[accounts] workspace_group 指定的 {group} 在本机不是一个组")
+        }
+        StateMsg::CallTtl { error } => {
+            format!("部署配置被拒绝：{error}（andromedad 同样拒绝它）；什么都没有读取或改动")
         }
         StateMsg::NothingToResume => "没有中断的导入：无需继续".to_owned(),
         StateMsg::FinishedEarlier { staging } => {

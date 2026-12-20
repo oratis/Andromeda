@@ -604,6 +604,9 @@ pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
 包括同一个签名的大写或带空白的写法；读取照旧宽松，这些文本原样读回、原样写出，只是永远验不过。理由：签名的可塑性（同一个签名不该有第二种被接受的文本），且信封只由我们自己的签发器产生。
 **这是行为变化**：旧的 `String` 字段经 `hex::decode` 验签，接受大写、忽略首尾空白，所以从前大写或带空白的签名也能验过。每个签发器都产生规范的小写形式：
 `sign` 与 v1 的签名都经 `sign_message`（`SignatureHex::from_bytes`），desktop-v0.1 的签名器用 `{:02x}`，`v0.1.0-beta.1` 还没有能力签名，没有别的语言的签名器，所以没有现存的签名受影响。
+**受影响的是 v1 的任务准入**：`require_signed` 模式下的 `CapabilityAdmission`（[`tasks/admission.rs`](../../../crates/andromeda-runtime/src/tasks/admission.rs)）验的是外部签发方（持私钥的一方，不是我们的签发器）的 capability 签名；
+这样的签发方若写出大写或带空白的十六进制，现在会被拒（`Malformed`），从前能过。仓库里没有 v1 的签发组件，文档也没有描述任何签发方（[`task-control-plane.md`](../../development/task-control-plane.md)：仓库中尚无 capability 签发组件，镜像不配置 keyring，默认 `unsigned_allowed` 不验签），
+所以仓库与文档里没有能写出非规范文本的签发方；外部签发方须写出 128 个小写十六进制字符。
 同一个签名的非规范文本仍会让含它的授权或信封的 JSON（以及签名字节、摘要）不同，但那样的授权或信封验不过，不会被当作有效。
 测试：`tests/v2_signing.rs` 的 `a_noncanonical_signature_reads_back_byte_identical_and_never_verifies`（大写的信封签名与授权签名原样读回、签名字节就是收到的文本的；
 大写、前置空白、尾随换行的写法都是 `Malformed`，小写验过），`capability_signing.rs` 的 `a_noncanonical_text_of_a_valid_signature_is_malformed`（v1 的同一规则），

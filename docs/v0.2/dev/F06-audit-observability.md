@@ -46,6 +46,7 @@
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |
 | `disk` | `health.disk` | 剩余 ≥ 2 GiB | < 2 GiB | < 256 MiB |
+| `drift.adoption` | `health.drift.adoption_held`、`adoption_held_since`（T04 §4.6，发布项 37） | 没有扣住，或 `verify_pending` 不到 10 分钟 | `verify_pending` 超过 10 分钟（一直扣住，指向 rescue 回滚）、`current_unverified`、不认识的码 | — |
 | `factory_update` | `GET /v2/audit` 里最近一次镜像更新的 `generation.activated`（`source: factory_update`，T08 发布项 30；没有健康字段） | 覆盖没有压住新出厂层改过的文件，或没有镜像更新 | 有文件保留着覆盖的内容（`conflicts`；operator 另列出 `conflict_paths`），或覆盖因通不过检查被丢弃（`overlay: dropped`） | — |
 | `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读 | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2） |
 | `approval_no_new_privs` | 本地读 `/proc/self/status` 的 `NoNewPrivs` | 为 0 | 为 1 或没有这一行：从这个 shell 做出的每个批准决定都会被拒（F04 §6.2.2 第 4(a) 条），说明常见原因（`--security-opt no-new-privileges` 的容器、带 `NoNewPrivileges=` 的 systemd 单元）并请换一个 shell | — |
@@ -73,7 +74,8 @@
               "egress_control": "enforced", "degraded_count": 0, "digest": "a03c…"},
   "executor": {"open": true},
   "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
-            "checked_at": "2026-12-03T15:20:41Z", "interval_seconds": 30},
+            "checked_at": "2026-12-03T15:20:41Z", "interval_seconds": 30,
+            "adoption_held": null, "adoption_held_since": null},
   "audit": {"tail_seq": 48239, "tail_hash": "c1d9…", "writable": true},
   "disk": {"home_free_bytes": 44236001280, "home_total_bytes": 64424509440}
 }
@@ -85,12 +87,14 @@
 - `generation`：`current` 是当前代际，`good` 是 `good` 指向的代际（没有时为 `null`），`current_tainted` 是当前代际的待复核标记（T08 §4.9），`current_verified` 是当前代际记录的验证结果，不论它的来源（变更、回滚、出厂更新）（`true`、`false`，还没记录时为 `null`；在验证失败的代际（任何来源）上面做的漂移收编不验证，被盖住的失败仍生效，报 `false`）；只有代际编号与标志，没有变更内容与失败详情，所以 viewer 与 tool 得到同一个对象（§3.7）。存储读不了时为 `null`。
   `current_verified == false` 让 `status` 为 `degraded`，另一个代际成为当前代际时随之消失（同一个代际上后来记下的验证结果至多 2 秒后显示）；`null`（激活之后、验证记录之前的正常状态）不降级。
   这是守护进程运行中的“要人处理”状态（T04-16）：不写安全模式标记，也不自动回滚（T04 §4.6），由人回滚或批准修正。
-- `drift` 只含标志、计数、时间戳与配置的扫描间隔（`escalated`、`since`、`unreverted` 与 `truncated` 两个计数、`checked_at`、`interval_seconds`），不含路径、技能名或摘要：health 可读的范围比审计更广，哪些路径还原失败、扫描停在哪里只记在审计（`drift.reverted`）。
+- `drift` 只含标志、计数、时间戳、配置的扫描间隔与收编扣住的码（`escalated`、`since`、`unreverted` 与 `truncated` 两个计数、`checked_at`、`interval_seconds`、`adoption_held`、`adoption_held_since`），不含路径、技能名或摘要：health 可读的范围比审计更广，哪些路径还原失败、扫描停在哪里只记在审计（`drift.reverted`）。
   `escalated` 在还原或删除失败、视图修不好、扫描截断、出厂的系统技能缺失（`system_skills_missing`）时置位（`lisa` 启动前的 P4 遇到 `lisa_tree_unsafe` 也置位），`since` 是这一段升级里第一次的时间，之后失败的扫描不改它；
   **只有**一次看到全部、什么都没失败的扫描（定时扫描或 P4）清除它，待定的还原变更被批准、拒绝或撤回都不影响它（那是还原找到的内容的去留，不是树的状态）。
   扫描因其他原因跑不了（存储读不了、有未确认的应用日志）既不置位也不清除。所以原因还在就一直是 `degraded`，原因消失后下一次扫描（每 `[drift] scan_interval_seconds`）就清除，不会卡住，也不会在同一原因下来回跳。
   `checked_at` 是最近一次**跑完**的扫描（干净与否）的时间，被可重试的错误打断的不算：`escalated: false` 加零计数只表示截至 `checked_at` 是干净的，`checked_at: null` 表示还没核实过（ADR 0007）。
   `interval_seconds` 是这个守护进程实际用的 `drift.scan_interval_seconds`（T08 §4.9，默认 30，Android 5）。扫描过期不是 `degraded` 的触发条件；doctor 在 `checked_at` 为空或早于两个周期时告警（T10）。
+  `adoption_held` 是技能正文现在不被收编的原因码（`verify_pending`：生效的代际还在等启动时的验证；`current_unverified`：验证失败的代际在生效），没有扣住时为 `null`；`adoption_held_since` 是这次扣住开始的时间（换码算新的一次）。
+  取自漂移处理上一次的决定，不是每次请求重新判断，只在内存里，重启后为 `null`，直到下一次扣住（T04 §4.6 的“收编的闸门”，发布项 37）。扣住不让 `status` 降级；`verify_pending` 一直不结束时 doctor 告警（T10）。
 - 现状（T04-12，#336 review）：`safe_mode` 多一个 `needs_person`：安全模式要人回滚时（F07 §4.3，T08-11 的 `NeedsPerson`）为
   `{"generation": 17, "to": 15, "why": "…"}`（从哪一代回到哪一代、T08-11 给人的说明），否则为 `null`。`why` 是自由文本，可能带路径，viewer 与 tool 得到 `null`（§3.7；按白名单逐字段构造，不是去掉字段）；`to` 已是当前代际时（`rescue rollback` 之后还没 `clear-safe-mode`）不再报这一项，安全模式本身保留，
   这是"响应体对所有主体相同"唯一的例外。doctor 的 `services` 一项据此给出要执行的命令（T10）。
@@ -220,7 +224,8 @@ for 每一行 L（去掉结尾 \n 的字节）:
 在线的 `audit verify` 只校验 `kernel/audit/`（审计日志）：operator 读不了 `kernel/`（0700），会话日志不在它的范围里。
 会话日志由三处校验：启动恢复（每个打开的会话从创世起）、每次完整读取，以及按需的 `sudo andromeda rescue audit-verify --sessions`（v0.2.0 只在 rescue 里，守护进程起着或停着都行，没有端点；协调方裁定）。
 后者把每个会话日志（打开的与已关闭的）从头到尾校验一遍（T03 §4.3.5 的 `verify_session_logs`：链、折叠，以及每个信封与授权的签名，只读，守护进程写着时也安全），
-输出 `{"sessions","records","intact","broken":[{"session","code"}],"torn_tails":[…]}`，`intact` 为假即失败；日常查找不会顺带校验整条会话日志，所以要知道有没有坏的，就跑它。
+输出 `{"sessions","records","intact","broken":[{"session","code"}],"torn_tails":[…],"sidecars_missing","index_mismatches":[{"session","code","block","expected","found"}]}`，`intact` 为假即失败
+（调用索引的附属文件只供参考：缺失只计数，不符报 `index_mismatch`，都不影响 `intact`，T03 §4.3.5）；日常查找不会顺带校验整条会话日志，所以要知道有没有坏的，就跑它。
 **它证明不了什么**：拥有 root 或 `andromeda` 账户的人可以重写整条链（00 §7）；守护进程停止期间从尾部整条删除记录，离线校验发现不了。
 对后者的缓解是把在线校验输出的链尾（`last_seq` 与 `last_hash`）存到机器之外，下次核对它仍在链上。
 
@@ -263,6 +268,7 @@ CSV 会被电子表格打开：以 `=`、`+`、`-`、`@`、制表符、回车开
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
 | `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）、出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（是否确切）、`rederived`（之后的启动按元数据补写的记录为 `true`）；`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给（T08 发布项 30） |
+| `generation.pinned` | `generation`、`pinned`（只有这两个；不是上面 `generation.*` 那一行的键） |
 | `secret.*` | `name` |
 
 原则：viewer 是图形桌面里的面板，`agent` 也读得到，所以没有命令行、路径、主机、URL、备注、标题、理由与污点来源；白名单默认拒绝，新事件不登记就什么都不给。
