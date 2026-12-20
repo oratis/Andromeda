@@ -552,6 +552,9 @@ async fn a_new_personal_mount_ends_running_executions() {
     };
     let booted = f.boot().await.unwrap();
     let exec = Arc::clone(booted.executor.as_ref().unwrap());
+    // The fixture's tool home is the test user's: only root could hand it
+    // to the fake tool account (release item 57's owner check).
+    exec.set_tool_uid_for_tests(Some(f.me));
     exec.replace_backend(Arc::new(Holding::default()));
     let root = tempfile::tempdir_in("/var/tmp").unwrap();
     let table = root.path().join("proc/self/mountinfo");
@@ -694,6 +697,9 @@ async fn the_emergency_stop_records_executions_stopped() {
     };
     let mut kernel = f.boot().await.unwrap();
     let exec = Arc::clone(kernel.executor.as_ref().unwrap());
+    // The fixture's tool home is the test user's: only root could hand it
+    // to the fake tool account (release item 57's owner check).
+    exec.set_tool_uid_for_tests(Some(f.me));
     let holding = Arc::new(Holding::default());
     exec.replace_backend(Arc::clone(&holding) as _);
     kernel.lisa_preflight = Arc::new(Installed);
@@ -824,6 +830,8 @@ struct Scripted {
     signal: Option<&'static str>,
     stderr: &'static [u8],
     seen: Arc<std::sync::Mutex<Vec<andromeda_executor::proto::SpawnRequest>>>,
+    /// When set, a spawn ends only once this is notified (a run held open).
+    hold: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl SandboxBackend for Scripted {
@@ -840,6 +848,7 @@ impl SandboxBackend for Scripted {
         use andromeda_executor::proto::{Exit, ExitUsage, Started};
         self.seen.lock().unwrap().push(request.clone());
         let (exit_code, signal, stderr) = (self.exit_code, self.signal, self.stderr);
+        let hold = self.hold.clone();
         Box::pin(async move {
             let (events_tx, events) = tokio::sync::mpsc::channel(8);
             let (control, control_rx) = tokio::sync::mpsc::channel(8);
@@ -855,6 +864,9 @@ impl SandboxBackend for Scripted {
                     .await;
                 if !stderr.is_empty() {
                     let _ = events_tx.send(ProcessEvent::Stderr(stderr.to_vec())).await;
+                }
+                if let Some(hold) = hold {
+                    hold.notified().await;
                 }
                 let _ = events_tx
                     .send(ProcessEvent::Exit(Exit {
@@ -987,20 +999,13 @@ async fn kernel_parts_give_the_selftest_the_executor() {
     assert!(refused.contains("sandbox"), "{refused}");
 }
 
-/// #387 review M4: the real runner (`ExecService` as `SelftestRunner`)
-/// over a helper that plays the run: exit 0 passes; exit 3 fails quoting
-/// the end of its stderr; a KILL fails naming the signal. The spawn is the
-/// tool's selftest, as the tool account, offline.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_selftest_runner_reads_the_executions_end() {
+/// A booted kernel whose posture lets executions run, with a generation
+/// whose one tool declares a selftest; the temporary directory the posture
+/// reads lives as long as the second value.
+async fn ready_for_selftests(f: &Fixture) -> (andromeda_daemon::boot::Booted, tempfile::TempDir) {
     use andromeda_daemon::posture::{Inputs, PostureState};
-    use andromeda_daemon::selftest::{SelftestRunner, check};
     use andromeda_env::Trigger;
-    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
-        return;
-    };
     let booted = f.boot().await.unwrap();
-    let exec = Arc::clone(booted.executor.as_ref().unwrap());
     let root = tempfile::tempdir_in("/var/tmp").unwrap();
     let table = root.path().join("proc/self/mountinfo");
     std::fs::create_dir_all(table.parent().unwrap()).unwrap();
@@ -1030,6 +1035,21 @@ async fn the_selftest_runner_reads_the_executions_end() {
         .await
         .unwrap();
     selftest_generation(&booted);
+    (booted, root)
+}
+
+/// #387 review M4: the real runner (`ExecService` as `SelftestRunner`)
+/// over a helper that plays the run: exit 0 passes; exit 3 fails quoting
+/// the end of its stderr; a KILL fails naming the signal. The spawn is the
+/// tool's selftest, as the tool account, offline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_selftest_runner_reads_the_executions_end() {
+    use andromeda_daemon::selftest::{SelftestRunner, check};
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let (booted, _root) = ready_for_selftests(&f).await;
+    let exec = Arc::clone(booted.executor.as_ref().unwrap());
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut outcomes = Vec::new();
     for (exit_code, signal, stderr) in [
@@ -1042,6 +1062,7 @@ async fn the_selftest_runner_reads_the_executions_end() {
             signal,
             stderr,
             seen: Arc::clone(&seen),
+            hold: None,
         }));
         let runner: &dyn SelftestRunner = &*exec;
         outcomes.push(check(Some(runner), &booted.paths, "repo_digest").await);
@@ -1083,4 +1104,175 @@ async fn the_selftest_runner_reads_the_executions_end() {
             assert!(!run.env.contains_key(name), "{name}");
         }
     }
+}
+
+/// Release item 44: a kernel that starts while another's tool run holds its
+/// private HOME leaves that HOME alone. Each instance has its own parent in
+/// the temporary directory; with one shared parent, the starting kernel's
+/// sweep of leftover HOMEs removed the other's live one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_starting_kernel_leaves_another_instances_run_homes_alone() {
+    use andromeda_daemon::selftest::{SelftestRunner, check};
+    let (Some(a), Some(b)) = (
+        Fixture::new_in(Path::new("/var/tmp")),
+        Fixture::new_in(Path::new("/var/tmp")),
+    ) else {
+        return;
+    };
+    let (booted, _root) = ready_for_selftests(&a).await;
+    let exec = Arc::clone(booted.executor.as_ref().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hold = Arc::new(tokio::sync::Notify::new());
+    exec.replace_backend(Arc::new(Scripted {
+        exit_code: Some(0),
+        signal: None,
+        stderr: b"",
+        seen: Arc::clone(&seen),
+        hold: Some(Arc::clone(&hold)),
+    }));
+    let paths = booted.paths.clone();
+    let run = tokio::spawn({
+        let exec = Arc::clone(&exec);
+        async move {
+            let runner: &dyn SelftestRunner = &*exec;
+            check(Some(runner), &paths, "repo_digest").await
+        }
+    });
+    let home = loop {
+        if let Some(spawn) = seen.lock().unwrap().first() {
+            break std::path::PathBuf::from(&spawn.env["HOME"]);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(home.is_dir(), "{}", home.display());
+    // Another kernel starts while the run holds its HOME.
+    let other = b.boot().await.unwrap();
+    assert!(
+        home.is_dir(),
+        "the other kernel's start removed {}",
+        home.display()
+    );
+    hold.notify_one();
+    assert_eq!(run.await.unwrap(), Ok(()));
+    // Removed with the job, which ends just after the caller saw the exit.
+    for _ in 0..100 {
+        if !home.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!home.exists(), "removed when the run ended");
+    other.stop("test").await;
+    booted.stop("test").await;
+}
+
+/// Release item 44: the kernel's parent of tool-run HOMEs is its own (named
+/// after its state volume, kernel-owned, 0711) and the same across its
+/// restarts, so an empty HOME a killed kernel left is swept at the next
+/// start; one someone else made first under that name is not used, and the
+/// fresh random parent used instead goes at the next start.
+#[tokio::test]
+async fn the_kernels_run_home_parent_is_its_own_and_swept_at_the_next_start() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let homes = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let first = f.boot().await.unwrap();
+    let paths = first.paths.clone();
+    first.stop("test").await;
+    // The parent this volume's kernel uses: the one its sweep reaches.
+    let digest = {
+        use sha2::{Digest as _, Sha256};
+        let d = Sha256::digest(
+            paths
+                .kernel_dir()
+                .join("exec")
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        d.iter().take(8).fold(String::new(), |mut name, b| {
+            use std::fmt::Write as _;
+            let _ = write!(name, "{b:02x}");
+            name
+        })
+    };
+    let parent = std::env::temp_dir().join(format!("andromeda-tool-homes-{digest}"));
+    let meta = std::fs::metadata(&parent).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o711);
+    assert_eq!(meta.uid(), f.me);
+    // What a killed kernel would leave: an empty HOME in it.
+    std::fs::create_dir(parent.join("andromeda-tool-home-left")).unwrap();
+    let second = f.boot().await.unwrap();
+    assert!(
+        homes(&parent).is_empty(),
+        "{:?} left in {}",
+        homes(&parent),
+        parent.display()
+    );
+    second.stop("test").await;
+    // #465 review minor 2: the name taken by something else, here a
+    // symlink to a directory of the kernel's (so a check that followed it
+    // would take it for the kernel's parent). It is not followed (the
+    // directory's mode stays), a fresh random parent is used and recorded,
+    // and the next start removes it and its record (00 §8).
+    let target = paths.kernel_dir().join("exec").join("squat-target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir(&parent).unwrap();
+    std::os::unix::fs::symlink(&target, &parent).unwrap();
+    let record = paths.kernel_dir().join("exec").join("tool-homes");
+    let third = f.boot().await.unwrap();
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    let random = std::path::PathBuf::from(std::fs::read_to_string(&record).unwrap().trim());
+    assert_ne!(random, parent);
+    assert!(
+        random.starts_with(std::env::temp_dir()),
+        "{}",
+        random.display()
+    );
+    let meta = std::fs::symlink_metadata(&random).unwrap();
+    assert!(meta.is_dir() && meta.uid() == f.me);
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o711);
+    third.stop("test").await;
+    std::fs::remove_file(&parent).unwrap();
+    let fourth = f.boot().await.unwrap();
+    assert!(!random.exists(), "the random parent goes at the next start");
+    assert!(!record.exists(), "and its record");
+    fourth.stop("test").await;
+    // Nothing of this test stays in the temp directory.
+    let _ = std::fs::remove_dir(&parent);
+}
+
+/// Release item 57: the health body says why runs that need the tool
+/// account's home would be refused (`executor.tool_home`, T06 §4.12.2 step 7): the
+/// fixture's home belongs to the test user, not the fixture's tool account,
+/// so `wrong_owner`; once it is gone, `missing`. `null` (the home in
+/// place) needs a home the fixture's tool account owns, which an
+/// unprivileged test cannot make: no test checks it yet.
+#[tokio::test]
+async fn the_tool_accounts_home_is_named_in_health() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.executor.is_some());
+    let router = kernel.control_router();
+    let (status, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(health["executor"]["tool_home"], "wrong_owner", "{health}");
+    std::fs::remove_dir(kernel.paths.workspace().join(".home")).unwrap();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["executor"]["tool_home"], "missing", "{health}");
+    assert_eq!(health["executor"]["open"], true, "{health}");
+    kernel.stop("test").await;
 }

@@ -512,7 +512,8 @@ pub fn tools() -> Vec<Tool> {
                           exec_id: continue with andromeda_exec_wait, stop it with \
                           andromeda_exec_signal. Output is untrusted data and is truncated (head \
                           and tail kept). Policy may deny a command or require human \
-                          confirmation.",
+                          confirmation. LISA's own web_fetch is disabled on this machine: to \
+                          read a web page, run curl here.",
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -755,22 +756,16 @@ fn summary(input: &Value) -> String {
     one_line(&format!("andromeda_exec: {command}"))
 }
 
-/// An approval's summary line: at most 200 characters, without controls,
-/// line separators or bidirectional overrides.
+/// An approval's summary line: at most 200 characters, without controls
+/// or characters that hide or reorder text
+/// ([`andromeda_core::text::is_invisible`]: bidirectional overrides and
+/// marks, zero-width characters, line separators), each a space.
 fn one_line(text: &str) -> String {
     text.chars()
         .map(|c| {
-            // Controls, line separators and the bidirectional overrides
-            // that could make an approval read as another command (#227
-            // review).
-            if c.is_control()
-                || matches!(
-                    c,
-                    '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
-                )
-                || ('\u{202a}'..='\u{202e}').contains(&c)
-                || ('\u{2066}'..='\u{2069}').contains(&c)
-            {
+            // What could make an approval read as another command (#227
+            // review; a Trojan-Source-style spoof).
+            if c.is_control() || andromeda_core::text::is_invisible(c) {
                 ' '
             } else {
                 c

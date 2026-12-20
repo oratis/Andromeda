@@ -563,6 +563,7 @@ async fn a_crash_is_recovered_and_a_broken_ledger_refused() {
                     requests: 1,
                     ..andromeda_core::Usage::default()
                 },
+                unpriced: false,
             },
             Utc::now(),
         )
@@ -858,6 +859,46 @@ async fn step_ten_refuses_what_it_cannot_serve() {
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.stopping").count(), 2);
 }
 
+/// Release item 41: every row of the endpoint table is either mounted by
+/// this kernel or listed in `endpoints::UNSERVED` with why (not served in
+/// this build, with its document; or pending on a pull request), never
+/// both and never neither: a row cannot be left 404 unnoticed, and a
+/// listed row that gets a handler must leave the list. Every entry names
+/// a row of the table.
+#[tokio::test]
+async fn every_endpoint_row_is_served_or_marked_unserved() {
+    use andromeda_daemon::endpoints::{ENDPOINTS, UNSERVED, Unserved};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let mounted = kernel.mounted();
+    let same = |method: &str, path: &str, e: &andromeda_daemon::endpoints::Endpoint| {
+        e.path() == path && e.method().is_some_and(|m| m.as_str() == method)
+    };
+    let mut problems = Vec::new();
+    for e in ENDPOINTS {
+        let served = mounted.iter().any(|m| std::ptr::eq(*m, e));
+        let listed = UNSERVED
+            .iter()
+            .find(|(method, path, _)| same(method, path, e));
+        let row = format!("{:?} {}", e.method(), e.path());
+        match (served, listed) {
+            (true, Some(_)) => problems.push(format!("{row} is mounted and listed unserved")),
+            (false, None) => problems.push(format!("{row} is neither mounted nor listed")),
+            (false, Some((_, _, Unserved::NotServed(why) | Unserved::Pending(why)))) => {
+                assert!(!why.trim().is_empty(), "{row}: say why");
+            }
+            (true, None) => {}
+        }
+    }
+    for (method, path, _) in UNSERVED {
+        if !ENDPOINTS.iter().any(|e| same(method, path, e)) {
+            problems.push(format!("{method} {path} is listed but no row of the table"));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+    kernel.stop("test").await;
+}
+
 /// Coordinator, 2026-12-06: every row this kernel serves that the table
 /// opens to `viewer` either has a viewer redactor or answers `viewer` 403
 /// on the read-only listener. A row mounted without one (`/v2/changes`'
@@ -880,6 +921,9 @@ async fn every_served_viewer_row_is_redacted_or_refused() {
     // 00 §4.3 opens it to every principal but `tool`; no redactor yet
     // (T04-13, v0.3), so `viewer` is refused.
     assert!(bare.contains(&"/v2/harness"), "{bare:?}");
+    // T05 §4.11.1–§4.11.2's reads: listed for `viewer`, no redactor.
+    assert!(bare.contains(&"/v2/models/providers"), "{bare:?}");
+    assert!(bare.contains(&"/v2/models/routes"), "{bare:?}");
     let viewer = kernel.router_on(andromeda_daemon::peer::ListenerKind::Viewer);
     for path in bare {
         let path = path.replace("{id}", "7979a783-3202-4c37-81e0-5504bb5f6049");
@@ -2533,6 +2577,24 @@ fn isolated(kernel: &Booted) {
         });
 }
 
+/// A harness that attests a sandbox (as the runtime's tests have it), so a
+/// write outside the workspace is asked about rather than refused for the
+/// isolation this host lacks (a harness write is checked against the
+/// harness's isolation, T02 step 7).
+fn harness_sandboxed(kernel: &Booted) {
+    let attestation: andromeda_core::IsolationAttestation = serde_json::from_value(
+        serde_json::json!({"level":"sandbox","features":[],"boundary":"vm","backend":"linux-landlock"}),
+    )
+    .unwrap();
+    let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    kernel
+        .context
+        .replace(andromeda_runtime::sessions::ContextSnapshot {
+            harness: std::sync::Arc::new(attestation),
+            ..(*snap).clone()
+        });
+}
+
 /// The operator approves `approval` for the rest of its session.
 async fn approve_for_session(kernel: &Booted, approval: andromeda_core::ApprovalId) {
     use andromeda_daemon::approvals::{Decide, DecidedBy, Decision, Scope};
@@ -2573,6 +2635,7 @@ async fn an_approval_used_before_a_stop_is_settled_by_the_next_start() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     isolated(&kernel);
+    harness_sandboxed(&kernel);
     let svc = kernel.session_service.clone().unwrap();
     let created = svc
         .create(
@@ -2590,9 +2653,12 @@ async fn an_approval_used_before_a_stop_is_settled_by_the_next_start() {
         panic!("not a full view");
     };
     let call: CallRequest = serde_json::from_value(serde_json::json!({
-        "call": andromeda_core::CallId::new(), "tool": "fetch", "summary": "fetch",
+        "call": andromeda_core::CallId::new(), "tool": "write_file", "summary": "write the report",
         "input_digest": "e".repeat(64),
-        "actions": [{"kind":"network_request","host":"api.example.com","port":443}]}))
+        // A write outside the workspace that no grant covers: it asks (a
+        // harness network_request to an unlisted host is refused instead,
+        // release item 56 (c)).
+        "actions": [{"kind":"write_file","path":"/srv/api"}]}))
     .unwrap();
     let asked = svc
         .authorize(Principal::Harness, view.id, call.clone(), Utc::now())

@@ -391,6 +391,196 @@ fn audit_verify_reports_the_chain() {
     assert!(text(&output.stderr).contains("does not verify"));
 }
 
+/// The session directories and the kernel's signing key, as andromedad
+/// leaves them; returns the key's path.
+fn session_logs_and_key(v: &Volume) -> PathBuf {
+    fs::create_dir_all(v.paths.open_sessions()).unwrap();
+    fs::create_dir_all(v.paths.closed_sessions()).unwrap();
+    let keys = v.paths.keys_dir();
+    fs::create_dir_all(&keys).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+    let key = keys.join(andromeda_runtime::sessions::SIGNING_KEY_FILE);
+    fs::write(&key, format!("{}\n", "3a".repeat(32))).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    v.kernel_owned();
+    key
+}
+
+/// An open session whose log has a line that is not JSON before a record
+/// (`unreadable_line`).
+fn unreadable_session_log(v: &Volume, session: &str) {
+    let dir = v.paths.open_sessions().join(session);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("events.jsonl"), "not json\n{\"seq\":0}\n").unwrap();
+    v.kernel_owned();
+}
+
+/// `audit-verify --sessions` (T03 §4.3.5, release item 21): the chain, then
+/// every session log against the kernel's own key, read only. Intact with
+/// no session; a log with a line that is not JSON before a record, and a
+/// checkpoint whose log is gone, are each named with their code (exit 8);
+/// `--json` carries the report; without the kernel's key nothing is
+/// verified (exit 1). Nothing on the volume changes.
+#[test]
+fn audit_verify_sessions_checks_every_session_log() {
+    let v = volume();
+    let key = session_logs_and_key(&v);
+
+    let output = v.rescue(&["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let out = text(&output.stdout);
+    assert!(out.contains("Audit chain intact: records 1–3"), "{out}");
+    assert!(
+        out.contains("Session logs: 0 session(s), 0 record(s) verified: intact."),
+        "{out}"
+    );
+
+    let unreadable = "7979a783-3202-4c37-81e0-5504bb5f0001";
+    unreadable_session_log(&v, unreadable);
+    let missing = "7979a783-3202-4c37-81e0-5504bb5f0002";
+    let dir = v.paths.closed_sessions().join(missing);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("checkpoint.json"), "{}").unwrap();
+    v.kernel_owned();
+    let before: Vec<_> = walk(v.paths.home())
+        .into_iter()
+        // The lock file records whoever took the lock last (each run).
+        .filter(|path| *path != v.paths.kernel_lock())
+        .map(|path| (path.clone(), fs::read(&path).ok()))
+        .collect();
+
+    let output = v.rescue(&["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let out = text(&output.stdout);
+    assert!(out.contains("2 log(s) broken:"), "{out}");
+    assert!(
+        out.contains(&format!("session {unreadable}: unreadable_line")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("session {missing}: missing_log")),
+        "{out}"
+    );
+    assert!(
+        text(&output.stderr).contains("2 of 2 session log(s) do not verify"),
+        "{}",
+        text(&output.stderr)
+    );
+
+    let output = v.rescue(&["--json", "audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["intact"], true, "the chain");
+    assert_eq!(report["sessions"]["intact"], false);
+    assert_eq!(report["sessions"]["sessions"], 2);
+    let codes: Vec<&str> = report["sessions"]["broken"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|broken| broken["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        codes.contains(&"unreadable_line") && codes.contains(&"missing_log"),
+        "{codes:?}"
+    );
+    let after: Vec<_> = walk(v.paths.home())
+        .into_iter()
+        // The lock file records whoever took the lock last (each run).
+        .filter(|path| *path != v.paths.kernel_lock())
+        .map(|path| (path.clone(), fs::read(&path).ok()))
+        .collect();
+    assert_eq!(before, after, "read only");
+
+    // Without the kernel's key, no log is taken as verified.
+    fs::remove_file(&key).unwrap();
+    let output = v.rescue(&["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("Cannot read the kernel's verifying key"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+/// A broken chain is reported first and exits 8 whatever the session logs
+/// say (#457 review): with the key, the logs are still reported; without
+/// it, the missing key is a cause, and `--json` keeps both answers.
+#[test]
+fn a_broken_chain_comes_first_whatever_the_session_logs_say() {
+    let v = volume();
+    let key = session_logs_and_key(&v);
+    unreadable_session_log(&v, "7979a783-3202-4c37-81e0-5504bb5f0001");
+    let segments = list_segments(&v.paths.audit_dir()).unwrap();
+    let first = &segments[0].1;
+    let edited = fs::read_to_string(first)
+        .unwrap()
+        .replacen("event 0", "event X", 1);
+    fs::write(first, edited).unwrap();
+
+    let output = v.rescue(&["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("error: The audit chain does not verify"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(text(&output.stdout).contains("1 log(s) broken:"));
+
+    fs::remove_file(&key).unwrap();
+    let output = v.rescue(&["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let err = text(&output.stderr);
+    assert!(
+        err.contains("error: The audit chain does not verify"),
+        "{err}"
+    );
+    assert!(
+        err.contains("caused by: Cannot read the kernel's verifying key"),
+        "{err}"
+    );
+    let output = v.rescue(&["--json", "audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["intact"], false, "the chain");
+    assert!(report["error"].is_string(), "{report}");
+    assert_eq!(report["sessions"]["intact"], false, "{report}");
+    assert!(report["sessions"]["error"].is_string(), "{report}");
+}
+
+/// Online too (F06 §3.5: andromedad running or stopped): `--sessions`
+/// reads the logs directly as the kernel account, and asks andromedad to
+/// change nothing.
+#[test]
+fn online_audit_verify_sessions_reads_the_logs_directly() {
+    let v = volume();
+    session_logs_and_key(&v);
+    let socket = v.dir.path().join("andromedad.sock");
+    let seen = andromedad(&socket, r#"{"status":"ok","stopped":{"active":false}}"#);
+    let output = rescue_on(&socket, &v.config, &["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let out = text(&output.stdout);
+    assert!(out.contains("Audit chain intact: records 1–3"), "{out}");
+    assert!(
+        out.contains("Session logs: 0 session(s), 0 record(s) verified: intact."),
+        "{out}"
+    );
+
+    let session = "7979a783-3202-4c37-81e0-5504bb5f0003";
+    unreadable_session_log(&v, session);
+    let output = rescue_on(&socket, &v.config, &["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains(&format!("session {session}: unreadable_line")),
+        "{}",
+        text(&output.stdout)
+    );
+    let requests = seen.lock().unwrap().clone();
+    assert!(
+        !requests.iter().any(|r| r.starts_with("POST")),
+        "{requests:?}"
+    );
+}
+
 /// andromedad holds the lock but does not answer: rescue names its pid and
 /// does nothing, with no way to force past it.
 #[test]
@@ -2400,6 +2590,7 @@ const ONLINE_HEALTH: &str = r#"{"status":"ok","stopped":{"active":false},"curren
 // `submit` and `ChangeError::wire`, approvals_api.rs `decide`).
 const CHANGE: &str = "0b6f2c1e-7a2d-4c3b-9e1f-5a6b7c8d9e0f";
 const APPROVAL: &str = "7f6c9a1e-2b3d-4e5f-8a9b-0c1d2e3f4a5b";
+const APPROVAL_EARLIER: &str = "1e2d3c4b-5a69-4788-9a0b-1c2d3e4f5a6b";
 
 fn digest() -> String {
     "ab".repeat(32)
@@ -2529,83 +2720,168 @@ fn reset_routes_online_submits_and_applies() {
     assert_eq!(fs::read_to_string(&secret).unwrap(), "sk-test-not-real\n");
 }
 
-/// T02 asking (coordinator, 2026-12-13): the approval is T10 §4.6.3's,
-/// which this CLI does not give a change (`approvals approve` cannot check
-/// a change's digest). Nothing is decided or applied and `--yes` approves
-/// nothing; the change is withdrawn, since approving it in the console
-/// would apply nothing and a rerun would submit another; the output names
-/// it with T02's reasons and the offline form; exit 5 (T10 §4.4). A
-/// withdrawal refused says the change waits and that approving it applies
-/// nothing.
+/// T02 asks (principal separation degraded, or the change loosens
+/// something): release item 35 lets `approvals approve` approve a change,
+/// so the change is left waiting, never withdrawn, decided or applied
+/// here; the output names T02's reasons, the approval to approve and the
+/// change to apply then, and the offline form; exit 6 (T10, rescue).
+/// `--yes` approves nothing. An approval andromedad did not name is not
+/// made up: `approvals list` shows it.
 #[test]
-fn reset_routes_online_withdraws_a_change_that_needs_an_approval() {
+fn reset_routes_online_leaves_a_change_that_needs_an_approval_waiting() {
     let v = volume();
     three_generations(&v);
-    let ask = json!({"effect": "ask", "reasons": [{"code": "adds_egress", "message": "x"}],
-                     "approval": APPROVAL});
-    let run = |name: &str, withdraw: (u16, String)| {
-        let socket = v.dir.path().join(format!("{name}.sock"));
-        let seen = andromedad_script(
-            &socket,
-            ONLINE_HEALTH,
-            vec![
+    let run =
+        |name: &str, approval: Value, extra: Vec<(String, Vec<(u16, String)>)>, args: &[&str]| {
+            let ask = json!({"effect": "ask", "reasons": [{"code": "adds_egress", "message": "x"}],
+                         "approval": approval});
+            let socket = v.dir.path().join(format!("{name}.sock"));
+            let mut routes = extra;
+            routes.extend([
                 (
                     "GET /v2/generations".to_owned(),
                     vec![(200, r#"{"current":3}"#.to_owned())],
                 ),
                 (
-                    format!("POST /v2/changes/{CHANGE}/withdraw"),
-                    vec![withdraw],
+                    "POST /v2/changes".to_owned(),
+                    vec![(201, submitted("awaiting_approval", &ask, &Value::Null))],
+                ),
+            ]);
+            let seen = andromedad_script(&socket, ONLINE_HEALTH, routes);
+            let output = rescue_on(&socket, &v.config, args, true);
+            let requests = seen.lock().unwrap().clone();
+            (output, requests)
+        };
+
+    let (output, requests) = run("named", json!(APPROVAL), vec![], &["--yes", "reset-routes"]);
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    let err = text(&output.stderr);
+    for part in [
+        format!("approval of change {CHANGE} (adds_egress)"),
+        "left waiting and nothing was applied".to_owned(),
+        format!("`andromeda approvals approve {APPROVAL}`"),
+        format!("`andromeda change apply {CHANGE}`"),
+        "run `sudo andromeda rescue reset-routes`".to_owned(),
+    ] {
+        assert!(err.contains(&part), "{part}: {err}");
+    }
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.contains("/withdraw") || r.contains("/decide") || r.contains("/apply")),
+        "{requests:?}"
+    );
+
+    // Not an approval id (v4 UUID): none is printed.
+    for (name, approval) in [("unnamed", Value::Null), ("short", json!("7d1e"))] {
+        let (output, _) = run(name, approval, vec![], &["--yes", "reset-routes"]);
+        assert_eq!(
+            output.status.code(),
+            Some(6),
+            "{name}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            text(&output.stderr).contains("`andromeda approvals list` shows it"),
+            "{name}: {}",
+            text(&output.stderr)
+        );
+    }
+
+    // --json: its own code, apart from "superseded".
+    let (output, _) = run(
+        "json",
+        json!(APPROVAL),
+        vec![],
+        &["--json", "--yes", "reset-routes"],
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains(r#""error":"awaiting_approval""#),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+/// A rerun does not pile up waiting changes (#439 review): an equivalent
+/// change (the same digest) already waiting is named, with its own
+/// approval, and this run's copy is withdrawn.
+#[test]
+fn reset_routes_online_names_an_equivalent_waiting_change() {
+    let v = volume();
+    three_generations(&v);
+    let earlier = "5a1c2d3e-4f50-4a6b-9c7d-8e9f0a1b2c3d";
+    let run =
+        |name: &str, approval: Value, extra: Vec<(String, Vec<(u16, String)>)>, args: &[&str]| {
+            let ask = json!({"effect": "ask", "reasons": [{"code": "adds_egress", "message": "x"}],
+                         "approval": approval});
+            let socket = v.dir.path().join(format!("{name}.sock"));
+            let mut routes = extra;
+            routes.extend([
+                (
+                    "GET /v2/generations".to_owned(),
+                    vec![(200, r#"{"current":3}"#.to_owned())],
                 ),
                 (
                     "POST /v2/changes".to_owned(),
                     vec![(201, submitted("awaiting_approval", &ask, &Value::Null))],
                 ),
-            ],
-        );
-        let output = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
-        let requests = seen.lock().unwrap().clone();
-        (output, requests)
-    };
+            ]);
+            let seen = andromedad_script(&socket, ONLINE_HEALTH, routes);
+            let output = rescue_on(&socket, &v.config, args, true);
+            let requests = seen.lock().unwrap().clone();
+            (output, requests)
+        };
 
-    let withdrawn = json!({"change": {"id": CHANGE, "state": "withdrawn"}}).to_string();
-    let (output, requests) = run("withdrawn", (200, withdrawn));
-    assert_eq!(output.status.code(), Some(5), "{}", text(&output.stderr));
+    // An equivalent change already waiting: this run's copy is withdrawn
+    // and the earlier one named, with its own approval.
+    let digest = digest();
+    let (output, requests) = run(
+        "again",
+        json!(APPROVAL),
+        vec![
+            (
+                "GET /v2/changes?state=awaiting_approval".to_owned(),
+                vec![(
+                    200,
+                    json!({"changes": [{"id": CHANGE, "digest": digest},
+                                              {"id": earlier, "digest": digest}]})
+                    .to_string(),
+                )],
+            ),
+            (
+                format!("GET /v2/changes/{earlier}"),
+                vec![(
+                    200,
+                    json!({"change": {"id": earlier, "state": "awaiting_approval",
+                    "digest": digest, "decision": {"effect": "ask",
+                    "reasons": [{"code": "adds_egress"}], "approval": APPROVAL_EARLIER}}})
+                    .to_string(),
+                )],
+            ),
+            (
+                format!("POST /v2/changes/{CHANGE}/withdraw"),
+                vec![(
+                    200,
+                    json!({"change": {"id": CHANGE, "state": "withdrawn"}}).to_string(),
+                )],
+            ),
+        ],
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
     let err = text(&output.stderr);
     for part in [
-        &format!("approval of change {CHANGE} (adds_egress)"),
-        "it was withdrawn. Nothing was applied",
-        "then run `sudo andromeda rescue reset-routes`",
+        format!("`andromeda approvals approve {APPROVAL_EARLIER}`"),
+        format!("`andromeda change apply {earlier}`"),
+        "already waiting from an earlier run".to_owned(),
     ] {
-        assert!(err.contains(part), "{part}: {err}");
+        assert!(err.contains(&part), "{part}: {err}");
     }
     assert!(
         requests
             .iter()
             .any(|r| r.starts_with(&format!("POST /v2/changes/{CHANGE}/withdraw"))),
-        "{requests:?}"
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.contains("/decide") || r.contains("/apply")),
-        "{requests:?}"
-    );
-
-    let final_state = error("change_final", "the change is final", None);
-    let (output, requests) = run("not-withdrawn", (409, final_state));
-    assert_eq!(output.status.code(), Some(5), "{}", text(&output.stderr));
-    let err = text(&output.stderr);
-    assert!(
-        err.contains(
-            "could not be withdrawn and waits for an approval, but approving it applies nothing"
-        ),
-        "{err}"
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.contains("/decide") || r.contains("/apply")),
         "{requests:?}"
     );
 }

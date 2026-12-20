@@ -46,7 +46,8 @@
 ### 3.2 坏代际与已知良好代际
 
 - 验证失败即回滚，不需要人（T08 §4.8）。回滚本身验证也失败时停在回滚后的代际并标为未验证，关键服务不可用则进入安全模式（T08 §4.12）。
-- “已知良好”指 `generations/good` 指向的代际：观察期（`harness.toml` 的 `auto_mark_good_after_minutes`，默认 30）内没有关键服务进入 `Failed` 即自动标记，或操作员 `gen mark-good`。
+- “已知良好”指 `generations/good` 指向的代际：观察期（`harness.toml` 的 `auto_mark_good_after_minutes`，默认 30）内每个关键服务一直报告 `Ready`、其间没有重启即自动标记，或操作员 `gen mark-good`。
+  自动标记由 `andromedad` 做（发布项 50）：当前代际已验证、健康状态为 `ok`、没有未完成的日志、服务已起来且每个关键服务都报告 `Ready`、其间没有重启（两次查看之间的重启也算），按单调时钟连续满观察期（当前代际 `harness.toml` 里的长度）才标记，守护进程重启后重新计时；审计 `generation.marked_good` 记 `by: "system"`。漂移收编的代际不会被自动标记（T08 §4.10）。
 - 回滚生成新代际，代际号不回退（T08 §4.10）；回滚用的是**当前镜像**的出厂层（T08 §4.1）。
 - 第 1 代（出厂）永不被清理，`factory-reset --level harness` 就是回滚到它（§3.8、§11 第 6 条）。
 
@@ -60,7 +61,7 @@
 | 方式 | 命令 | 标记何时删除 |
 |---|---|---|
 | 在线重试 | `andromeda services restart lisa` | 内核收到请求即删除并拉起；再次崩溃循环会重新写入 |
-| 在线回滚 | `andromeda gen rollback --last-good` 或 `--to <N>` | 新代际验证通过（`lisa.health`）后删除 |
+| 在线回滚 | `andromeda gen rollback --last-good` 或 `andromeda gen rollback <N>` | 新代际验证通过（`lisa.health`）后删除 |
 | 直接模式 | `sudo andromeda rescue clear-safe-mode`（菜单第 7 项） | 立即删除文件；下次守护进程启动时正常拉起 |
 
 `rescue clear-safe-mode` 只删除 `kernel/safe-mode` 这一个文件，不改代际、不动启动计数（T10 §4.8 的表）。
@@ -79,7 +80,7 @@ LISA 连不上任何模型时无法经对话自修复（02 §3）。原因与恢
 | 紧急停止中 | 503 `stopped` | `andromeda resume` |
 
 `rescue reset-routes`：生成一个新代际，去掉 `models/providers.toml` 与 `models/routes.toml` 两个文件的覆盖，使其等于出厂层；**密钥不动**。
-在线模式下是操作员提交并应用的等价变更（T10 §4.8；T02 要求批准时撤回变更、什么都不应用，指向停掉守护进程后的直接模式）：两个文件中与出厂层不同的 `put` 出厂层的字节，出厂层没有的 `delete`，都已相等时什么都不提交；验证项 `model.route` 立即探测默认路由。
+在线模式下是操作员提交并应用的等价变更（T10 §4.8；T02 要求批准时变更留着等待批准、什么都还不应用，说出要批准的审批项与之后的 `andromeda change apply`，也指出停掉守护进程后的直接模式）：两个文件中与出厂层不同的 `put` 出厂层的字节，出厂层没有的 `delete`，都已相等时什么都不提交；验证项 `model.route` 立即探测默认路由。
 **两种模式的差别**：变更只能写入或删除，在线完成后两个文件**留着覆盖**，内容等于今天的出厂层；之后镜像更新若改了它们，覆盖优先、仍是这份内容，只在该代际的冲突项里列出（T08-14），输出会说明这一点。
 直接模式（T08 的 `reset_routes`）去掉覆盖条目，此后跟随出厂层。要跟随以后的出厂更新，就停掉守护进程再运行一次；在线去掉条目的 `revert` 操作留到 v0.2.0 之后（T08、T10 §4.8）。
 直接模式下不跑验证，留待下次启动（T10 §4.8）。之后若出厂路由用到的服务商没有 key，`doctor` 会指明该录入哪一个。
@@ -337,7 +338,7 @@ $ tail -n 20 /var/lib/andromeda/logs/lisa.log
 2026-12-03T15:40:10.871Z E Error: ENOSPC: no space left on device, open '/var/lib/andromeda/lisa/sessions/…'
 ```
 
-日志指向变更（模块缺失、配置解析失败）→ `andromeda gen rollback --to <更早的良好代际>`；指向磁盘、内存等环境问题 → 先修环境；指向镜像本身 → 运行手册 D 换回旧镜像。修好后：
+日志指向变更（模块缺失、配置解析失败）→ `andromeda gen rollback <更早的良好代际>`；指向磁盘、内存等环境问题 → 先修环境；指向镜像本身 → 运行手册 D 换回旧镜像。修好后：
 
 ```console
 $ andromeda services restart lisa
@@ -367,7 +368,7 @@ $ sudo andromeda rescue reset-routes
 
 出厂层在用户设置路由之前没有默认（`chat`）路由，所以这一代的 `model.route` 不适用：验证结果里记为跳过（`skipped: "no_default_route"`，T08 §4.8，发布项 46），而不是失败；
 变更本身带 `removes_default_route` 警告（T08 V5）。重置之后 LISA 没有默认模型，重新运行 `andromeda setup` 选一个（它的探测会核对这条路由）。
-（协调方 2026-12-14 的裁定：去掉基础代际默认路由的变更今后要求批准，那时在线形式按 T10 §4.8 撤回变更并指向直接模式；这条随发布项 46 的后续落地。）
+（协调方 2026-12-14 的裁定：去掉基础代际默认路由的变更要求批准，发布项 47，#472）。这时在线形式按 T10 §4.8 让变更留着等批准：`andromeda approvals approve` 之后 `andromeda change apply`，退出 6；或改用直接模式。
 
 **C · `andromedad` 起不来（容器）**
 
@@ -416,7 +417,7 @@ $ andromeda stop --reason "可疑的外发请求"
 $ andromeda audit query --since 2h --kind 'call.*' --kind 'exec.*' --kind 'change.*' --kind 'generation.*' --kind 'approval.*'
 $ andromeda audit export /root/incident-20261203.ndjson && andromeda audit verify
 $ andromeda gen list                       # 找“待复核”的代际与可疑来源
-$ andromeda gen rollback --to 15           # 停止期间允许
+$ andromeda gen rollback 15                # 停止期间允许
 $ andromeda keys add anthropic             # 轮换：先在服务商处撤销旧 key
 $ andromeda resume
 $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4 条）
@@ -591,7 +592,7 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 | F07-A4 | LISA 不可用、守护进程停止 | `sudo andromeda rescue rollback --last-good`，再启动守护进程 | 启动成功；`audit verify` 通过；审计里有 `rescue.invoked` | G-C2 |
 | F07-A5 | 某代际让 `andromedad` 在第 13 步之前 panic | 连续启动 3 次 | 第 4 次改用良好代际并正常启动 | G-C2 |
 | F07-A6 | 端口 7780 被占用 | 连续启动 5 次 | 每次以 69 退出，`boot.json` 的 `attempts` 不增加，不发生回滚 | — |
-| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效并通过验证（出厂层没有默认路由时 `model.route` 记为跳过 `no_default_route`，变更带 `removes_default_route` 警告，重新运行 `andromeda setup` 之前没有默认模型），密钥列表不变；那时 T02 因 `removes_default_route` 要求批准（#472），主体分离降级时在线方式撤回、退出 5，改用直接模式 | G-C2 |
+| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效并通过验证（出厂层没有默认路由时 `model.route` 记为跳过 `no_default_route`，变更带 `removes_default_route` 警告，重新运行 `andromeda setup` 之前没有默认模型），密钥列表不变；那时 T02 因 `removes_default_route` 要求批准（#472）：变更留着等批准（`andromeda approvals approve` 之后 `andromeda change apply`，在线方式退出 6），或改用直接模式 | G-C2 |
 | F07-A8 | `kernel/secrets/` 下的文件被改成别的属主与 0644 | 启动 | 以 65 退出，stderr 与 `startup-failure.json` 符合 §3.5，容器保持运行；`fix-perms` 后正常启动 | G-C2 |
 | F07-A9 | `VERSION` 写成比程序 `CURRENT` 大 1 | 启动 | `volume_too_new`；卷内任何文件的 mtime 不变 | — |
 | F07-A10 | 测试构建里注入一条在 `prepare` 中失败的迁移 | 启动 | `migration_failed`；`VERSION` 不变，`work/` 以外的文件内容逐字节不变 | G-C2 |

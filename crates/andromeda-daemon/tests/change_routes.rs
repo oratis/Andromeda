@@ -1016,6 +1016,14 @@ async fn a_full_queue_stages_nothing() {
         "{body}"
     );
     assert_eq!(objects(&k), before, "nothing staged");
+    // Release item 53: the refusal is audited, once.
+    let records = refusals(&k).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["data"]["code"], "limit_exceeded");
+    assert_eq!(
+        records[0]["data"]["paths"],
+        json!(["andromeda:schedules/new.toml"])
+    );
     k.booted.stop("test").await;
 }
 
@@ -2058,5 +2066,407 @@ async fn a_stale_item_rejects_its_change_at_once() {
     let change = k.state(&id).await;
     assert_eq!(change["state"], "rejected", "{change}");
     assert_eq!(change["result"]["state"], "cancelled");
+    k.booted.stop("test").await;
+}
+
+/// The `change.refused` records, oldest first, as the operator reads them.
+async fn refusals(k: &Kernel) -> Vec<Value> {
+    let (status, body) = call(
+        &k.router,
+        k.operator(),
+        "GET",
+        "/v2/audit?kind=change.refused&after_seq=0&limit=1000",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    body["records"].as_array().unwrap().clone()
+}
+
+/// Release item 53: a Ring 0 proposal from a tainted harness session is
+/// refused (403 `ring0_immutable`) and leaves exactly one
+/// `change.refused`, written before the answer: the harness's principal
+/// and session, no call (none reaches the route), and in `data` who
+/// proposed, the session, its taint, the code as a plain string, the
+/// ring, the true count and the path. Nothing else: no content, no digest.
+#[tokio::test]
+async fn a_ring0_proposal_from_a_tainted_session_is_refused_and_audited() {
+    let k = kernel!();
+    let session = k.session().await;
+    k.booted
+        .session_service
+        .as_ref()
+        .unwrap()
+        .taint(
+            Principal::Harness,
+            session,
+            vec![TaintInput {
+                kind: TaintKind::Web,
+                reference: "https://example.com/".into(),
+                call: None,
+            }],
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let op = json!({"op": "put", "domain": "lisa", "path": "config.env", "mode": "0644",
+                    "content_b64": b64(b"A=1\n")});
+    let (status, body) = k.submit(k.harness(), &k.body(Some(session), &[op])).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (403, Some("ring0_immutable")),
+        "{body}"
+    );
+    let records = refusals(&k).await;
+    assert_eq!(records.len(), 1, "exactly one: {records:?}");
+    let record = &records[0];
+    assert_eq!(record["principal"], "harness");
+    assert_eq!(record["session"], json!(session));
+    assert_eq!(record["call"], Value::Null, "no call ID reaches the route");
+    assert_eq!(
+        record["data"],
+        json!({"proposer": "harness", "session": session, "tainted": true,
+               "code": "ring0_immutable", "paths_count": 1, "ring": "ring0",
+               "paths": ["lisa:config.env"]}),
+        "{record}"
+    );
+    assert!(
+        !record.to_string().contains(&b64(b"A=1\n")),
+        "no content: {record}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// Release item 53: every refusal of a parsed proposal is audited, each
+/// once, with its own code: a path that is not one (`path_invalid`), a
+/// mode T08-5 refuses (`invalid_change`), a stale base
+/// (`generation_conflict`), and a harness naming a session that is not
+/// its own (`forbidden`, with no session recorded: the ID is the
+/// requester's). An operator's are untainted with no session.
+#[tokio::test]
+async fn each_refusal_of_a_parsed_proposal_is_audited() {
+    let k = kernel!();
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put("../x", "a")]))
+        .await;
+    assert_eq!(
+        (status, body["details"]["reason"].as_str()),
+        (422, Some("path_invalid")),
+        "{body}"
+    );
+    let mut mode = put(SCHEDULE, BEAT);
+    mode["mode"] = json!("0700");
+    let (status, body) = k.submit(k.operator(), &k.body(None, &[mode])).await;
+    assert_eq!(
+        (status, body["details"]["reason"].as_str()),
+        (422, Some("invalid_change")),
+        "{body}"
+    );
+    let mut stale: Value = serde_json::from_str(&k.body(None, &[put(SCHEDULE, BEAT)])).unwrap();
+    stale["base_generation"] = json!(k.generation() + 5);
+    let (status, body) = k.submit(k.operator(), &stale.to_string()).await;
+    assert_eq!(status, 409, "{body}");
+    let stranger = SessionId::new();
+    let (status, body) = k
+        .submit(k.harness(), &k.body(Some(stranger), &[put(SCHEDULE, BEAT)]))
+        .await;
+    assert_eq!(status, 403, "{body}");
+    let records = refusals(&k).await;
+    let seen: Vec<(Value, Value, Value, Value, Value)> = records
+        .iter()
+        .map(|r| {
+            (
+                r["data"]["code"].clone(),
+                r["data"]["proposer"].clone(),
+                r["data"]["tainted"].clone(),
+                r["session"].clone(),
+                r["data"]["ring"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (
+                json!("path_invalid"),
+                json!("operator"),
+                json!(false),
+                Value::Null,
+                Value::Null
+            ),
+            (
+                json!("invalid_change"),
+                json!("operator"),
+                json!(false),
+                Value::Null,
+                Value::Null
+            ),
+            (
+                json!("generation_conflict"),
+                json!("operator"),
+                json!(false),
+                Value::Null,
+                Value::Null
+            ),
+            (
+                json!("forbidden"),
+                json!("harness"),
+                Value::Null,
+                Value::Null,
+                Value::Null
+            ),
+        ],
+        "{records:?}"
+    );
+    assert_eq!(records[0]["data"]["paths"], json!(["andromeda:../x"]));
+    assert_eq!(
+        records[3]["data"]["session"],
+        Value::Null,
+        "never the requester's ID"
+    );
+    k.booted.stop("test").await;
+}
+
+/// Audit first (release item 53): a refusal the audit log will not take is
+/// answered 503 `storage_unavailable`, never the refusal.
+#[tokio::test]
+async fn a_refusal_the_audit_log_refuses_is_503() {
+    let k = kernel!();
+    k.booted
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let op = json!({"op": "put", "domain": "lisa", "path": "config.env", "mode": "0644",
+                    "content_b64": b64(b"A=1\n")});
+    let (status, body) = k.submit(k.operator(), &k.body(None, &[op])).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("storage_unavailable")),
+        "never the 403 unaudited: {body}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// The coordinator's decision (release item 53): a body that is not a
+/// change request, or is over the body limit, is refused 400 and not
+/// audited: there is no proposal to describe.
+#[tokio::test]
+async fn a_body_that_does_not_parse_is_not_audited() {
+    let k = kernel!();
+    let unknown = json!({"base_generation": k.generation(), "title": "t", "extra": 1}).to_string();
+    let huge = format!("{{\"title\":\"{}\"}}", "x".repeat(9 * 1024 * 1024));
+    for body in ["not json", unknown.as_str(), huge.as_str()] {
+        let (status, answer) = k.submit(k.operator(), body).await;
+        assert_eq!(status, 400, "{answer}");
+    }
+    assert!(refusals(&k).await.is_empty(), "nothing audited");
+    k.booted.stop("test").await;
+}
+
+/// The listed paths (release item 53): at most 8, the refused one first,
+/// with `paths_count` the true number; control characters escaped; each
+/// at most 256 characters, a longer one ending in `…`.
+#[tokio::test]
+async fn the_listed_paths_are_capped_and_escaped() {
+    let k = kernel!();
+    let mut ops: Vec<Value> = (0..9)
+        .map(|n| put(&format!("schedules/s{n}.toml"), BEAT))
+        .collect();
+    ops.push(
+        json!({"op": "put", "domain": "lisa", "path": "config.env", "mode": "0644",
+                    "content_b64": b64(b"A=1\n")}),
+    );
+    let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put("a\u{1}b\nc.toml", "x")]))
+        .await;
+    assert_eq!(status, 422, "{body}");
+    let long = "z".repeat(300);
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put(&long, "x")]))
+        .await;
+    assert_eq!(status, 422, "{body}");
+    let records = refusals(&k).await;
+    assert_eq!(records.len(), 3, "{records:?}");
+    let capped = &records[0]["data"];
+    assert_eq!(capped["paths_count"], 10);
+    let paths = capped["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 8);
+    assert_eq!(paths[0], "lisa:config.env", "the refused path first");
+    assert_eq!(paths[1], "andromeda:schedules/s0.toml");
+    let escaped = records[1]["data"]["paths"][0].as_str().unwrap();
+    assert_eq!(escaped, "andromeda:a\\u{1}b\\nc.toml");
+    assert!(!escaped.chars().any(char::is_control), "{escaped}");
+    let long_listed = records[2]["data"]["paths"][0].as_str().unwrap();
+    assert_eq!(long_listed.chars().count(), 256, "{long_listed}");
+    assert!(long_listed.ends_with('…'));
+    assert!(long_listed.starts_with("andromeda:zzz"));
+    k.booted.stop("test").await;
+}
+
+/// T03 §4.4.4: the viewer arm's data keys for `change.refused` are
+/// `code`, `ring`, `tainted` and `paths_count`: never the paths, the
+/// session or the proposer in `data`; no summary. (The record's top-level
+/// fields are the viewer's as for every record.)
+#[tokio::test]
+async fn the_viewer_sees_only_the_four_data_keys_of_a_refusal() {
+    let k = kernel!();
+    let session = k.session().await;
+    let op = json!({"op": "put", "domain": "lisa", "path": "config.env", "mode": "0644",
+                    "content_b64": b64(b"A=1\n")});
+    let (status, _) = k.submit(k.harness(), &k.body(Some(session), &[op])).await;
+    assert_eq!(status, 403);
+    let (status, body) = call(
+        &k.booted.viewer_router(),
+        k.operator(),
+        "GET",
+        "/v2/audit?kind=change.refused",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let records = body["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1, "{body}");
+    assert_eq!(
+        records[0]["data"],
+        json!({"code": "ring0_immutable", "ring": "ring0", "tainted": false, "paths_count": 1}),
+        "{body}"
+    );
+    assert_eq!(records[0]["summary"], Value::Null);
+    assert!(!body.to_string().contains("config.env"), "{body}");
+    k.booted.stop("test").await;
+}
+
+/// #484 review: the refusal classes without a test of their own, each
+/// audited once with its code: a `rollback_to` naming no generation (404,
+/// the target in the record's `generation`, no paths), a proposal with
+/// both `operations` and `rollback_to` (400 from T08-5: a parsed request,
+/// so audited), a harness naming no session and an operator naming one
+/// (400 each, no session recorded).
+#[tokio::test]
+async fn the_other_refusal_classes_are_audited_too() {
+    let k = kernel!();
+    let mut rollback: Value = serde_json::from_str(&k.body(None, &[])).unwrap();
+    rollback.as_object_mut().unwrap().remove("operations");
+    rollback["rollback_to"] = json!(99);
+    let (status, body) = k.submit(k.operator(), &rollback.to_string()).await;
+    assert_eq!(status, 404, "{body}");
+    let mut both: Value = serde_json::from_str(&k.body(None, &[put(SCHEDULE, BEAT)])).unwrap();
+    both["rollback_to"] = json!(k.generation());
+    let (status, body) = k.submit(k.operator(), &both.to_string()).await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = k
+        .submit(k.harness(), &k.body(None, &[put(SCHEDULE, BEAT)]))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = k
+        .submit(
+            k.operator(),
+            &k.body(Some(SessionId::new()), &[put(SCHEDULE, BEAT)]),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    let records = refusals(&k).await;
+    let seen: Vec<(Value, Value, Value, Value)> = records
+        .iter()
+        .map(|r| {
+            (
+                r["data"]["code"].clone(),
+                r["data"]["proposer"].clone(),
+                r["generation"].clone(),
+                r["data"]["paths_count"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (json!("not_found"), json!("operator"), json!(99), json!(0)),
+            // It named a `rollback_to` too: that is its `generation`.
+            (
+                json!("bad_request"),
+                json!("operator"),
+                json!(k.generation()),
+                json!(1)
+            ),
+            (
+                json!("bad_request"),
+                json!("harness"),
+                Value::Null,
+                json!(1)
+            ),
+            (
+                json!("bad_request"),
+                json!("operator"),
+                Value::Null,
+                json!(1)
+            ),
+        ],
+        "{records:?}"
+    );
+    assert!(
+        records.iter().all(|r| r["session"].is_null()),
+        "{records:?}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// #484 review: the refused path is found by its domain and its path. The
+/// same path in both domains, the Andromeda one first and accepted, the
+/// LISA one refused: the LISA one is listed first.
+#[tokio::test]
+async fn the_refused_path_is_matched_with_its_domain() {
+    let k = kernel!();
+    let ops = [
+        put("tools/t/run", "x"),
+        json!({"op": "put", "domain": "lisa", "path": "tools/t/run", "mode": "0644",
+               "content_b64": b64(b"x")}),
+    ];
+    let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+    assert_eq!(status, 422, "{body}");
+    let records = refusals(&k).await;
+    assert_eq!(
+        records[0]["data"]["paths"],
+        json!(["lisa:tools/t/run", "andromeda:tools/t/run"]),
+        "{records:?}"
+    );
+    let (status, body) = k
+        .submit(
+            k.operator(),
+            &k.body(None, &[put("x\u{202e}y\\z.toml", "x")]),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    let records = refusals(&k).await;
+    assert_eq!(
+        records[1]["data"]["paths"],
+        json!(["andromeda:x\\u{202e}y\\\\z.toml"]),
+        "{records:?}"
+    );
+    // The marks, zero-width characters and a tag character, which hide
+    // text without reordering it: escaped too (andromeda_core's shared set).
+    let (status, body) = k
+        .submit(
+            k.operator(),
+            &k.body(
+                None,
+                &[put(
+                    "a\u{200e}b\u{200f}c\u{61c}d\u{200b}\u{200c}\u{200d}e\u{feff}f\u{e0041}g.toml",
+                    "x",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    let records = refusals(&k).await;
+    assert_eq!(
+        records[2]["data"]["paths"],
+        json!([
+            "andromeda:a\\u{200e}b\\u{200f}c\\u{61c}d\\u{200b}\\u{200c}\\u{200d}e\\u{feff}f\\u{e0041}g.toml"
+        ]),
+        "{records:?}"
+    );
     k.booted.stop("test").await;
 }

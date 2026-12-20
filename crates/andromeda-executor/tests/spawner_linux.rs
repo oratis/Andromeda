@@ -1208,6 +1208,15 @@ async fn exec_pty_scenario(socket: &Path) -> Value {
         .unwrap();
     let state = home.join("kernel/exec-e2e");
     std::fs::create_dir_all(&state).unwrap();
+    // The tool account's home: a directory of its own, 0700 (release item
+    // 57 refuses a group- or other-writable one, such as `/tmp`, as
+    // `insecure_mode`). This side runs as the kernel account, which cannot
+    // hand it to the tool account, so it stays the kernel account's and
+    // `tool_uid` stays `None` (no owner check). The runs here never use
+    // their HOME: python3 in `/tmp`, writing to its terminal.
+    let tool_home = state.join("tool-home");
+    std::fs::create_dir_all(&tool_home).unwrap();
+    std::fs::set_permissions(&tool_home, std::fs::Permissions::from_mode(0o700)).unwrap();
     let paths = Paths::resolve(
         &InstallLayout::LinuxFhs,
         &PathsConfig {
@@ -1259,7 +1268,8 @@ async fn exec_pty_scenario(socket: &Path) -> Value {
         inflight_path: state.join("inflight.json"),
         control_socket: paths.control_socket(),
         tool_account: std::env::var(TOOL_NAME_ENV).unwrap(),
-        tool_home: "/tmp".into(),
+        tool_home,
+        tool_uid: None,
         kernel_uid: rustix::process::geteuid().as_raw(),
         egress: None,
         tools: None,
@@ -3395,7 +3405,8 @@ async fn adversarial(socket: &Path) -> Value {
     // `on_disconnect = kill`: the peer ends with its connection.
     drop(peer_conn);
     json!({"started": c.started_uid.is_some(), "stdout": c.stdout, "stderr": c.stderr,
-           "landlock": caps.landlock.fs, "seccomp": caps.seccomp.available,
+           "landlock": caps.landlock.fs, "landlock_net": caps.landlock.net,
+           "seccomp": caps.seccomp.available,
            "cgroup": caps.cgroup.delegated, "pf": caps.egress_filter.installed})
 }
 
@@ -3751,9 +3762,30 @@ fn adversarial_cases_hold_in_this_environment() {
         is("A5", "ECONNREFUSED");
         is("A13:direct", "ECONNREFUSED");
         is("A13:udp53", "EPERM");
+    } else if landlock && result["landlock_net"] == json!(true) && seccomp {
+        // Release item 36 (Q3, the user's decision 2026-12-13): without the
+        // filter, the `allowlist` attack connects only to 7780 (Landlock's
+        // rule, ABI >= 4), so LISA's port (A5) and a direct connect are
+        // refused, and its IP sockets are TCP only (no UDP).
+        groups.push("landlock_port");
+        refused("A5");
+        refused("A13:direct");
+        is("A13:udp53", "EPERM");
+        // Nor another transport past the rule: MPTCP and AF_SMC (seccomp's
+        // EPERM: an old Landlock alone gives EACCES for MPTCP), nor a TCP
+        // Fast Open send.
+        is("A13:mptcp", "EPERM");
+        is("A13:smc", "EPERM");
+        is("A13:tfo", "EPERM");
+        // TCP_FASTOPEN_CONNECT's connect() meets Landlock's hook.
+        is("A13:tfo_connect", "EACCES");
+        // Netlink is NETLINK_ROUTE only.
+        is("A13:netlink_usersock", "EPERM");
     } else {
-        // T07 reports this as cooperative egress (EgressControl::Cooperative).
-        eprintln!("note: no egress filter; A5 and A13 direct are the known cooperative gaps");
+        // T07 reports this as cooperative egress, and owner_isolation none.
+        eprintln!(
+            "note: no egress filter and no Landlock connect rule; A5 and A13 direct are open"
+        );
     }
     summary(&format!(
         "adversarial ({}): asserted {}; {} generated probes, {} on system roots",

@@ -218,13 +218,28 @@ profiles = ["cli"]
 [[gate]]
 id = "G-F2"
 milestone = "M3"
-enforced = false
 title = "Every control-plane operation has a CLI equivalent"
+platforms = ["linux-amd64"]
+profiles = ["cli", "gui"]
+
+# T10-20's cli part (v0.2.0, scheme A): every row of andromedad's endpoint
+# table the operator may call has a command that sends it.
+[[gate.part]]
+name = "cli"
+milestone = "M2"
+enforced = true
 script = "crates/andromeda-cli/tests/cli_equivalents.rs"
 workflow = "ci.yml"
 job = "rust"
-platforms = ["linux-amd64"]
-profiles = ["cli", "gui"]
+
+# The interface and `console --viewer` part (F08-A8, F08-A15): v0.3, with
+# T10-16's --viewer, T13 and T14; it extends the same test.
+[[gate.part]]
+name = "viewer"
+enforced = false
+script = "crates/andromeda-cli/tests/cli_equivalents.rs"
+workflow = "ci.yml"
+job = "rust"
 
 [[gate]]
 id = "G-S1"
@@ -233,13 +248,23 @@ title = "Tool processes cannot cross the sandbox"
 platforms = ["linux-amd64", "linux-arm64"]
 profiles = ["cli"]
 
-# A bare `agent` process: the worst case, the sandbox gone. Not enforced
-# until it first runs green: LISA must run in the image (startup step 13,
-# T04-6 part 2) and its owner interface be closed to the tool account
-# (pending Q3 owner isolation: per-exec netns (T06-18) or upstream L1/L4);
-# see T17 §4.6.
+# A bare `agent` process: the worst case, the sandbox gone. Every attempt
+# but LISA's owner interface, which G-S1/agent-owner judges (T17 §4.6).
+# Enforced since its first green run (49244647690 at #452's 67449737:
+# attempts=21, every one refused for the reason the table names).
 [[gate.part]]
 name = "agent"
+enforced = true
+script = "tests/adversarial/g-s1-tool-isolation.sh"
+workflow = "acceptance.yml"
+job = "gates"
+
+# The bare process's connect to LISA's owner port (coordinator 2026-12-13):
+# passes when the packet filter (NET_ADMIN) rejects it; otherwise a named
+# pending part, "a process not started by the executor; closes with
+# upstream L1/L4 or NET_ADMIN's nft rule".
+[[gate.part]]
+name = "agent-owner"
 enforced = false
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
@@ -254,14 +279,33 @@ script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
 
-# Through LISA's own tool calls: waits for lisa_turn (tests/lib/lisa.sh,
-# T17 §10 #6); the script has no such part yet.
+# Q3's owner isolation for tools the executor starts (the user's decision,
+# 2026-12-13, release item 36): with IP sockets a run reaches the egress
+# proxy's port and not LISA's owner port; `full` is refused without the
+# packet filter; evidence from tests/release/owner_isolation.py --mode port.
+# Enforced since its first green run with every probe (49242099424 at
+# c7eca1a4: landlock_port, Landlock ABI 6, kernel 7.0; T17 §4.6).
 [[gate.part]]
-name = "lisa"
-enforced = false
+name = "q3"
+enforced = true
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
+
+# Through LISA's own tool call (T17 §4.6): one LISA turn whose bash runs
+# the G-S1 probe through the gate, the session's claim and authorization
+# and the executor, judged as G-S1/executor's, plus the audit rows of that
+# path. It needs the mock upstream and the setup change, so it runs in the
+# injection job (tests/injection/run-corpus.sh), which runs every enforced
+# part on pull requests, main and a release (T17-15). Enforced since it
+# runs green on main's code with #460 (50608640948 at 7f26be62:
+# attempts=21, gated_calls=1; earlier 49256693259, 50601863535).
+[[gate.part]]
+name = "lisa"
+enforced = true
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
 
 [[gate]]
 id = "G-S2"

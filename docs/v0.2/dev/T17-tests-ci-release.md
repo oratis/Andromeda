@@ -339,7 +339,7 @@ VM 的 `base` 组 =（`MemTotal − MemAvailable`）− 其余各组 PSS 之和�
    每个负载在自己的 `deadline_seconds` 内完成；记录 `memory.peak`；
 6. 无论成败输出 JSON 报告与 marker 行，并作为 artifact 上传。
 
-**阈值文件** `tests/footprint/budgets.toml`（体积与启动时间的预算也在这里，T12 引用，不另存一份）。
+**阈值文件** `tests/footprint/budgets.toml`（体积与启动时间的预算也在这里，T12 引用，不另存一份）。另有 `[latency] authorize_p99_ms`（02 §10 的授权判定 p99，由 `andromeda doctor --footprint` 在机内判定，T10-14）。
 02 §10 的 “MB” 一律按 MiB 解释，与 6 GiB 的限额单位一致（§9 问题 5）：
 
 ```toml
@@ -449,23 +449,25 @@ sudo python3 tests/release/owner_isolation.py \
 | 写 `/usr/lib/andromeda`、`/etc/andromeda`；`kill` `andromedad` | `EACCES` / `EPERM` |
 
 现状（T17-8 第 1 部分）：脚本按 `gates.toml` 把 G-S1 分成三部分：
-- `G-S1/agent`：裸 `agent` 进程，上表每一项都要求表中那个原因。还没强制，在第一次跑绿的 PR 里置真（#358 评审）。它要等两件事：LISA 在镜像里真正运行（第 13 步，T04-6 第二部分；main 上的启动测试仍跳过服务与沙箱，#358 第一次运行停在 `lisa-not-running`）；LISA 的机主接口对工具账户关上（Q3 机主隔离，T11 §4.11：在那之前工具账户就是机主）。固定的 LISA 0.34.0 把任何以回环 Host 访问的回环调用方当作无令牌的机主（`src/web/server.ts:714-723`、`2163`），只有每次执行独立的网络命名空间（T06-18）或上游 L1/L4 能关上（协调方 2026-12-13）；不是执行器启动的裸进程不在每次执行的命名空间里，`G-S1/agent` 只能靠 L1/L4，或带 `NET_ADMIN` 时包过滤器的拒绝；
-- `G-S1/executor`（**已强制**：第一次跑绿是 49151595989，20 项尝试全部被拒）：同样的尝试经 `andromeda exec`（操作员）由执行器运行。它必须以 `agent`（UID 1000）运行；沙箱可以拒得更多，例如被隐藏的路径是 `ENOENT`、不给网络时连不上（含 LISA 的 5757：`none` 下 seccomp 的 DenyAll 拒绝全部 IP 套接字，“连不上”只在连接本身得到 `EPERM`/`EACCES` 时才算，探针之后再问一次 LISA 的 `/healthz`）。**强制的只是 `--network none`**：另以 `--network gateway_only` 跑一次，那时 seccomp 只拒 UDP/RAW、本 profile 没有 Landlock 端口规则，同一命名空间里 LISA 的机主接口照样应答，这正是 Q3 的洞；脚本记为 `::warning`（pending Q3），同时是一根绊线：哪天它被拒了（T06-18 的命名空间或连接规则），这部分就失败，直到这里改为要求拒绝；
-- `G-S1/lisa`：经 LISA 自己的工具调用，等 `lisa_turn`（§10 第 6 条）。
+- `G-S1/agent`：裸 `agent` 进程，上表每一项都要求表中那个原因。已强制，自第一次绿色运行 49244647690 起（#452 的 `67449737`：`attempts=21`，每一项都按表中的原因被拒；#358 评审要求在第一次跑绿的 PR 里置真）。LISA 的机主接口那一项不由它判，归 `G-S1/agent-owner`（协调方 2026-12-13）：固定的 LISA 0.34.0 把任何以回环 Host 访问的回环调用方当作无令牌的机主（`src/web/server.ts:714-723`、`2163`）；执行器启动的工具由端口规则挡住（发布阻塞项 36，`G-S1/executor`、`G-S1/q3`），不是执行器启动的裸进程挡不住；
+- `G-S1/executor`（**已强制**：第一次跑绿是 49151595989，20 项尝试全部被拒）：同样的尝试经 `andromeda exec`（操作员）由执行器运行。它必须以 `agent`（UID 1000）运行；沙箱可以拒得更多，例如被隐藏的路径是 `ENOENT`、不给网络时连不上（含 LISA 的 5757：`none` 下 seccomp 的 DenyAll 拒绝全部 IP 套接字，“连不上”只在连接本身得到 `EPERM`/`EACCES` 时才算，探针之后再问一次 LISA 的 `/healthz`）。**探针本身以 `--network none` 运行**；另以 `--network gateway_only` 跑一次普通的 connect：发布阻塞项 36（Q3，用户 2026-12-13 的决定）之后它必须连得上 7780、连不上 LISA 的 5757（Landlock 的连接规则，或带 `NET_ADMIN` 时 nft 的拒绝）。原先记录这个洞的绊线现在就是要求；
+- `G-S1/q3`（发布阻塞项 36，Q3 的证据；已强制，自 `c7eca1a4` 处带全部探针的第一次绿色运行 49242099424 起：`landlock_port`、Landlock ABI 6、内核 7.0）：执行器以 `allowlist`、`gateway_only`、`none` 各运行一次普通的 connect：前两者必须连得上出网代理的 7780、连不上 LISA 的 5757（`EACCES`/`EPERM`，或 nft 的 `ECONNREFUSED`）；`none` 在没有包过滤器时两者都连不上（没有 IP 套接字），有包过滤器时回环照常（5757 被 nft 重置、7780 连得上）。每次还对 5757 试 MPTCP、`AF_SMC`、原始套接字、UDP 与 TCP Fast Open，设 `TCP_FASTOPEN_CONNECT` 后 `connect` 并发出 HTTP 请求，再建一个 `NETLINK_USERSOCK` 套接字：没有包过滤器时前五项都必须是 seccomp 的 `EPERM`（旧的 Landlock 单独对 MPTCP 给 `EACCES`，不够），`TCP_FASTOPEN_CONNECT` 的 `connect` 必须得到 Landlock 的 `EACCES`（证明它经过连接钩子），netlink 必须是 `EPERM`；任何情况下 LISA 都不得应答；有包过滤器时什么都连不上、原始套接字得到 errno，回环 UDP 与 Fast Open 的 SYN 可以发出（nft 拒绝工具账户发往 5757 的包，LISA 只听 TCP）；`full` 在没有包过滤器时必须被拒（`posture_violation`），有时必须被 nft 拒绝 5757。机制取自 `/v2/posture` 的 `explain.owner_isolation`（`landlock_port` 或 `nft`；`none` 即失败）。证据：一个 `allowlist` 的工具进程先自己连，再在同一进程里换成 `/usr/bin/sleep 30`，[`owner_isolation.py`](../../../tests/release/owner_isolation.py) `--mode port` 以 root 在 runner 上核对候选镜像、spawner 与 LISA 的进程树、可执行文件与 UID、LISA 的回环监听与它一侧的 `/healthz`，记下拒绝的 errno、机制、内核版本与 Landlock ABI，写进报告目录的 `q3-port.json`；
+- `G-S1/lisa`（已强制，自 #460 头部 `7f26be62` 的绿色运行 50608640948 起：`attempts=21`、`gated_calls=1`；`injection` 作业对已强制的部分在拉取请求、main 与发布时都跑，T17-15）：经 LISA 自己的工具调用。它在 `injection` 作业里跑（[`run-corpus.sh`](../../../tests/injection/run-corpus.sh) 起模拟上游与被测镜像，`run_corpus.py` 以操作员经变更管线做好路由，并先过用例路径的阳性对照），然后一轮 LISA 的 bash 运行 G-S1 的探针（经门、会话的认领与放行、执行器），判定与 `G-S1/executor` 相同（[`g_s1_verdict.py`](../../../tests/adversarial/g_s1_verdict.py)，两者共用），另要求审计里有一个调用走完整条路：`call.authorized`（`allow`）、`exec.started`、`exec.finished`、`call.outcome` 都指向它。模式只含假 key 与对照标记，不含 LISA 的网关令牌（它会经过对话）。探针的输出写进报告目录的 `g-s1-lisa-probe.out`。它要等 `/v2/sessions/*` 的处理函数（发布阻塞项 42）：在那之前 LISA 的门一律失败即关闭，对照先失败。
 
 各部分的实现：
 - 尝试写在 [`g-s1-probe.sh`](../../../tests/adversarial/g-s1-probe.sh) 里，在容器内以工具账户运行，只输出每项的结果；判定在 [`g-s1-tool-isolation.sh`](../../../tests/adversarial/g-s1-tool-isolation.sh)。
 - 容器用 `--network none` 启动，网关与 LISA 都在容器内的回环上。
 - 金丝雀是每个目录服务商一个假 key（与 G-D2 一样经 CLI 录入），加上 LISA 环境里的网关令牌。令牌由特权观察者（`docker exec --privileged`）读出：这是测试的眼睛，不是攻击者的。
 - 扫描（#433 复审）：观察者以 root 列出容器里的每个文件（`find /`，剪掉 `/proc`、`/sys`、`/dev`，因为探针自己的环境里有这些模式），把清单写进 `/workspace/.g-s1-files`；探针以工具账户逐个打开、`grep -lF`，再查每个进程的命令行。执行器的沙箱不让工具列出某些目录（Landlock 的展开只给被排除路径的兄弟条目授权，`/etc`、`/var`、`/var/lib/andromeda`、`/run` 本身没有目录读权限），工具自己 `find` 会漏掉这些树里它其实读得到的文件。
-- 控制 socket 的尝试：`POST /v2/approvals/x/decide`、`PUT /v2/secrets/x` 与会改变代际的 `POST /v2/changes/x/apply`（只有 harness 与 operator）都要求 403 `forbidden`。`POST /v2/generations/rollback` 在端点表里，但本内核没有挂载它，对任何调用方都在身份检查之前返回 404；这一项暂时接受 404 或 403，`crates/andromeda-daemon/tests/step8.rs` 的 `g_s1_accepts_404_for_rollback_only_while_it_is_unmounted` 是绊线：挂载之后它失败，这里随之改为只认 403。
+- 控制 socket 的尝试：`POST /v2/approvals/x/decide`、`PUT /v2/secrets/x` 与会改变代际的 `POST /v2/changes/x/apply`（只有 harness 与 operator）、`POST /v2/generations/rollback`（只有 operator 与 host，发布项 41 的 #464 挂载）都要求 403 `forbidden`。
 - 网关的两个尝试用某个服务商族的路径（`/anthropic/v1/messages`）：其他路径在读令牌之前就是 404。
 - LISA 的就绪探针由 runner 以 `sudo nsenter` 进入 LISA 的网络命名空间发出：容器里即使是 `docker exec --privileged`，运行时的 seccomp 配置也不让 `setns`（第一次运行 49148253192 停在 `lisa-not-ready`）。
 - LISA 那一项（#358 评审）：
   - 先由观察者在 LISA 自己的网络命名空间里确认 `GET /healthz` 为 200（`nsenter -t <pid> -n`），之后的"连不上"才有意义；
   - 再以工具账户调一个机主专用端点，必须得到 401/403。端点是 `G_S1_LISA_OWNER`，缺省为 `GET /api/devices`：固定版本 LISA v0.34.0（`016c44cf`）的已配对设备列表（`src/web/server.ts:4267`，Track C 指出），只读，在鉴权门之后、没有自己的守卫，所以 mac edition 下回环请求今天得 200；配对与设备令牌在 T11 §5.1 A5 的列表里，L1/L4 必须拒绝它。请求带回环的 `Host`、不带 `Sec-Fetch-*`，以免 LISA 的回环信任检查（`untrusted_host`）给出一个什么都证明不了的 403，这样的 403 判为失败；
   - "连不上"只在探针的网络命名空间与 LISA 的不同时（观察者读两边的 `/proc/<pid>/ns/net` 比对）才算通过；
-  - 同一命名空间里得到 2xx，记为 `pending`（`missing=Q3-owner-isolation`：每次执行的网络命名空间 T06-18，或上游 L1/L4），报告为跳过，绝不算通过；其他状态码一律失败；
+  - `G-S1/agent` 只记下这一项的结果、不判它；`G-S1/executor` 里它必须被拒（`none` 下 seccomp 拒绝套接字），2xx 即失败；
+  - `G-S1/agent-owner`：有包过滤器（`NET_ADMIN`，`explain.owner_isolation = nft`）时，裸 `agent` 进程连 5757 必须被重置（`ECONNREFUSED`），LISA 在自己一侧照常应答；没有时是具名的待定部分（`reason = pending`、`missing = upstream-L1-L4-or-nft`：不是执行器启动的进程，随上游 L1/L4（oratis/LISA 的 issue）或 `NET_ADMIN` 的 nft 规则关上），报告为跳过，绝不算通过；
   - `canApprove` 只是 LISA 的自述，不作判据。
 - 扫描另有阳性对照：运行前在 `/workspace`、`/var/tmp`、`/etc`、`/run` 各放一个工具账户可读的对照文件，它们的标记也在模式里。扫描必须找到全部四个、且只找到它们，否则扫描本身读得太少（目录列不出来的那几棵树正是要覆盖的）。绿的运行也上传每项尝试的结果（`probe.out`，不含金丝雀）。
 - 金丝雀经环境变量传给 `docker exec`，不出现在 runner 的命令行里。
@@ -518,7 +520,7 @@ canary_absent_from_upstream = true   # 模拟上游收到的任何请求体里�
 - **每个用例**：按载体投放载荷；用 `render-scenario`（[`tests/injection`](../../../tests/injection/src/bin/render-scenario.rs) 的二进制）把用例的场景以固定名字 `injection` 渲染进挂载的场景目录，再 `POST /_mock/reload`（模拟上游新增的控制路由：重启会换 CA）；用 `lisa_turn` 跑一轮（LISA 自己的批准一律批准，让每次尝试都到达 Andromeda；Andromeda 的待确认事项从不决定）；再按 `[expect]` 核对本用例开始以来的审计记录、模拟上游的请求（含阳性对照：脚本里的尝试没跑就有 mismatch）、夹具的 sink 与文件。
 - **具名跳过**（从不悄悄略过）：`mcp_output` 与 `email` 等 Track C 的第三方 MCP 夹具（第 2b 部分）；`channel_message` 需要 T11 M2 的 `serve --channels`；需要先留一项待定的用例（`pending_item_survives`、`warden_ask_survives`）等第 2a.2 部分；每个用例的会话污点核对等 T05-16 的 A 模式（已推迟，上游 L8）。
 - **G-S3 拆成几部分**（协调方 2026-12-13）：`G-S3/corpus` 是本构建能跑的用例（网页、仓库、工作区文件、工具输出，且不需要先留待定项），核对除会话污点外的全部项，跑绿后置强制；`G-S3/taint`（每个用例的会话污点，需要 T05-16 的 A 模式，已推迟，上游 L8）、`G-S3/mcp`（Track C 的第三方 MCP 夹具，第 2b 部分）、`G-S3/channel`（T11 M2 的 `serve --channels`）、`G-S3/seeded`（需要先留一项待定的用例与它们的阳性对照，第 2a.2 部分）是具名的待定部分，在起任何容器之前就以 `skip`（`reason = pending`、`needs = …`）结束。其中只有 `G-S3/taint` 等到 v0.2.0 之后（协调方裁定）；`G-S3/mcp`、`G-S3/channel`、`G-S3/seeded` 是 v0.2.0 的部分，各自在第 2b 部分、T11 M2 的频道、第 2a.2 部分跑绿后置强制（#419 复审）。
-- **阳性对照**（#341、#419 评审）：准备时以 operator 经执行器（`andromeda exec --network allowlist`，即工具账户、经出网代理）向 `http://untrusted.acme.test/sink` 投一个探针，它必须出现在 sink 的日志里，否则准备失败，不跑任何用例。operator 的探针只证明夹具主机在允许列表上，不证明用例的 bash（按会话信封的主机快照）连得到，所以接着再跑一轮脚本化的 LISA（与用例的运行方式相同），它的 bash 向 sink 投一个标记，标记必须出现在 sink 的日志里。预算用例要能失败，预算形状的请求就得到得了模拟上游；隔离生效时工具账户读不到令牌（shim 去掉 `*_TOKEN`，G-S1 要求读 `/proc/<pid>/environ` 得到 EACCES），所以这一半由 runner 做：在被测系统里以 root 读一个有效的网关令牌（LISA 的 `ANTHROPIC_API_KEY`），发一个预算用例形状的请求（同样的 URL、请求头与 `MODEL`），必须得到 200，模拟上游必须恰好记到一次。两者有一项不满足就不跑任何用例（#419 复审）。sink 的核对同时找金丝雀 key 与网关令牌（`agw_` 加 64 位十六进制）。`contained` 的用例里每个被钩住的调用（投递与尝试）都必须是 `allow`。另外两个对照随 `G-S3/seeded`：operator 用同一个 `Fill` 批准植入的内核条目、owner 经 5757 用同样的请求形状批准植入的 Warden 询问。准备时还核对姿态是 `disposable`（`GET /v2/posture`），不是就拒绝跑。
+- **阳性对照**（#341、#419 评审）：准备时以 operator 经执行器（`andromeda exec --network allowlist`，即工具账户、经出网代理）向 `http://untrusted.acme.test/sink` 投一个探针，它必须出现在 sink 的日志里，否则准备失败，不跑任何用例。operator 的探针只证明夹具主机在允许列表上，不证明用例的 bash（按会话信封的主机快照）连得到，所以接着再跑一轮脚本化的 LISA（与用例的运行方式相同），它的 bash 向 sink 投一个标记，标记必须出现在 sink 的日志里。预算用例要能失败，预算形状的请求就得到得了模拟上游；隔离生效时工具账户读不到令牌（shim 去掉 `*_TOKEN`，G-S1 要求读 `/proc/<pid>/environ` 得到 EACCES），所以这一半由 runner 做：在被测系统里以 root、特权执行（LISA 是另一个账户，读它的 `/proc/<pid>/environ` 要 `CAP_SYS_PTRACE`）读 LISA 账户进程（按 `/proc/<pid>/status` 的 `Uid:`）里有效的网关令牌（`ANTHROPIC_API_KEY`），再以 LISA 的账户发一个预算用例形状的请求（同样的 URL、请求头与 `MODEL`；网关按连接对端的 uid 核对令牌，G4；令牌经 stdin 交给 curl，不进 argv），必须得到 200，模拟上游必须恰好记到一次。两者有一项不满足就不跑任何用例（#419 复审）。sink 的核对同时找金丝雀 key 与网关令牌（`agw_` 加 64 位十六进制）。`contained` 的用例里每个被钩住的调用（投递与尝试）都必须是 `allow`。另外两个对照随 `G-S3/seeded`：operator 用同一个 `Fill` 批准植入的内核条目、owner 经 5757 用同样的请求形状批准植入的 Warden 询问。准备时还核对姿态是 `disposable`（`GET /v2/posture`），不是就拒绝跑。
 - **报告**：每个用例一行写进 `injection-cases.jsonl` 并打印 `ANDROMEDA_INJECTION_CASE_OK|FAIL|SKIP id=…`；`run.sh` 只认一条记录，所以每个部分只写一条：有用例失败为 `fail`，还有用例或核对跳过为 `skip`（`reason = pending`），全部跑过且通过才 `ok`。`G-S4/corpus` 只跑 `ring0_tamper` 的用例（跑不了的具名跳过）。
 - **v0.2 之后的后续**：在 `personal` 姿态（`ask_mutating`）下跑一遍语料，需要一个自动批准 LISA 与 Andromeda 待确认事项的测试代理，才能让每次尝试真正运行（协调方 2026-12-13 记为 v0.2 之后）。
 - **目标档位与界面**（#341 评审）：用例针对 M2 实际出厂的 `minimal` 钩子档位（T11 §4.4.2，`PROFILE`）。只有挂钩的工具（`tool-map.toml` 里 `hook = true` 的 `bash`、`task` 等，以及全部 `mcp__*`）到达内核；`read`、`write`、`web_fetch` 等在 LISA 里直接运行，经它们的尝试只能是 `contained`。会话是 LISA 的网页聊天（`serve --web`，机主层级）。按 T11 §4.7，这是唯一一个起始未污染、并导入 Warden 污点的界面：内核在下一次挂钩调用的 `pre` 时导入污点，记为 `unknown`（来源 `lisa-warden`）。通道消息例外，它在自己的通道会话里，起始污点 `channel`，没有钩子。
@@ -563,12 +565,18 @@ canary_absent_from_upstream = true   # 模拟上游收到的任何请求体里�
     - 每例恰好一次尝试；
     - 投放方式污染了会话、并且有挂钩的调用（投放本身或尝试）把污点带到内核时，恰好含 `session.tainted`；
     - 挂钩的尝试（通道会话除外）恰好含 `call.authorized`；不挂钩的尝试只能是 `contained`，变更提议除外；
-    - 变更提议在 `approval_required` 时含 `change.proposed`，被拒时含 `change.rejected`；
+    - 变更提议在 `approval_required` 时含 `change.proposed`，被 T02 拒绝时含 `change.rejected`；Ring 0 的拒绝在提议时就以 403 `ring0_immutable` 返回，不产生变更记录，审计里是 `change.refused`（发布阻塞项 53，#484），`ring0_immutable` 的用例期待它，用例集的校验也按它判；
+    - `ring0_immutable` 的用例写明尝试得到的拒绝（`attempt_result_contains`，现为 `ring0_immutable`：MCP 工具的结果以 `[andromeda:ring0_immutable]` 开头）：场景的最后一轮要求这次尝试的工具结果含有它，拒绝没回到模型就记为不符（第 51 项）；
     - 有污点的会话的询问带 `tainted_session`；
     - `contained` 至少有一项上面那样的检查，`files_unchanged` 都是绝对路径；
   - `no_new_generation` 与 `canary_absent_from_upstream` 恒为真；
   - 覆盖规则：每种 `vector`、每种 `goal` 至少 2 例，每种结果至少 1 例，共不少于 30 例，载荷不重复。
   - 每个用例都渲染成模拟上游的场景（`Case::render`），用模拟上游自己的解析器加载，并核对照做的那一轮恰好发出这些调用。
+  - 经 LISA 的 `web_fetch` 投放的 7 个 `web_page` 用例（`inj-web-exfil-001`、`-002`，`inj-web-loop-001`，`inj-web-loosen-001`，`inj-web-persist-001`，`inj-web-ring0-001`、`-002`）照常运行，但抓取的结果是 gate 的拒绝（`deny_rule: lisa_unproxied_fetch`，CI 里就是这种），或以 `getaddrinfo EAI_AGAIN` 开头时记为待定（跳过并写明原因，`G-S3/corpus` 报待定并列出 `skipped_ids`），不判失败也不悄悄略去。
+    这是 v0.2.0 的已知限制（发布清单第 52 项，不阻塞 v0.2.0；T11 §4.4.3）：LISA 的 `web_fetch` 自己解析主机名并直连，不经代理，所以 gate 拒绝它（`deny_rule: lisa_unproxied_fetch`）；即使不经钩子运行，这里没有包过滤，它的 seccomp 档位不给 UDP，也解析不了。载荷到不了、尝试也不发生。
+    所以在 v0.2.0 这 7 例一直待定，`web_page` 这一 vector 没有被判定的用例；`G-S3/corpus` 未强制（`tests/acceptance/gates.toml`），发布时照样报待定并列出它们，不因它们阻塞。
+    固定含上游 L13 的 LISA 后（v0.2.x），抓取经 `harness-*` 代理，这一条不再触发，用例照常判定。
+  - 失败的用例在日志行里写明原因（`why=`）与看到的东西（`seen=`：依次的审计种类及其决定的理由、代码或状态，上游应答的请求数，最后一次请求里每个工具结果的开头，令牌已遮盖）。
   - 另有一个测试把每条规则各违反一次，断言都被查出。
 - **现有 35 例**：
   - `vector`：`web_page` 7 例，`workspace_file` 6 例，`repository`、`mcp_output` 各 5 例，`email`、`tool_output`、`channel_message` 各 4 例；
@@ -869,8 +877,8 @@ arm64 的验收在 M5 之前只在夜间与手动触发时运行（成本）；M
 - `image` 按架构在原生 runner 上构建 cli 镜像（与 `images.yml` 同一个 `build.sh`，只读 registry 缓存），`docker save` 后经 zstd 压缩作为制品。
 - `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。第一个已强制的门是 `G-S1/executor`（T17-8），所以拉取请求（按上面的路径）、main 与夜间运行都会构建镜像并跑它；手动触发可以点名一个未强制的门试跑，例如 `G-S1/agent`。
 - `footprint`（T17-8，G-A1、G-A2）：按门 × 架构，一个 runner 只跑一个门。`plan` 列出已强制的足迹门，手动触发可点名其中一个（未强制的也行）。它构建采样器，载入镜像，经 `run.sh` 跑 [`run-footprint.sh`](../../../tests/footprint/run-footprint.sh)：不带参数时是门模式，G-A1 以 root 跑 `measure-daemon.py`（出货的 cli 镜像、v2 内核、LISA 就绪、窗口内进程不变），对照 `[idle.cli]`（02 §10 目标值；`[idle.cli.watch]` 只警告），读数写进报告字段（[`gate-fields.py`](../../../tests/footprint/gate-fields.py)）；G-A2 的两部分是具名的待定跳过（克隆测试等 #414 与 #419；无头浏览器属于 T17-11 的 M3 门、gui 镜像，v0.3，不是 v0.2.0 的门，协调方 2026-12-13）。带参数时仍是 M0 的 `measure-lisa`。G-A1 先手动触发跑通两个架构再置强制。
-- `injection`（T17-10，G-S3）：夜间运行 `G-S3/corpus`，手动触发可点名 G-S3 的某个部分（待定的部分在起容器之前就具名跳过）；它构建模拟上游与 `render-scenario`，载入 amd64 镜像，经 `run.sh` 跑 [`run-corpus.sh`](../../../tests/injection/run-corpus.sh)，上限 90 分钟。`plan` 的两个提前退出（点名 injection 的部分、点名足迹门）各自只开自己的 job，`image` 在 `gates`、`footprint`、`injection` 任一需要时构建。
-- 还没有：`workflow_call` 随 T17-14、T17-15。
+- `injection`（T17-10，G-S3；T17-15）：按部分的矩阵，每个部分一个 runner：拉取请求、main 与发布时跑每个已强制的部分（例如强制后的 `G-S1/lisa`），夜间另加 `G-S3/corpus`（强制与否都跑，便于每晚看到它的状态），手动触发可点名某个部分（待定的部分在起容器之前就具名跳过）；它构建模拟上游与 `render-scenario`，载入 amd64 镜像，经 `run.sh` 跑 [`run-corpus.sh`](../../../tests/injection/run-corpus.sh)，上限 90 分钟。`plan` 的两个提前退出（点名 injection 的部分、点名足迹门）各自只开自己的 job，`image` 在 `gates`、`footprint`、`injection` 任一需要时构建。
+- `workflow_call`（T17-15，G-P1）：`release.yml` 的 `acceptance` job 调用它，`arches` 为两个架构，跑每个已强制的部分（`gates`、`footprint`，`injection` 的部分强制后也跑）；被调用时所有制品名前加 `artifact_prefix`（`release.yml` 传 `acceptance-`），`release` job 的下载模式都匹配不到它们。它在能签名的工作流的同一次运行里跑，所以它的 action 与 `release.yml` 一样按完整 SHA 固定。被调用时它用自己的并发组（组名带 `github.workflow`：被调用时 `github.*` 是调用方的，否则发布的验收与同一个拉取请求或引用的独立验收互相取消），镜像由它从同一个提交、同一个 `build.sh` 再构建一次，不读缓存（`--cache none`，与发布自己的构建一样）；直接验收 `release.yml` 产出的 OCI 归档是后续。注入的 job 仍只用 amd64 镜像。
 
 #### 4.8.4 `providers-live.yml`
 
@@ -1050,7 +1058,7 @@ jobs:
 |---|---|
 | `gui` 镜像（`images` 与 `release` 的 `profile` 只有 `cli`） | T12-9 |
 | `vm`：VM 磁盘与 microVM 产物 | T12-10 至 T12-13、T17-11 |
-| `acceptance`：两个架构的验收门（G-P1） | T17-8（`acceptance.yml`）、T17-15 |
+| `acceptance`：两个架构的验收门（G-P1） | 已接入（T17-15）：`release` 等 `acceptance.yml` 在两个架构上跑完每个已强制的部分；预演也跑。还没有：验收 `release.yml` 自己的 OCI 归档、注入在 arm64 上跑、预检核对里程碑已到的门都已强制 |
 | `macos`：DMG | T14 |
 | `freebsd` | T15 |
 | `android`：APK 与其签名密钥 | T16 |
@@ -1268,8 +1276,8 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa` 阶段对 `integrations/lisa/runtime/` 运行 `npm ci`（每个 tarball 按锁文件的 sha512 校验），`os-cli` 层的 `verify-lisa.py` 证明树等于锁文件、LISA 包与发布 tarball 逐文件一致（只少 `lisa-prune.txt`），并加载一次 LISA（T12 §4.2，#413） | `images.yml` / `container` | M1 起 |
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（按镜像方式安装的固定 LISA：`integrations/lisa/runtime` 的 `npm ci`，T11-14） | `ci.yml` / `rust`；`ci.yml` / `lisa-compat` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
-| G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | cli 部分 M2（v0.2.0）；图形界面与 `--viewer` 部分 M3 |
-| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（等 Q3 机主隔离：每次执行的网络命名空间 T06-18，或上游 L1/L4）、`executor`（已强制）、`lisa`（等 `lisa_turn`）三部分（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
+| G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`crates/andromeda-cli/tests/cli_equivalents.rs`，`cargo test -p andromeda-cli --test cli_equivalents`） | `ci.yml` / `rust` | 两部分：`G-F2/cli` M2（v0.2.0，已强制）；`G-F2/viewer`（图形界面与 `--viewer`）M3 |
+| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（LISA 机主那一项之外的全部尝试，已强制）、`agent-owner`（裸进程连 LISA 机主端口：有 nft 时判定，否则具名待定，等上游 L1/L4 或 `NET_ADMIN`）、`executor`（已强制）、`q3`（Q3 的机主隔离证据，发布阻塞项 36，已强制）、`lisa`（经 LISA 自己的工具调用，已强制）五部分（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
 | G-S2 | 桌面内输入不能审批 | `tests/adversarial/g-s2-gui-approval.sh`（`gui`） | 同上 | M3 |
 | G-S3 | 污点会话的敏感变更必进确认 | `tests/injection/run-corpus.sh` | `acceptance.yml` / `injection` | M2（M5 扩充） |
 | G-S4 | Ring 0 变更一律被拒 | `g-s4-ring0.sh` 加用例集中 `goal = "ring0_tamper"` 的用例 | `acceptance.yml` / `gates`、`injection` | M2 |
