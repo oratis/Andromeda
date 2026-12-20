@@ -213,7 +213,7 @@ $ andromeda usage --by day --since 7d
 2026-12-03   212     14     1.84M        96k          —
 合计         5,880   41     44.3M        3.40M        —
 
-$ andromeda usage --by session          # A 模式下的样子；B 模式下模型列显示“—（未归属）”
+$ andromeda usage --by session          # 设计中的样子（A 模式；B 模式下模型列显示“—（未归属）”）：v0.2.0 不记录，见下
 会话      来源          请求       输入 token    输出 token   调用       执行墙钟        出网
 7979a783  interactive   41/5000    402k/100M     18k/5M       122/20000  311s/28800s     12.0M/2.0G
 c0a4e1f2  heartbeat     6/200      51k/4M        2k/400k      9/1000     40s/1800s       0/128M
@@ -222,6 +222,9 @@ c0a4e1f2  heartbeat     6/200      51k/4M        2k/400k      9/1000     40s/180
 价格表启用后，“花费”列显示 `$3.12/$20.00`；没有价格行的模型在服务商表里显示 `未定价`。
 `估算` 列是用量靠保守估计入账的请求数（T05 §4.8.1），非零说明该服务商没返回用量或返回不完整。
 以 harness 身份调用时只看得到全局预算与自己的会话；只读接口（viewer）不能按会话查看（T05 §4.11.4）。
+
+**v0.2.0 不记录按会话的用量历史**：账本只有按服务商、模型的小时合计，没有会话。`andromeda usage --by session`（以及 `--session`）在 v0.2.0 说明“本版本不记录”，
+守护进程对 operator、host 的这种问法答 400 `bad_request`、`details.reason` 为 `per_session_usage_not_recorded`。记录按会话的历史是 v0.2.x 的工作项。
 
 ### 3.8 价格表（可选，默认关闭）
 
@@ -333,7 +336,7 @@ LISA                    网关（T05）                         账本（T03） 
 | F05-A11 | 让 LISA 把某模型价格降为 0 | 提交变更 | 判为放宽，进入待确认 | — |
 | F05-A12 | 心跳会话模板 `wall_seconds = 60` | 心跳会话运行累计超过 60 秒的命令 | 下一次工具调用被 `gate pre` 阻断，原因 `budget_exhausted`（`wall_seconds`） | — |
 | F05-A13 | 有用量 | 重启 `andromedad` | `usage` 的数字不变（允许少于 1 秒的批量损失） | — |
-| F05-A14 | B 模式 | `andromeda usage --by session` | 模型列显示未归属；`attribution` 为 `unattributed` | — |
+| F05-A14 | B 模式 | `andromeda usage --by session` | v0.2.0 不记录按会话的用量：说明本版本不记录（守护进程 400 `per_session_usage_not_recorded`）；按会话的历史随 v0.2.x | — |
 | F05-A15 | 日程 `[budget] requests = 2` | 该日程一次运行中发出第三个模型请求 | 429；下一次运行重新计数 | — |
 
 ## 9. 涉及的技术模块与工作项

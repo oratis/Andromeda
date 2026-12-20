@@ -397,7 +397,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
     服务停完后作废 LISA 的令牌（LISA 已停，下次启动再签；T05 §4.12 只在崩溃时保留），先等计量把已完成的请求记进账本、再等审计队列写完（各最多 2 秒），然后写 `daemon.stopping`。
   - **请求管线**：`Upstream`（系统根证书或 `[gateway] ca_bundle`；一张都载不进来时记错误，之后每个上游请求都失败）外面包 `Metering`。
     - 账本是 T03 的 `UsageStore`（`KernelLedger`）：`record_model` 即 `UsageStore::record`，`totals` 按同名的键；
-      `GET /v2/usage` 的行由按小时桶聚合，只算模型来源，T03 不记的字段（失败数、缓存 token、估算请求数）为 `null`；按会话不从小时桶回答，返回错误。
+      `GET /v2/usage` 的行由按小时桶聚合，只算模型来源，T03 不记的字段（失败数、缓存 token、估算请求数）为 `null`；按会话不从小时桶回答：v0.2.0 不记录按会话的用量历史，operator、host 问得到 400 `per_session_usage_not_recorded`（记录它是 v0.2.x 的工作项）。
     - 预算取当前代际 `harness.toml` 的 `[budget]`，在第 8 步读。没有该文件即不设上限；校验不过以 `no_usable_generation`（65）拒绝启动，网关不会在没有代际预算的情况下运行。
     - 审计经 T03 审计日志（`KernelAudit`）：`model.request` 为 `Batched`，其余（`budget.exceeded`）同步。`Metering` 与监听器用同一个 `AuditPipe`。
   - **出网代理**：不是 origin-form 的请求（`CONNECT`、绝对 URI）交给 T06 的出网代理（`EgressHandoff`）。它的策略是 T02 的 `decide_egress` 与 `denied_address`（`RulesEgress`，用第 9 步的规则）。
@@ -415,7 +415,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - `EgressGrant::Live`（按当前代际与活着的信封逐次判定）：一律以 `live_grant_pending` 拒绝，随第 7 步签发凭据时接入。
     - 代际切换时的 `set_models` 与 `set_budgets`（T04-11）：网关用启动时第 10 步编译的注册表与第 8 步读的预算。
     - `GET /v2/usage` 已挂上（发布项 41，[`usage_api.rs`](../../../crates/andromeda-daemon/src/usage_api.rs)）：T05 的 `views::usage`，
-      行取 T03 的小时桶（`KernelLedger`），所以按会话（`by=session` 或 `session=`）不从这里回答，operator、host 问也得到 503 `storage_unavailable`；harness 问是 403（T05 §4.11.4），`viewer` 因没有脱敏器得到 403。
+      行取 T03 的小时桶（`KernelLedger`），所以按会话（`by=session` 或 `session=`）不从这里回答：v0.2.0 不记录按会话的用量历史，operator、host 问得到 400 `bad_request`、`details.reason` 为 `per_session_usage_not_recorded`（账本没坏，所以不是 503）；harness 问是 403（T05 §4.11.4），`viewer` 因没有脱敏器得到 403。
   - **模型端点**（T05 §4.11.1–§4.11.3，T05-12、T05-13）：[`models_api.rs`](../../../crates/andromeda-daemon/src/models_api.rs) 挂上 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe`，
     主体按端点表（两个读接口 harness、operator、host，探测 harness、operator、host 且紧急停止时 503）。两个读接口表里列了 `viewer`，但没有脱敏器，访问层对 `viewer` 一律 403（00 §4.3 的 `viewer` 例外）。
     - 读接口是 T05 的 `views::providers` 与 `views::routes`，用网关最后装上的注册表与路由（第 10 步，或激活的 `reload.gateway`）与那次编译的 `Finding`（`GatewayPorts` 里一起换）；
@@ -482,9 +482,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - ~~`maintain` 与确认代理的 `expire`、`retain` 没有定时调用方~~：T04-10 第二部分 b 起服务期间每 60 秒跑一次（`Booted::maintain`，§4.8）；
     - ~~会话关闭不通知确认代理~~：第二部分 b 起每次关闭都经 `ApprovalPort::session_closed` 通知，启动时与每分钟的维护补取消停机期间或通知失败时漏下的（§4.8）；
     - `[sessions] call_approval_ttl_seconds` 仍传给会话服务，但确认代理不看请求里的 TTL，这个键没有作用；随 T04-10 第二部分 c 删去（§4.8）。
-- **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami`、`GET /v2/posture`、第 10 步的三个密钥端点、`/v2/exec` 两行、`/v2/approvals` 四行（签名批准的四行不挂）、`/v2/audit` 两行、紧急停止两行、v1 任务两行、T08-7 的 `/v2/changes` 六行、`GET /v2/harness`、`/v2/services` 两行、`/v2/models/*` 三行、`/v2/generations` 的三个读接口与回滚（发布项 41）、`GET /v2/usage`，以及发布项 42 的会话八行：
+- **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami`、`GET /v2/posture`、第 10 步的三个密钥端点、`/v2/exec` 两行、`/v2/approvals` 四行（签名批准的四行不挂）、`/v2/audit` 两行、紧急停止两行、v1 任务两行、T08-7 的 `/v2/changes` 六行、`GET /v2/harness`、`/v2/services` 两行、`/v2/models/*` 三行、`/v2/generations` 的七行（三个读接口、回滚、`pin`、`unpin`、`mark-good`，发布项 41）、`GET /v2/usage`，以及发布项 42 的会话八行：
   第一部分的 `POST /v2/sessions`、`GET /v2/sessions/{id}`、`POST /v2/sessions/{id}/{authorize,outcomes,taint,close}`，第二部分的 `POST /v2/sessions/claim` 与 `GET /v2/sessions`），其余端点为 404。
-  没有挂上的每一行都登记在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `UNSERVED`，写明原因：本构建不提供（带文档出处：签名批准四行 v0.4，T04 §4.5；`POST /v2/secrets/load` 是宿主应用的，v0.3、v0.4；`GET /v2/events` 可选、M3），或等某个 PR（`pin`、`unpin`、`mark-good` 等发布项 41 的第二部分）。
+  没有挂上的每一行都登记在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `UNSERVED`，写明原因：本构建不提供（带文档出处：签名批准四行 v0.4，T04 §4.5；`POST /v2/secrets/load` 是宿主应用的，v0.3、v0.4；`GET /v2/events` 可选、M3）。
   `tests/boot.rs` 的 `every_endpoint_row_is_served_or_marked_unserved` 要求表里每一行要么挂上、要么登记，不能两者都是或都不是：新加的行不会悄悄是 404，挂上了的行要从登记里拿掉（后合入的那个 PR 拿掉）。
   会话八行（`session_routes.rs`，`Booted::routes` 里的 `sessions_route`）按 `andromeda_runtime::sessions::wire` 解析（严格，解析不了为 400 `bad_request`），以调用方的主体调用 T03 的 `SessionService`
   （它把 harness 限定在自己建的会话上：读、写污点、关闭别人建的会话为 403，§4.7.3 的 `may_see`；在别人建的会话里授权、上报结果为 404），按 wire 的形状作答、错误按 T03 §4.7.3 映射；`POST /v2/sessions` 新建 201、按 `client_ref` 找到 200；

@@ -1062,14 +1062,24 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 `GET /v2/generations/{a}/diff/{b}`：与预览相同的 `files` 结构，表示从 a 到 b 的变化。
 `POST /v2/generations/{n}/pin`、`/unpin`、`/mark-good`：返回更新后的 `{"current":…,"good":…,"pinned":[…]}`。
 
-**现状（发布项 41，第一部分）**：列表、单代、差异三个读接口与回滚已挂上（[`generations_api.rs`](../../../crates/andromeda-daemon/src/generations_api.rs)），形状由 golden [`tests/golden/generations_api.json`](../../../crates/andromeda-daemon/tests/golden/generations_api.json) 锁定：
+**现状（发布项 41）**：列表、单代、差异三个读接口、回滚与 `pin`、`unpin`、`mark-good` 已挂上（[`generations_api.rs`](../../../crates/andromeda-daemon/src/generations_api.rs)），形状由 golden [`tests/golden/generations_api.json`](../../../crates/andromeda-daemon/tests/golden/generations_api.json) 锁定：
 - **列表**：顶层 `current`、`good`、`pinned`、`generations`，新到旧；`generations` 每项是该代完整的 `meta.json`（上面例子的字段的超集：另有 `verify`、`session`、`factory_conflicts`，`andromeda gen list` 读 `verify.ok`）。
   `limit` 为 1–1000，默认 50；`before` 是代际号，只列更早的；别的参数、重复的参数、读不懂的值一律 400。`?limit=1` 就是 `andromeda rescue` 与在线 `reset-routes` 读 `current`、`good` 的那一问。
 - **单代**：`{"meta": <meta.json>, "entries": [<清单条目>]}`，条目照存储的样子（`domain`、`path`、`op` 为 `put` 或 `whiteout`，`put` 另有 `mode`、`sha256`、`size`）；没有这一代 404 `not_found`，不是代际号 400。
 - **差异**：T08-12 的 `generation_diff` 原样（`{"factory"?: {"from","to"}, "files": […]}`）；任一代不存在 404。
 - **回滚**：见 §4.10 的现状。
 - 主体按端点表：读接口除 `tool` 外都可（`viewer` 没有脱敏器，403：`meta.json` 带会话 ID），回滚只给 operator、host（紧急停止时也可）。存储读不出答 503 `storage_unavailable`，`details.reason` 为 `generations`。
-- `pin`、`unpin`、`mark-good` 随第二部分（目前 404，登记在 `endpoints::UNSERVED`）。
+- **`pin`、`unpin`、`mark-good`**（第二部分）：不带请求体（或 `{}`，别的 400），回答之后的 `{"current","good","pinned"}`；固定、取消固定重复做等于做一次。
+  代际不存在 404 `generation_unknown`（取消固定一个没被固定、也不存在的代际同样；仍被固定的代际总能取消固定）。只给 operator、host，紧急停止期间 503 `stopped`。
+  `mark-good` 是人的复核：调 T08-11 的 `mark_good`，记下 `marked_good_at`（已有的保留）、清除待复核标记、`good` 只往前移（标记更早的代际不动 `good`）。
+  两种情况拒绝，答 409 `generation_conflict`：这一代的验证还没有结果（`details.reason` 为 `verification_pending`：`kernel/changes` 下有日志的 `to` 是它；或它是当前代际又欠着启动时的验证，`Meta::needs_start_verify`，那次验证正在跑（不留日志，#467）或没有跑（安全模式、没有部件时窗口根本没开）），或它的验证失败了（`verification_failed`）。
+  已知是坏的 `good` 会成为 `--last-good` 与启动回退的目标，把当前代际标记良好还会关掉崩溃循环回退（§4.10 的 `fallback_at_start`）。没有验证结果、也不欠验证的照常可标记：第 1 代、漂移收编、回滚与回退生成的代际（启动时不再验证它们），以及任何不是当前代际的。
+  `generation.marked_good` 的 `data` 为 `generation`、`by`、`reviewed: true`、`was_tainted`、`verified`（标记时的 `verify.ok`，没有结果为 `null`）。
+  这些判断在存储锁之外做，再写审计、再拿锁标记：判断与标记之间有一个窄窗口（另一次生效恰好在这时开始）。在 `mark` 的锁里跑判断要改 T08-11 的 `mark_good`、`mark_observed`，并与先审计的顺序协调，留作后续（#471 复审）。
+  先审计后写入的已知取舍：审计写进去之后，指针或 `meta.json` 写失败（例如磁盘满），审计里就留下一条实际没有发生的标记（答 503，指针照旧，可以看出没有生效）。宁可多一条记录，不可少一条。
+  每一次都先同步写审计，写不进去就什么都不改，答 503 `storage_unavailable`（T04 §4.12）：`mark-good` 写 `generation.marked_good`（主体为调用方，`data` 为 `generation`、`by`、`reviewed: true`、`was_tainted`）；
+  `pin`、`unpin` 写 `generation.pinned`（主体为调用方，`data` 为 `generation` 与 `pinned`：`true` 固定、`false` 取消固定；00 §7 的新事件名，架构变更，协调方 2026-12-14 批准），重复的请求也各记一条。
+  viewer 只看得到 `generation.pinned` 的 `generation` 与 `pinned`（T03 §4.4.4）。
 
 `GET /v2/harness`：按 harness 部件分组的当前能力。
 

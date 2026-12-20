@@ -1134,19 +1134,23 @@ fn change_route(
     })
 }
 
-/// The `/v2/generations` reads and rollback (T08 §4.10–§4.11, release
-/// item 41), split out of `Booted::routes` as `approvals_route` is. Pin,
-/// unpin and mark-good are not served yet (`endpoints::UNSERVED`).
+/// The `/v2/generations` rows (T08 §4.10–§4.11, release item 41): the
+/// reads, rollback, pin, unpin and mark-good, split out of
+/// `Booted::routes` as `approvals_route` is.
 fn generations_route(
     path: &str,
     state: &crate::generations_api::GenerationsState,
 ) -> Option<MethodRouter> {
-    use crate::generations_api::{diff, list, rollback, show};
+    use crate::generations_api::{diff, list, mark_good, pin, rollback, show, unpin};
+    use axum::routing::post;
     Some(match path {
         "/v2/generations" => get(list).with_state(state.clone()),
         "/v2/generations/{n}" => get(show).with_state(state.clone()),
         "/v2/generations/{a}/diff/{b}" => get(diff).with_state(state.clone()),
-        "/v2/generations/rollback" => axum::routing::post(rollback).with_state(state.clone()),
+        "/v2/generations/rollback" => post(rollback).with_state(state.clone()),
+        "/v2/generations/{n}/pin" => post(pin).with_state(state.clone()),
+        "/v2/generations/{n}/unpin" => post(unpin).with_state(state.clone()),
+        "/v2/generations/{n}/mark-good" => post(mark_good).with_state(state.clone()),
         _ => return None,
     })
 }
@@ -2510,6 +2514,9 @@ impl Booted {
             store: self.changes.store.clone(),
             layout: self.changes.layout.clone(),
             applier: self.applier.clone(),
+            audit: self.audit.clone(),
+            changes: self.paths.changes_dir(),
+            parts: self.parts_cell.clone(),
         }
     }
 

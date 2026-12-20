@@ -9,6 +9,13 @@
 //! the window and the query's checks (400 for a parameter it does not
 //! take, 403 for a session question by anyone but the operator and the
 //! host, 503 when the ledger cannot be read).
+//!
+//! v0.2.0 records no per-session usage history, so the operator's and the
+//! host's question by session (`by=session`, `session=`) is 400
+//! `bad_request` with `details.reason: "per_session_usage_not_recorded"`:
+//! the kernel's ledger says it records no sessions
+//! (`UsageLedger::records_sessions`), and T05's view answers so without
+//! asking it. The harness keeps its 403 (T05 §4.11.4), which comes first.
 
 use std::sync::Arc;
 
