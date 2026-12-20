@@ -762,10 +762,23 @@ if waiting DAEMON; then
 else
     doctor_mode=online
 fi
+# What closes LISA's owner port, as T07 reports it (Q3, release item 36):
+# `nft`, `landlock_port` or `none`; `unreported` when the posture has no
+# such field (an andromedad before it) or cannot be read.
+owner_isolation=unreported
+if [[ "${doctor_mode}" == online ]]; then
+    owner_isolation="$(in_container curl -sS --max-time 10 --unix-socket "${run}/andromedad.sock" \
+        http://localhost/v2/posture 2>/dev/null | "${PYTHON}" -c '
+import json, sys
+try:
+    print((json.load(sys.stdin).get("explain") or {}).get("owner_isolation") or "unreported")
+except (ValueError, AttributeError):
+    print("unreported")')" || owner_isolation=unreported
+fi
 # The verdict, one line each: `problem: <text>` fails the item; `pending:
 # <NAME> <reason>` goes through pending_item like every other pending check
 # (#245 re-review), so a run with a pending doctor check is never OK.
-verdict="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" <<'PY'
+verdict="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" "${owner_isolation}" <<'PY'
 import json, sys
 # Checks doctor may skip in a running container, each with what lands it
 # (#245 review): a skip of anything else fails, and so does an entry that
@@ -786,6 +799,15 @@ PENDING_SKIPS = {
 PENDING_FAILS = {
     "posture.lisa_web": "T11-10:lisa-web-loopback-trusted",
 }
+# Unless something closes the LISA owner port for the tools the executor
+# starts (Q3, release item 36: the packet filter, or the Landlock connect
+# rule on a kernel with ABI 4 and seccomp): T07 then raises no
+# lisa_web_loopback_trusted, and doctor skips the check until it reads
+# explain.owner_isolation (T10-6, #458), which then passes it and clears
+# this entry.
+if sys.argv[4] in ("nft", "landlock_port"):
+    del PENDING_FAILS["posture.lisa_web"]
+    PENDING_SKIPS["posture.lisa_web"] = "T10-6:doctor-reads-owner-isolation"
 # Skips that are not a pending step: docker exec gives doctor no terminal.
 ALLOWED_SKIPS = {"operator_tty"}
 def problem(text):
