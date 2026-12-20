@@ -396,13 +396,18 @@ jobs:
       - name: Push the GPL sources by digest
         working-directory: sources
         run: |
+          # ghcr may not serve a digest for a few seconds after the push
+          # that returned it (eventual consistency: main's Images run
+          # 50608008580 failed "not found" 3 s after its push). Four tries
+          # with backoff, then a last one whose failure fails the step.
+          retry() { local n; for n in 1 2 3 4; do "$@" && return 0; sleep $((2 ** n)); done; "$@"; }
           layout="$RUNNER_TEMP/sources-layout"
           digest=$(oras push --oci-layout "$layout:sources" --artifact-type application/vnd.oratis.andromeda.sources.v1+tar \
             --annotation-file "$RUNNER_TEMP/annotations.json" --format go-template='{{.digest}}' \
             sources.tar:application/vnd.oratis.andromeda.sources.layer.v1.tar \
             manifest.json:application/vnd.oratis.andromeda.sources.manifest.v1+json)
           oras cp --from-oci-layout "$layout@$digest" "$REPOSITORY"
-          oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
+          retry oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
           jq -n --arg ref "$REPOSITORY:$VERSION-sources" --arg digest "$digest" '{ref: $ref, digest: $digest}' \
             | tee "$RUNNER_TEMP/sources.json"
       # GPL sources (coordinator, 2026-12-06): a final release needs them
@@ -411,15 +416,25 @@ jobs:
       - name: A final release carries its published GPL sources
         if: env.PRERELEASE != 'true'
         run: |
+          # ghcr may not serve a digest for a few seconds after the push
+          # that returned it (eventual consistency: main's Images run
+          # 50608008580 failed "not found" 3 s after its push). Four tries
+          # with backoff, then a last one whose failure fails the step.
+          retry() { local n; for n in 1 2 3 4; do "$@" && return 0; sleep $((2 ** n)); done; "$@"; }
           if [[ ! -s $RUNNER_TEMP/sources.json ]]; then
             echo "::error::no GPL sources artifact was published for this final release (T12-14)"
             exit 1
           fi
-          oras manifest fetch "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")" > /dev/null
+          retry oras manifest fetch "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")" > /dev/null
       # Pushed by digest and left untagged until the signatures exist and the
       # notes' verification commands pass.
       - name: Push the images and their multi-architecture index by digest
         run: |
+          # ghcr may not serve a digest for a few seconds after the push
+          # that returned it (eventual consistency: main's Images run
+          # 50608008580 failed "not found" 3 s after its push). Four tries
+          # with backoff, then a last one whose failure fails the step.
+          retry() { local n; for n in 1 2 3 4; do "$@" && return 0; sleep $((2 ** n)); done; "$@"; }
           mkdir -p out
           for profile in $PROFILES; do
             archives=()
@@ -427,7 +442,7 @@ jobs:
               base="images/andromeda-$profile-$arch"
               digest=$(cat "$base.digest")
               oras cp --from-oci-layout "$base.oci.tar@$digest" "$REPOSITORY"
-              oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
+              retry oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
               archives+=("$base.oci.tar")
             done
             index=$(python3 tests/ci/oci_archive.py index "${archives[@]}" --output "out/index-$profile.json")
