@@ -551,8 +551,10 @@ pub fn action_digest(action: &Action) -> Result<String, serde_json::Error> {
     Ok(hex::encode(&hasher.finalize()))
 }
 
-/// The command line for audit summaries: control characters escaped,
-/// at most `max` characters.
+/// The command line for audit summaries: control characters and
+/// characters that hide or reorder text
+/// ([`andromeda_core::text::is_invisible`]) escaped, at most `max`
+/// characters.
 #[must_use]
 pub fn sanitize(program: &str, args: &[String], max: usize) -> String {
     let mut out = String::new();
@@ -562,7 +564,7 @@ pub fn sanitize(program: &str, args: &[String], max: usize) -> String {
         .join(" ")
         .chars()
     {
-        if c.is_control() {
+        if c.is_control() || andromeda_core::text::is_invisible(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -2545,6 +2547,18 @@ mod tests {
 
     use super::*;
     use crate::proto::{AppliedLandlock, AppliedRlimits, AppliedSeccomp, HelperMessage, SpawnId};
+
+    /// The audit summary escapes a bidi override and a zero-width space as
+    /// it does controls, and still stops at `max` characters.
+    #[test]
+    fn an_audit_summary_hides_and_reorders_nothing() {
+        let args = ["a\u{202e}b".to_owned(), "c\u{200b}d\u{7}".to_owned()];
+        assert_eq!(
+            sanitize("echo", &args, 200),
+            "echo a\\u{202e}b c\\u{200b}d\\u{7}"
+        );
+        assert_eq!(sanitize("echo", &args, 9).chars().count(), 9);
+    }
 
     /// A tool run's HOME is 0555 under andromedad's umask (0077), and the
     /// tool account can enter it (#402 review). The umask is the process's,

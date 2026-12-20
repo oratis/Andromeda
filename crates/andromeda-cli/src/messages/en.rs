@@ -142,6 +142,10 @@ fn code(code: Code) -> &'static str {
             "No sandbox backend is available and degrading is not allowed: see `andromeda \
              doctor`."
         }
+        Code::ToolHomeUnavailable => {
+            "The tool account's home (<workspace>/.home) is not usable, so no executor run can \
+             start: `andromeda doctor` says why and how to fix it."
+        }
         Code::ApplyUnavailable => {
             "The approved change cannot take effect right now; it stays approved."
         }
@@ -2087,6 +2091,77 @@ fn doctor(message: &DoctorMsg) -> String {
              ({interval_seconds}s); see andromedad's log"
         ),
         DoctorMsg::DriftChecked { at } => format!("last scan {at}"),
+        DoctorMsg::ToolHomeReady => {
+            "the tool account's home is in place: a directory owned by agent, not writable by \
+             its group or by others"
+                .to_owned()
+        }
+        DoctorMsg::ToolHomeUnusable { reason } => {
+            let refused = "every executor run (agent commands, `andromeda exec`, package \
+                           steps) is refused with 503 tool_home_unavailable";
+            let home = "the tool account's home (<workspace>/.home; /workspace/.home by default)";
+            let restart = "restart the container (in a VM, `systemctl restart \
+                           andromeda-prepare.service`, or reboot)";
+            match reason.as_str() {
+                "missing" => format!(
+                    "{home} is missing: {refused}. To create it, {restart}: andromeda-init \
+                     creates it, owned by agent, mode 0700, once the workspace is mounted \
+                     (restarting andromedad alone does not). Where nothing runs andromeda-init, \
+                     create it as the tool account: `sudo -u agent mkdir -m 0700 \
+                     <workspace>/.home` (no root, and it fails rather than follow a link)"
+                ),
+                "not_a_directory" => format!(
+                    "{home} is not a directory (a file or a link): {refused}. andromeda-init \
+                     refuses to start with it: remove or rename the file or link at that path, \
+                     then {restart}, and andromeda-init creates the directory"
+                ),
+                _ => format!(
+                    "andromedad cannot inspect {home} (a permission or I/O error): {refused}. A \
+                     restart alone does not fix this: check the permissions and mounts of the \
+                     workspace volume (andromedad's account must be able to search the \
+                     workspace; its log has the error)"
+                ),
+            }
+        }
+        DoctorMsg::ToolHomeWrongOwner => "the tool account's home (<workspace>/.home; \
+                                          /workspace/.home by default) is owned by another \
+                                          account, which could plant files tool runs read: \
+                                          every executor run (agent commands, `andromeda \
+                                          exec`, package steps) is refused with 503 \
+                                          tool_home_unavailable. Inspect it, then move it \
+                                          aside or remove it, and restart the container (in \
+                                          a VM, `systemctl restart \
+                                          andromeda-prepare.service`, or reboot): \
+                                          andromeda-init creates a fresh one (it takes over \
+                                          only an empty \
+                                          one and refuses a non-empty one). Do not chown it: \
+                                          that would keep any files planted inside"
+            .to_owned(),
+        DoctorMsg::ToolHomeInsecureMode => "the tool account's home (<workspace>/.home; \
+                                       /workspace/.home by default) is writable by its group \
+                                       or by others, who could plant files tool runs read: \
+                                       every executor run (agent commands, `andromeda exec`, \
+                                       package steps) is refused with 503 \
+                                       tool_home_unavailable. Inspect it, then move it aside \
+                                       or remove it, and restart the container (in a VM, \
+                                       `systemctl restart andromeda-prepare.service`, or \
+                                       reboot): andromeda-init creates a fresh one, mode \
+                                       0700. Do not chmod it: that would keep \
+                                       any files planted inside"
+            .to_owned(),
+        DoctorMsg::ToolHomeUnknown { code } => {
+            format!(
+                "andromedad reports the tool account's home as {code}, which this CLI does not know"
+            )
+        }
+        DoctorMsg::ToolHomeExecutorClosed => "the executor is not open: no executor run can \
+                                              start, and the tool account's home was not \
+                                              checked (andromedad's log says why)"
+            .to_owned(),
+        DoctorMsg::ToolHomeNotReported => "andromedad does not report the tool account's home \
+                                           (older than release item 57, which a missing home \
+                                           broke): update it"
+            .to_owned(),
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,
