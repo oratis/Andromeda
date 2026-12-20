@@ -328,6 +328,20 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 写文件由 LISA 沙箱（进程内）与 DAC 约束（§4.9），不逐次审计；`web_fetch` 的出网由 T06 对 `lisa` 的出网控制强制，
 污点从 Warden 的 `tainted.json` 导入（§4.10）。白名单外的 `web_fetch` 在 M1 直接连接失败，没有“询问”流程。
 
+**已知限制（v0.2.0，release item 52，协调方 2026-12-20）：`web_fetch` 在任何姿态下都不可用**，白名单内的主机也一样。
+- **原因**：LISA 0.34.0 的 `web_fetch` 先自己解析域名（SSRF 防护，`src/tools/web_fetch.ts:202-213`，在 `:255` 调用），
+  LISA 档没有 UDP，解析以 `EAI_AGAIN` 失败；即使能解析，它也用钉住解析地址的 undici `Agent` 直连（`:445-460`），
+  盖过 `src/proxy-bootstrap.ts:73` 装的全局 `ProxyAgent`，不经 T05 §4.5.4 给的 `HTTPS_PROXY`（§12 第 13 条），直连又被端口封锁或 nft 拒绝。
+  没有配置项或环境变量能改变这一点。`web_search` 默认 `egress: "ambient"`（`src/tools/web_search.ts:75-79`），走全局代理，可用。
+- **替代**：`web_search`；或在执行器里经 `bash` 用 `curl`（exec-* 代理，域名由代理解析），照常审批。
+- **不做的事**：不为此给 LISA 档开放名字解析（不开 UDP、DNS，不加解析桩，不改 seccomp 或 Landlock）。现状是失败即关闭：
+  解析先失败，直连也会被拒，保持这样。
+- **免得徒劳调用**：0.34.0 不能单独禁用一个工具（`LISA_DISABLED_TOOLS` 属 L2，未落地，见 upstream/README.md），
+  所以 MCP 服务器 `initialize` 的 `instructions` 末尾加一句（T09 §4.1）；不改 LISA 的提示词。发布说明的“Known limitations”同样写明。
+- **解除**：上游 L13（底稿，**未发布**，[addenda.md](../../../integrations/lisa/upstream/addenda.md)）请 `web_fetch` 在装了代理时走代理。
+  固定含 L13 的 LISA 版本后（v0.2.x），先补验收用例再解除此限制：允许的主机经 harness 代理成功；`deny_host` 目标被拒；
+  解析到私有或元数据地址的名字被拒。
+
 #### 4.4.4 `.mcp.json`
 
 ```json
@@ -1109,7 +1123,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 10 | T08 §4.8 | 重载表按本文结论改：`Tool`（经 MCP 暴露）需重启 `lisa`（客户端不处理 `list_changed`，F7）；`Channel` 只重启对应通道服务；`Schedule`（`heartbeat.json`）不重启；`Hook`、`LisaConfig` 重启 `lisa` |
 | 11 | T02 | `builtin.toml` 增加 `[[deny_tool]]`（Ring 0，Ring 1 可追加），出厂含 `lisa_unconfined_spawn`；增加 harness 对 `${lisa_home}` 受保护文件的只拒写规则；§4.13 的 `read` 类可映射到 `Reason`；`policy-mapping.toml` 的 `bash` 用例改为 `input = {command = "cargo test"}`、新增 `context.cwd`、`limits` 中未请求的维度为 null、`network` 为 `allowlist`。**后两项已随 T02-12（#344）做好**：见 [`tests/policy-mapping.toml`](../../../tests/policy-mapping.toml) 与 T02 §4.13 现状（`read` 可映射到 `Reason`、`Execute`、`NetworkRequest`）；`[[deny_tool]]` 与受保护文件的拒写未做 |
 | 12 | T05 §4.7 | A 模式另接受 `X-Lisa-Session`（加 `X-Lisa-Parent-Session`、`X-Lisa-Purpose`），按会话 `client_ref` 解析：多会话的 `serve --web` 不知道 Andromeda 的 `SessionId`，只能发 LISA 自己的对话 ID；`X-Andromeda-Session` 的直接形式留给单会话进程（L8 接口 a） |
-| 13 | T05 §4.5.4 与 T06 | ~~**冲突**：T05 要求 LISA 环境不含任何代理变量，而 T06 若对 `lisa` 只能做协作式出网控制，就需要代理变量让 `web_fetch` 走代理~~ **已决定**（协调方 2026-12-13，选项 a）：LISA 的环境可以带 `HTTPS_PROXY`、`HTTP_PROXY`（T06 的 harness-* 凭据，`127.0.0.1:7780`），`NO_PROXY=127.0.0.1,localhost,::1` 必须同在，`ALL_PROXY` 与小写形式仍不设；只有签发了 harness-* 凭据时才设，见 T05 §4.5.4 |
+| 13 | T05 §4.5.4 与 T06 | ~~**冲突**：T05 要求 LISA 环境不含任何代理变量，而 T06 若对 `lisa` 只能做协作式出网控制，就需要代理变量让 `web_fetch` 走代理~~ **已决定**（协调方 2026-12-13，选项 a）：LISA 的环境可以带 `HTTPS_PROXY`、`HTTP_PROXY`（T06 的 harness-* 凭据，`127.0.0.1:7780`），`NO_PROXY=127.0.0.1,localhost,::1` 必须同在，`ALL_PROXY` 与小写形式仍不设；只有签发了 harness-* 凭据时才设，见 T05 §4.5.4。注（2026-12-20，release item 52）：LISA 0.34.0 只有 `web_search` 等走全局 fetch 的调用用到这些变量，`web_fetch` 自己解析并直连，不经代理，见 §4.4.3 |
 | 14 | T05 | 网关令牌按 `sock_diag` 取得的对端 UID 绑定主体（LISA 的 `read /proc/self/environ` 可把令牌读进模型上下文，§4.9）；保留密钥名 `lisa_web_token`；§4.5.3 的待核实项已核：`@` 别名在本地 edition 不影响功能，只影响 LISA 自己的费用估算（F25） |
 | 15 | T01 §4.7 | `SessionOrigin::Task` 允许外部引用（如 `{task: Option<TaskId>, external: Option<String>}`），用于 LISA 任务与日程提示 |
 | 16 | 02 §6.4 | 上游改动编号定为：L8 模型请求带会话归属（T05 提出）、L9 钩子覆盖与失败即拒绝（含不用登录 shell）、L10 插件技能与 MCP 热更新；L1、L4 的验收条件并入 T13 的 LD1–LD3 |

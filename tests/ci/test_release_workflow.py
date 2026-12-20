@@ -759,6 +759,15 @@ class ReleaseNotesTests(unittest.TestCase):
                 self.assertIn(f" {flag} '{IDENTITY_REGEXP}' ", command)
                 self.assertIn(ISSUER, command)
 
+    def test_known_limitations_are_in_the_notes(self):
+        """Release item 52: web_fetch is a known limitation, said with what to use instead."""
+        self.assertIn("\n## Known limitations\n", self.notes)
+        for what, why in release_notes.KNOWN_LIMITATIONS:
+            self.assertIn(f"- {what}: {why}\n", self.notes)
+        self.assertTrue(any("web_fetch" in what for what, _ in release_notes.KNOWN_LIMITATIONS))
+        known = self.notes.split("\n## Known limitations\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("web_search", known)
+
     def test_pending_artifacts_name_their_task(self):
         for what, task in release_notes.PENDING:
             self.assertIn(f"- {what}: {task}\n", self.notes)

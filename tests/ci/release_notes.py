@@ -58,6 +58,15 @@ CERTIFICATE_IDENTITY_REGEXP = r"^https://github\.com/oratis/Andromeda/\.github/w
 CERTIFICATE_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 
 # What release.yml cannot build yet, with the task that brings it (T17 §4.8.5).
+# Known limitations of this release, each with why and what to do instead.
+KNOWN_LIMITATIONS = [
+    ("LISA's `web_fetch` does not work in any posture",
+     "LISA 0.34.0 resolves the name itself and connects directly, which its sandbox refuses "
+     "(release item 52). Use `web_search`, or `curl` through `bash` in the executor (it goes "
+     "through the proxy, which resolves the name) under the usual approvals. Lifted once a LISA "
+     "with upstream L13 is pinned."),
+]
+
 PENDING = [
     ("the `gui` image", "T12-9"),
     ("VM disk images and the microVM artifacts", "T12-10 to T12-13, T17-11"),
@@ -199,8 +208,10 @@ def render(tag, prerelease, sums, images, sources=None):
         "sha256sum --check --ignore-missing SHA256SUMS", "```",
         "", "Build provenance of a download (SLSA provenance from `actions/attest-build-provenance`):", "",
         "```sh", gh_attestation_command(first_file), "```",
-        "", "## Not in this release yet", "",
+        "", "## Known limitations", "",
     ]
+    out += [f"- {what}: {why}" for what, why in KNOWN_LIMITATIONS]
+    out += ["", "## Not in this release yet", ""]
     out += [f"- {what}: {task}" for what, task in PENDING]
     return "\n".join(out) + "\n"
 

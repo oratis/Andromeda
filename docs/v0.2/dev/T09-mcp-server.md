@@ -54,9 +54,11 @@
 {"protocolVersion":"2025-06-18",
  "capabilities":{"tools":{"listChanged":false}},
  "serverInfo":{"name":"andromeda","version":"0.2.0"},
- "instructions":"Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat."}
+ "instructions":"Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat. LISA's web_fetch does not work under Andromeda v0.2.0 (LISA has no name resolution here): use web_search, or curl through bash."}
 ```
 
+- `instructions` 末句是 v0.2.0 的已知限制（release item 52，T11 §4.4.3）：LISA 0.34.0 的 `web_fetch` 在任何姿态下都不可用，
+  而 0.34.0 不能单独禁用一个工具，就在这里告诉模型改用 `web_search` 或经 `bash` 用 `curl`，免得徒劳调用。固定了含上游 L13 的 LISA 后去掉。
 - `structuredContent` 只在协商到 `2025-06-18` 时附带；任何工具都不声明 `outputSchema`（§3）。
 - 现状（T09-1，[`crates/andromeda-mcp`](../../../crates/andromeda-mcp/src/lib.rs)）：`initialize` 之前除 `ping` 外的请求回 `-32002`；JSON-RPC 的 `id` 只接受字符串或整数；
   空行忽略；未知的通知忽略。控制接口以 `ControlApi` trait 注入（CLI 提供 UNIX socket 客户端的实现，§4.2），本 crate 不含传输代码。

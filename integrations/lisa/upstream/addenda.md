@@ -162,3 +162,73 @@ special case, and a loopback model endpoint is reached directly.
 
 Andromeda serves such requests itself until then: its listener treats an
 absolute-form request to its own origin as an ordinary gateway request.
+
+## L13 · `web_fetch` goes through the proxy when one is installed (draft, **not posted**)
+
+> Draft only (Andromeda release item 52, coordinator 2026-12-20). Posting it
+> on oratis/LISA is an outward action that needs the user's own yes; it has
+> not been posted. (L11 and L12 above are drafts too.)
+
+Checked against v0.34.0 (016c44c).
+
+`web_fetch` cannot work on a host that gives LISA a forward proxy and no
+name resolution of its own. `fetchFollowingSafeRedirects`
+(`src/tools/web_fetch.ts:243-288`) resolves each hop's host locally
+(`resolvePublicAddresses`, :205-213, which calls `dns.lookup`; called at
+:255). It then sends the request through `fetchPinned` (:440-460), an undici
+`Agent` pinned to the first resolved address. That per-request dispatcher
+wins over the global `ProxyAgent` that `configureProxyFromEnv` installs
+(`src/proxy-bootstrap.ts:73`), so `HTTPS_PROXY` is never used:
+- in a sandbox with no UDP, the lookup fails (`EAI_AGAIN`);
+- where it succeeds, the direct connection bypasses the proxy that the host
+  relies on to control egress.
+
+No configuration or environment setting changes this. `createWebFetchTool`'s
+options are set in code (`src/tools/cloud_web.ts:379`). `web_search` already
+does it right: on the local edition it defaults to `egress: "ambient"`
+(`src/tools/web_search.ts:75-79`), the global fetch, which goes through the
+proxy.
+
+Proposal:
+- **Use the proxy.** When `configureProxyFromEnv` installed a proxy,
+  `web_fetch` skips local resolution and pinning and sends each hop with the
+  ambient dispatcher, like `web_search`'s ambient mode; the proxy resolves
+  the name. The hosted edition keeps the guarded path, as `resolveEgress`
+  does for `web_search`.
+- **Keep the URL checks.**
+  - `assertAllowedUrl` (:143) still runs on the initial URL and on every
+    redirect hop.
+  - Redirects stay manual (`redirect: "manual"`, capped at `MAX_REDIRECTS`).
+  - Method, body and headers stay scoped to the initial origin.
+  - Every hop goes through the proxy.
+- **Fail closed.** If the proxy refuses the request or fails (`403`, `407`,
+  `502`, `504`, a connect error), return that error. Never fall back to
+  local resolution or a direct connection.
+
+Why this stays safe: the resolved-address check (`isBlockedIp`) moves to the
+proxy, as it already has for `web_search`. A host that installs the proxy
+enforces it there. Andromeda's proxy, after it resolves the name, checks
+every answer:
+- first against `deny_host`;
+- then against the private and other forbidden ranges, refusing with rule
+  `forbidden_address`; cloud metadata addresses are always refused.
+
+It connects only to the checked addresses, so there is no second resolution
+and no rebinding (`crates/andromeda-executor/src/egress/proxy.rs:619-659`).
+
+Acceptance, with a proxy installed:
+- `web_fetch` makes no `dns.lookup` call, and each hop, redirects included,
+  reaches the proxy;
+- a proxy refusal comes back as the tool's error, with no direct connection
+  attempted;
+- `assertAllowedUrl` still rejects a disallowed redirect target before it is
+  requested.
+
+Until a LISA release with this is pinned, Andromeda v0.2.0 documents
+`web_fetch` as unavailable and points the model at `web_search`, or `curl`
+through its executor. Once it is pinned, Andromeda's acceptance adds three
+cases before lifting the limitation:
+- a fetch of an allowed host succeeds through the harness proxy;
+- a fetch of a `deny_host` target is refused;
+- a fetch of a name that resolves to a private or metadata address is
+  refused.
