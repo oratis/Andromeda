@@ -463,6 +463,14 @@ put 取 `{op,domain,path,mode,sha256}`，delete 只取 `{op,domain,path}`；标�
 请求体超过 `[limits] change_body_bytes`（8 MiB）时在中间件里 400（`body_too_large`）；其余限制是 T08-5 `propose` 的，按 00 §4.4 回答：路径、模式、数量、大小、标题与理由的长度、重复路径为 422 `invalid_change`（`details.reason` 给出 T08 的码，如 `path_invalid`），
 `operations` 与 `rollback_to` 同时出现或都没有、未知字段为 400，基础代际已不是当前代际为 409 `generation_conflict`，Ring 0 为 403 `ring0_immutable`。
 harness 必须带一个它自己建的、未关闭的会话（不认识、内核建的、已关闭的一律同一个 403，不说是哪种），operator 不带（400）。
+**被拒的提议留审计**（发布项 53，协调方 2026-12-20；Track B 的注入语料检查它）：请求体解析成变更请求之后的**每一种**拒绝——提出者的会话不对（400、403）、`admit` 的上限（429 `limit_exceeded`）、
+T08-5/6/12 的拒绝（400、403 `ring0_immutable`、404、409 `generation_conflict`、422 `invalid_change`，含 `path_invalid`、`path_unmapped`）与 `ChangeService::submit` 的 4xx——都在回答之前写一条 `change.refused`（00 §7，同步）；
+写不进去就答 503 `storage_unavailable`，不答那个拒绝。每个被拒请求恰好一条，受已有的请求速率限制。`data` 是 `proposer`、`session`、`tainted`、`code`（拒绝的码，纯字符串）、`paths_count`、`ring`（`ring0_immutable` 时为 `"ring0"`，否则 `null`）
+与 `paths`（请求里的路径 `<域>:<路径>`，被拒的那条已知时排第一，至多 8 条，控制字符转义、每条至多 256 字符；`paths_count` 是真实条数），不含内容，也不含内容的摘要。
+事件的主体是提出者的；`session` 只在 harness 带的确是它自己的打开会话时填（否则那个会话号是请求方给的，不能让它把记录挂到别人的会话上），`tainted` 取自该会话（operator 与内核为 `false`，没有自己的会话或读不出时为 `null`）。
+**没有 `call`**：`POST /v2/changes` 收不到调用号（请求体没有这个字段，也没有请求头；MCP 服务器认领到调用后只用它的会话），所以记录不挂调用，也不编一个。
+**解析不了的请求体不写**（协调方决定）：请求体不是一个变更请求（JSON 不合法、未知字段、缺字段，400 `bad_request`）或超过上限（中间件的 400 `body_too_large`）时没有提议可描述，也不能让它成为廉价地写审计的办法。
+内核自己的失败（500、503）不是拒绝，也不写。漂移扫描的内核提议经同一个 `stage`，被拒时同样写（主体 kernel）。viewer 只看得到 `code`、`ring`、`tainted`、`paths_count`（T03 §4.4.4）。
 暂存内容之前先问 `ChangeService::admit`：待定满 64 个，或结束而未生效的变更（`rejected`、`withdrawn`、`superseded`、`rolled_back`）保留着的内容超过 256 MiB（`MAX_REFUSED_BYTES`），都以 429 `limit_exceeded` 拒绝，什么都不写（§4.14）；operator 不受 256 MiB 那一条限制（harness 填满它不能把人挡在外面），待定上限对谁都一样。
 之后依次 T08-6 `validate`（接缝用内核自己的实现，见 §4.7）、T08-12 `preview`、`ChangeService::submit`，201 返回上面的 `change` 对象：另带 `title`、`rationale`、`proposer`、`session`、`rollback_to`、`tainted`，
 以及 `operations`（与 F04 §5.1 的事项详情相同：`{op, domain, path, mode, sha256, size}`，不带内容，让确认摘要的人看得到它覆盖什么）；`restarts` 是提交时预览给出的，存在记录里。

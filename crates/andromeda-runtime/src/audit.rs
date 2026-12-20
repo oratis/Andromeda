@@ -61,6 +61,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "change.rejected",
     "change.applied",
     "change.withdrawn",
+    "change.refused",
     "generation.activated",
     "generation.rolled_back",
     "generation.marked_good",

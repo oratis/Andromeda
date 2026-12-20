@@ -383,6 +383,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `approval.requested`、`approval.decided`、`approval.expired`、`approval.cancelled` | 待确认事项 | T04 / F04 |
 | `approver.added`、`approver.revoked` | 审批设备登记与吊销（M5） | F04 |
 | `change.proposed`、`change.rejected`、`change.applied`、`change.withdrawn` | 变更管线 | T08 |
+| `change.refused` | 一个已解析的变更请求在成为变更之前被拒（`POST /v2/changes` 的所有拒绝：环 0、路径、校验、基础代际已过时、待定上限、提出者的会话不对）：在回答拒绝之前同步写入，写不进去就答 503 `storage_unavailable`，每个被拒请求恰好一条；主体与 `session` 是提出者的（harness 只在会话确是它自己的打开会话时）；`data = {"proposer", "session", "tainted", "code", "paths_count", "ring", "paths"}`，`code` 为拒绝的码（纯字符串），`ring` 只在 `ring0_immutable` 时为 `"ring0"`、否则 `null`，`paths` 至多 8 条（`<域>:<路径>`，控制字符转义、每条至多 256 字符），`paths_count` 为请求里的真实条数；不含内容与内容摘要。解析不了的请求体（400、`body_too_large`）不写（T08 §4.5）；架构变更，协调方 2026-12-20 批准 | T08 |
 | `generation.activated`、`generation.rolled_back`、`generation.marked_good`、`generation.pruned` | 代际 | T08 |
 | `drift.adopted`、`drift.reverted` | 管线之外的修改被收编或被还原 | T08 |
 | `secret.set`、`secret.deleted`、`secret.loaded` | 密钥变更或宿主注入（只记名称） | T05 |

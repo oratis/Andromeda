@@ -38,7 +38,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
-use andromeda_core::{ApprovalId, ChangeId, GenerationId, Principal, SessionId};
+use andromeda_core::{ApprovalId, ChangeId, GenerationId, Principal, Ring, SessionId};
 use andromeda_harness::change::{Operation, Preview, Proposal, Submitter, Validation};
 use andromeda_harness::store::Digest;
 use andromeda_runtime::sessions::{PortFuture, Requested};
@@ -564,6 +564,90 @@ const fn proposer(p: &Proposal) -> Principal {
     }
 }
 
+/// The most paths a `change.refused` record lists; `paths_count` gives
+/// how many the request named (release item 53).
+pub const REFUSED_PATHS: usize = 8;
+
+/// The most characters of each path a `change.refused` record lists,
+/// counted after escaping; a longer one ends in `…`.
+pub const REFUSED_PATH_CHARS: usize = 256;
+
+/// A parsed change request refused before it became a change (T08 §4.5,
+/// release item 53): what its `change.refused` record says. No content,
+/// and no digest of any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub proposer: Submitter,
+    /// The harness's own open session it proposed in; `None` for an
+    /// operator, the kernel, or a harness that named no session of its own.
+    pub session: Option<SessionId>,
+    /// That session's taint; `false` for an operator or the kernel, `None`
+    /// when it is not known (no session of its own, or it could not be read).
+    pub tainted: Option<bool>,
+    /// The refusal's code (T08 §4.7, 00 §4.4), as a plain string.
+    pub code: String,
+    /// The ring of the refused path: Ring 0 for `ring0_immutable`.
+    pub ring: Option<Ring>,
+    /// Every path the request named, `<domain>:<path>`, the refused one first
+    /// when the refusal names it; listed escaped and capped.
+    pub paths: Vec<String>,
+}
+
+/// A path as a `change.refused` record lists it: control characters
+/// escaped (`\u{1b}`, `\n`), at most [`REFUSED_PATH_CHARS`] characters.
+fn listed_path(path: &str) -> String {
+    let mut out = String::new();
+    for c in path.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if out.chars().count() > REFUSED_PATH_CHARS {
+        out = out.chars().take(REFUSED_PATH_CHARS - 1).collect();
+        out.push('…');
+    }
+    out
+}
+
+/// `change.refused`: who proposed, in which session, whether it was
+/// tainted, the code, the ring of a Ring 0 path, and the paths (at most
+/// [`REFUSED_PATHS`], with the true count). Its principal is the
+/// proposer's and its session the proposer's own; no call ID reaches
+/// `POST /v2/changes`, so it has none.
+fn refused_entry(r: &Refusal) -> AuditEntry {
+    let principal = match r.proposer {
+        Submitter::Harness => Principal::Harness,
+        Submitter::Operator => Principal::Operator,
+        Submitter::System => Principal::Kernel,
+    };
+    let paths: Vec<String> = r
+        .paths
+        .iter()
+        .take(REFUSED_PATHS)
+        .map(|p| listed_path(p))
+        .collect();
+    AuditEntry {
+        kind: "change.refused",
+        principal,
+        session: r.session,
+        call: None,
+        change: None,
+        generation: None,
+        summary: format!("change refused: {}", listed_path(&r.code)),
+        data: json!({
+            "proposer": r.proposer,
+            "session": r.session,
+            "tainted": r.tainted,
+            "code": r.code,
+            "paths_count": r.paths.len(),
+            "ring": r.ring,
+            "paths": paths,
+        }),
+    }
+}
+
 fn short(id: ChangeId) -> String {
     id.to_string().chars().take(8).collect()
 }
@@ -807,6 +891,21 @@ impl ChangeService {
     pub fn with_refused_cap(mut self, bytes: u64) -> Self {
         self.refused_cap = bytes;
         self
+    }
+
+    /// `change.refused` for a proposal refused before it was recorded
+    /// (T08 §4.5, release item 53): written synced, before the refusal is
+    /// answered. One per refused request.
+    ///
+    /// # Errors
+    /// [`ChangeError::Unavailable`] when the audit log refuses it: the
+    /// answer is then 503, never the refusal.
+    pub async fn refused(&self, refusal: &Refusal) -> Result<(), ChangeError> {
+        self.audit
+            .record(refused_entry(refusal))
+            .await
+            .map(|_| ())
+            .map_err(unavailable)
     }
 
     /// Whether a new change may be staged now, asked before T08-5 writes
