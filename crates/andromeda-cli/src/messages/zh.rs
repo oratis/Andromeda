@@ -728,7 +728,7 @@ fn keys(message: &KeysMsg) -> String {
             };
             let kept = if *stored { "key 已保存。" } else { "" };
             format!(
-                "启用服务商会替换整个 models/providers.toml，而变更 {change} 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。{state}，什么都没有应用。{kept}"
+                "启用服务商会替换整个 models/providers.toml，而变更 {change} 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。{state}，什么都没有应用。{kept}要启用该服务商，请用 `andromeda change propose` 修改 models/providers.toml。"
             )
         }
         KeysMsg::SetupSuperseded { change } => {
@@ -817,12 +817,12 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::WizardDone => "完成。查看用量：andromeda usage。管理 key：andromeda keys list。".to_owned(),
         KeysMsg::WizardEnded { stored } => if stored.is_empty() { "已中止：什么都没有录入，也没有写路由。再运行 andromeda setup 继续。".to_owned() } else { format!("已中止：已录入的 key 保留（{}）；没有写路由。再运行 andromeda setup 选择默认模型。", stored.join("、")) },
         KeysMsg::WizardCannotEnablePriced { provider } => format!(
-            "无法在这里启用 {provider}：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。"
+            "无法在这里启用 {provider}：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。"
         ),
         KeysMsg::WizardViewsDiffer { providers, routes } => format!(
             "andromedad 的服务商（代际 {providers}）与路由（代际 {routes}）来自不同的代际：请再运行 andromeda setup。"
         ),
-        KeysMsg::WizardCannotEnable { provider } => format!("无法在这里启用 {provider}：models/providers.toml 已有别的覆盖，向导不改写它们。"),
+        KeysMsg::WizardCannotEnable { provider } => format!("无法在这里启用 {provider}：models/providers.toml 已有别的覆盖，向导不改写它们。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。"),
         KeysMsg::WizardMenuPrompt => "选择: ".to_owned(),
         KeysMsg::WizardMenu => "1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出".to_owned(),
         KeysMsg::WizardCurrentProvider { id, key, enabled } => format!("  {id:<12} {}{}", if *key { "已录入 key" } else { "没有 key" }, if *enabled { "" } else { " · 未启用" }),

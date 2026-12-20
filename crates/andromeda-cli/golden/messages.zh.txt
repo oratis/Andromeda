@@ -158,8 +158,8 @@
 [Keys::SetupRefused] andromedad 拒绝了变更 0b6f2c1e（manifest_invalid）：路由不变。
 [Keys::SetupRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。key 已保存，路由保持原样。
 [Keys::SetupRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。路由保持原样。
-[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。已撤回该变更，什么都没有应用。key 已保存。
-[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。没能撤回该变更：它仍是已批准、未应用（POST /v2/changes/0b6f2c1e/withdraw 可撤回），什么都没有应用。
+[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。已撤回该变更，什么都没有应用。key 已保存。要启用该服务商，请用 `andromeda change propose` 修改 models/providers.toml。
+[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。没能撤回该变更：它仍是已批准、未应用（POST /v2/changes/0b6f2c1e/withdraw 可撤回），什么都没有应用。要启用该服务商，请用 `andromeda change propose` 修改 models/providers.toml。
 [Keys::SetupSuperseded] 变更 0b6f2c1e 等待期间有别的代际生效：它没有被应用。请再运行一次。
 [Keys::SetupUnverified] 代际 2（变更 0b6f2c1e）已应用，但没有通过验证，也没能回滚（verification_unrecovered）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。
 [Keys::SetupUnknown] 变更 0b6f2c1e 已提交，但结果不知道（the connection closed）：`andromeda doctor` 显示当前代际。
@@ -203,8 +203,8 @@
 [Keys::WizardActivated] 已激活代际 2（变更 0b6f2c1e），验证通过。
 [Keys::WizardDone] 完成。查看用量：andromeda usage。管理 key：andromeda keys list。
 [Keys::WizardEnded] 已中止：已录入的 key 保留（anthropic_api_key）；没有写路由。再运行 andromeda setup 选择默认模型。
-[Keys::WizardCannotEnable] 无法在这里启用 local：models/providers.toml 已有别的覆盖，向导不改写它们。
-[Keys::WizardCannotEnablePriced] 无法在这里启用 local：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。
+[Keys::WizardCannotEnable] 无法在这里启用 local：models/providers.toml 已有别的覆盖，向导不改写它们。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。
+[Keys::WizardCannotEnablePriced] 无法在这里启用 local：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。
 [Keys::WizardViewsDiffer] andromedad 的服务商（代际 3）与路由（代际 4）来自不同的代际：请再运行 andromeda setup。
 [Keys::WizardMenu] 1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出
 [Keys::WizardMenuPrompt] 选择: 

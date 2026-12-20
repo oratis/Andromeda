@@ -856,7 +856,8 @@ fn keys(message: &KeysMsg) -> String {
                 "Enabling the provider replaces the whole of models/providers.toml, and the \
                  preview of change {change} would remove settings from it, not only comments (or could not be read): \
                  setup does not replace a file that holds more than the factory's. {state}; \
-                 nothing was applied.{kept}"
+                 nothing was applied.{kept} To enable the provider, change models/providers.toml \
+                 with `andromeda change propose`."
             )
         }
         KeysMsg::SetupSuperseded { change } => format!(
@@ -959,13 +960,14 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::WizardEnded { stored } => if stored.is_empty() { "Stopped: nothing was stored and no routes were written. Run andromeda setup again to continue.".to_owned() } else { format!("Stopped: the keys stored stay ({}); no routes were written. Run andromeda setup again to choose the default model.", stored.join(", ")) },
         KeysMsg::WizardCannotEnablePriced { provider } => format!(
             "{provider} cannot be enabled here: models/providers.toml turns pricing on \
-             ([pricing]), and setup would replace that whole file."
+             ([pricing]), and setup would replace that whole file. Enable it with a change to \
+             models/providers.toml instead (`andromeda change propose`)."
         ),
         KeysMsg::WizardViewsDiffer { providers, routes } => format!(
             "andromedad's providers (generation {providers}) and routes (generation {routes}) come \
              from different generations: run andromeda setup again."
         ),
-        KeysMsg::WizardCannotEnable { provider } => format!("{provider} cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite."),
+        KeysMsg::WizardCannotEnable { provider } => format!("{provider} cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite. Enable it with a change to models/providers.toml instead (`andromeda change propose`)."),
         KeysMsg::WizardMenuPrompt => "Choose: ".to_owned(),
         KeysMsg::WizardMenu => "1) add a provider  2) change the default model  3) test every key  q) quit".to_owned(),
         KeysMsg::WizardCurrentProvider { id, key, enabled } => format!("  {id:<12} {}{}", if *key { "key stored" } else { "no key" }, if *enabled { "" } else { " · not enabled" }),

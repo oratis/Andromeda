@@ -158,8 +158,8 @@
 [Keys::SetupRefused] andromedad refused change 0b6f2c1e (manifest_invalid): the routes are unchanged.
 [Keys::SetupRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The key is stored; the routes are as they were.
 [Keys::SetupRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The routes are as they were.
-[Keys::SetupProvidersNotFactory] Enabling the provider replaces the whole of models/providers.toml, and the preview of change 0b6f2c1e would remove settings from it, not only comments (or could not be read): setup does not replace a file that holds more than the factory's. The change was withdrawn; nothing was applied. The key is stored.
-[Keys::SetupProvidersNotFactory] Enabling the provider replaces the whole of models/providers.toml, and the preview of change 0b6f2c1e would remove settings from it, not only comments (or could not be read): setup does not replace a file that holds more than the factory's. The change could not be withdrawn: it stays approved and unapplied (POST /v2/changes/0b6f2c1e/withdraw withdraws it); nothing was applied.
+[Keys::SetupProvidersNotFactory] Enabling the provider replaces the whole of models/providers.toml, and the preview of change 0b6f2c1e would remove settings from it, not only comments (or could not be read): setup does not replace a file that holds more than the factory's. The change was withdrawn; nothing was applied. The key is stored. To enable the provider, change models/providers.toml with `andromeda change propose`.
+[Keys::SetupProvidersNotFactory] Enabling the provider replaces the whole of models/providers.toml, and the preview of change 0b6f2c1e would remove settings from it, not only comments (or could not be read): setup does not replace a file that holds more than the factory's. The change could not be withdrawn: it stays approved and unapplied (POST /v2/changes/0b6f2c1e/withdraw withdraws it); nothing was applied. To enable the provider, change models/providers.toml with `andromeda change propose`.
 [Keys::SetupSuperseded] Another generation was activated while change 0b6f2c1e waited: it was not applied. Run the command again.
 [Keys::SetupUnverified] Generation 2 (change 0b6f2c1e) was applied, but its verification failed and it could not be rolled back (verification_unrecovered): the current generation needs a person. `andromeda doctor` shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last good generation.
 [Keys::SetupUnknown] Change 0b6f2c1e was submitted, but what became of it is not known (the connection closed): `andromeda doctor` shows the current generation.
@@ -203,8 +203,8 @@
 [Keys::WizardActivated] Generation 2 is active (change 0b6f2c1e); it passed its verification.
 [Keys::WizardDone] Done. Model usage: andromeda usage. Keys: andromeda keys list.
 [Keys::WizardEnded] Stopped: the keys stored stay (anthropic_api_key); no routes were written. Run andromeda setup again to choose the default model.
-[Keys::WizardCannotEnable] local cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite.
-[Keys::WizardCannotEnablePriced] local cannot be enabled here: models/providers.toml turns pricing on ([pricing]), and setup would replace that whole file.
+[Keys::WizardCannotEnable] local cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite. Enable it with a change to models/providers.toml instead (`andromeda change propose`).
+[Keys::WizardCannotEnablePriced] local cannot be enabled here: models/providers.toml turns pricing on ([pricing]), and setup would replace that whole file. Enable it with a change to models/providers.toml instead (`andromeda change propose`).
 [Keys::WizardViewsDiffer] andromedad's providers (generation 3) and routes (generation 4) come from different generations: run andromeda setup again.
 [Keys::WizardMenu] 1) add a provider  2) change the default model  3) test every key  q) quit
 [Keys::WizardMenuPrompt] Choose: 
