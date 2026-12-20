@@ -1284,7 +1284,10 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 - **第 3 步**（`--prepare` 同此）：运行时目录与状态卷顶层目录缺失时按 00 §3.2、§3.3 的属主与模式创建（先建、再 `lchown`、最后设模式，所以 setgid、sticky 位不受 umask 与 `chown` 影响）；
   已存在的一律不改；`kernel/` 不是 0700、不属内核账户时以 78 退出并给出修复命令，不替操作员修。`/run/andromeda-desktop` 只在 `profile = "gui"` 时建。
   卷根按 T12 §4.5：缺失则建；属主不对但为空（新建的绑定挂载）则改为应有的属主与模式；属主不对且非空则拒绝。工作区（仅容器形态）：`/workspace` 是挂载点时
-  `$ANDROMEDA_HOME/workspace` 链到它；否则真实目录建在状态卷里，镜像里空的 `/workspace` 换成指向它的链接，非空则拒绝（里面的文件会被遮住）。cgroup 的移动（`/sys/fs/cgroup/init` 与助手的 `andromeda`，T06 §4.10.1）尚未实现。
+  `$ANDROMEDA_HOME/workspace` 链到它；否则真实目录建在状态卷里，镜像里空的 `/workspace` 换成指向它的链接，非空则拒绝（里面的文件会被遮住）。工具账户的家目录 `<工作区>/.home`（`${agent_home}`，00 §2.2；两种形态都做，发布项 57）：镜像建 `agent` 时不建家目录（`--no-create-home`，T12），新的工作区是空的，所以由 init 在工作区的真实目录里（`/workspace` 是挂载点时是它，否则是 `$ANDROMEDA_HOME/workspace`；VM 里是 `workspace.mount` 随后绑定的那个目录）以 `mkdirat` 建，属工具账户、0700，不跟随链接；工作区目录还不存在时不建（`andromedad` 随后对要用它的运行回 `tool_home_unavailable`，`GET /v2/health` 的 `executor.tool_home` 说明原因，T06 §4.12.2）。已存在的，在一个以 `O_NOFOLLOW|O_DIRECTORY` 打开的描述符上判断（fstat，不按路径再解析）：属工具账户的不改，但组或其他人可写（`mode & 0o022`，`insecure_mode`：别的主体能往里放 rc 文件，例如 setgid 的工作区加 umask 002 建出的 2775）则拒绝，从不 chmod；
+属别人的只在为空时改为工具账户的（经同一描述符列目录项判空，家目录没有卷根的 `lost+found` 例外；再在同一描述符上 fchown、fchmod 0700，之后再 fstat、再判一次空），非空则拒绝（否则里面的文件会变成工具账户的，或别人的文件留在工具账户的家目录里）。
+这两种拒绝的修复都是检查后把它移开或删掉，再重启容器（VM 里 `systemctl restart andromeda-prepare.service` 或重启机器；只重启 andromedad 不会重跑 init），init 另建一个新的（消息明说不要 `chown`、`chmod`：那会让检查变绿，却留下别的账户可能放进去的文件）；不是目录（含链接）则拒绝，修复是删掉或改名那个文件或链接后同样重启（措辞与 `andromeda doctor` 的 `tool_home` 一致，#494）。接管只能以 root 测，非 root 的测试只覆盖拒绝。
+  已知缺口（#495 复审）：这些检查在启动器起来之前做，工具账户（`/workspace` 属它）之后可以把 `.home` 换成链接，启动器的 `chdir` 与 Landlock 的 `${agent_home}` 根就会跟着它走；记为 v0.2.x 项（T06，Track B）：启动器以 `openat(父目录 fd, ".home", O_NOFOLLOW|O_DIRECTORY)` 打开家目录、在这个 fd 上核对属主与模式、`fchdir` 进去，并从同一个 fd 建 Landlock 规则，与专用的工具家目录父目录一项一起做。cgroup 的移动（`/sys/fs/cgroup/init` 与助手的 `andromeda`，T06 §4.10.1）尚未实现。
 - **`--apply-apt`**：读当前代际的 `harness/packages.toml`（没有就什么都不做），名称再按 apt 通道的规则查一遍（T06 §4.4.3：Debian 名称、不以 `-` 结尾，版本只用 Debian 字符），
   与 `dpkg-query -W` 比较（固定了版本的按版本比），缺什么才 `apt-get update` 再 `apt-get -y --no-install-recommends install -- <名称[=版本]…>`，环境固定，总时限 15 分钟，超时杀掉。
   装完再查一遍 `dpkg-query` 决定 `installed` 与 `failed`，写运行时目录的 `packages-apply.json`（`build_id` 取 `image.json`）。包装不上不算错误（退出 0，不阻止启动）；清单不可用或 `dpkg-query` 失败以 65 退出。

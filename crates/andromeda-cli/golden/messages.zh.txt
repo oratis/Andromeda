@@ -638,6 +638,17 @@
 [Doctor::DriftChecked] 最近一次扫描 2026-12-13T10:00:00Z
 [Doctor::Approvals] 没有待确认事项
 [Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
+[Doctor::FactoryPinned] 镜像更新到代际 7 时，34 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml、lisa:skills/demo/SKILL.md 等，另有 2 个；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
+[Doctor::FactoryPinned] 镜像更新到代际 7 时，1 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
+[Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本；operator 的 `andromeda doctor` 会列出它们
+[Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；operator 的 `andromeda doctor` 会列出它们
+[Doctor::FactoryOverlayDropped] 镜像更新（代际 7）丢弃了覆盖，它在新的出厂层上没有通过检查：harness.toml: unknown key `loop.max`；覆盖的文件现在都是出厂的内容。覆盖仍在代际 6里：修好失败的原因后可以回滚过去
+[Doctor::FactoryOverlayDropped] 镜像更新（代际 7）丢弃了覆盖，它在新的出厂层上没有通过检查；覆盖的文件现在都是出厂的内容。覆盖仍在更早的代际里：修好失败的原因后可以回滚过去
+[Doctor::FactoryKept] 最近的出厂层（代际 7）没有在它改过的文件上保留覆盖
+[Doctor::FactoryNoUpdate] 没有记录到镜像更新
+[Doctor::FactoryPruned] 审计日志现存的记录里既没有镜像更新，也没有首次启动：更早的记录已被清理，镜像更新保留了什么无从知道
+[Doctor::FactoryNotRecent] 最近 5000 次代际激活里没有镜像更新；更早的没有读
+[Doctor::FactoryNotRecorded] 这个 andromedad 不记录镜像更新保留了什么
 [Doctor::NotStopped] 未处于紧急停止
 [Doctor::Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
 [Doctor::Stopped] 系统处于紧急停止状态。恢复：`andromeda resume`
