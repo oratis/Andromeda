@@ -1209,25 +1209,36 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("exec unit-boot-", "\n".join(c for c in self.calls() if "audit verify" in c))
 
     def test_the_generation_check_waits_for_the_generations_route(self):
-        """The CLI has `gen list` (#299) before andromedad serves
-        /v2/generations (WAITING_GENERATIONS_ROUTE): the restart's
-        generation check is pending while the route answers 404. The entry
-        cannot outlive the route: an answer fails the run, as does any other
-        failure; cleared, a 404 fails too."""
-        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1",
-                                 FAKE_GEN_ROUTE="absent")
+        """The CLI had `gen list` (#299) before andromedad served
+        /v2/generations; WAITING_GENERATIONS_ROUTE held the restart's
+        generation check pending while the route answered 404. The route
+        has landed (#464), so the entry is cleared and the check is a hard
+        one; the tripwire stays tested on a copy that restores the entry:
+        an answer fails the run, as does any other failure; cleared, a 404
+        fails too."""
+        landed = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1")
+        self.assertEqual(landed.returncode, 0, landed.stdout + landed.stderr)
+        self.assertNotIn("RESTART_GENERATION_PENDING", landed.stdout)
+        self.assertTrue([c for c in self.calls() if c.endswith("andromeda --json gen list")])
+        self.forget()
+        result = self.run_with_waiting({"GENERATIONS_ROUTE": "T08-11"}, "andromeda:cli-amd64",
+                                       FAKE_M2="1", FAKE_GEN_ROUTE="absent")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertRegex(result.stdout,
                          r"(?m)^ANDROMEDA_TEST_RESTART_GENERATION_PENDING reason=T08-11:no-generations-route$")
         self.assertFalse([c for c in self.calls() if c.endswith("andromeda --json gen list")])
-        for env, said in [
-            ({}, "andromedad serves /v2/generations, yet WAITING_GENERATIONS_ROUTE is set (T08-11)"),
-            ({"FAKE_GEN_ROUTE": "broken"}, "andromeda --json gen list --limit 1 failed with status 1"),
-            (dict(self.complete, FAKE_GEN_ROUTE="absent"), "andromeda --json gen list failed"),
+        waiting = lambda **env: self.run_with_waiting({"GENERATIONS_ROUTE": "T08-11"},
+                                                      "andromeda:cli-amd64", FAKE_M2="1", **env)
+        landed = lambda **env: self.run_script("test-container-boot.sh", "andromeda:cli-amd64",
+                                               FAKE_M2="1", **env)
+        for env, run, said in [
+            ({}, waiting, "andromedad serves /v2/generations, yet WAITING_GENERATIONS_ROUTE is set (T08-11)"),
+            ({"FAKE_GEN_ROUTE": "broken"}, waiting, "andromeda --json gen list --limit 1 failed with status 1"),
+            ({"FAKE_GEN_ROUTE": "absent"}, landed, "andromeda --json gen list failed"),
         ]:
             with self.subTest(env=env):
                 self.forget()
-                result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1", **env)
+                result = run(**env)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn(said, result.stderr)
 

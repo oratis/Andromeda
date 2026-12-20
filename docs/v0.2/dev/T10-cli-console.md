@@ -609,7 +609,7 @@ tools   repo_digest   ring2   andromeda   17       change   汇总一个 git 仓
 
 - 按 T08 §4.10–§4.11 的线上格式。代际的 `meta.json` 以 T08-11（#244）的 `store::generation::Meta` 为准，差异的 `files` 以 T08-12（#222）的 `FileDiff` 为准，
   变更来源以 T08-7（#269）为准。`andromedad` 的路由还没有接上这些端点，对真守护进程今天得到 404（退出 7）；
-  镜像启动测试为此有 `WAITING_GENERATIONS_ROUTE` 条目（T08-11），路由一旦应答，测试就失败，提醒清除该条目。
+  镜像启动测试为此有过 `WAITING_GENERATIONS_ROUTE` 条目（T08-11）；路由随发布项 41（#464）挂上，条目已清除，重启前后的代际比较是硬检查（绊线仍在恢复了该条目的脚本副本上测）。
 - 应答的包装：列表读 `generations`（T08 §4.11 的示例），`show` 读 `entries`（`meta` 包装或与 `meta.json` 字段并列），差异读裸数组（T08-12 的
   `generation_diff` 返回 `Vec<FileDiff>`）或对象的 `files`。缺少这些键、或者类型不对，都按“无法读取 andromedad 的应答”退出 1，
   不当作空列表（ADR 0007）。路由落地时要按它的实际包装核对一次。
