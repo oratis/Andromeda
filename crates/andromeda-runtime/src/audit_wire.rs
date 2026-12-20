@@ -263,6 +263,8 @@ fn viewer_keys(kind: &str) -> &'static [&'static str] {
             "rederived",
         ],
         ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
+        // A person pinning or unpinning (T08 §4.11): which, and which way.
+        ("generation.pinned", _) => &["generation", "pinned"],
         (_, "session") => &["origin", "mode", "reason"],
         (_, "exec") => &["exit_code", "duration_ms", "profile"],
         (_, "approval" | "change" | "generation") => {
@@ -332,7 +334,9 @@ pub async fn query(
             };
             // Only a session it created and that can be read; anything
             // else (someone else's, none, corrupt, unreadable) is the same
-            // 403, never a hint that it exists (#226 review).
+            // 403, never a hint that it exists (#226 review). A closed
+            // session's log is read on the blocking pool under the session
+            // service's `COLD_READS`, not on this thread (#441 review).
             let Some(sessions) = sessions else {
                 return Err(WireError {
                     status: 503,
@@ -343,7 +347,7 @@ pub async fn query(
                     details: None,
                 });
             };
-            if !sessions.harness_owns(session) {
+            if !sessions.harness_owns(session).await {
                 return Err(forbidden("not a session of the harness"));
             }
         }

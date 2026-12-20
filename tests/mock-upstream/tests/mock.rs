@@ -1239,8 +1239,27 @@ async fn expectations_and_script_length_are_enforced() {
             .mismatch
             .as_deref()
             .unwrap()
-            .contains("does not contain \"README\"")
+            .contains("does not contain \"README\"; it begins \"empty\"")
     );
+    // The excerpt never carries a gateway token (item 51).
+    let leaked = [
+        Msg::User("list"),
+        Msg::Call("call_1"),
+        Msg::Result(
+            "call_1",
+            "agw_abababababababababababababababababababababababababababababababab and more",
+        ),
+    ];
+    let _ = turn(&mock, Family::Openai, "g_d1_stream_and_tool", &leaked, true).await;
+    let last = mock.requests().last().unwrap().clone();
+    let mismatch = last.mismatch.clone().unwrap();
+    assert!(
+        mismatch.contains("it begins \"agw_<redacted> and more\""),
+        "{mismatch}"
+    );
+    assert!(!mismatch.contains("abababab"), "{mismatch}");
+    // The log says how each tool result begins, redacted too.
+    assert_eq!(last.tool_results, ["call_1: agw_<redacted> and more"]);
 }
 
 #[tokio::test]

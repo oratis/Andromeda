@@ -52,7 +52,7 @@ pub const REGISTRY: &[(&str, Severity, &str)] = &[
     (
         "lisa_web_loopback_trusted",
         Severity::Security,
-        "Tool processes can reach LISA's web server on the loopback, which it trusts as its owner: a tool could approve its own requests; give the container CAP_NET_ADMIN for enforced egress",
+        "Tool processes can reach LISA's web server on the loopback, which it trusts as its owner: a tool could approve its own requests; give the container CAP_NET_ADMIN, or run on a Linux kernel 6.7 or later (Landlock ABI 4)",
     ),
     (
         "no_machine_boundary",

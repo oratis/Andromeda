@@ -45,6 +45,17 @@ pub enum CrashPoint {
     U2,
     /// G1: a re-issued envelope is signed, its `resigned` record not written.
     G1,
+    /// H1: an append made `head.json` due (`head_every_records`); it is
+    /// acknowledged, the head not saved.
+    H1,
+    /// H2: that `head.json` is saved; a rotation due with it not started.
+    H2,
+    /// R1: an append made the segment due for rotation (size or age); it
+    /// is acknowledged, the rotation not started.
+    R1,
+    /// R2: the rotation is done (the new segment open), the audit log's own
+    /// state not updated.
+    R2,
 }
 
 static ARMED: AtomicU8 = AtomicU8::new(0);
