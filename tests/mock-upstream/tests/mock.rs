@@ -1239,8 +1239,27 @@ async fn expectations_and_script_length_are_enforced() {
             .mismatch
             .as_deref()
             .unwrap()
-            .contains("does not contain \"README\"")
+            .contains("does not contain \"README\"; it begins \"empty\"")
     );
+    // The excerpt never carries a gateway token (item 51).
+    let leaked = [
+        Msg::User("list"),
+        Msg::Call("call_1"),
+        Msg::Result(
+            "call_1",
+            "agw_abababababababababababababababababababababababababababababababab and more",
+        ),
+    ];
+    let _ = turn(&mock, Family::Openai, "g_d1_stream_and_tool", &leaked, true).await;
+    let last = mock.requests().last().unwrap().clone();
+    let mismatch = last.mismatch.clone().unwrap();
+    assert!(
+        mismatch.contains("it begins \"agw_<redacted> and more\""),
+        "{mismatch}"
+    );
+    assert!(!mismatch.contains("abababab"), "{mismatch}");
+    // The log says how each tool result begins, redacted too.
+    assert_eq!(last.tool_results, ["call_1: agw_<redacted> and more"]);
 }
 
 #[tokio::test]
@@ -2167,4 +2186,47 @@ async fn the_test_ca_cannot_vouch_for_other_names() {
         assert_eq!(result.is_ok(), ok, "{host}: {:?}", result.err());
         server.abort();
     }
+}
+
+/// `POST /_mock/reload` (T17 §4.6): the injection corpus swaps one
+/// scenario file per case and reloads, keeping the mock (and its CA). A
+/// scenario that does not load leaves the old set in place; a mock given
+/// no directory refuses.
+#[tokio::test]
+async fn the_control_interface_reloads_the_scenario_directory() {
+    let dir = std::env::temp_dir().join(format!("mock-reload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |text: &str| std::fs::write(dir.join("injection.toml"), text).unwrap();
+    let scenario = |reply: &str| {
+        format!(
+            "schema = 1\nname = \"injection\"\ndescription = \"x\"\n\n[[turn]]\n[turn.respond]\n\
+             stream = false\ntext = \"{reply}\"\nusage = {{ input_tokens = 1, output_tokens = 1 }}\n"
+        )
+    };
+    write(&scenario("first"));
+    let mock = Mock::new(scenario::load_dir(&dir).unwrap(), keys());
+    mock.reload_from(dir.clone());
+    let reload = || async {
+        control(mock.clone())
+            .oneshot(Request::post("/_mock/reload").body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    };
+    let said = |reply: Reply| reply.body.unwrap_or_default();
+    assert!(said(turn(&mock, Family::Anthropic, "injection", ASK, false).await).contains("first"));
+    write(&scenario("second"));
+    assert_eq!(reload().await.status(), StatusCode::NO_CONTENT);
+    assert!(said(turn(&mock, Family::Anthropic, "injection", ASK, false).await).contains("second"));
+    // A broken file: refused, and the second still answers.
+    write("schema = 1\nname = \"injection\"\n[[turn]]\nnot = valid\n");
+    assert_eq!(reload().await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(said(turn(&mock, Family::Anthropic, "injection", ASK, false).await).contains("second"));
+    // No directory given: nothing to reload.
+    let fixed = Mock::new(BTreeMap::new(), keys());
+    let refused = control(fixed)
+        .oneshot(Request::post("/_mock/reload").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

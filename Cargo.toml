@@ -13,6 +13,9 @@ members = [
     "crates/andromeda-executor",
     "integrations/lisa",
     "crates/andromeda-harness",
+    "tests/injection",
+    "crates/andromeda-pax",
+    "crates/andromeda-state",
 ]
 resolver = "2"
 
@@ -31,6 +34,8 @@ andromeda-runtime = { version = "0.1.0", path = "crates/andromeda-runtime" }
 andromeda-daemon = { version = "0.1.0", path = "crates/andromeda-daemon" }
 andromeda-executor = { version = "0.1.0", path = "crates/andromeda-executor" }
 andromeda-harness = { version = "0.1.0", path = "crates/andromeda-harness" }
+andromeda-pax = { version = "0.1.0", path = "crates/andromeda-pax" }
+andromeda-state = { version = "0.1.0", path = "crates/andromeda-state" }
 andromeda-gateway = { version = "0.1.0", path = "crates/andromeda-gateway" }
 axum = "0.8.4"
 chrono = { version = "0.4.41", features = ["serde"] }
@@ -46,12 +51,16 @@ tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
 uuid = { version = "1.16.0", features = ["serde", "v4"] }
 andromeda-mcp = { version = "0.1.0", path = "crates/andromeda-mcp" }
+andromeda-lisa = { version = "0.1.0", path = "integrations/lisa" }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
-andromeda-lisa = { version = "0.1.0", path = "integrations/lisa" }
 
 # Unified diffs for harness change previews (T08-12).
 similar = { version = "2.7.0", default-features = false, features = ["text"] }
+
+# The v2 schema drift tests evaluate `pattern` (T01-12, #322 review). Already in
+# `Cargo.lock` with these dependencies.
+regex = "1.13.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -17,6 +17,12 @@ use andromeda_runtime::volume::VolumeStatus;
 use chrono::Utc;
 use serde_json::Value;
 
+#[path = "support/ports.rs"]
+#[allow(dead_code)]
+mod ports;
+
+use ports::free_port;
+
 const POLICY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../andromeda-policy/builtin");
 const PROVIDERS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -91,6 +97,9 @@ impl Fixture {
         .unwrap();
         fs::create_dir_all(lib.join("providers")).unwrap();
         fs::copy(PROVIDERS, lib.join("providers/builtin.toml")).unwrap();
+        // The factory's system skills, as an install ships them (none here):
+        // without the directory every drift scan refuses (T08-13, #376).
+        fs::create_dir_all(lib.join("defaults/lisa-plugin/system-skills")).unwrap();
         let defaults = lib.join("defaults/harness/policy");
         fs::create_dir_all(&defaults).unwrap();
         for entry in fs::read_dir(Path::new(POLICY).join("defaults")).unwrap() {
@@ -103,7 +112,9 @@ impl Fixture {
             &config,
             format!(
                 "schema = 1\n[paths]\nhome = \"{root}/home\"\nruntime_dir = \"{root}/run\"\n\
-                 lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n"
+                 lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n\
+                 [listen]\ngateway = \"127.0.0.1:{port}\"\n",
+                port = free_port(),
             ),
         )
         .unwrap();
@@ -230,6 +241,7 @@ fn assert_failure(
 /// writes `daemon.started`, serves the control socket and, on shutdown,
 /// writes `daemon.stopping`; the next start reuses the same key.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one first start, served, stopped and restarted
 async fn a_first_start_initializes_serves_and_stops_cleanly() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
@@ -267,17 +279,25 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // No posture yet (step 7 is pending): never reported as "ok".
-    assert_eq!(health["status"], "degraded");
+    // No startup step pending (`PENDING_STEPS` is empty) and the executor open: "ok".
+    assert_eq!(health["status"], "ok");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
-    for key in ["build", "image", "disk", "posture", "generation"] {
+    // T04-12: the first start's generation, the factory's (F06 §3.2).
+    assert_eq!(health["generation"]["current"], 1, "{health}");
+    for key in ["build", "image", "disk"] {
         assert!(health[key].is_null(), "{key}");
     }
+    // Step 7's posture, summarized (F06 §3.2).
+    assert!(health["posture"]["kind"].is_string(), "{health}");
+    assert!(health["posture"]["digest"].is_string(), "{health}");
+    assert!(health["posture"]["degraded_count"].is_u64(), "{health}");
     assert_eq!(health["audit"]["writable"], true);
     assert!(health["audit"]["tail_seq"].as_u64().unwrap() >= 1);
-    let (status, missing) = get(&socket, "/v2/sessions").await;
-    assert_eq!(status, 404, "{missing}");
+    // Release item 42 serves the session list, to the operator and the
+    // host only (T03 §10 item 4): the kernel's own account is refused.
+    let (status, refused) = get(&socket, "/v2/sessions").await;
+    assert_eq!(status, 403, "{refused}");
     // T04-5: the v0.1 task API is mounted, for operator and harness only.
     let (status, refused) = get(&socket, "/v1/tasks").await;
     assert_eq!(status, 403, "{refused}");
@@ -288,13 +308,46 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
 
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
-    let started = &f.audit()[0]["data"];
+    // Step 8 wrote generation 1, and says so (F07 §4.1, T04 §4.3); step 7
+    // records the posture it determined (T07 §4.8). Step 13 ran: no LISA
+    // is installed here, so P1 fails it (`service.exited`), and it never
+    // starts.
+    let lifecycle = || -> Vec<Value> {
+        f.audit()
+            .into_iter()
+            .filter(|r| {
+                !r["kind"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("service.")
+            })
+            .collect()
+    };
+    let kinds = |records: &[Value]| -> Vec<String> {
+        records
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let records = lifecycle();
+    assert_eq!(
+        kinds(&records),
+        [
+            "daemon.started",
+            "generation.activated",
+            "posture.determined",
+            "daemon.stopping"
+        ]
+    );
+    assert_eq!(records[1]["data"]["source"], "factory");
+    assert!(!f.kinds().iter().any(|k| k == "service.started"));
+    let started = &records[0]["data"];
     assert_eq!(started["volume"]["status"], "initialized");
     assert_eq!(started["signing_key"]["id"], key_id.as_str());
     assert_eq!(started["signing_key"]["generated"], true);
     assert_eq!(started["recovered"]["sessions_recovered"], 0);
-    assert_eq!(f.audit()[1]["data"]["reason"], "signal");
+    assert_eq!(records[2]["data"]["trigger"], "startup");
+    assert_eq!(records[3]["data"]["reason"], "signal");
     assert!(f.failure_file().is_none());
 
     // A restart finds the volume current and keeps the key.
@@ -304,11 +357,14 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(again.key.id, key_id);
     again.stop("test").await;
     assert_eq!(
-        f.kinds(),
+        kinds(&lifecycle()),
         [
             "daemon.started",
+            "generation.activated",
+            "posture.determined",
             "daemon.stopping",
             "daemon.started",
+            "posture.determined",
             "daemon.stopping"
         ]
     );
@@ -382,6 +438,14 @@ async fn a_bad_volume_is_refused_at_the_step_that_finds_it() {
     assert_failure(f.boot().await, 4, "volume_too_new", 65);
     fs::write(&version, original).unwrap();
 
+    // Step 4: an import in progress or interrupted (T10-18): its staging
+    // directory holds a journal, and only `state import` finishes it.
+    let staging = f.home().join(".import-5e0c");
+    fs::create_dir(&staging).unwrap();
+    let pending = assert_failure(f.boot().await, 4, "import_pending", 65);
+    assert!(pending.fix.contains("state import"), "{}", pending.fix);
+    fs::remove_dir(&staging).unwrap();
+
     // Step 5: a key file that is not a seed is never replaced.
     let key_file = keys.join(SIGNING_KEY_FILE);
     let seed = fs::read_to_string(&key_file).unwrap();
@@ -445,8 +509,11 @@ async fn a_failure_after_daemon_started_is_audited() {
     fs::write(&builtin, "schema = 1\n[ceiling]\n").unwrap();
     assert_failure(f.boot().await, 9, "builtin_policy_invalid", 65);
     let audit = f.audit();
-    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
-    let data = &audit[1]["data"];
+    assert_eq!(
+        f.kinds(),
+        ["daemon.started", "generation.activated", "daemon.stopping"]
+    );
+    let data = &audit[2]["data"];
     assert_eq!(
         (&data["reason"], &data["step"], &data["code"]),
         (
@@ -496,6 +563,7 @@ async fn a_crash_is_recovered_and_a_broken_ledger_refused() {
                     requests: 1,
                     ..andromeda_core::Usage::default()
                 },
+                unpriced: false,
             },
             Utc::now(),
         )
@@ -600,6 +668,7 @@ async fn call(
                 uid,
                 gid: uid,
                 pid: None,
+                pid_start: None,
             },
         ))));
     let response = router.clone().oneshot(request).await.unwrap();
@@ -790,12 +859,54 @@ async fn step_ten_refuses_what_it_cannot_serve() {
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.stopping").count(), 2);
 }
 
-/// Coordinator, 2026-12-06: every row this kernel serves that the table
-/// opens to `viewer` has a viewer redactor; a route mounted without one
-/// fails here (and answers viewer 403 regardless). The read-only listener
-/// is off unless the deployment names it.
+/// Release item 41: every row of the endpoint table is either mounted by
+/// this kernel or listed in `endpoints::UNSERVED` with why (not served in
+/// this build, with its document; or pending on a pull request), never
+/// both and never neither: a row cannot be left 404 unnoticed, and a
+/// listed row that gets a handler must leave the list. Every entry names
+/// a row of the table.
 #[tokio::test]
-async fn every_served_viewer_row_has_a_redactor() {
+async fn every_endpoint_row_is_served_or_marked_unserved() {
+    use andromeda_daemon::endpoints::{ENDPOINTS, UNSERVED, Unserved};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let mounted = kernel.mounted();
+    let same = |method: &str, path: &str, e: &andromeda_daemon::endpoints::Endpoint| {
+        e.path() == path && e.method().is_some_and(|m| m.as_str() == method)
+    };
+    let mut problems = Vec::new();
+    for e in ENDPOINTS {
+        let served = mounted.iter().any(|m| std::ptr::eq(*m, e));
+        let listed = UNSERVED
+            .iter()
+            .find(|(method, path, _)| same(method, path, e));
+        let row = format!("{:?} {}", e.method(), e.path());
+        match (served, listed) {
+            (true, Some(_)) => problems.push(format!("{row} is mounted and listed unserved")),
+            (false, None) => problems.push(format!("{row} is neither mounted nor listed")),
+            (false, Some((_, _, Unserved::NotServed(why) | Unserved::Pending(why)))) => {
+                assert!(!why.trim().is_empty(), "{row}: say why");
+            }
+            (true, None) => {}
+        }
+    }
+    for (method, path, _) in UNSERVED {
+        if !ENDPOINTS.iter().any(|e| same(method, path, e)) {
+            problems.push(format!("{method} {path} is listed but no row of the table"));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+    kernel.stop("test").await;
+}
+
+/// Coordinator, 2026-12-06: every row this kernel serves that the table
+/// opens to `viewer` either has a viewer redactor or answers `viewer` 403
+/// on the read-only listener. A row mounted without one (`/v2/changes`'
+/// reads, T08-7) is refused there, not served; this asks each such row
+/// through the viewer router, so a bypass of the access layer fails here.
+/// The read-only listener is off unless the deployment names it.
+#[tokio::test]
+async fn every_served_viewer_row_is_redacted_or_refused() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     let mounted = kernel.mounted();
@@ -805,10 +916,109 @@ async fn every_served_viewer_row_has_a_redactor() {
         .filter(|e| e.allows(andromeda_core::Principal::Viewer) && !e.viewer_redacted())
         .map(|e| e.path())
         .collect();
+    assert!(bare.contains(&"/v2/changes"), "{bare:?}");
+    assert!(bare.contains(&"/v2/changes/{id}"), "{bare:?}");
+    // 00 §4.3 opens it to every principal but `tool`; no redactor yet
+    // (T04-13, v0.3), so `viewer` is refused.
+    assert!(bare.contains(&"/v2/harness"), "{bare:?}");
+    // T05 §4.11.1–§4.11.2's reads: listed for `viewer`, no redactor.
+    assert!(bare.contains(&"/v2/models/providers"), "{bare:?}");
+    assert!(bare.contains(&"/v2/models/routes"), "{bare:?}");
+    let viewer = kernel.router_on(andromeda_daemon::peer::ListenerKind::Viewer);
+    for path in bare {
+        let path = path.replace("{id}", "7979a783-3202-4c37-81e0-5504bb5f6049");
+        let (status, body) = call(&viewer, f.me + 3, "GET", &path, "").await;
+        assert_eq!(status, 403, "{path}: {body}");
+        assert_eq!(
+            body["message"], "this endpoint has no view for the viewer principal",
+            "{path}"
+        );
+    }
+    kernel.stop("test").await;
+}
+
+/// `GET /v2/harness` (00 §4.3, T08 §4.11): every principal but `tool` on
+/// the control socket gets the current generation's view, exactly as
+/// `harness_view` gives it (its wire shape is `andromeda-harness`'s golden
+/// `harness_view.json`); `tool` is refused by the table (`viewer`: see
+/// `every_served_viewer_row_is_redacted_or_refused`). A view that cannot
+/// be read answers 503 `storage_unavailable` (`details.reason`
+/// `harness_view`), never a 500, and without the kernel's paths.
+#[tokio::test]
+async fn get_harness_serves_the_view_to_every_principal_but_tool() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, harness_view};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let store = GenerationStore::open(&kernel.paths.generations_dir()).unwrap();
+    let current = store.pointers().unwrap().current.unwrap();
+    let want =
+        serde_json::to_value(harness_view(&store, &Layout::of(&kernel.paths)).unwrap()).unwrap();
+    assert_eq!(want["generation"], current.get());
+    let components: Vec<&str> = want["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["component"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        bare,
-        Vec::<&str>::new(),
-        "served to viewer without a redactor"
+        components,
+        [
+            "tools",
+            "skills",
+            "models",
+            "policy",
+            "schedules",
+            "services",
+            "channels",
+            "ui",
+            "packages",
+            "hooks",
+            "params"
+        ]
+    );
+    // The factory layer's policy defaults are listed (keys checked as a
+    // subset: T08 may add fields, e.g. #412's `mcp_servers`).
+    let item = &want["components"][3]["items"][0];
+    for key in [
+        "kind",
+        "name",
+        "domain",
+        "path",
+        "ring",
+        "since_generation",
+        "source",
+        "summary",
+    ] {
+        assert!(item.get(key).is_some(), "{key}: {item}");
+    }
+    assert_eq!(item["source"], "factory", "{item}");
+    for (who, uid) in [
+        ("operator", f.me + 3),
+        ("harness", f.me + 1),
+        ("kernel", f.me),
+    ] {
+        let (status, body) = call(&router, uid, "GET", "/v2/harness", "").await;
+        assert_eq!(status, 200, "{who}: {body}");
+        assert_eq!(body, want, "{who}");
+    }
+    let (status, body) = call(&router, f.me + 2, "GET", "/v2/harness", "").await;
+    assert_eq!(status, 403, "tool: {body}");
+    assert_eq!(body["error"], "forbidden");
+    // The store's `current` pointer is unreadable: 503, not 500.
+    fs::write(
+        kernel.paths.generations_dir().join("current"),
+        "not a number",
+    )
+    .unwrap();
+    let (status, body) = call(&router, f.me + 3, "GET", "/v2/harness", "").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "storage_unavailable", "{body}");
+    assert_eq!(body["details"]["reason"], "harness_view", "{body}");
+    assert_eq!(
+        body["message"], "the harness view cannot be read now",
+        "the kernel's error is logged, not sent"
     );
     kernel.stop("test").await;
 }
@@ -1749,7 +1959,24 @@ async fn the_session_service_starts_with_the_kernel() {
     assert_eq!(env.generation.get(), 1);
     let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
     assert_eq!(env.posture_digest, snapshot.posture_digest);
-    assert_eq!(snapshot.posture.degraded[0].code, "posture_pending");
+    // Step 7 put the posture it determined in force: the one its
+    // `posture.determined` record names.
+    assert!(
+        snapshot
+            .posture
+            .degraded
+            .iter()
+            .all(|d| d.code != "posture_pending"),
+        "{:?}",
+        snapshot.posture.degraded
+    );
+    let determined = f
+        .audit()
+        .into_iter()
+        .find(|r| r["kind"] == "posture.determined")
+        .unwrap();
+    assert_eq!(determined["data"]["digest"], snapshot.posture_digest);
+    assert_eq!(determined["data"]["trigger"], "startup");
     assert!(f.kinds().iter().any(|k| k == "session.created"));
 
     let call: CallRequest = serde_json::from_value(serde_json::json!({
@@ -1958,27 +2185,37 @@ async fn step_8_activates_a_generation_and_refuses_without_one() {
 /// with one Andromeda-domain file at `path`, and make it current; `good`
 /// stays where it was. Returns the file's object.
 fn write_generation(home: &Path, n: u64, path: &str, content: &str) -> PathBuf {
+    write_generation_files(home, n, &[(path, content)]).remove(0)
+}
+
+/// [`write_generation`] with several files; their objects, in order.
+fn write_generation_files(home: &Path, n: u64, files: &[(&str, &str)]) -> Vec<PathBuf> {
     use andromeda_core::{ChangeId, GenerationId};
     use andromeda_harness::store::{
         Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source,
     };
     let g = |n| GenerationId::new(n).unwrap();
     let store = GenerationStore::open(&home.join("generations")).unwrap();
-    let sha256 = store.objects().put(content.as_bytes()).unwrap();
-    let object = store.objects().path(&sha256);
-    let lock = store.lock().unwrap();
-    let manifest = Manifest {
-        generation: g(n),
-        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
-        entries: vec![Entry {
+    let mut objects = Vec::new();
+    let mut entries = Vec::new();
+    for (path, content) in files {
+        let sha256 = store.objects().put(content.as_bytes()).unwrap();
+        objects.push(store.objects().path(&sha256));
+        entries.push(Entry {
             domain: Domain::Andromeda,
-            path: path.into(),
+            path: (*path).into(),
             op: EntryOp::Put {
                 sha256,
                 mode: 0o644,
                 size: content.len() as u64,
             },
-        }],
+        });
+    }
+    let lock = store.lock().unwrap();
+    let manifest = Manifest {
+        generation: g(n),
+        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
+        entries,
     };
     let meta = Meta {
         generation: g(n),
@@ -1998,7 +2235,7 @@ fn write_generation(home: &Path, n: u64, path: &str, content: &str) -> PathBuf {
     };
     store.write(&lock, &manifest, &meta).unwrap();
     store.set_current(&lock, g(n)).unwrap();
-    object
+    objects
 }
 
 /// #274 review: a current generation that cannot be materialized (an
@@ -2164,5 +2401,3208 @@ async fn the_harness_never_runs_on_an_old_directory() {
     .unwrap();
     let kernel = f.boot().await.unwrap();
     assert!(planted(&kernel));
+    kernel.stop("test").await;
+}
+
+/// T04-10 part 2: `/v2/approvals` is mounted for the principals F04 §5.4
+/// names (LISA for its own sessions; tools never). A decision from a peer
+/// whose PID is unknown, as every request in these tests, fails the real
+/// origin check (F04 §6.2.2: what cannot be shown is refused); with the
+/// check replaced the item is simply not there.
+#[tokio::test]
+async fn approvals_are_served_and_decisions_check_their_origin() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let operator = f.me + 3;
+    let router = kernel.control_router();
+    let (status, list) = call(&router, operator, "GET", "/v2/approvals", "").await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["approvals"], serde_json::json!([]));
+    assert_eq!(list["counts"]["pending"], 0);
+    let (status, _) = call(&router, f.me + 1, "GET", "/v2/approvals", "").await;
+    assert_eq!(status, 200, "LISA lists its own");
+    let (status, _) = call(&router, f.me + 2, "GET", "/v2/approvals", "").await;
+    assert_eq!(status, 403, "tools never");
+    let decide = format!("/v2/approvals/{}/decide", andromeda_core::ApprovalId::new());
+    let body =
+        serde_json::json!({"decision":"deny","digest":"0".repeat(64),"surface":"cli"}).to_string();
+    let (status, refused) = call(&router, operator, "POST", &decide, &body).await;
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(refused["details"]["reason"], "agent_surface");
+    assert_eq!(refused["details"]["evidence"], "the peer's PID is unknown");
+    kernel.origin_check = |_, _, _| None;
+    let router = kernel.control_router();
+    let (status, _) = call(&router, operator, "POST", &decide, &body).await;
+    assert_eq!(status, 404);
+    kernel.stop("test").await;
+}
+
+/// A call item as the session service would ask it, under the kernel's
+/// current generation and posture.
+fn approval_request(
+    kernel: &Booted,
+    session: andromeda_core::SessionId,
+) -> andromeda_runtime::sessions::ApprovalRequest {
+    let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    let call = andromeda_core::CallId::new();
+    let subject = andromeda_policy::ApprovalSubject {
+        session,
+        envelope: serde_json::from_value(serde_json::json!("e2a9c3f0-1b2c-4d5e-8f60-718293a4b5c6"))
+            .unwrap(),
+        call,
+        tool: "bash".into(),
+        actions: vec![
+            serde_json::from_value(
+                serde_json::json!({"kind": "network_request", "host": "github.com", "port": 443}),
+            )
+            .unwrap(),
+        ],
+        input_digest: "5".repeat(64),
+        generation: snap.generation,
+        posture_digest: snap.posture_digest.clone(),
+        change_digest: None,
+        offered_grants: vec![],
+        tainted: false,
+        reason_codes: vec!["needs_confirmation".into()],
+    };
+    andromeda_runtime::sessions::ApprovalRequest {
+        session,
+        call,
+        summary: "fetch".into(),
+        digest: andromeda_policy::approval_digest(&subject),
+        subject,
+        risk: None,
+        tainted: false,
+        ttl_seconds: 600,
+        confirms: vec![],
+        details: andromeda_runtime::sessions::CallDetails {
+            reasons: vec![],
+            taint_sources: vec![],
+            taint_dropped: 0,
+            session_origin: andromeda_core::SessionOrigin::Interactive,
+            envelope_mode: andromeda_core::PermissionMode::Auto,
+        },
+    }
+}
+
+/// T04-10 part 2b: what can no longer be decided is caught up with, and
+/// nothing else is. The minute's maintenance (`Booted::maintain`) expires
+/// a pending item past its time and cancels, as `session_closed`, one whose
+/// session is not open (#298 review: not only at the next start); an item
+/// left for the next start (a session closed while the kernel was down) is
+/// cancelled then. An item of a session still open, under the same
+/// generation and posture, outlives both maintenance and a restart (#298
+/// review: a bug there would cancel every approval at every start).
+#[tokio::test]
+async fn approvals_are_caught_up_by_maintenance_and_at_start() {
+    use andromeda_core::{Principal, SessionOrigin};
+    use andromeda_daemon::approvals::State;
+    use andromeda_runtime::sessions::{CreateSession, Requested, SessionView};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let asked = |r: Requested| match r {
+        Requested::Asked(id) => id,
+        other @ Requested::Refused { .. } => panic!("{other:?}"),
+    };
+    let created = kernel
+        .session_service
+        .clone()
+        .unwrap()
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("not a full view");
+    };
+    let open = view.id;
+    let ask = |session, at| {
+        let (kernel, request) = (&kernel, approval_request(&kernel, session));
+        async move { asked(kernel.approvals.request(request, at).await.unwrap()) }
+    };
+    let overdue = ask(open, Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let orphan = ask(andromeda_core::SessionId::new(), Utc::now()).await;
+    let current = ask(open, Utc::now()).await;
+    kernel.maintain(Utc::now()).await;
+    let item = |k: &Booted, id| k.approvals.get(id).unwrap();
+    assert_eq!(item(&kernel, overdue).state, State::Expired);
+    assert_eq!(item(&kernel, orphan).state, State::Cancelled);
+    assert_eq!(
+        item(&kernel, orphan).cancel_cause.as_deref(),
+        Some("session_closed")
+    );
+    assert_eq!(item(&kernel, current).state, State::Pending);
+    // Asked again, the orphan's like is left for the next start.
+    let left = ask(andromeda_core::SessionId::new(), Utc::now()).await;
+    kernel.stop("test").await;
+
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(item(&kernel, left).state, State::Cancelled);
+    assert_eq!(
+        item(&kernel, left).cancel_cause.as_deref(),
+        Some("session_closed")
+    );
+    assert_eq!(
+        item(&kernel, current).state,
+        State::Pending,
+        "its session is open, its generation and posture unchanged"
+    );
+    kernel.maintain(Utc::now()).await;
+    assert_eq!(item(&kernel, current).state, State::Pending);
+    kernel.stop("test").await;
+}
+
+/// An isolated, disposable posture, as step 7 will report one.
+fn isolated(kernel: &Booted) {
+    let posture: andromeda_core::Posture = serde_json::from_value(serde_json::json!({
+        "kind":"disposable","boundary":"vm","principal_separation":"full",
+        "egress_control":"enforced","sandbox_backend":"linux","sandbox_features":[],
+        "personal_mounts":[],"cpu_limit_millis":null,"memory_limit_bytes":null,
+        "degraded":[],"determined_at":Utc::now()}))
+    .unwrap();
+    let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    kernel
+        .context
+        .replace(andromeda_runtime::sessions::ContextSnapshot {
+            posture_digest: posture.digest().unwrap(),
+            posture: std::sync::Arc::new(posture),
+            ..(*snap).clone()
+        });
+}
+
+/// The operator approves `approval` for the rest of its session.
+async fn approve_for_session(kernel: &Booted, approval: andromeda_core::ApprovalId) {
+    use andromeda_daemon::approvals::{Decide, DecidedBy, Decision, Scope};
+    let digest = kernel.approvals.get(approval).unwrap().digest;
+    kernel
+        .approvals
+        .decide(
+            approval,
+            Decide {
+                decision: Decision::Approve,
+                digest,
+                scope: Some(Scope::Session),
+                note: None,
+                by: DecidedBy {
+                    principal: andromeda_core::Principal::Operator,
+                    surface: "console".into(),
+                    uid: Some(1001),
+                    listener: Some("control".into()),
+                },
+                stopped: false,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+}
+
+/// T03-16 at start: an approval that allowed its call, whose mark of use
+/// was lost (the kernel stopped first), is marked used by the next start
+/// before the stale items are cancelled: the restart's posture is another
+/// one, and a live item asked under the old posture would be cancelled as
+/// `posture_changed`. The grants it gave the session are not added twice.
+#[tokio::test]
+async fn an_approval_used_before_a_stop_is_settled_by_the_next_start() {
+    use andromeda_core::{CallRequest, GrantSource, Principal, SessionOrigin};
+    use andromeda_daemon::approvals::State;
+    use andromeda_runtime::sessions::{CreateSession, SessionView};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    isolated(&kernel);
+    let svc = kernel.session_service.clone().unwrap();
+    let created = svc
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("not a full view");
+    };
+    let call: CallRequest = serde_json::from_value(serde_json::json!({
+        "call": andromeda_core::CallId::new(), "tool": "fetch", "summary": "fetch",
+        "input_digest": "e".repeat(64),
+        "actions": [{"kind":"network_request","host":"api.example.com","port":443}]}))
+    .unwrap();
+    let asked = svc
+        .authorize(Principal::Harness, view.id, call.clone(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, andromeda_core::Effect::Ask, "{asked:?}");
+    let approval = asked.approval.unwrap();
+    approve_for_session(&kernel, approval).await;
+    let allowed = svc
+        .authorize(Principal::Harness, view.id, call, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(allowed.effect, andromeda_core::Effect::Allow, "{allowed:?}");
+    let sid = view.id;
+    let person = |svc: &andromeda_runtime::sessions::SessionService| {
+        let svc = svc.clone();
+        async move {
+            let SessionView::Full(v) = svc.get(Principal::Operator, sid, 0).await.unwrap() else {
+                panic!("not a full view");
+            };
+            v.envelope
+                .grants
+                .iter()
+                .filter(|g| g.source == GrantSource::Approval { approval })
+                .count()
+        }
+    };
+    assert_eq!(person(&svc).await, 1);
+    assert!(
+        kernel
+            .approvals
+            .get(approval)
+            .unwrap()
+            .consumed_at
+            .is_some()
+    );
+    let file = kernel
+        .paths
+        .approvals_dir()
+        .join(format!("{approval}.json"));
+    drop(svc);
+    kernel.stop("test").await;
+
+    // The mark is lost.
+    let mut item: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    item["consumed_at"] = serde_json::Value::Null;
+    std::fs::write(&file, serde_json::to_vec(&item).unwrap()).unwrap();
+
+    let kernel = f.boot().await.unwrap();
+    let item = kernel.approvals.get(approval).unwrap();
+    assert_eq!(item.state, State::Approved, "{item:?}");
+    assert!(item.consumed_at.is_some());
+    assert_eq!(item.cancel_cause, None);
+    let svc = kernel.session_service.clone().unwrap();
+    assert_eq!(person(&svc).await, 1);
+    drop(svc);
+    kernel.stop("test").await;
+}
+
+/// `GET /v2/health`'s `safe_mode` for `case` (#311 review NOTE: F06 §3.2's
+/// shape, locked by a golden).
+fn health_golden(case: &str) -> Value {
+    let golden: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/health_safe_mode.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    golden[case].clone()
+}
+
+/// T04-12 (F07 §4.3): a safe-mode marker found at the start holds its
+/// service for step 13, and `/v2/health` reports `safe_mode` with it
+/// (F06 §3.2: after `stopped` and `audit_unwritable`, before `degraded`);
+/// a marker that cannot be read holds every critical service. Without
+/// one, nothing is held.
+#[tokio::test]
+async fn a_safe_mode_marker_at_start_holds_its_service() {
+    use andromeda_daemon::safe_mode::AtStart;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Normal);
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["safe_mode"], health_golden("inactive"));
+    kernel.stop("test").await;
+
+    let marker = f.kernel().join("safe-mode");
+    fs::write(
+        &marker,
+        r#"{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa","reason":"crash_loop",
+            "restarts":5,"window_seconds":300,"last_exit":{"code":1,"signal":null},
+            "generation":1,"good":1,"auto_rollback":null}"#,
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    assert_eq!(health["safe_mode"], health_golden("marker"));
+    kernel.stop("test").await;
+    assert!(marker.exists(), "the marker survives restarts");
+
+    fs::write(&marker, b"{ cut off").unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Held(None));
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    assert_eq!(health["safe_mode"], health_golden("unreadable"));
+    kernel.stop("test").await;
+}
+
+/// A rollback to generation 1 as T08-11's makes one at the start: a new
+/// generation (source `rollback`) with generation 1's content, made
+/// current and materialized.
+struct ToGood {
+    paths: andromeda_core::Paths,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl andromeda_daemon::safe_mode::Rollback for ToGood {
+    fn roll_back(
+        &self,
+        to: andromeda_core::GenerationId,
+        _: andromeda_daemon::safe_mode::Earlier,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::safe_mode::Outcome, String>,
+    > {
+        use andromeda_core::GenerationId;
+        use andromeda_harness::store::{GenerationStore, Manifest, Meta, Source};
+        use andromeda_harness::view::{Layout, switch_to};
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let store = GenerationStore::open(&self.paths.generations_dir()).unwrap();
+        let lock = store.lock().unwrap();
+        let current = store.pointers().unwrap().current.unwrap();
+        let generation = GenerationId::new(current.get() + 1).unwrap();
+        let target = store.manifest(to).unwrap();
+        store
+            .write(
+                &lock,
+                &Manifest {
+                    generation,
+                    factory_digest: target.factory_digest,
+                    entries: target.entries,
+                },
+                &Meta {
+                    generation,
+                    parent: Some(current),
+                    created_at: Utc::now(),
+                    source: Source::Rollback { to },
+                    proposer: "system".into(),
+                    session: None,
+                    tainted: false,
+                    classification: None,
+                    title: format!("roll back to generation {to}"),
+                    verify: None,
+                    factory_conflicts: Vec::new(),
+                    marked_good_at: None,
+                },
+            )
+            .unwrap();
+        store.set_current(&lock, generation).unwrap();
+        switch_to(&store, &lock, &Layout::of(&self.paths), generation).unwrap();
+        Box::pin(async move {
+            Ok(andromeda_daemon::safe_mode::Outcome::Verified {
+                generation,
+                lisa_health: true,
+            })
+        })
+    }
+}
+
+/// #311 review minor 1: the start's rollback comes before step 9, so the
+/// kernel runs the rules of the generation it rolled back to, never those
+/// of the one it left (here generation 2, whose policy does not even
+/// compile); and it does not end safe mode at step 8: the marker stays
+/// until step 13 reports LISA ready (`lisa_ready`). Adversarial: loading
+/// the rules before the rollback fails this start at step 9; deleting the
+/// marker at the start fails the health checks.
+#[tokio::test]
+async fn a_rollback_at_the_start_comes_before_the_rules() {
+    use andromeda_daemon::safe_mode::{AtStart, OnDisk, RollbackResult, load};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    write_generation(&f.home(), 2, "policy/99.toml", "this is not toml [");
+    let marker = f.kernel().join("safe-mode");
+    fs::write(
+        &marker,
+        r#"{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa","services":["lisa"],
+            "reason":"crash_loop","restarts":5,"window_seconds":300,
+            "last_exit":{"code":1,"signal":null},"generation":2,"good":1,"auto_rollback":null}"#,
+    )
+    .unwrap();
+    let rollback = ToGood {
+        paths,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let kernel = boot::boot_with(
+        &f.config,
+        f.env_as(f.me),
+        boot::StartRollback::With(&rollback),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rollback.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(kernel.held, AtStart::Recovered);
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(snapshot.generation.get(), 3, "the rules are generation 3's");
+    let OnDisk::Present(m) = load(&marker) else {
+        panic!("the marker stays until lisa.health passes")
+    };
+    let attempt = m.auto_rollback.unwrap();
+    assert_eq!(
+        (attempt.attempted_for, attempt.result, attempt.generation),
+        (2, RollbackResult::RolledBack, Some(3))
+    );
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    // Step 13: LISA is ready.
+    assert!(kernel.safe_mode.lisa_ready().await.unwrap());
+    assert!(!marker.exists());
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "ok");
+    assert_eq!(
+        f.kinds().last().map(String::as_str),
+        Some("safe_mode.cleared")
+    );
+    kernel.stop("test").await;
+}
+
+/// T08-11's gate for the start's fallback (T08 §4.10): answers as told,
+/// and counts what it was asked.
+#[derive(Default)]
+struct Gate {
+    allow: bool,
+    asked: std::sync::Mutex<Vec<andromeda_harness::change::Proposal>>,
+}
+
+impl Gate {
+    fn allowing() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            allow: true,
+            ..Self::default()
+        })
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+impl andromeda_harness::apply::FallbackGate for Gate {
+    fn auto_allowed(&self, proposal: &mut andromeda_harness::change::Proposal) -> bool {
+        assert_eq!(
+            proposal.proposer,
+            andromeda_harness::change::Submitter::System
+        );
+        self.asked.lock().unwrap().push(proposal.clone());
+        self.allow
+    }
+}
+
+/// T08's side of a test volume: the generation store, and where an apply
+/// writes, with `LISA_HOME` as `andromeda-init` and T11's preflight leave
+/// it.
+struct Store {
+    store: andromeda_harness::store::GenerationStore,
+    layout: andromeda_harness::apply::ApplyLayout,
+}
+
+impl Store {
+    fn of(f: &Fixture, paths: &andromeda_core::Paths) -> Self {
+        let lisa = paths.lisa_home();
+        fs::create_dir_all(&lisa).unwrap();
+        let gid = fs::metadata(&lisa).unwrap().gid();
+        andromeda_lisa::prepare_lisa_home(
+            &lisa,
+            &andromeda_lisa::Owners {
+                kernel_uid: f.me,
+                kernel_gid: gid,
+                harness_gid: gid,
+            },
+        )
+        .unwrap();
+        let groups = andromeda_harness::apply::Groups {
+            kernel: fs::metadata(paths.kernel_dir()).unwrap().gid(),
+            harness: gid,
+        };
+        Self {
+            store: andromeda_harness::store::GenerationStore::open(&paths.generations_dir())
+                .unwrap(),
+            layout: andromeda_harness::apply::ApplyLayout::of(paths, groups),
+        }
+    }
+
+    /// Apply `operations` on the current generation as `who` proposes them
+    /// (T08-5, T08-8), acknowledged as the daemon does once it has recorded
+    /// the activation. The generation it made.
+    fn change(&self, who: andromeda_harness::change::Submitter, operations: &[Value]) -> u64 {
+        use andromeda_harness::apply::{NoPackages, Request, acknowledge, apply};
+        use andromeda_harness::change::{ChangeRequest, Submitter, propose};
+        let mut request = serde_json::json!({
+            "base_generation": self.current(),
+            "title": "a change",
+            "rationale": "asked for",
+            "operations": operations,
+        });
+        if who == Submitter::Harness {
+            request["session"] = serde_json::json!(andromeda_core::SessionId::new());
+        }
+        let request: ChangeRequest = serde_json::from_value(request).unwrap();
+        let proposal = propose(&self.store, &self.layout.view, &request, who).unwrap();
+        let change = andromeda_core::ChangeId::new();
+        let applied = apply(
+            &self.store,
+            &self.layout,
+            &Request {
+                change: &change,
+                proposal: &proposal,
+                expected_digest: &proposal.digest,
+                tainted: false,
+                now: Utc::now(),
+            },
+            &NoPackages,
+        )
+        .unwrap();
+        acknowledge(&self.layout, &change).unwrap();
+        applied.generation.get()
+    }
+
+    fn current(&self) -> u64 {
+        self.store.pointers().unwrap().current.unwrap().get()
+    }
+
+    fn meta(&self, n: u64) -> andromeda_harness::store::Meta {
+        self.store
+            .meta(andromeda_core::GenerationId::new(n).unwrap())
+            .unwrap()
+    }
+
+    /// Apply journals left in `kernel/changes`: activations not acknowledged.
+    fn journals(&self) -> usize {
+        fs::read_dir(&self.layout.changes).map_or(0, |d| {
+            d.filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .join(andromeda_harness::apply::JOURNAL)
+                    .exists()
+            })
+            .count()
+        })
+    }
+}
+
+/// A `put` of `content` in a change request (T08 §4.5).
+fn put(domain: &str, path: &str, content: &[u8]) -> Value {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for chunk in content.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                b64.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                b64.push('=');
+            }
+        }
+    }
+    serde_json::json!({"op": "put", "domain": domain, "path": path, "mode": "0644", "content_b64": b64})
+}
+
+/// A `delete` in a change request (T08 §4.5).
+fn delete(domain: &str, path: &str) -> Value {
+    serde_json::json!({"op": "delete", "domain": domain, "path": path})
+}
+
+/// The `data` the fallback writes into its audit records (00 §8):
+/// `tests/golden/fallback_audit.json`, by kind.
+fn audit_golden(kind: &str) -> Value {
+    let golden: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/fallback_audit.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    golden[kind].clone()
+}
+
+/// `lisa` crash-looped on `generation`; no rollback tried yet.
+fn crash_loop_marker(f: &Fixture, generation: u64) {
+    fs::write(
+        f.kernel().join("safe-mode"),
+        format!(
+            r#"{{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa","services":["lisa"],
+                "reason":"crash_loop","restarts":5,"window_seconds":300,
+                "last_exit":{{"code":1,"signal":null}},"generation":{generation},"good":1,
+                "auto_rollback":null}}"#
+        ),
+    )
+    .unwrap();
+}
+
+fn safe_mode_marker(f: &Fixture) -> andromeda_daemon::safe_mode::Marker {
+    match andromeda_daemon::safe_mode::load(&f.kernel().join("safe-mode")) {
+        andromeda_daemon::safe_mode::OnDisk::Present(m) => *m,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// [`boot::boot`] with T08-11's fallback and `gate` in place of
+/// production's `AskFirst`.
+async fn boot_with_gate(f: &Fixture, gate: &std::sync::Arc<Gate>) -> Booted {
+    let gate = std::sync::Arc::clone(gate) as andromeda_daemon::fallback::Gate;
+    boot::boot_with(
+        &f.config,
+        f.env_as(f.me),
+        boot::StartRollback::Fallback(gate),
+    )
+    .await
+    .unwrap()
+}
+
+/// The audit record of `kind`, the last one.
+fn last_record(f: &Fixture, kind: &str) -> Value {
+    f.audit()
+        .into_iter()
+        .rev()
+        .find(|r| r["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind}"))
+}
+
+/// T04-12 part 2 (F07 §4.3 step 2, T08-11's `fallback_at_start`): `lisa`
+/// crash-looped on generation 2, the harness's, and generation 1 is good.
+/// The start falls back through T08-11 before step 9: generation 3 has
+/// generation 1's content (source `rollback`, proposed by the system),
+/// LISA's files included, and the rules are generation 3's (generation
+/// 2's do not compile). `generation.rolled_back` is audited and the
+/// journal acknowledged. Nothing has checked `lisa.health` yet, so the
+/// marker stays (`rolled_back`) until LISA is ready.
+///
+/// Then `lisa` crash-loops on generation 3, the fallback itself: no
+/// second fallback, from safe mode or from T08-11 asked directly
+/// (`NotMade`, nothing written, the gate not asked).
+///
+/// Adversarial: an adapter that skips the record or the acknowledgement
+/// leaves no `generation.rolled_back` or a journal; one that takes
+/// `AlreadyFellBack` for anything but `NotMade` fails the direct call.
+#[tokio::test]
+async fn a_crash_loop_on_a_harness_generation_falls_back_to_good_at_the_start() {
+    use andromeda_daemon::fallback::FallbackToGood;
+    use andromeda_daemon::safe_mode::{AtStart, Earlier, Outcome, Rollback, RollbackResult};
+    use andromeda_harness::change::Submitter;
+    use andromeda_harness::store::Source;
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    let generation = s.change(
+        Submitter::Harness,
+        &[
+            put("lisa", "skills/a/SKILL.md", b"two\n"),
+            put("andromeda", "policy/99.toml", b"this is not toml ["),
+        ],
+    );
+    assert_eq!(generation, 2);
+    let skill = paths.lisa_home().join("skills/a/SKILL.md");
+    assert_eq!(fs::read(&skill).unwrap(), b"two\n");
+    crash_loop_marker(&f, 2);
+
+    let gate = Gate::allowing();
+    let kernel = boot_with_gate(&f, &gate).await;
+    assert_eq!(kernel.held, AtStart::Recovered);
+    assert_eq!(gate.asked(), 1);
+    assert_eq!(s.current(), 3);
+    let meta = s.meta(3);
+    assert_eq!(
+        (meta.source, meta.proposer.as_str()),
+        (Source::Rollback { to: g(1) }, "system")
+    );
+    assert!(!skill.exists(), "generation 1 has no skill a");
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(snapshot.generation.get(), 3, "the rules are generation 3's");
+    let attempt = safe_mode_marker(&f).auto_rollback.unwrap();
+    assert_eq!(
+        (
+            attempt.attempted_for,
+            attempt.to,
+            attempt.result,
+            attempt.generation
+        ),
+        (2, 1, RollbackResult::RolledBack, Some(3))
+    );
+    let record = last_record(&f, "generation.rolled_back");
+    assert_eq!(record["generation"], 3);
+    assert_eq!(record["data"], audit_golden("generation.rolled_back"));
+    assert_eq!(s.journals(), 0, "acknowledged once audited");
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    assert!(kernel.safe_mode.lisa_ready().await.unwrap());
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "ok");
+    kernel.stop("test").await;
+
+    // `lisa` crash-loops on generation 3, the fallback to good.
+    crash_loop_marker(&f, 3);
+    let gate = Gate::allowing();
+    let kernel = boot_with_gate(&f, &gate).await;
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    assert_eq!(s.current(), 3);
+    assert_eq!(gate.asked(), 0);
+    let fallback = FallbackToGood::new(
+        paths.clone(),
+        kernel.audit.clone(),
+        std::sync::Arc::clone(&gate) as andromeda_daemon::fallback::Gate,
+    );
+    let outcome = fallback.roll_back(g(1), Earlier::default()).await.unwrap();
+    assert!(matches!(outcome, Outcome::NotMade(_)), "{outcome:?}");
+    assert_eq!((s.current(), gate.asked()), (3, 0));
+    kernel.stop("test").await;
+}
+
+/// A gate that allows after moving `current` to `to` under the store's
+/// lock: another activation between T08-11's reads and its lock.
+struct Moving {
+    paths: andromeda_core::Paths,
+    to: u64,
+}
+
+impl andromeda_harness::apply::FallbackGate for Moving {
+    fn auto_allowed(&self, _: &mut andromeda_harness::change::Proposal) -> bool {
+        let store =
+            andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir()).unwrap();
+        let lock = store.lock().unwrap();
+        store
+            .set_current(&lock, andromeda_core::GenerationId::new(self.to).unwrap())
+            .unwrap();
+        true
+    }
+}
+
+/// #467 review (Track B, 2026-12-14): should `current` move between
+/// T08-11's decision and its lock, the fallback makes nothing and safe
+/// mode is told so (`NotMade`, "current moved … nothing made"), not that a
+/// rollback failed: no generation, no journal, `current` as the other
+/// activation left it.
+#[tokio::test]
+async fn a_fallback_whose_current_moved_meanwhile_makes_nothing() {
+    use andromeda_daemon::fallback::FallbackToGood;
+    use andromeda_daemon::safe_mode::{Earlier, Outcome, Rollback};
+    use andromeda_harness::change::Submitter;
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    assert_eq!(
+        s.change(
+            Submitter::Harness,
+            &[put("lisa", "skills/a/SKILL.md", b"two\n")]
+        ),
+        2
+    );
+    assert_eq!(
+        s.change(
+            Submitter::Harness,
+            &[put("lisa", "skills/a/SKILL.md", b"three\n")]
+        ),
+        3
+    );
+    let kernel = f.boot().await.unwrap();
+    let fallback = FallbackToGood::new(
+        paths.clone(),
+        kernel.audit.clone(),
+        std::sync::Arc::new(Moving {
+            paths: paths.clone(),
+            to: 2,
+        }) as andromeda_daemon::fallback::Gate,
+    );
+    let outcome = fallback.roll_back(g(1), Earlier::default()).await.unwrap();
+    let Outcome::NotMade(why) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(
+        why.contains("current moved from generation 3 to 2") && why.contains("nothing made"),
+        "{why}"
+    );
+    assert_eq!(s.current(), 2, "as the other activation left it");
+    assert_eq!(s.journals(), 0);
+    assert_eq!(s.store.list().unwrap().into_iter().max(), Some(g(3)));
+    kernel.stop("test").await;
+}
+
+/// T04-12 part 2 (T08 §4.10, owner's decision via the coordinator): a
+/// fallback that needs a person changes nothing, `lisa` stays held, and
+/// the marker says why (`needs_person` with T08-11's `why`: the pending
+/// item). Production's start (`boot::boot`) asks with `AskFirst`: no
+/// change back is made unasked while V5–V12 and T02 cannot judge it.
+/// What the marker said before (`Earlier`) reaches T08-11: for the same
+/// generation again, or after a failed fallback, it makes nothing even
+/// when the gate allows. With a gate that allows, a generation the
+/// operator proposed on the way back still needs a person.
+///
+/// Adversarial: `boot` without T08-11 (`NoRollback`) records no attempt;
+/// `NeedsPerson` taken for `NotMade` loses the why; an adapter that drops
+/// `Earlier` makes the fallback.
+#[tokio::test]
+async fn a_fallback_that_needs_a_person_holds_lisa_and_says_why() {
+    use andromeda_daemon::fallback::FallbackToGood;
+    use andromeda_daemon::safe_mode::{AtStart, Earlier, Outcome, Rollback, RollbackResult};
+    use andromeda_harness::change::Submitter;
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    s.change(
+        Submitter::Harness,
+        &[put("lisa", "skills/a/SKILL.md", b"two\n")],
+    );
+    crash_loop_marker(&f, 2);
+
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    assert_eq!(s.current(), 2);
+    let attempt = safe_mode_marker(&f).auto_rollback.unwrap();
+    assert_eq!(
+        (
+            attempt.attempted_for,
+            attempt.to,
+            attempt.result,
+            attempt.generation
+        ),
+        (2, 1, RollbackResult::NeedsPerson, None)
+    );
+    let why = attempt.why.unwrap();
+    assert!(why.contains("without asking"), "{why}");
+    // The pending item, in `/v2/health` (#336 review blocker): with T08-11's
+    // why for the operator, without it for `viewer` (F06 §3.7).
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    assert_eq!(health["safe_mode"], health_golden("needs_person"));
+    let (_, viewed) = call(&kernel.viewer_router(), f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(viewed["status"], "safe_mode");
+    assert_eq!(viewed["safe_mode"], health_golden("needs_person_viewer"));
+    // `tool` gets the same allowlist (#336 re-review NOTE).
+    let (_, by_tool) = call(&router, f.me + 2, "GET", "/v2/health", "").await;
+    assert_eq!(by_tool["safe_mode"], health_golden("needs_person_viewer"));
+    let gate = Gate::allowing();
+    let fallback = FallbackToGood::new(
+        paths.clone(),
+        kernel.audit.clone(),
+        std::sync::Arc::clone(&gate) as andromeda_daemon::fallback::Gate,
+    );
+    for earlier in [
+        Earlier {
+            attempted_for: Some(g(2)),
+            failed: false,
+        },
+        Earlier {
+            attempted_for: Some(g(1)),
+            failed: true,
+        },
+    ] {
+        let outcome = fallback.roll_back(g(1), earlier).await.unwrap();
+        assert!(matches!(outcome, Outcome::NotMade(_)), "{outcome:?}");
+    }
+    assert_eq!((s.current(), gate.asked()), (2, 0));
+    kernel.stop("test").await;
+
+    // An operator's generation on the way back.
+    s.change(
+        Submitter::Operator,
+        &[put("lisa", "skills/b/SKILL.md", b"by a person\n")],
+    );
+    crash_loop_marker(&f, 3);
+    let gate = Gate::allowing();
+    let kernel = boot_with_gate(&f, &gate).await;
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    assert_eq!((s.current(), gate.asked()), (3, 0));
+    let attempt = safe_mode_marker(&f).auto_rollback.unwrap();
+    assert_eq!(attempt.result, RollbackResult::NeedsPerson);
+    let why = attempt.why.unwrap();
+    assert!(
+        why.contains("generation 3") && why.contains("operator"),
+        "{why}"
+    );
+    kernel.stop("test").await;
+}
+
+/// T04-12 part 2: T08-11 does not write over what LISA wrote and no scan
+/// has handled (`drift_pending`), so the drift scan runs first (T08-13).
+/// LISA's skill text is taken in as generation 3 (source `drift`, the
+/// harness's, tainted: nobody can tell here which sessions ran), audited
+/// (`drift.adopted`) and acknowledged; then T08-11 is asked again and
+/// falls back, as generation 4.
+///
+/// Adversarial: without the scan the fallback is not made (`failed`);
+/// an adoption not tainted, or not audited first, fails here.
+#[tokio::test]
+async fn a_fallback_takes_in_lisas_skill_text_first() {
+    use andromeda_daemon::safe_mode::{AtStart, RollbackResult};
+    use andromeda_harness::change::Submitter;
+    use andromeda_harness::store::Source;
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    s.change(
+        Submitter::Harness,
+        &[put("lisa", "skills/a/SKILL.md", b"two\n")],
+    );
+    let skill = paths.lisa_home().join("skills/a/SKILL.md");
+    fs::write(&skill, b"three, by lisa\n").unwrap();
+    crash_loop_marker(&f, 2);
+
+    let gate = Gate::allowing();
+    let kernel = boot_with_gate(&f, &gate).await;
+    assert_eq!(kernel.held, AtStart::Recovered);
+    assert_eq!(s.current(), 4);
+    let adopted = s.meta(3);
+    assert_eq!(
+        (adopted.source, adopted.proposer.as_str(), adopted.tainted),
+        (Source::Drift {}, "harness", true)
+    );
+    let entry = s
+        .store
+        .manifest(g(3))
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| e.path == "skills/a/SKILL.md")
+        .unwrap();
+    assert!(
+        matches!(entry.op, andromeda_harness::store::EntryOp::Put { size, .. } if size == 15),
+        "{entry:?}"
+    );
+    assert_eq!(s.meta(4).source, Source::Rollback { to: g(1) });
+    assert!(!skill.exists());
+    let kinds = f.kinds();
+    let at = |kind: &str| kinds.iter().rposition(|k| k == kind).unwrap();
+    assert!(at("drift.adopted") < at("generation.rolled_back"));
+    let record = last_record(&f, "drift.adopted");
+    assert_eq!(record["generation"], 3);
+    assert_eq!(record["data"], audit_golden("drift.adopted"));
+    assert_eq!(
+        last_record(&f, "generation.rolled_back")["data"]["previous"],
+        3
+    );
+    assert_eq!(s.journals(), 0);
+    let attempt = safe_mode_marker(&f).auto_rollback.unwrap();
+    assert_eq!(
+        (attempt.attempted_for, attempt.result, attempt.generation),
+        (2, RollbackResult::RolledBack, Some(4))
+    );
+    assert_eq!(gate.asked(), 2, "asked again after the scan");
+    kernel.stop("test").await;
+}
+
+/// #336 review minor 1: the start would refuse `good` (here its rules do
+/// not compile; in life, an image whose built-in rules or factory layer
+/// changed under its overlay), so the fallback is not made: nothing is
+/// written, T08-11 is not asked, the marker says why (`failed`), and the
+/// start goes on with the current generation, holding `lisa`. Adversarial:
+/// without the check the fallback makes generation 4 with those rules and
+/// this start fails at step 9, as would every start after it.
+#[tokio::test]
+async fn a_good_generation_the_start_would_refuse_is_not_gone_back_to() {
+    use andromeda_daemon::safe_mode::{AtStart, RollbackResult};
+    use andromeda_harness::change::Submitter;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    s.change(
+        Submitter::Harness,
+        &[put("andromeda", "policy/99.toml", b"this is not toml [")],
+    );
+    andromeda_harness::apply::mark_good(
+        &s.store,
+        andromeda_core::GenerationId::new(2).unwrap(),
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(
+        s.change(Submitter::Harness, &[delete("andromeda", "policy/99.toml")]),
+        3
+    );
+    crash_loop_marker(&f, 3);
+    let views = || {
+        fs::read_dir(paths.harness_views_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let gate = Gate::allowing();
+    let kernel = boot_with_gate(&f, &gate).await;
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    assert_eq!((s.current(), gate.asked()), (3, 0));
+    let attempt = safe_mode_marker(&f).auto_rollback.unwrap();
+    assert_eq!(
+        (attempt.attempted_for, attempt.to, attempt.result),
+        (3, 2, RollbackResult::Failed)
+    );
+    assert!(
+        attempt.failed_checks[0].contains("generation 2 would not start")
+            && attempt.failed_checks[0].contains("policy"),
+        "{:?}",
+        attempt.failed_checks
+    );
+    // Generation 2's view, made for the check, is gone: only the current one.
+    let left = views();
+    assert!(left.iter().all(|n| n.starts_with("000003")), "{left:?}");
+    kernel.stop("test").await;
+}
+
+/// Tripwire (#336 review NOTE): the running kernel does not roll back. A
+/// crash loop under step 13 on a generation that is not good records no
+/// attempt (`safe_mode.entered{rollback: null}`), and the next start
+/// decides. When T04-11 part 2 gives step 13 a real rollback this fails:
+/// first fix #311's two latent bugs (T04-11 in T04 §7): a verified running
+/// rollback deletes the whole marker, even with another service in it; and
+/// a running `Verified { lisa_health: false }` leaves `rolled_back` with
+/// nothing to end it (`lisa_ready` is only called after a start).
+#[tokio::test]
+async fn the_running_kernel_does_not_roll_back_yet() {
+    use andromeda_harness::change::Submitter;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    s.change(
+        Submitter::Harness,
+        &[put("lisa", "skills/a/SKILL.md", b"two\n")],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    kernel.config.supervisor.crash_loop_max_restarts = 2;
+    kernel.config.supervisor.restart_backoff_ms = vec![10];
+    let helper = StepHelper::new(5);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    wait_until("safe_mode.entered", || {
+        f.kinds().iter().any(|k| k == "safe_mode.entered")
+    })
+    .await;
+    let entered = last_record(&f, "safe_mode.entered");
+    assert_eq!(
+        (&entered["data"]["generation"], &entered["data"]["good"]),
+        (&Value::from(2), &Value::from(1))
+    );
+    assert_eq!(entered["data"]["rollback"], Value::Null);
+    kernel.supervisor.as_ref().unwrap().stop_all().await;
+    assert_eq!(safe_mode_marker(&f).auto_rollback, None);
+    assert_eq!(s.current(), 2);
+    kernel.stop("test").await;
+}
+
+/// A helper for step 13's tests: records every spawn; each process starts
+/// and exits with 1 after `after` (or when signalled).
+struct StepHelper {
+    spawns: std::sync::Mutex<Vec<andromeda_executor::proto::SpawnRequest>>,
+    after: std::time::Duration,
+}
+
+impl StepHelper {
+    fn new(after_ms: u64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            spawns: std::sync::Mutex::new(Vec::new()),
+            after: std::time::Duration::from_millis(after_ms),
+        })
+    }
+
+    fn spawned(&self) -> Vec<andromeda_executor::proto::SpawnRequest> {
+        self.spawns.lock().unwrap().clone()
+    }
+}
+
+impl andromeda_daemon::supervisor::Launch for StepHelper {
+    fn spawn(
+        &self,
+        request: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::supervisor::ServiceProcess, String>,
+    > {
+        use andromeda_daemon::supervisor::{ExitInfo, ServiceEvent, ServiceProcess};
+        self.spawns.lock().unwrap().push(request);
+        let after = self.after;
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let (signals, mut signal_rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = tx.send(ServiceEvent::Started { pid: Some(7) }).await;
+                tokio::select! {
+                    () = tokio::time::sleep(after) => {}
+                    _ = signal_rx.recv() => {}
+                }
+                let _ = tx
+                    .send(ServiceEvent::Exited(ExitInfo {
+                        code: Some(1),
+                        signal: None,
+                        oom_kill: false,
+                    }))
+                    .await;
+            });
+            Ok(ServiceProcess {
+                events: rx,
+                signals,
+            })
+        })
+    }
+}
+
+/// Steps 10–11 for the tests: a new token for every start, counted.
+struct Tokens {
+    issued: std::sync::atomic::AtomicUsize,
+    revoked: std::sync::atomic::AtomicUsize,
+    extra: Vec<(String, String)>,
+}
+
+impl andromeda_daemon::gateway::LisaEnvSource for Tokens {
+    fn for_next_start(
+        &self,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::gateway::LisaEnv, andromeda_daemon::gateway::LisaEnvError>,
+    > {
+        let n = self
+            .issued
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let mut set = vec![("ANTHROPIC_API_KEY".to_owned(), format!("token-{n}"))];
+        set.extend(self.extra.iter().cloned());
+        Box::pin(async move {
+            Ok(andromeda_daemon::gateway::LisaEnv {
+                set,
+                unset: vec!["OPENAI_ORG_ID".into()],
+                web_token: "ab".repeat(32),
+            })
+        })
+    }
+
+    fn revoke(&self) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
+        self.revoked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// T11 §4.2.4's preflight for the tests (no LISA is installed here):
+/// passes, or fails with the reason given.
+struct Preflight(Option<&'static str>);
+
+impl andromeda_daemon::start::LisaPreflight for Preflight {
+    fn check(
+        &self,
+        _paths: &andromeda_core::Paths,
+    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
+        let out = self.0.map_or(Ok(()), |why| Err(why.to_owned()));
+        Box::pin(async move { out })
+    }
+}
+
+fn passes() -> std::sync::Arc<dyn andromeda_daemon::start::LisaPreflight> {
+    std::sync::Arc::new(Preflight(None))
+}
+
+fn tokens(extra: &[(&str, &str)]) -> std::sync::Arc<Tokens> {
+    std::sync::Arc::new(Tokens {
+        issued: std::sync::atomic::AtomicUsize::new(0),
+        revoked: std::sync::atomic::AtomicUsize::new(0),
+        extra: extra
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    })
+}
+
+async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// T04-6 part 2 (step 13): the supervisor starts the built-in `lisa` as
+/// the harness account (T11 §4.2.2), with T11 §4.2.3's environment built
+/// for **each** start from a token steps 10–11 issue anew (the first
+/// start's token is not the second's), only the gateway as its network,
+/// and never anything inherited.
+#[tokio::test]
+async fn step_13_starts_lisa_with_a_new_environment_for_each_start() {
+    use andromeda_executor::proto::Account;
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    let source = tokens(&[]);
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: std::sync::Arc::clone(&source)
+            as std::sync::Arc<dyn andromeda_daemon::gateway::LisaEnvSource>,
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    let helper = StepHelper::new(50);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    wait_until("two starts of lisa", || helper.spawned().len() >= 2).await;
+    let spawns = helper.spawned();
+    let first = &spawns[0];
+    assert_eq!(first.label, "service:lisa");
+    assert_eq!(first.account, Account::Harness);
+    assert_eq!(first.network, andromeda_core::NetworkNeed::GatewayOnly);
+    assert_eq!(first.args[first.args.len() - 1], "--no-idle");
+    assert_eq!(first.env["ANTHROPIC_API_KEY"], "token-1");
+    assert_eq!(first.env["LISA_WEB_TOKEN"], "ab".repeat(32));
+    assert_eq!(first.env["LISA_PORT"], "5757");
+    assert!(!first.env.contains_key("NODE_OPTIONS"));
+    assert_eq!(spawns[1].env["ANTHROPIC_API_KEY"], "token-2", "a new token");
+    let status = kernel.supervisor.as_ref().unwrap().status();
+    assert!(status.iter().any(|s| s.name == "lisa" && s.critical));
+    kernel.supervisor.as_ref().unwrap().stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// Step 13 spawns through step 7's link: with no helper connected, `lisa`
+/// waits for one (the longest backoff, not counted toward a crash loop),
+/// and the wait is audited once, not at every backoff.
+#[tokio::test]
+async fn step_13_waits_for_a_helper() {
+    use andromeda_daemon::supervisor::ServiceState;
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    assert!(kernel.helper.current().is_none());
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    // Waits come every 10 ms here; they are audited once per reason.
+    kernel.config.supervisor.restart_backoff_ms = vec![10];
+    kernel.start_services();
+    let supervisor = kernel.supervisor.clone().expect("the supervisor runs");
+    let waiting = || {
+        supervisor.status().into_iter().find(|s| {
+            s.name == "lisa"
+                && s.state == ServiceState::Backoff
+                && s.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("no privileged helper is connected"))
+        })
+    };
+    wait_until("lisa waits for the helper", || waiting().is_some()).await;
+    assert_eq!(waiting().unwrap().restarts_in_window, 0, "not a crash");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let waits = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "service.restarted")
+        .count();
+    assert_eq!(waits, 1, "one record for the wait, not one per backoff");
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// During an emergency stop (T04 §4.3) every service is registered
+/// `stopped` and the resume starts it; a service safe mode holds (T04-12)
+/// is registered `failed`, never started, and an operator's restart starts
+/// it (F07 §3.3, F07-A3). A service that comes after a held one keeps its
+/// place in the set.
+#[tokio::test]
+async fn step_13_registers_what_a_stop_or_safe_mode_holds() {
+    use andromeda_daemon::supervisor::{HELD_DETAIL, STOPPED_DETAIL, ServiceState};
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[(
+            "services/web.toml",
+            "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\nafter = [\"lisa\"]\n",
+        )],
+    );
+
+    fs::write(f.kernel().join("stopped"), b"{}").unwrap();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    let helper = StepHelper::new(60_000);
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().expect("registered while stopped");
+    let state = |name: &str| {
+        let s = supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap();
+        (s.state, s.detail.unwrap_or_default())
+    };
+    wait_until("both stopped", || {
+        state("lisa") == (ServiceState::Stopped, STOPPED_DETAIL.into())
+            && state("web") == (ServiceState::Stopped, STOPPED_DETAIL.into())
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(helper.spawned().is_empty(), "nothing starts during a stop");
+    // Not even a restart: it waits for the resume, not counted.
+    assert!(supervisor.restart("lisa").await.is_some());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        helper.spawned().is_empty(),
+        "a restart waits for the resume"
+    );
+    let _ = kernel
+        .emergency
+        .resume(andromeda_core::Principal::Operator, chrono::Utc::now())
+        .await;
+    wait_until("the resume starts them", || !helper.spawned().is_empty()).await;
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+
+    fs::write(
+        f.kernel().join("safe-mode"),
+        r#"{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa","reason":"crash_loop",
+            "restarts":5,"window_seconds":300,"last_exit":null,"generation":1,"good":1,
+            "auto_rollback":null}"#,
+    )
+    .unwrap();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    let helper = StepHelper::new(60_000);
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let state = |name: &str| {
+        let s = supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap();
+        (s.state, s.detail.unwrap_or_default())
+    };
+    wait_until("lisa held", || {
+        state("lisa") == (ServiceState::Failed, HELD_DETAIL.into())
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(helper.spawned().is_empty(), "held, and web waits for lisa");
+    // F07-A3: an operator's restart reaches the held service.
+    assert!(supervisor.restart("lisa").await.is_some());
+    wait_until("the restart starts lisa", || {
+        helper.spawned().iter().any(|s| s.label == "service:lisa")
+    })
+    .await;
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// T04-8 on step 13: a stop stops every service (and LISA's token goes);
+/// the resume starts again what the stop stopped, never a critical service
+/// safe mode holds at the time of the resume (F07 §6).
+#[tokio::test]
+async fn a_stop_stops_the_services_and_the_resume_starts_them_unless_held() {
+    use andromeda_core::Principal;
+    use andromeda_daemon::supervisor::ServiceState;
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[(
+            "services/web.toml",
+            "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+        )],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    let source = tokens(&[]);
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: std::sync::Arc::clone(&source) as _,
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let state = |name: &str| {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .state
+    };
+    let spawned = |label: &str| helper.spawned().iter().filter(|s| s.label == label).count();
+    wait_until("both started", || {
+        spawned("service:lisa") == 1 && spawned("service:web") == 1
+    })
+    .await;
+
+    let now = chrono::Utc::now();
+    // No helper is connected here (the test's helper only spawns): the
+    // stop takes effect but cannot say the agents were killed.
+    let stopped = kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), now)
+        .await;
+    let Err(andromeda_daemon::stop::StopError::Incomplete { failures, .. }) = stopped else {
+        panic!("{stopped:?}")
+    };
+    assert!(failures.get("kill_agents").is_some(), "{failures}");
+    assert!(kernel.stopped.load(std::sync::atomic::Ordering::SeqCst));
+    wait_until("both stopped", || {
+        state("lisa") == ServiceState::Stopped && state("web") == ServiceState::Stopped
+    })
+    .await;
+    let revoked = || source.revoked.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(revoked() >= 1, "LISA's token goes with LISA (T11 §4.2.2)");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!((spawned("service:lisa"), spawned("service:web")), (1, 1));
+    let _ = kernel.emergency.resume(Principal::Operator, now).await;
+    wait_until("both again", || {
+        spawned("service:lisa") == 2 && spawned("service:web") == 2
+    })
+    .await;
+
+    // Safe mode entered for lisa while stopped: the resume leaves it.
+    let _ = kernel
+        .emergency
+        .stop(Principal::Operator, Some("again".into()), now)
+        .await;
+    wait_until("stopped again", || state("lisa") == ServiceState::Stopped).await;
+    enter_safe_mode_for_lisa(&kernel, now).await;
+    let _ = kernel.emergency.resume(Principal::Operator, now).await;
+    wait_until("web again", || spawned("service:web") == 3).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        spawned("service:lisa"),
+        2,
+        "held by safe mode at the resume"
+    );
+    // Listed as held, with why (#314 re-review), not as merely stopped.
+    wait_until("lisa held", || {
+        supervisor
+            .status()
+            .into_iter()
+            .any(|s| s.name == "lisa" && s.state == ServiceState::Failed)
+    })
+    .await;
+    let lisa = supervisor
+        .status()
+        .into_iter()
+        .find(|s| s.name == "lisa")
+        .unwrap();
+    assert_eq!(
+        lisa.detail.as_deref(),
+        Some(andromeda_daemon::supervisor::HELD_DETAIL)
+    );
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// #314 re-review: a service that only waits for one it comes after is
+/// stopped by the stop and comes back with the resume (waiting again),
+/// not left stopped until someone restarts it.
+#[tokio::test]
+async fn a_service_waiting_on_its_dependency_comes_back_after_a_resume() {
+    use andromeda_daemon::supervisor::{STOPPED_DETAIL, WAITING_PREFIX};
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[(
+            "services/api.toml",
+            "schema = 1\nname = \"api\"\naccount = \"tool\"\nargv = [\"/usr/bin/api\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\nafter = [\"lisa\"]\n",
+        )],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    // lisa runs but is never ready (no HTTP here): api waits for it.
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let api = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "api")
+            .unwrap()
+            .detail
+            .unwrap_or_default()
+    };
+    wait_until("api waits", || api().starts_with(WAITING_PREFIX)).await;
+    let now = chrono::Utc::now();
+    let _ = kernel
+        .emergency
+        .stop(
+            andromeda_core::Principal::Operator,
+            Some("test".into()),
+            now,
+        )
+        .await;
+    wait_until("api stopped", || !api().starts_with(WAITING_PREFIX)).await;
+    let _ = kernel
+        .emergency
+        .resume(andromeda_core::Principal::Operator, now)
+        .await;
+    wait_until("api waits again", || api().starts_with(WAITING_PREFIX)).await;
+    assert_ne!(api(), STOPPED_DETAIL);
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// #320 re-review: the supervisor asks the kernel's requests whether an
+/// emergency stop is in force (an exit then is the stop's, not a crash:
+/// its `kill_all{tool}` ends the generation's tool services before it
+/// stops them). They answer with the stop's own flag.
+#[tokio::test]
+async fn the_kernels_requests_answer_with_the_stops_flag() {
+    use andromeda_daemon::supervisor::ServiceRequests as _;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let requests = andromeda_daemon::start::KernelRequests {
+        basic: andromeda_daemon::supervisor::BasicRequests {
+            path: "/usr/bin".into(),
+            network: andromeda_core::NetworkNeed::None,
+            require: andromeda_executor::proto::Requirements {
+                landlock: false,
+                seccomp: false,
+                cgroup: false,
+            },
+        },
+        paths: kernel.paths.clone(),
+        lisa: tokens(&[]),
+        preflight: passes(),
+        stopped: std::sync::Arc::clone(&kernel.stopped),
+        posture: std::sync::Arc::new(|| {
+            std::sync::Arc::new(andromeda_daemon::kernel::pending_posture(chrono::Utc::now()))
+        }),
+        hidden: std::sync::Arc::default(),
+        egress: None,
+        issued: andromeda_daemon::start::HarnessIssued::default(),
+    };
+    assert!(!requests.stopping());
+    let now = chrono::Utc::now();
+    let _ = kernel
+        .emergency
+        .stop(
+            andromeda_core::Principal::Operator,
+            Some("test".into()),
+            now,
+        )
+        .await;
+    assert!(requests.stopping());
+    let _ = kernel
+        .emergency
+        .resume(andromeda_core::Principal::Operator, now)
+        .await;
+    assert!(!requests.stopping());
+    kernel.stop("test").await;
+}
+
+/// Safe mode entered for `lisa` (as its crash loop would), no rollback.
+async fn enter_safe_mode_for_lisa(kernel: &Booted, now: chrono::DateTime<chrono::Utc>) {
+    let failure = andromeda_daemon::supervisor::CriticalFailure {
+        service: "lisa".into(),
+        restarts: 5,
+        window_seconds: 300,
+        last_exit: None,
+        reason: "test".into(),
+    };
+    let generations = andromeda_daemon::safe_mode::Generations {
+        current: kernel.generation,
+        good: Some(kernel.generation),
+        rolled_back_to: None,
+    };
+    kernel
+        .safe_mode
+        .enter(
+            &failure,
+            generations,
+            &andromeda_daemon::safe_mode::NoRollback,
+            now,
+        )
+        .await
+        .unwrap();
+}
+
+/// T11 §4.2.4 P1: a LISA that is not the locked version is `failed` at
+/// once with the reason, audited, never spawned and not retried (not a
+/// crash loop, so not safe mode).
+#[tokio::test]
+async fn a_lisa_that_fails_preflight_is_failed_and_not_retried() {
+    use andromeda_daemon::supervisor::ServiceState;
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = std::sync::Arc::new(Preflight(Some(
+        "preflight P1: expected LISA 0.34.0, found LISA 0.33.0",
+    )));
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    let helper = StepHelper::new(50);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let lisa = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "lisa")
+            .unwrap()
+    };
+    wait_until("lisa failed", || lisa().state == ServiceState::Failed).await;
+    assert!(lisa().detail.unwrap().contains("P1"));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(helper.spawned().is_empty(), "never spawned");
+    assert_eq!(lisa().restarts_in_window, 0);
+    let exited: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "service.exited")
+        .collect();
+    assert_eq!(exited.len(), 1);
+    assert_eq!(exited[0]["data"]["next"], "failed");
+    assert!(
+        exited[0]["data"].get("safe_mode").is_none(),
+        "not safe mode"
+    );
+    assert!(!f.kernel().join("safe-mode").exists());
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// F07 §4.3 under step 13: a critical service's crash loop writes the
+/// safe-mode marker and `/v2/health` says `safe_mode` (#314 review).
+#[tokio::test]
+async fn a_critical_crash_loop_under_step_13_enters_safe_mode() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    kernel.config.supervisor.crash_loop_max_restarts = 2;
+    kernel.config.supervisor.restart_backoff_ms = vec![10];
+    // Every start exits (code 1) before it is ready.
+    let helper = StepHelper::new(5);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let marker = f.kernel().join("safe-mode");
+    wait_until("the marker", || marker.exists()).await;
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["safe_mode"]["service"], "lisa");
+    kernel.supervisor.as_ref().unwrap().stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// LISA waits for the gateway (steps 10–11) without counting crashes, and
+/// is never started with an environment T11 refuses (here one carrying
+/// `NODE_OPTIONS`): that attempt fails and counts.
+#[tokio::test]
+async fn lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment() {
+    use andromeda_daemon::supervisor::ServiceState;
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    let helper = StepHelper::new(50);
+    // A gateway that cannot issue a token (the stub).
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart::unavailable();
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let lisa = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "lisa")
+            .unwrap()
+    };
+    wait_until("lisa to wait", || lisa().state == ServiceState::Backoff).await;
+    assert!(
+        lisa().detail.unwrap_or_default().contains("gateway"),
+        "{:?}",
+        lisa().detail
+    );
+    assert_eq!(lisa().restarts_in_window, 0, "not a crash");
+    assert_eq!(helper.spawned().len(), 0);
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[("NODE_OPTIONS", "--require /tmp/x.js")]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let lisa = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "lisa")
+            .unwrap()
+    };
+    wait_until("a counted failure", || lisa().restarts_in_window >= 1).await;
+    assert!(
+        lisa().detail.unwrap_or_default().contains("refused"),
+        "{:?}",
+        lisa().detail
+    );
+    assert_eq!(helper.spawned().len(), 0, "never started");
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// The generation's own services start too, with no network; one that does
+/// not parse is left out, and `lisa` still starts.
+#[tokio::test]
+async fn step_13_starts_the_generations_services() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        // Sorted by path, as a manifest must be.
+        &[
+            ("services/broken.toml", "this is not toml ["),
+            (
+                "services/web.toml",
+                "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+                 cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+            ),
+        ],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    assert!(f.home().join("harness/services/web.toml").exists());
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    wait_until("both", || helper.spawned().len() >= 2).await;
+    let spawns = helper.spawned();
+    let web = spawns.iter().find(|s| s.label == "service:web").unwrap();
+    assert_eq!(web.network, andromeda_core::NetworkNeed::None);
+    assert!(spawns.iter().any(|s| s.label == "service:lisa"));
+    let names: Vec<String> = kernel
+        .supervisor
+        .as_ref()
+        .unwrap()
+        .status()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    kernel.supervisor.as_ref().unwrap().stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// T06 §4.14: a tool service hides every personal mount there is when it
+/// spawns; when the posture has one that a running tool service's spawn did
+/// not hide, that service is restarted (`posture_changed`) and its new
+/// spawn hides it. `lisa` (its profile hides nothing) is left running; a
+/// change that brings no unhidden mount (a re-evaluation listing every
+/// mount as new, a mount that went and came back) restarts nothing; a
+/// stopped service stays stopped.
+#[tokio::test]
+async fn personal_mounts_are_hidden_and_new_ones_restart_tool_services() {
+    use andromeda_daemon::posture::PostureChange;
+    use andromeda_runtime::sessions::KernelContext as _;
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[(
+            "services/web.toml",
+            "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+        )],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let spawns = |label: &str| -> Vec<andromeda_executor::proto::SpawnRequest> {
+        helper
+            .spawned()
+            .into_iter()
+            .filter(|s| s.label == label)
+            .collect()
+    };
+    wait_until("both", || {
+        spawns("service:lisa").len() == 1 && spawns("service:web").len() == 1
+    })
+    .await;
+    assert!(
+        spawns("service:web")[0].hidden_paths.is_empty(),
+        "no personal mount yet"
+    );
+
+    // The posture moves to one with a personal mount (as step 7 does it:
+    // the context first, then the change).
+    let mounted = |paths: &[&str]| {
+        let mut snapshot = (*kernel.context.snapshot()).clone();
+        let mut posture = (*snapshot.posture).clone();
+        posture.personal_mounts = paths.iter().map(std::path::PathBuf::from).collect();
+        snapshot.posture = std::sync::Arc::new(posture);
+        let posture = std::sync::Arc::clone(&snapshot.posture);
+        kernel.context.replace(snapshot);
+        Some(PostureChange {
+            posture,
+            digest: "d".into(),
+            new_personal_mounts: paths.iter().map(std::path::PathBuf::from).collect(),
+        })
+    };
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let watcher = andromeda_daemon::start::restart_on_new_mounts(
+        rx,
+        std::sync::Arc::clone(&supervisor),
+        std::sync::Arc::clone(&kernel.hidden_at_spawn),
+        std::time::Duration::from_millis(20),
+    );
+    tx.send_replace(mounted(&["/home/user"]));
+    wait_until("web again", || spawns("service:web").len() == 2).await;
+    assert_eq!(
+        spawns("service:web")[1].hidden_paths,
+        [std::path::PathBuf::from("/home/user")],
+        "the new spawn hides it"
+    );
+    assert_eq!(
+        spawns("service:lisa").len(),
+        1,
+        "lisa's profile hides nothing"
+    );
+    let restarts = || {
+        f.audit()
+            .into_iter()
+            .filter(|r| {
+                r["kind"] == "service.restarted" && r["data"]["reason"] == "posture_changed"
+            })
+            .count()
+    };
+    assert_eq!(restarts(), 1);
+
+    // Every mount listed as new again, the mount gone and back: nothing.
+    tx.send_replace(mounted(&["/home/user"]));
+    tx.send_replace(mounted(&[]));
+    tx.send_replace(mounted(&["/home/user"]));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(spawns("service:web").len(), 2, "already hidden");
+    assert_eq!(restarts(), 1);
+
+    // Stopped services stay stopped.
+    supervisor.stop_all().await;
+    let spawned = helper.spawned().len();
+    tx.send_replace(mounted(&["/home/user", "/home/other"]));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        helper.spawned().len(),
+        spawned,
+        "a stopped service stays so"
+    );
+    watcher.abort();
+    kernel.stop("test").await;
+}
+
+/// Each spawn requires every isolation mechanism the helper reports, and
+/// nothing it does not have.
+#[test]
+fn a_spawn_requires_what_the_helper_reports() {
+    use andromeda_daemon::start::{missing, require_reported};
+    use andromeda_executor::proto::{HelloOk, Requirements};
+    let mut wire: Value = serde_json::from_str(include_str!(
+        "../../andromeda-executor/tests/golden/hello_ok.json"
+    ))
+    .unwrap();
+    wire.as_object_mut().unwrap().remove("type");
+    let hello: HelloOk = serde_json::from_value(wire).unwrap();
+    let mut caps = *hello.capabilities.unwrap();
+    caps.landlock.fs = true;
+    caps.seccomp.available = true;
+    caps.cgroup.delegated = true;
+    let all = Requirements {
+        landlock: true,
+        seccomp: true,
+        cgroup: true,
+    };
+    assert_eq!(andromeda_daemon::start::requirements(&caps), all);
+    caps.landlock.fs = false;
+    caps.seccomp.available = false;
+    caps.cgroup.delegated = false;
+    let none = Requirements {
+        landlock: false,
+        seccomp: false,
+        cgroup: false,
+    };
+    assert_eq!(andromeda_daemon::start::requirements(&caps), none);
+
+    // Through the link (#320 review: fail closed): never less than step
+    // 13's floor, the handshake or the current report; a push that
+    // withdraws everything takes nothing away, and the spawn waits for
+    // what is no longer reported.
+    let some = Requirements {
+        landlock: true,
+        seccomp: true,
+        cgroup: false,
+    };
+    let mut withdrawn = caps.clone();
+    withdrawn.landlock.fs = false;
+    withdrawn.seccomp.available = false;
+    withdrawn.cgroup.delegated = false;
+    let mut handshake = caps.clone();
+    handshake.landlock.fs = true;
+    handshake.seccomp.available = true;
+    handshake.cgroup.delegated = true;
+    assert_eq!(
+        require_reported(some, Some(&handshake), Some(&withdrawn)),
+        all
+    );
+    assert_eq!(require_reported(none, None, Some(&withdrawn)), none);
+    assert_eq!(require_reported(some, None, None), some);
+    assert_eq!(
+        missing(all, &withdrawn),
+        ["landlock", "seccomp", "cgroup"],
+        "the spawn waits for them"
+    );
+    assert!(missing(all, &handshake).is_empty(), "all reported");
+}
+
+/// Serves `kernel` until the returned sender is used; waits for the
+/// control socket.
+async fn serving(
+    f: &Fixture,
+    kernel: Booted,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), StartupFailure>>,
+) {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(kernel.serve(async {
+        let _ = stopped.await;
+    }));
+    for _ in 0..200 {
+        if f.control().exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    (stop, served)
+}
+
+/// Startup step 14's other two parts (T04 §4.3, #325 review blocker 1):
+/// once the scheduler has started, the pid file (`Paths::pid_file`, the
+/// process's pid, 0644 for doctor's offline branch; a stale one replaced),
+/// then `READY=1` to `$NOTIFY_SOCKET` as one datagram, sent once; the pid
+/// file is removed at shutdown.
+#[tokio::test]
+async fn step_14_writes_the_pid_file_and_notifies_readiness_once() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let pid_file = kernel.paths.pid_file();
+    assert_eq!(pid_file, f.dir.path().join("run/andromedad.pid"));
+    fs::create_dir_all(pid_file.parent().unwrap()).unwrap();
+    fs::write(&pid_file, "999999\n").unwrap();
+    let notify = f.dir.path().join("notify.sock");
+    let listener = std::os::unix::net::UnixDatagram::bind(&notify).unwrap();
+    listener
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    kernel.notify_socket = Some(notify.into_os_string());
+    let (stop, served) = serving(&f, kernel).await;
+    let (listener, ready) = tokio::task::spawn_blocking(move || {
+        let mut buf = [0_u8; 64];
+        let n = listener.recv(&mut buf).expect("READY=1 sent");
+        (listener, buf[..n].to_vec())
+    })
+    .await
+    .unwrap();
+    assert_eq!(ready, b"READY=1");
+    // Written before it: this process's pid, readable by an operator.
+    assert_eq!(
+        fs::read_to_string(&pid_file).unwrap(),
+        format!("{}\n", std::process::id())
+    );
+    assert_eq!(fs::metadata(&pid_file).unwrap().mode() & 0o777, 0o644);
+    let (status, _) = get(&f.control(), "/v2/health").await;
+    assert_eq!(status, 200);
+
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    assert!(!pid_file.exists(), "removed at shutdown");
+    listener.set_nonblocking(true).unwrap();
+    let mut buf = [0_u8; 64];
+    assert_eq!(
+        listener.recv(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "READY=1 is sent once"
+    );
+}
+
+/// Step 14 has no failure of its own (T04 §4.3's table; the failure
+/// injection of T04 §8): a pid file that cannot be written (a directory
+/// where it goes) and a `$NOTIFY_SOCKET` nobody listens on are logged, and
+/// the kernel serves and shuts down as ever, leaving what was there.
+#[tokio::test]
+async fn step_14_goes_on_without_its_pid_file_or_notify_socket() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let pid_file = kernel.paths.pid_file();
+    fs::create_dir_all(pid_file.join("in-the-way")).unwrap();
+    kernel.notify_socket = Some(f.dir.path().join("nobody.sock").into_os_string());
+    let (stop, served) = serving(&f, kernel).await;
+    let (status, health) = get(&f.control(), "/v2/health").await;
+    assert_eq!(status, 200, "{health}");
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    assert!(pid_file.join("in-the-way").is_dir(), "left as it was");
+    assert_eq!(
+        f.kinds().last().map(String::as_str),
+        Some("daemon.stopping")
+    );
+}
+
+/// `$NOTIFY_SOCKET` as `sd_notify` reads it: unset or empty, nothing is
+/// sent; a path that is not absolute is refused; `@name` is an abstract
+/// address, which only Linux has.
+#[test]
+fn notify_socket_forms() {
+    use andromeda_daemon::ready::notify_ready;
+    use std::ffi::OsStr;
+    assert!(!notify_ready(None).unwrap(), "unset: nothing sent");
+    assert!(
+        !notify_ready(Some(OsStr::new(""))).unwrap(),
+        "empty: nothing sent"
+    );
+    assert_eq!(
+        notify_ready(Some(OsStr::new("relative.sock")))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let name = format!("andromeda-test-{}", uuid::Uuid::new_v4());
+    let target = format!("@{name}");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::net::SocketAddrExt as _;
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = std::os::unix::net::UnixDatagram::bind_addr(&addr).unwrap();
+        listener
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        assert!(notify_ready(Some(OsStr::new(&target))).unwrap());
+        let mut buf = [0_u8; 64];
+        let n = listener.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(
+        notify_ready(Some(OsStr::new(&target))).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+/// #340 follow-up (T04 §4.9): a service parked by an emergency stop comes
+/// back only with the resume. A reload during the stop installs a
+/// replaced service's new manifest and registers a new service parked
+/// `stopped`, starting neither; the resume starts both, the replaced one
+/// with its new manifest.
+#[tokio::test]
+async fn a_reload_during_a_stop_leaves_its_services_for_the_resume() {
+    use andromeda_core::Principal;
+    use andromeda_daemon::supervisor::{Installed, STOPPED_DETAIL, ServiceState};
+    let web = |program: &str| {
+        format!(
+            "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"{program}\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\n"
+        )
+    };
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(&f.home(), 2, &[("services/web.toml", &web("/usr/bin/web"))]);
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let row = |name: &str| {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+    };
+    let spawns = |label: &str| -> Vec<String> {
+        helper
+            .spawned()
+            .iter()
+            .filter(|s| s.label == label)
+            .map(|s| s.program.clone())
+            .collect()
+    };
+    wait_until("web started", || spawns("service:web").len() == 1).await;
+    let now = chrono::Utc::now();
+    let _ = kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), now)
+        .await;
+    wait_until("web stopped", || row("web").state == ServiceState::Stopped).await;
+
+    let parse = |name: &str, text: &str| {
+        andromeda_harness::ServiceManifest::parse(
+            &format!("harness/services/{name}.toml"),
+            text,
+            andromeda_harness::ServiceSource::Generation,
+        )
+        .unwrap()
+    };
+    let new_web = parse("web", &web("/usr/bin/web-2"));
+    let fresh = parse(
+        "fresh",
+        &web("/usr/bin/fresh").replace("\"web\"", "\"fresh\""),
+    );
+    let set = [new_web.clone(), fresh.clone()];
+    assert_eq!(
+        supervisor.install(new_web, &set).await,
+        Ok(Installed::Parked)
+    );
+    assert_eq!(supervisor.install(fresh, &set).await, Ok(Installed::Parked));
+    for name in ["web", "fresh"] {
+        let s = row(name);
+        assert_eq!(
+            (s.state, s.detail.as_deref()),
+            (ServiceState::Stopped, Some(STOPPED_DETAIL)),
+            "{name}"
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        spawns("service:web").len(),
+        1,
+        "not started during the stop"
+    );
+    assert!(
+        spawns("service:fresh").is_empty(),
+        "not started during the stop"
+    );
+
+    let _ = kernel.emergency.resume(Principal::Operator, now).await;
+    wait_until("both after the resume", || {
+        spawns("service:web").len() == 2 && spawns("service:fresh").len() == 1
+    })
+    .await;
+    assert_eq!(
+        spawns("service:web")[1],
+        "/usr/bin/web-2",
+        "the new manifest"
+    );
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// #345 and #336 together (the merge plan): production's start gives the
+/// boot counter's safe mode the same rollback port as safe mode's decision
+/// right after, #336's `FallbackToGood`. A kernel that did not settle in
+/// `FALLBACK_AFTER` starts of generation 2 enters safe mode as
+/// `andromedad`, its record naming the fallback to `good` (`rollback: 1`,
+/// not `null` as with `NoRollback`); the decision then asks T08-11
+/// through production's `AskFirst` gate, which needs a person.
+#[tokio::test]
+async fn a_boot_loop_reaches_the_fallback_through_the_start_port() {
+    use andromeda_daemon::safe_mode::{AtStart, RollbackResult};
+    use andromeda_daemon::start_recovery::{BootCount, FALLBACK_AFTER, KERNEL_SERVICE, read};
+    use andromeda_harness::change::Submitter;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    s.change(
+        Submitter::Harness,
+        &[put("lisa", "skills/a/SKILL.md", b"two\n")],
+    );
+    let counted: BootCount = read(&paths.boot_file()).unwrap().unwrap();
+    let looping = BootCount {
+        generation: 2,
+        attempts: FALLBACK_AFTER,
+        ..counted
+    };
+    fs::write(paths.boot_file(), serde_json::to_vec(&looping).unwrap()).unwrap();
+
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(s.current(), 2, "a person decides");
+    assert!(matches!(kernel.held, AtStart::Held(_)), "{:?}", kernel.held);
+    kernel.stop("test").await;
+    let m = safe_mode_marker(&f);
+    assert_eq!(m.service, KERNEL_SERVICE);
+    let attempt = m.auto_rollback.unwrap();
+    assert_eq!(
+        (attempt.attempted_for, attempt.to, attempt.result),
+        (2, 1, RollbackResult::NeedsPerson)
+    );
+    let entered: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "safe_mode.entered")
+        .collect();
+    assert_eq!(entered.len(), 1, "{entered:?}");
+    assert_eq!(
+        (
+            &entered[0]["data"]["service"],
+            &entered[0]["data"]["rollback"]
+        ),
+        (&serde_json::json!(KERNEL_SERVICE), &serde_json::json!(1))
+    );
+}
+
+/// The last `generation.activated` record so far.
+fn last_activation(f: &Fixture) -> Value {
+    f.audit()
+        .into_iter()
+        .rfind(|r| r["kind"] == "generation.activated")
+        .expect("a generation.activated record")
+}
+
+/// The `generation.activated` records for generation `n`.
+fn activations_of(f: &Fixture, n: u64) -> Vec<Value> {
+    f.audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "generation.activated" && r["data"]["generation"] == n)
+        .collect()
+}
+
+/// A factory update over an overlay (generation 2) that keeps its own
+/// `policy/50-confirm.toml`, which the new factory layer also changes (one
+/// conflict), with another factory file changed too.
+fn stage_factory_update(f: &Fixture) {
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    write_generation(
+        &f.home(),
+        2,
+        "policy/50-confirm.toml",
+        &format!("{confirm}\n# pinned by the operator\n"),
+    );
+    fs::write(
+        factory.join("50-confirm.toml"),
+        format!("{confirm}\n# a newer factory version\n"),
+    )
+    .unwrap();
+    let egress = fs::read_to_string(factory.join("10-egress.toml")).unwrap();
+    fs::write(
+        factory.join("10-egress.toml"),
+        format!("{egress}\n# newer too\n"),
+    )
+    .unwrap();
+}
+
+/// #410 review: a start that made a factory update current and ended (or
+/// had the append refused) before `generation.activated` was written. Here
+/// the update is made current outside the kernel, exactly that state. The
+/// next start finds the current generation a factory update with no record
+/// and writes it from the generation's metadata (the same fields and
+/// summary); a start after that writes no second one.
+#[tokio::test]
+async fn a_factory_update_without_its_record_gets_it_from_the_metadata_once() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    stage_factory_update(&f);
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let started = ensure_active(&store, &Layout::of(&paths), Utc::now()).unwrap();
+    let update = started.factory_update.expect("the update, made current");
+    assert_eq!(update.generation.get(), 3);
+    assert!(activations_of(&f, 3).is_empty(), "not recorded");
+
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.activated, None, "nothing made current at this start");
+    kernel.stop("test").await;
+    let records = activations_of(&f, 3);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let data = &records[0]["data"];
+    assert_eq!(data["source"], "factory_update");
+    assert_eq!(data["previous"], 2);
+    assert_eq!(data["overlay"], "kept");
+    assert_eq!(data["conflicts"], 1);
+    assert_eq!(
+        data["conflict_paths"],
+        serde_json::json!(["andromeda:policy/50-confirm.toml"])
+    );
+    assert_eq!(data["conflicts_exact"], true);
+    assert_eq!(data["rederived"], true, "marked re-derived");
+    assert!(
+        records[0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("keeps its own content in 1 file(s)"),
+        "{}",
+        records[0]
+    );
+
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!(activations_of(&f, 3).len(), 1, "no second record");
+}
+
+/// #410 re-review N1: a record is re-derived at most once. With the
+/// update's `created_at` after every record (a clock stepped back since,
+/// or one that was ahead then), the record written at the next start is
+/// found at every start after it, wherever it is in the log; and with the
+/// update older than the log's oldest record (the log pruned past it by
+/// retention or quarantine), nothing tells whether it was recorded, so
+/// nothing is written.
+#[tokio::test]
+async fn a_factory_update_is_re_derived_at_most_once() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    for (made_current, written) in [
+        (Utc::now() + chrono::TimeDelta::days(1), 1),
+        ("2020-01-01T00:00:00Z".parse().unwrap(), 0),
+    ] {
+        let f = fixture!();
+        let kernel = f.boot().await.unwrap();
+        let paths = kernel.paths.clone();
+        kernel.stop("test").await;
+        stage_factory_update(&f);
+        let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+        let started = ensure_active(&store, &Layout::of(&paths), made_current).unwrap();
+        assert_eq!(started.factory_update.unwrap().generation.get(), 3);
+        for _ in 0..3 {
+            f.boot().await.unwrap().stop("test").await;
+            assert_eq!(
+                activations_of(&f, 3).len(),
+                written,
+                "made current at {made_current}"
+            );
+        }
+    }
+}
+
+/// #410 review (Track B, ADR 0007): a re-derived record claims exact
+/// conflicts only when known. Here the update ran while the old factory
+/// listing could not be read (a transient failure: it reads again by the
+/// next start), so the generation stores the upper bound (both overlay
+/// files under the new layer, though the update changed only one): the
+/// listings read now, but the conflicts recomputed from them differ, so
+/// the re-derived record says `conflicts_exact: false`.
+#[tokio::test]
+async fn a_re_derived_upper_bound_is_not_called_exact() {
+    use andromeda_core::GenerationId;
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    let exec = fs::read_to_string(factory.join("30-exec.toml")).unwrap();
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            (
+                "policy/30-exec.toml",
+                &format!("{exec}\n# the operator's\n"),
+            ),
+            (
+                "policy/50-confirm.toml",
+                &format!("{confirm}\n# the operator's\n"),
+            ),
+        ],
+    );
+    fs::write(
+        factory.join("50-confirm.toml"),
+        format!("{confirm}\n# a newer factory version\n"),
+    )
+    .unwrap();
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let digest = store
+        .manifest(GenerationId::new(1).unwrap())
+        .unwrap()
+        .factory_digest;
+    let listing = paths
+        .generations_dir()
+        .join("factory")
+        .join(format!("{digest}.json"));
+    let kept = fs::read(&listing).unwrap();
+    fs::write(&listing, "unreadable for now").unwrap();
+    let started = ensure_active(&store, &Layout::of(&paths), Utc::now()).unwrap();
+    let update = started.factory_update.expect("the update");
+    assert!(!update.conflicts_exact);
+    assert_eq!(update.conflicts.len(), 2, "the upper bound: {update:?}");
+    fs::write(&listing, kept).unwrap();
+
+    f.boot().await.unwrap().stop("test").await;
+    let records = activations_of(&f, update.generation.get());
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["data"]["conflicts"], 2);
+    assert_eq!(
+        records[0]["data"]["conflicts_exact"], false,
+        "{}",
+        records[0]
+    );
+}
+
+/// #410 review (Track B): a dropped overlay's generation stores the whole
+/// dropped list, not the recomputed conflicts; its re-derived record is
+/// what it reports when dropped: no conflicts, exact.
+#[tokio::test]
+async fn a_re_derived_dropped_overlay_is_exact() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            ("harness.toml", "not toml ["),
+            ("notes/kept.txt", "the overlay's\n"),
+        ],
+    );
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("kept.txt"), "the factory's\n").unwrap();
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let started = ensure_active(&store, &Layout::of(&paths), Utc::now()).unwrap();
+    let update = started.factory_update.expect("the update");
+    assert!(update.overlay_dropped.is_some(), "{update:?}");
+
+    f.boot().await.unwrap().stop("test").await;
+    let records = activations_of(&f, update.generation.get());
+    assert_eq!(records.len(), 1, "{records:?}");
+    let data = &records[0]["data"];
+    assert_eq!(data["overlay"], "dropped");
+    assert_eq!(data["conflicts"], 0);
+    assert_eq!(data["conflicts_exact"], true, "{}", records[0]);
+}
+
+/// #410 review (ADR 0007): when the earlier factory layer's listing cannot
+/// be read (here it is damaged), every overlay path the new layer has is
+/// counted: the record says so (`conflicts_exact: false`, a flag viewers
+/// see too) and its summary gives the count as an upper bound.
+#[tokio::test]
+async fn a_damaged_factory_listing_makes_the_conflicts_an_upper_bound() {
+    use andromeda_core::GenerationId;
+    use andromeda_harness::store::GenerationStore;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let digest = store
+        .manifest(GenerationId::new(1).unwrap())
+        .unwrap()
+        .factory_digest;
+    stage_factory_update(&f);
+    fs::write(
+        paths
+            .generations_dir()
+            .join("factory")
+            .join(format!("{digest}.json")),
+        "not a listing",
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel.activated.clone().expect("a factory update");
+    assert!(!activation.conflicts_exact);
+    let (status, viewed) = call(
+        &kernel.viewer_router(),
+        f.me + 3,
+        "GET",
+        "/v2/audit?kind=generation.activated&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{viewed}");
+    assert_eq!(
+        viewed["records"][0]["data"]["conflicts_exact"], false,
+        "{viewed}"
+    );
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["conflicts_exact"], false);
+    assert_eq!(record["data"]["conflicts"], 1);
+    assert!(
+        record["summary"].as_str().unwrap().contains(
+            "may keep its own content in up to 1 file(s) it also changed (the earlier factory listing could not be read)"
+        ),
+        "{record}"
+    );
+}
+
+/// #410 review: the record's data, locked for Track C (#411): the first
+/// start, a factory update that keeps the overlay (one conflict), one that
+/// drops it, and one whose conflicts are an upper bound. A dropped
+/// overlay's reason is the check's text, so it is shown as `<reason>`.
+#[tokio::test]
+async fn the_activation_record_is_golden() {
+    use andromeda_core::GenerationId;
+    use andromeda_harness::store::GenerationStore;
+    let data = |record: Value| {
+        let mut data = record["data"].clone();
+        if data["overlay_dropped"].is_string() {
+            data["overlay_dropped"] = Value::from("<reason>");
+        }
+        data
+    };
+    let mut cases = serde_json::Map::new();
+
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("first_start".into(), data(last_activation(&f)));
+    stage_factory_update(&f);
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("kept".into(), data(last_activation(&f)));
+
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            ("harness.toml", "not toml ["),
+            ("notes/kept.txt", "the overlay's\n"),
+        ],
+    );
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("kept.txt"), "the factory's\n").unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("dropped".into(), data(last_activation(&f)));
+
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let digest = store
+        .manifest(GenerationId::new(1).unwrap())
+        .unwrap()
+        .factory_digest;
+    stage_factory_update(&f);
+    fs::write(
+        paths
+            .generations_dir()
+            .join("factory")
+            .join(format!("{digest}.json")),
+        "not a listing",
+    )
+    .unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("inexact".into(), data(last_activation(&f)));
+
+    let got = Value::Object(cases);
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/generation_activated.json"
+    );
+    if std::env::var_os("ANDROMEDA_UPDATE_GOLDEN").is_some() {
+        fs::write(path, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+    }
+    let want: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(got, want);
+}
+
+/// Release item 30 (ADR 0007): at a factory update the overlay keeps its
+/// own content in files the new factory layer also changed. That is said
+/// in the start's `generation.activated` record (the count, the paths, how
+/// many more) and on the activation result, not only in the new
+/// generation's metadata; a file the update did not touch is no conflict.
+#[tokio::test]
+async fn a_factory_update_names_the_files_the_overlay_keeps() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.activated.as_ref().unwrap().source, "factory");
+    kernel.stop("test").await;
+    let first = last_activation(&f);
+    assert_eq!(
+        (
+            &first["data"]["conflicts"],
+            &first["data"]["conflict_paths"],
+            &first["data"]["conflicts_unlisted"]
+        ),
+        (
+            &serde_json::json!(0),
+            &serde_json::json!([]),
+            &serde_json::json!(0)
+        ),
+        "the first start: none"
+    );
+    assert_eq!(
+        first["data"]["overlay"],
+        Value::Null,
+        "no overlay at the first start"
+    );
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    write_generation(
+        &f.home(),
+        2,
+        "policy/50-confirm.toml",
+        &format!("{confirm}\n# pinned by the operator\n"),
+    );
+    // The new image's factory layer changes that file, and another.
+    fs::write(
+        factory.join("50-confirm.toml"),
+        format!("{confirm}\n# a newer factory version\n"),
+    )
+    .unwrap();
+    let egress = fs::read_to_string(factory.join("10-egress.toml")).unwrap();
+    fs::write(
+        factory.join("10-egress.toml"),
+        format!("{egress}\n# newer too\n"),
+    )
+    .unwrap();
+
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.source, "factory_update");
+    assert_eq!(activation.overlay_dropped, None);
+    assert_eq!(activation.conflicts, ["andromeda:policy/50-confirm.toml"]);
+    // A viewer sees the counts, never the paths (F06 §3.7).
+    let (status, viewed) = call(
+        &kernel.viewer_router(),
+        f.me + 3,
+        "GET",
+        "/v2/audit?kind=generation.activated&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{viewed}");
+    let shown = &viewed["records"][0]["data"];
+    assert_eq!(shown["source"], "factory_update", "{viewed}");
+    assert_eq!(shown["overlay"], "kept", "{viewed}");
+    assert_eq!(shown["conflicts"], 1, "{viewed}");
+    assert_eq!(shown["conflicts_unlisted"], 0);
+    assert!(shown.get("conflict_paths").is_none(), "{viewed}");
+    assert!(shown.get("overlay_dropped").is_none(), "{viewed}");
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["overlay"], "kept");
+    assert_eq!(record["data"]["source"], "factory_update");
+    assert_eq!(record["data"]["conflicts"], 1);
+    assert_eq!(
+        record["data"]["conflict_paths"],
+        serde_json::json!(["andromeda:policy/50-confirm.toml"])
+    );
+    assert_eq!(record["data"]["conflicts_unlisted"], 0);
+    assert!(
+        record["summary"].as_str().unwrap().contains("in 1 file(s)"),
+        "{record}"
+    );
+    assert!(record["data"].get("rederived").is_none(), "{record}");
+    // A start after it finds the record: none is written again (#410
+    // re-review).
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!(activations_of(&f, 3).len(), 1, "written once");
+}
+
+/// The same with a factory update that changes only files the overlay does
+/// not hold: no conflicts, in the record (`0`, `[]`, `0`) and on the result.
+#[tokio::test]
+async fn a_factory_update_without_conflicts_names_none() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    write_generation(
+        &f.home(),
+        2,
+        "policy/50-confirm.toml",
+        &format!("{confirm}\n# pinned by the operator\n"),
+    );
+    let egress = fs::read_to_string(factory.join("10-egress.toml")).unwrap();
+    fs::write(
+        factory.join("10-egress.toml"),
+        format!("{egress}\n# newer\n"),
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.source, "factory_update");
+    assert_eq!(activation.conflicts, Vec::<String>::new());
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["conflicts"], 0);
+    assert_eq!(record["data"]["conflict_paths"], serde_json::json!([]));
+    assert_eq!(record["data"]["conflicts_unlisted"], 0);
+}
+
+/// Many conflicts: the record lists the first 32 paths (sorted) and counts
+/// the rest; the activation result has them all.
+#[tokio::test]
+async fn a_factory_update_lists_at_most_32_conflicts_and_counts_the_rest() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let names: Vec<String> = (0..40).map(|i| format!("notes/f{i:02}.txt")).collect();
+    let files: Vec<(&str, &str)> = names
+        .iter()
+        .map(|n| (n.as_str(), "the overlay's\n"))
+        .collect();
+    write_generation_files(&f.home(), 2, &files);
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    for i in 0..40 {
+        fs::write(notes.join(format!("f{i:02}.txt")), "the factory's\n").unwrap();
+    }
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.conflicts.len(), 40);
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["conflicts"], 40);
+    let listed: Vec<String> = names
+        .iter()
+        .take(32)
+        .map(|n| format!("andromeda:{n}"))
+        .collect();
+    assert_eq!(record["data"]["conflict_paths"], serde_json::json!(listed));
+    assert_eq!(record["data"]["conflicts_unlisted"], 8);
+}
+
+/// Track C (#410): an overlay the new factory layer cannot carry (here a
+/// `harness.toml` that does not parse) is dropped, and nothing kept: the
+/// conflict fields count what the overlay kept over a changed factory
+/// file, so `0`, `[]`, `0`; `overlay: "dropped"` and the operator-only
+/// `overlay_dropped` reason say what happened. A viewer sees the source,
+/// `overlay` and the counts, not the reason.
+#[tokio::test]
+async fn a_dropped_overlay_keeps_nothing_and_says_so() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            ("harness.toml", "not toml ["),
+            ("notes/kept.txt", "the overlay's\n"),
+        ],
+    );
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("kept.txt"), "the factory's\n").unwrap();
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.source, "factory_update");
+    assert!(activation.overlay_dropped.is_some(), "{activation:?}");
+    assert_eq!(activation.conflicts, Vec::<String>::new(), "nothing kept");
+    let (status, viewed) = call(
+        &kernel.viewer_router(),
+        f.me + 3,
+        "GET",
+        "/v2/audit?kind=generation.activated&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{viewed}");
+    let shown = &viewed["records"][0]["data"];
+    assert_eq!(shown["source"], "factory_update", "{viewed}");
+    assert_eq!(shown["overlay"], "dropped", "{viewed}");
+    assert_eq!(shown["conflicts"], 0, "{viewed}");
+    assert!(shown.get("overlay_dropped").is_none(), "{viewed}");
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["overlay"], "dropped");
+    assert_eq!(record["data"]["conflicts"], 0);
+    assert_eq!(record["data"]["conflict_paths"], serde_json::json!([]));
+    assert_eq!(record["data"]["conflicts_unlisted"], 0);
+    assert!(record["data"]["overlay_dropped"].is_string(), "{record}");
+    assert!(
+        record["summary"]
+            .as_str()
+            .unwrap()
+            .contains("the overlay was dropped"),
+        "{record}"
+    );
+}
+
+/// F06 §3.2's `status` (T04-12): the first that holds, and a current
+/// generation whose verification failed makes it `degraded`; one not
+/// verified yet does not, nor one verified.
+#[test]
+fn health_status_degrades_only_for_a_failed_verification() {
+    use andromeda_daemon::health_generation::{StatusFacts, status};
+    let fine = StatusFacts {
+        audit_writable: true,
+        executor_open: true,
+        ..StatusFacts::default()
+    };
+    let with = |verified| StatusFacts {
+        current_verified: verified,
+        ..fine
+    };
+    assert_eq!(status(&with(None)), "ok", "not verified yet: not degraded");
+    assert_eq!(status(&with(Some(true))), "ok");
+    assert_eq!(status(&with(Some(false))), "degraded");
+    // The precedence: stopped, audit_unwritable, safe_mode, degraded.
+    let failed = with(Some(false));
+    assert_eq!(
+        status(&StatusFacts {
+            safe_mode: true,
+            ..failed
+        }),
+        "safe_mode"
+    );
+    assert_eq!(
+        status(&StatusFacts {
+            audit_writable: false,
+            safe_mode: true,
+            ..failed
+        }),
+        "audit_unwritable"
+    );
+    assert_eq!(
+        status(&StatusFacts {
+            stopped: true,
+            audit_writable: false,
+            ..failed
+        }),
+        "stopped"
+    );
+    for degraded in [
+        StatusFacts {
+            steps_pending: true,
+            ..fine
+        },
+        StatusFacts {
+            executor_open: false,
+            ..fine
+        },
+        StatusFacts {
+            drift_escalated: true,
+            ..fine
+        },
+    ] {
+        assert_eq!(status(&degraded), "degraded", "{degraded:?}");
+    }
+}
+
+/// `GET /v2/health`'s `generation` for `case` (F06 §3.2, pinned).
+fn generation_golden(case: &str) -> Value {
+    let golden: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/health_generation.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    golden[case].clone()
+}
+
+/// A generation on top of the current one, made current, with `verify`
+/// as its recorded verification; the kernel then names it, as an
+/// activation does once its verification is recorded.
+fn next_generation(f: &Fixture, kernel: &Booted, n: u64, verify: Option<bool>) {
+    use andromeda_harness::store::{GenerationStore, VerifyCheck, VerifyResult};
+    write_generation_files(&f.home(), n, &[]);
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let g = andromeda_core::GenerationId::new(n).unwrap();
+    if let Some(ok) = verify {
+        let lock = store.lock().unwrap();
+        let mut meta = store.meta(g).unwrap();
+        meta.verify = Some(VerifyResult {
+            ok,
+            checks: vec![VerifyCheck {
+                name: "policy.load".into(),
+                ok,
+                ms: 3,
+                skipped: None,
+            }],
+        });
+        store.update_meta(&lock, &meta).unwrap();
+    }
+    kernel.context.set_generation(g, None);
+}
+
+/// F06 §3.2's `generation` (T04-12): the current generation, `good`, the
+/// review flag and the recorded verification, as numbers and flags, the
+/// same for a viewer; `current_verified: false` while a failed generation
+/// is current (which makes the status `degraded`), cleared when another
+/// generation becomes current.
+#[tokio::test]
+async fn health_reports_the_generation_and_whether_it_verified() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let health = |uid| call(&router, uid, "GET", "/v2/health", "");
+
+    next_generation(&f, &kernel, 2, None);
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(
+        body["generation"],
+        generation_golden("unverified"),
+        "{body}"
+    );
+
+    next_generation(&f, &kernel, 3, Some(true));
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"], generation_golden("verified"), "{body}");
+
+    next_generation(&f, &kernel, 4, Some(false));
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"], generation_golden("failed"), "{body}");
+    assert_eq!(body["status"], "degraded");
+    // The tool account gets the same object, as a viewer does: it holds no
+    // free text (F06 §3.7).
+    let (_, tool) = health(f.me + 2).await;
+    assert_eq!(tool["generation"], body["generation"]);
+
+    // Another generation current (a person's rollback, say): cleared.
+    next_generation(&f, &kernel, 5, None);
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"]["current"], 5);
+    assert_eq!(
+        body["generation"]["current_verified"],
+        Value::Null,
+        "{body}"
+    );
+    kernel.stop("test").await;
+}
+
+/// A store that cannot be read gives `generation: null`, never an error.
+#[tokio::test]
+async fn health_answers_without_the_generation_store() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    // The `current` pointer unreadable as a number.
+    let current = f.home().join("generations/current");
+    let kept = fs::read(&current).unwrap();
+    fs::write(&current, "not a number\n").unwrap();
+    let (status, body) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    fs::write(&current, kept).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["generation"], Value::Null, "{body}");
+    kernel.stop("test").await;
+}
+
+/// A generation `n` on top of the current one with `source`, made current,
+/// its recorded verification `verify`; the kernel then names it.
+fn generation_from(
+    f: &Fixture,
+    kernel: &Booted,
+    n: u64,
+    source: andromeda_harness::store::Source,
+    verify: Option<bool>,
+) {
+    use andromeda_harness::store::{GenerationStore, Manifest, Meta, VerifyCheck, VerifyResult};
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let lock = store.lock().unwrap();
+    let manifest = Manifest {
+        generation: g(n),
+        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
+        entries: Vec::new(),
+    };
+    let meta = Meta {
+        generation: g(n),
+        parent: Some(g(n - 1)),
+        created_at: Utc::now(),
+        source,
+        proposer: "system".into(),
+        session: None,
+        tainted: false,
+        classification: None,
+        title: format!("generation {n}"),
+        verify: verify.map(|ok| VerifyResult {
+            ok,
+            checks: vec![VerifyCheck {
+                name: "policy.load".into(),
+                ok,
+                ms: 3,
+                skipped: None,
+            }],
+        }),
+        factory_conflicts: Vec::new(),
+        marked_good_at: None,
+    };
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+    drop(lock);
+    kernel.context.set_generation(g(n), None);
+}
+
+/// T04-16 (a v0.2.0 release blocker): any current generation whose
+/// recorded verification failed degrades the status, whatever its
+/// source: a rollback's own failed verification (`settle` records it
+/// through the same `verify()`), and a drift adoption made on top of a
+/// failed generation of any source (an adoption verifies nothing; the
+/// failed one is still in force; #385 review: a failed rollback or factory
+/// update under an adoption too). A later generation that is not failed
+/// clears it.
+#[tokio::test]
+async fn any_failed_current_generation_degrades_whatever_its_source() {
+    use andromeda_daemon::health_generation::{StatusFacts, status};
+    use andromeda_harness::store::Source;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let reported = || async {
+        let (_, body) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+        let verified = body["generation"]["current_verified"].as_bool();
+        let facts = StatusFacts {
+            audit_writable: true,
+            executor_open: true,
+            current_verified: verified,
+            ..StatusFacts::default()
+        };
+        (body["generation"].clone(), status(&facts))
+    };
+    let one = andromeda_core::GenerationId::new(1).unwrap();
+
+    generation_from(&f, &kernel, 2, Source::Rollback { to: one }, Some(false));
+    let (generation, degraded) = reported().await;
+    assert_eq!(generation["current"], 2);
+    assert_eq!(generation["current_verified"], false, "a failed rollback");
+    assert_eq!(degraded, "degraded");
+
+    let change = andromeda_core::ChangeId::new();
+    generation_from(&f, &kernel, 3, Source::Change { change }, Some(false));
+    generation_from(&f, &kernel, 4, Source::Drift {}, None);
+    let (generation, degraded) = reported().await;
+    assert_eq!(generation["current"], 4);
+    assert_eq!(
+        generation["current_verified"], false,
+        "a drift adoption over a failed change"
+    );
+    assert_eq!(degraded, "degraded");
+
+    generation_from(&f, &kernel, 5, Source::Rollback { to: one }, None);
+    let (generation, ok) = reported().await;
+    assert_eq!(generation["current_verified"], Value::Null, "cleared");
+    assert_eq!(ok, "ok");
+
+    for (n, source) in [
+        (6, Source::Rollback { to: one }),
+        (8, Source::FactoryUpdate {}),
+    ] {
+        let what = format!("a drift adoption over a failed {source:?}");
+        generation_from(&f, &kernel, n, source, Some(false));
+        generation_from(&f, &kernel, n + 1, Source::Drift {}, None);
+        let (generation, degraded) = reported().await;
+        assert_eq!(generation["current"], n + 1);
+        assert_eq!(generation["current_verified"], false, "{what}");
+        assert_eq!(degraded, "degraded", "{what}");
+    }
+
+    generation_from(&f, &kernel, 10, Source::Change { change }, None);
+    let (generation, ok) = reported().await;
+    assert_eq!(generation["current_verified"], Value::Null, "cleared again");
+    assert_eq!(ok, "ok");
+    kernel.stop("test").await;
+}
+
+/// #385 review: the object is re-read once its TTL is over even when the
+/// kernel names the same generation: a verification recorded for the
+/// generation already named shows after the TTL, not only at the next
+/// generation change.
+#[tokio::test]
+async fn the_generation_object_is_reread_after_its_ttl() {
+    use andromeda_daemon::health_generation::GenerationView;
+    use andromeda_harness::store::{GenerationStore, Source, VerifyCheck, VerifyResult};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let ttl = std::time::Duration::from_millis(600);
+    let view = GenerationView::new(kernel.paths.clone(), std::sync::Arc::clone(&kernel.context))
+        .with_ttl(ttl);
+    let change = andromeda_core::ChangeId::new();
+    generation_from(&f, &kernel, 2, Source::Change { change }, None);
+    let verified = || async { view.get().await.unwrap().current_verified };
+    assert_eq!(verified().await, None, "not verified yet");
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let lock = store.lock().unwrap();
+    let two = andromeda_core::GenerationId::new(2).unwrap();
+    let mut meta = store.meta(two).unwrap();
+    meta.verify = Some(VerifyResult {
+        ok: false,
+        checks: vec![VerifyCheck {
+            name: "policy.load".into(),
+            ok: false,
+            ms: 3,
+            skipped: None,
+        }],
+    });
+    store.update_meta(&lock, &meta).unwrap();
+    drop(lock);
+    tokio::time::sleep(ttl + std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        verified().await,
+        Some(false),
+        "re-read after the TTL, the same generation named"
+    );
     kernel.stop("test").await;
 }

@@ -101,13 +101,21 @@ fn step2_the_permission_mode_bounds_mutating_actions() {
     assert!(codes(&v).contains(&"mode_ask_mutating"));
     assert!(codes(&v).contains(&"needs_confirmation"));
     assert_eq!(f.one(read("/workspace/a")).effect, Effect::Allow);
-    // Once the chosen grant is confirmed in this session, the same write passes.
-    f.confirmed.insert(f.env.grants[0].id);
+    // Once this write is confirmed in this session, the same write passes;
+    // another path still asks (T02 §9 item 12).
+    f.confirmed
+        .insert(rule_key("mode_ask_mutating", "write_file", "/workspace/a"));
     let v = f.one(write("/workspace/a"));
     assert_eq!(
         (v.effect, codes(&v)),
         (Effect::Allow, vec!["confirmed_this_session"])
     );
+    assert_eq!(f.one(write("/workspace/b")).effect, Effect::Ask);
+    // A grant's key is not the mode's.
+    f.confirmed.clear();
+    f.confirmed
+        .insert(grant_key(f.env.grants[0].id, "write_file", "/workspace/a"));
+    assert_eq!(f.one(write("/workspace/a")).effect, Effect::Ask);
 }
 
 #[test]
@@ -278,10 +286,10 @@ fn step5_personal_mounts_need_a_grant_a_person_issued() {
 fn step6_grant_and_session_budgets_count_this_call_too() {
     let mut f = fixture();
     let mut limited = grant(50, json!({"type":"files","root":"/data","access":"read"}));
-    limited.budget = Some(andromeda_core::Budget {
+    limited.budget = Some(Box::new(andromeda_core::Budget {
         uses: Some(2),
         ..Default::default()
-    });
+    }));
     f.env.grants.insert(0, limited.clone());
     f.env.grants.retain(|g| !matches!(&g.resource, andromeda_core::Resource::Files { root, .. } if root.as_os_str() == "/"));
     f.grant_usage.insert(
@@ -417,12 +425,15 @@ fn step9_once_per_session_grants_ask_once() {
         (v.effect, codes(&v)),
         (Effect::Ask, vec!["needs_confirmation"])
     );
-    f.confirmed.insert(once.id);
+    f.confirmed
+        .insert(grant_key(once.id, "network_request", "example.org:443"));
     let v = f.one(net("example.org", Some(443)));
     assert_eq!(
         (v.effect, codes(&v)),
         (Effect::Allow, vec!["confirmed_this_session"])
     );
+    // Another port is another target.
+    assert_eq!(f.one(net("example.org", Some(8443))).effect, Effect::Ask);
     // An "always" grant asks every time.
     let mut f = fixture();
     let always: Grant = serde_json::from_value(grant_value(
@@ -431,7 +442,8 @@ fn step9_once_per_session_grants_ask_once() {
         "always",
     ))
     .unwrap();
-    f.confirmed.insert(always.id);
+    f.confirmed
+        .insert(grant_key(always.id, "network_request", "example.org:443"));
     f.env.grants.push(always);
     assert_eq!(f.one(net("example.org", Some(443))).effect, Effect::Ask);
 }
@@ -552,8 +564,11 @@ fn deleting_or_moving_an_ancestor_of_a_personal_mount_needs_a_person() {
     f.executor
         .features
         .insert(andromeda_core::SandboxFeature::PersonalDataHidden);
-    // Even a write grant already confirmed this session does not cover it.
-    f.confirmed.insert(f.env.grants[0].id);
+    // Even confirmed writes in the workspace do not cover it.
+    for path in ["/workspace", "/workspace/src/a.rs"] {
+        f.confirmed
+            .insert(rule_key("mode_ask_mutating", "write_file", path));
+    }
     f.env.mode = andromeda_core::PermissionMode::AskMutating;
     for action in [
         json!({"kind":"delete_file","path":"/workspace"}),
@@ -567,7 +582,7 @@ fn deleting_or_moving_an_ancestor_of_a_personal_mount_needs_a_person() {
     e["write_roots"] = json!(["/workspace"]);
     e["network"] = json!("allowlist");
     assert!(codes(&f.one(e)).contains(&"grant_required"));
-    // Elsewhere in the workspace the confirmed grant still applies.
+    // The confirmed write itself still passes.
     assert_eq!(f.one(write("/workspace/src/a.rs")).effect, Effect::Allow);
 }
 
@@ -921,6 +936,75 @@ fn harness_changes_follow_the_three_ring_table() {
     assert_eq!(v.newly_confirmed, vec![]);
 }
 
+/// Release item 46 (coordinator's ruling): a change whose stored facts say
+/// it removes the base generation's default (`chat`) model route asks under
+/// `auto` in a disposable posture (row 8, `removes_default_route`), and so
+/// does one of which V5 could not tell (ADR 0007: never taken as "no");
+/// the same change keeping the route is allowed (row 6 for a Ring 1
+/// neutral change, as `models/routes.toml` is; row 9 for Ring 2). The
+/// table alone says the same for an operator's change without full
+/// separation, and row 3 still allows the operator's own under it.
+#[test]
+fn removing_the_default_route_asks() {
+    use andromeda_policy::{ChangeRule, RouteRemoval, change_rows};
+    let h = Principal::Harness;
+    for class in [
+        class("ring1", "neutral", "policy_rule", false, &[], &[], &[]),
+        class("ring2", "neutral", "memory", false, &[], &[], &[]),
+    ] {
+        for (removal, effect) in [
+            (RouteRemoval::No, Effect::Allow),
+            (RouteRemoval::Yes, Effect::Ask),
+            (RouteRemoval::Unknown, Effect::Ask),
+        ] {
+            let mut f = change_fixture(&class, h, false, "full");
+            let stored = f.change.expect("the stored change");
+            f.change = Some(andromeda_policy::ChangeFacts {
+                removes_default_route: removal,
+                ..stored
+            });
+            let v = f.one(change_action(&class));
+            assert_eq!(v.effect, effect, "{class} {removal:?}: {v:?}");
+            assert_eq!(
+                codes(&v).contains(&"removes_default_route"),
+                removal != RouteRemoval::No,
+                "{class} {removal:?}: {v:?}"
+            );
+        }
+    }
+    let ring1: andromeda_core::ChangeClassification = serde_json::from_value(class(
+        "ring1",
+        "neutral",
+        "model_route",
+        false,
+        &[],
+        &[],
+        &[],
+    ))
+    .unwrap();
+    let degraded = andromeda_core::PrincipalSeparation::Degraded;
+    let full = andromeda_core::PrincipalSeparation::Full;
+    let always = ChangeRule::Confirm(andromeda_core::ConfirmationPolicy::Always);
+    for removal in [RouteRemoval::Yes, RouteRemoval::Unknown] {
+        let r = change_rows(&ring1, removal, Principal::Operator, degraded, false);
+        assert_eq!(r.rule, always, "{removal:?}");
+        assert_eq!(r.reasons[0].0.as_str(), "removes_default_route");
+        let r = change_rows(&ring1, removal, Principal::Operator, full, false);
+        assert_eq!(r.rule, ChangeRule::Allow, "row 3: {removal:?}");
+    }
+    let r = change_rows(
+        &ring1,
+        RouteRemoval::No,
+        Principal::Operator,
+        degraded,
+        false,
+    );
+    assert_eq!(
+        r.rule,
+        ChangeRule::Confirm(andromeda_core::ConfirmationPolicy::Never)
+    );
+}
+
 /// Review (#248), G-S3: row 6 (Ring 1 tighten or neutral) allows only a
 /// change without row 7–8 content. A tightening Ring 1 change (a drift
 /// interval) that also adds a tool with executable content, egress, a
@@ -1017,7 +1101,10 @@ fn changes_ask_every_time_and_the_rows_keep_their_order() {
     // The mode.
     let mut f = change_fixture(&plain2, h, false, "full");
     f.env.mode = andromeda_core::PermissionMode::AskMutating;
-    f.confirmed.insert(harness_grant(&f));
+    f.confirmed
+        .insert(rule_key("mode_ask_mutating", "harness_change", SESSION));
+    f.confirmed
+        .insert(grant_key(harness_grant(&f), "harness_change", SESSION));
     let v = f.one(change_action(&plain2));
     assert_eq!(v.effect, Effect::Ask, "{v:?}");
     assert!(!codes(&v).contains(&"confirmed_this_session"), "{v:?}");
@@ -1029,7 +1116,7 @@ fn changes_ask_every_time_and_the_rows_keep_their_order() {
             g.confirmation = andromeda_core::ConfirmationPolicy::OncePerSession;
         }
     }
-    f.confirmed.insert(id);
+    f.confirmed.insert(grant_key(id, "harness_change", SESSION));
     let v = f.one(change_action(&plain2));
     assert_eq!(v.effect, Effect::Ask, "{v:?}");
     assert!(!codes(&v).contains(&"confirmed_this_session"), "{v:?}");
@@ -1038,7 +1125,8 @@ fn changes_ask_every_time_and_the_rows_keep_their_order() {
     f.rules = rules_with(
         "schema = 1\n[[confirm]]\nid = \"changes\"\nactions = [\"harness_change\"]\npolicy = \"once_per_session\"\n",
     );
-    f.confirmed.insert(harness_grant(&f));
+    f.confirmed
+        .insert(rule_key("changes", "harness_change", SESSION));
     let v = f.one(change_action(&plain2));
     assert_eq!(v.effect, Effect::Ask, "{v:?}");
     assert!(!codes(&v).contains(&"confirmed_this_session"), "{v:?}");
@@ -1216,7 +1304,7 @@ fn change_rows_are_the_ring_table_on_their_own() {
     use andromeda_core::{
         ChangeClassification, ConfirmationPolicy, Principal, PrincipalSeparation,
     };
-    use andromeda_policy::{ChangeRule, ReasonCode, change_rows};
+    use andromeda_policy::{ChangeRule, ReasonCode, RouteRemoval, change_rows};
     let c = |v: Value| -> ChangeClassification { serde_json::from_value(v).unwrap() };
     let codes =
         |r: &andromeda_policy::ChangeRows| r.reasons.iter().map(|(c, _)| *c).collect::<Vec<_>>();
@@ -1253,7 +1341,7 @@ fn change_rows_are_the_ring_table_on_their_own() {
         for principal in [Principal::Operator, Principal::Harness, Principal::Kernel] {
             for separation in [full, degraded] {
                 for tainted in [false, true] {
-                    let r = change_rows(&ring0, principal, separation, tainted);
+                    let r = change_rows(&ring0, RouteRemoval::No, principal, separation, tainted);
                     assert_eq!(
                         (r.rule, codes(&r)),
                         (ChangeRule::Deny, vec![ReasonCode::Ring0Immutable]),
@@ -1264,32 +1352,38 @@ fn change_rows_are_the_ring_table_on_their_own() {
         }
     }
     // Row 3.
-    let r = change_rows(&exec, Principal::Operator, full, true);
+    let r = change_rows(&exec, RouteRemoval::No, Principal::Operator, full, true);
     assert_eq!(
         (r.rule, codes(&r)),
         (ChangeRule::Allow, vec![ReasonCode::OperatorProposed])
     );
     // Not row 3 without full separation: the operator could be anyone.
-    let r = change_rows(&exec, Principal::Operator, degraded, false);
+    let r = change_rows(
+        &exec,
+        RouteRemoval::No,
+        Principal::Operator,
+        degraded,
+        false,
+    );
     assert_eq!(r.rule, always);
     assert_eq!(codes(&r), vec![ReasonCode::ExecutableContent]);
     // Rows 4 and 7 tainted; rows 6 and 9.
-    let r = change_rows(&ring1, Principal::Harness, full, true);
+    let r = change_rows(&ring1, RouteRemoval::No, Principal::Harness, full, true);
     assert_eq!(
         (r.rule, codes(&r)),
         (always, vec![ReasonCode::TaintedSession])
     );
-    let r = change_rows(&exec, Principal::Harness, full, true);
+    let r = change_rows(&exec, RouteRemoval::No, Principal::Harness, full, true);
     assert_eq!(
         codes(&r),
         vec![ReasonCode::ExecutableContent, ReasonCode::TaintedSession]
     );
     assert_eq!(
-        change_rows(&ring1, Principal::Harness, full, false).rule,
+        change_rows(&ring1, RouteRemoval::No, Principal::Harness, full, false).rule,
         never
     );
     assert_eq!(
-        change_rows(&plain, Principal::Harness, full, true).rule,
+        change_rows(&plain, RouteRemoval::No, Principal::Harness, full, true).rule,
         never
     );
 }

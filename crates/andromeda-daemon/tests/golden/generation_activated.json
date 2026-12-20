@@ -1,0 +1,50 @@
+{
+  "dropped": {
+    "conflict_paths": [],
+    "conflicts": 0,
+    "conflicts_exact": true,
+    "conflicts_unlisted": 0,
+    "generation": 4,
+    "overlay": "dropped",
+    "overlay_dropped": "<reason>",
+    "previous": 3,
+    "source": "factory_update"
+  },
+  "first_start": {
+    "conflict_paths": [],
+    "conflicts": 0,
+    "conflicts_exact": true,
+    "conflicts_unlisted": 0,
+    "generation": 1,
+    "overlay": null,
+    "overlay_dropped": null,
+    "previous": null,
+    "source": "factory"
+  },
+  "inexact": {
+    "conflict_paths": [
+      "andromeda:policy/50-confirm.toml"
+    ],
+    "conflicts": 1,
+    "conflicts_exact": false,
+    "conflicts_unlisted": 0,
+    "generation": 3,
+    "overlay": "kept",
+    "overlay_dropped": null,
+    "previous": 2,
+    "source": "factory_update"
+  },
+  "kept": {
+    "conflict_paths": [
+      "andromeda:policy/50-confirm.toml"
+    ],
+    "conflicts": 1,
+    "conflicts_exact": true,
+    "conflicts_unlisted": 0,
+    "generation": 3,
+    "overlay": "kept",
+    "overlay_dropped": null,
+    "previous": 2,
+    "source": "factory_update"
+  }
+}

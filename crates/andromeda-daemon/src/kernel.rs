@@ -4,27 +4,32 @@
 //! scan over the T05 store. The approval port is the broker
 //! ([`crate::approvals::ApprovalBroker`]).
 //!
-//! What startup does not have yet stays fail-closed in the context:
-//! - **posture** (step 7, T07): [`pending_posture`], the strictest one a
-//!   kernel could report (personal, no boundary, degraded separation, no
-//!   egress control), with a `posture_pending` reason;
-//! - **isolation** (the helper, step 7): `none` attestations, so T02 denies
-//!   what needs isolation;
+//! The context starts fail-closed and is filled in as startup goes:
+//! - **posture**: [`pending_posture`] (the strictest one a kernel could
+//!   report, with a `posture_pending` reason) until step 7 puts the
+//!   determined posture and its digest in ([`crate::posture`]), and again
+//!   whenever it changes;
+//! - **isolation**: the executor's attestation predicted from the helper's
+//!   handshake by step 7 (`none` without a helper); the harness's stays
+//!   `none` until LISA runs (T11);
 //! - **brokers**: neither the gateway nor the privileged executor counts as
-//!   running;
+//!   running yet.
 //!
-//! T04 replaces the snapshot ([`BootContext::replace`]) as those steps land.
+//! [`BootContext::replace`] swaps the snapshot whole, except the rules and
+//! the generation: those are [`BootContext::set_generation`]'s (a reload
+//! after an activation, T04-11), so a snapshot built from an earlier read
+//! (the posture's) cannot put back rules a reload replaced meanwhile.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use andromeda_core::{
-    Budget, CapabilityId, DegradedReason, EgressControl, Envelope, EnvelopeId, GenerationId, Grant,
-    Keyring, MachineBoundary, Posture, PostureKind, PrincipalSeparation, ProviderId, SigningKey,
-    sign, verify,
+    ApprovalId, Budget, CapabilityId, DegradedReason, EgressControl, Envelope, EnvelopeId,
+    GenerationId, Grant, Keyring, MachineBoundary, Posture, PostureKind, PrincipalSeparation,
+    ProviderId, Resource, SessionId, SigningKey, sign, verify,
 };
 use andromeda_policy::{
-    BrokerFacts, EnvelopeRequest, ParentFacts, RuleSet, TemplateError, envelope_spec,
+    BrokerFacts, EnvelopeRequest, ParentFacts, RuleSet, TemplateError, ToolExec, envelope_spec,
     template_budget,
 };
 use andromeda_runtime::sessions::{
@@ -105,9 +110,39 @@ impl BootContext {
         })
     }
 
-    /// A new snapshot (a generation activated, the posture changed).
+    /// A new snapshot (the posture changed). Its rules and generation are
+    /// not taken: those in force stay ([`BootContext::set_generation`]).
     pub fn replace(&self, snapshot: ContextSnapshot) {
-        *self.base.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+        let mut base = self.base.write().unwrap_or_else(PoisonError::into_inner);
+        *base = Arc::new(ContextSnapshot {
+            rules: Arc::clone(&base.rules),
+            generation: base.generation,
+            ..snapshot
+        });
+    }
+
+    /// The model routes a reload installed (T04-11 `reload.gateway`, #383
+    /// review): sessions issued from now on are granted the new generation's
+    /// models, not the boot-time ones (T02 §4.5 `model_routes`).
+    pub fn set_model_routes(&self, model_routes: Vec<(ProviderId, Vec<String>)>) {
+        let mut base = self.base.write().unwrap_or_else(PoisonError::into_inner);
+        let mut next = (**base).clone();
+        next.model_routes = Arc::new(model_routes);
+        *base = Arc::new(next);
+    }
+
+    /// A generation activated (T04-11, T08 §4.8 step 8): its number, and
+    /// its rules when they were reloaded. New sessions and every later
+    /// authorization decide with them; envelopes already issued are judged
+    /// by them at their next authorization.
+    pub fn set_generation(&self, generation: GenerationId, rules: Option<Arc<RuleSet>>) {
+        let mut base = self.base.write().unwrap_or_else(PoisonError::into_inner);
+        let mut next = (**base).clone();
+        next.generation = generation;
+        if let Some(rules) = rules {
+            next.rules = rules;
+        }
+        *base = Arc::new(next);
     }
 }
 
@@ -127,10 +162,66 @@ impl KernelContext for BootContext {
 }
 
 /// The envelope issuer: T02 `envelope_spec` from the snapshot, envelope
-/// and grants signed with the kernel key (T02 §4.6).
+/// and grants signed with the kernel key (T02 §4.6). With the generation's
+/// exposed command tools (T02 §4.5, T02-15) when it knows the layout.
 pub struct KernelIssuer {
     key: SigningKey,
     ring: Keyring,
+    tools: Option<GenerationTools>,
+}
+
+/// The exposed command tools of a generation, read from its sealed view
+/// (T08 §4.3, `tool_exec::exposed_command_tools`) the first time an
+/// envelope is issued for that generation, a session's or T03-8's re-issue
+/// after a generation change, and kept for it.
+struct GenerationTools {
+    paths: andromeda_core::Paths,
+    cache: std::sync::Mutex<Option<(GenerationId, Arc<Vec<ToolExec>>)>>,
+}
+
+impl GenerationTools {
+    /// The tools of `generation`; none when they cannot be read (logged):
+    /// a call to a tool is then judged uncovered (fail closed).
+    fn of(&self, generation: GenerationId) -> Arc<Vec<ToolExec>> {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((g, tools)) = cache.as_ref()
+            && *g == generation
+        {
+            return Arc::clone(tools);
+        }
+        let read = andromeda_harness::tool_exec::exposed_command_tools(
+            &andromeda_harness::view::Layout::of(&self.paths),
+            generation,
+        )
+        .map_err(|e| e.to_string());
+        let tools = match read {
+            Ok(found) => Arc::new(
+                found
+                    .into_iter()
+                    .map(|f| ToolExec {
+                        name: f.name,
+                        program: f.program,
+                        network: if f.network.is_empty() {
+                            andromeda_core::NetworkNeed::None
+                        } else {
+                            andromeda_core::NetworkNeed::Allowlist
+                        },
+                        requires_secrets: f.requires_secrets,
+                    })
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::error!(%error, %generation, "the generation's tools cannot be read: no tool grants");
+                // Not kept: the next envelope tries again.
+                return Arc::new(Vec::new());
+            }
+        };
+        *cache = Some((generation, Arc::clone(&tools)));
+        tools
+    }
 }
 
 impl std::fmt::Debug for KernelIssuer {
@@ -144,7 +235,22 @@ impl KernelIssuer {
     pub fn new(key: SigningKey) -> Self {
         let mut ring = Keyring::new();
         ring.insert(key.verifying_key());
-        Self { key, ring }
+        Self {
+            key,
+            ring,
+            tools: None,
+        }
+    }
+
+    /// Envelopes get the exposed command tools of their generation, read
+    /// from the store under `paths` (T02 §4.5).
+    #[must_use]
+    pub fn with_tools(mut self, paths: andromeda_core::Paths) -> Self {
+        self.tools = Some(GenerationTools {
+            paths,
+            cache: std::sync::Mutex::new(None),
+        });
+        self
     }
 
     fn signed<T: andromeda_core::Signable>(
@@ -173,6 +279,12 @@ impl EnvelopeIssuer for KernelIssuer {
             generation: req.ctx.generation,
             depth: p.depth,
         });
+        // The tools of the envelope's own generation: a re-issue after a
+        // generation change gets the new generation's (T03-8).
+        let tools = self
+            .tools
+            .as_ref()
+            .map_or_else(|| Arc::new(Vec::new()), |t| t.of(req.ctx.generation));
         let spec = envelope_spec(
             &req.ctx.rules,
             &EnvelopeRequest {
@@ -181,6 +293,8 @@ impl EnvelopeIssuer for KernelIssuer {
                 posture: &req.ctx.posture,
                 parent,
                 model_routes: &req.ctx.model_routes,
+                tools: &tools,
+                replaces: req.replaces,
                 now: req.now,
             },
         )
@@ -194,8 +308,10 @@ impl EnvelopeIssuer for KernelIssuer {
         let mut lendings = Vec::new();
         let mut grants = Vec::with_capacity(spec.grants.len() + req.carry_grants.len());
         for g in &spec.grants {
+            // A re-issue keeps the ID of the grant this one continues.
+            let id = g.continues.unwrap_or_else(CapabilityId::new);
             let mut grant: Grant = serde_json::from_value(json!({
-                "id": CapabilityId::new(), "resource": g.resource, "issued_to": "harness",
+                "id": id, "resource": g.resource, "issued_to": "harness",
                 "session": req.session, "issued_at": req.now, "expires_at": null,
                 "confirmation": g.confirmation, "budget": g.budget,
                 "source": {"from": "generation", "generation": req.ctx.generation},
@@ -240,6 +356,30 @@ impl EnvelopeIssuer for KernelIssuer {
         })
     }
 
+    fn sign_grants(
+        &self,
+        session: SessionId,
+        approval: ApprovalId,
+        resources: &[Resource],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Grant>, IssueError> {
+        let placeholder = json!({"key_id": "pending", "sig": "00".repeat(64)});
+        resources
+            .iter()
+            .map(|r| {
+                let mut grant: Grant = serde_json::from_value(json!({
+                    "id": CapabilityId::new(), "resource": r, "issued_to": "harness",
+                    "session": session, "issued_at": now, "expires_at": null,
+                    "confirmation": "never", "budget": null,
+                    "source": {"from": "approval", "approval": approval},
+                    "signature": placeholder}))
+                .map_err(|e| IssueError::Other(format!("grant: {e}")))?;
+                grant.signature = self.signed(&grant)?;
+                Ok(grant)
+            })
+            .collect()
+    }
+
     fn verify_envelope(&self, env: &Envelope) -> bool {
         verify(&self.ring, env, &env.signature).is_verified()
             && env
@@ -250,8 +390,12 @@ impl EnvelopeIssuer for KernelIssuer {
 }
 
 /// T03 §4.13's scan for stored secret values in session text, over the
-/// T05 store (literal, base64 and hex forms, T05's own matching).
-pub struct StoredSecrets(pub Arc<andromeda_gateway::SecretStore>);
+/// T05 store (literal, base64 and hex forms, T05's own matching) and the
+/// values the kernel keeps outside it (`lisa_web_token`, T05 §9).
+pub struct StoredSecrets {
+    pub store: Arc<andromeda_gateway::SecretStore>,
+    pub kernel: Arc<crate::gateway::KernelValues>,
+}
 
 impl std::fmt::Debug for StoredSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -261,10 +405,13 @@ impl std::fmt::Debug for StoredSecrets {
 
 impl SecretScan for StoredSecrets {
     fn secrets_in(&self, text: &str) -> Vec<String> {
-        self.0
+        let mut names: Vec<String> = self
+            .store
             .scan(text.as_bytes())
             .into_iter()
             .map(|n| n.to_string())
-            .collect()
+            .collect();
+        names.extend(self.kernel.names_in(text.as_bytes()));
+        names
     }
 }

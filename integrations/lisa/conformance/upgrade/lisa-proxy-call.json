@@ -1,0 +1,6 @@
+{
+  "_doc": "T11 §9 #13 (way 1, coordinator 2026-12-13): what LISA sends for a model call with HTTPS_PROXY/HTTP_PROXY set to the harness-* credential on the gateway's own listener and NO_PROXY=127.0.0.1,localhost,::1. LISA's bootstrap installs a global undici ProxyAgent that ignores NO_PROXY (src/proxy-bootstrap.ts, cli/pair.ts:95-98), so the call reaches the listener in absolute form, with the credential in Proxy-Authorization, never as CONNECT. probe.mjs runs 016c44cf's configureProxyFromEnv and proxyAwareFetch against a stand-in listener and check.py requires `line` (<port> is the listener's), `connect` and `proxy_authorization`. The gateway's test (crates/andromeda-gateway/tests/proxy.rs, lisas_proxied_model_call_is_the_gateways) sends this line to the real listener and requires the gateway to serve it, the egress hand-off untouched and the credential not forwarded.",
+  "line": "POST http://127.0.0.1:<port>/anthropic/v1/messages HTTP/1.1",
+  "connect": false,
+  "proxy_authorization": true
+}

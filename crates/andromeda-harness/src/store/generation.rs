@@ -249,6 +249,12 @@ pub struct VerifyCheck {
     pub name: String,
     pub ok: bool,
     pub ms: u64,
+    /// Not applicable to this generation, and why, stated rather than
+    /// silent (ADR 0007): `model.route` on a generation that routes no
+    /// default (`chat`) model is `no_default_route` (release item 46). Such
+    /// a check counts as passed (`ok`); absent for a check that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
 }
 
 /// The checks of §4.8 and whether all passed.
@@ -280,4 +286,23 @@ pub struct Meta {
     /// Overlay paths a new factory layer also changed (§4.1).
     pub factory_conflicts: Vec<String>,
     pub marked_good_at: Option<DateTime<Utc>>,
+}
+
+impl Meta {
+    /// Whether a start verifies this generation while it is current (T08
+    /// §4.8 step 9 at the start, T04 §4.3 step 8; Track A's T04-12 answer,
+    /// 2026-12-13): it has no verification result, and it is a change's or
+    /// a factory update's. Generation 1 (the factory layer alone) is not;
+    /// nor is a rollback's or a fallback's, which is never verified again
+    /// at the start (undoing the way back would only go round), nor a drift
+    /// adoption's.
+    #[must_use]
+    pub fn needs_start_verify(&self) -> bool {
+        self.verify.is_none()
+            && self.generation.get() != 1
+            && matches!(
+                self.source,
+                Source::Change { .. } | Source::FactoryUpdate {}
+            )
+    }
 }

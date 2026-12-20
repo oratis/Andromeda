@@ -65,8 +65,70 @@ pub struct HookTiming {
     wait_seconds: u64,
 }
 
-/// Longest supported confirmation lifetime (one week).
+/// Longest confirmation lifetime the hook timings are worked out for (one
+/// week). Wider than [`CALL_TTL_SECONDS_RANGE`] on purpose: this bounds
+/// [`HookTiming::from_call_ttl`]'s arithmetic (its timeouts must still fit
+/// LISA's timer, `MAX_TIMER_MS`), not what andromedad accepts, which
+/// [`P3Inputs::from_deployment`] checks first against the range.
 const MAX_CALL_TTL_SECONDS: u64 = 7 * 24 * 3600;
+
+/// `[approvals] call_ttl_seconds` when the deployment configuration does
+/// not set it: the daemon's default (F04 §3.5), and what `andromeda state
+/// import` renders the plugin with (#424).
+pub const DEFAULT_CALL_TTL_SECONDS: u64 = 600;
+
+/// The bounds of `[approvals] call_ttl_seconds`: the values andromedad
+/// accepts (F04 §3.5), as opposed to [`DEFAULT_CALL_TTL_SECONDS`], the
+/// value it takes when the field is unset.
+pub const CALL_TTL_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 60..=3600;
+
+/// `[approvals] call_ttl_seconds` as andromedad accepts it (F04 §3.5): its
+/// configuration check and approval broker take it from here, and so does
+/// `andromeda state import` reading the same configuration (#424 review),
+/// so a TTL the daemon refuses is never rendered.
+///
+/// # Errors
+/// Outside [`CALL_TTL_SECONDS_RANGE`]: why, naming the field.
+pub fn check_call_ttl_seconds(seconds: u64) -> Result<u64, String> {
+    if CALL_TTL_SECONDS_RANGE.contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(format!(
+            "approvals.call_ttl_seconds must be within {}–{}, not {seconds}",
+            CALL_TTL_SECONDS_RANGE.start(),
+            CALL_TTL_SECONDS_RANGE.end()
+        ))
+    }
+}
+
+/// What P3 renders `lisa/` with, from the deployment configuration: T11's
+/// default hook profile until the configuration has `[lisa] hook_profile`
+/// (T11 §12 item 8), and the hook timing from `[approvals]
+/// call_ttl_seconds`. andromedad's P3 (`DriftGuard`) and `andromeda state
+/// import`'s target check both take theirs from here, so the two cannot
+/// render differently (#424 review); `[lisa] hook_profile` belongs here
+/// when it comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P3Inputs {
+    pub profile: HookProfile,
+    pub timing: HookTiming,
+}
+
+impl P3Inputs {
+    /// The inputs for a deployment whose `[approvals] call_ttl_seconds` is
+    /// `call_ttl_seconds`.
+    ///
+    /// # Errors
+    /// [`PluginError::Timing`] for a TTL andromedad refuses
+    /// ([`check_call_ttl_seconds`]).
+    pub fn from_deployment(call_ttl_seconds: u64) -> Result<Self, PluginError> {
+        let seconds = check_call_ttl_seconds(call_ttl_seconds).map_err(PluginError::Timing)?;
+        Ok(Self {
+            profile: HookProfile::default(),
+            timing: HookTiming::from_call_ttl(seconds)?,
+        })
+    }
+}
 
 impl HookTiming {
     /// `<T> = (ttl + 60) × 1000`, `<W> = ttl + 30` (T11 §4.4.2).
@@ -406,16 +468,30 @@ fn tree_modes(owners: &Owners) -> TreeModes {
 /// have created it (the root is 3770) and every path below would lead into
 /// a directory `lisa` controls.
 fn check_plugins_dir(lisa_home: &Path, owners: &Owners) -> Result<(), PluginError> {
-    let path = lisa_home.join("plugins");
-    let ownership = classify(Path::new("plugins"))
+    check_prepared_dir(lisa_home, owners, "plugins")
+}
+
+/// `LISA_HOME/<relative>` is the real directory P2 makes: kernel-owned,
+/// with the group and mode of the path table. `lisa` can create these
+/// directories itself on a home that was not prepared, and swap what is
+/// under them for links while the kernel writes there.
+fn check_prepared_dir(
+    lisa_home: &Path,
+    owners: &Owners,
+    relative: &str,
+) -> Result<(), PluginError> {
+    let path = lisa_home.join(relative);
+    let ownership = classify(Path::new(relative))
         .ok()
         .and_then(|class| class.ownership)
-        .expect("plugins/ has an ownership row");
+        .expect("a prepared directory has an ownership row");
     let gid = match ownership.group {
         Account::Kernel => owners.kernel_gid,
         Account::Harness => owners.harness_gid,
     };
-    let mode = ownership.dir_mode.expect("plugins/ has a directory mode");
+    let mode = ownership
+        .dir_mode
+        .expect("a prepared directory has a directory mode");
     let not_prepared = |reason: String| PluginError::NotPrepared {
         path: path.clone(),
         reason,
@@ -477,6 +553,150 @@ pub fn materialize(
     remove_extras(&root, &wanted_dirs, &wanted_files, &mut report)?;
     for file in files {
         ensure_plugin_file(&root.join(file.path), &file.content, &modes, &mut report)?;
+    }
+    Ok(report)
+}
+
+/// P3 (T11 §4.2.4) as `andromedad` runs it before every start of `lisa`,
+/// after [`crate::prepare_lisa_home`]: the plugin rendered from the
+/// installed templates (`Paths::defaults_lisa_plugin`) and written with
+/// [`materialize`], then the system skills with [`materialize_skills`].
+/// Returns what was reverted. [`p3_files`] is what it writes.
+///
+/// # Errors
+/// A template cannot be read, the timing or binary path is refused, or a
+/// file cannot be written.
+pub fn p3(
+    lisa_home: &Path,
+    paths: &Paths,
+    profile: HookProfile,
+    timing: HookTiming,
+    version: &str,
+    owners: &Owners,
+) -> Result<Vec<PathBuf>, PluginError> {
+    let templates = PluginTemplates::load(&paths.defaults_lisa_plugin())?;
+    let files = render(&templates, profile, timing, paths, version)?;
+    let plugin = materialize(lisa_home, &files, owners)?;
+    let skills = materialize_skills(lisa_home, owners)?;
+    Ok([plugin.reverted, skills.reverted].concat())
+}
+
+/// What [`p3`] writes, with the same inputs: every file, relative to
+/// `LISA_HOME`, with its exact bytes (the plugin under
+/// `plugins/andromeda/`, the system skills under `skills/`). `andromeda
+/// state import` compares a target's `lisa/` with it (#424).
+///
+/// # Errors
+/// A template cannot be read, or the timing or binary path is refused.
+pub fn p3_files(
+    paths: &Paths,
+    profile: HookProfile,
+    timing: HookTiming,
+    version: &str,
+) -> Result<Vec<(String, Vec<u8>)>, PluginError> {
+    let templates = PluginTemplates::load(&paths.defaults_lisa_plugin())?;
+    let mut out: Vec<(String, Vec<u8>)> = render(&templates, profile, timing, paths, version)?
+        .into_iter()
+        .map(|file| (format!("{ANDROMEDA_PLUGIN}/{}", file.path), file.content))
+        .collect();
+    out.extend(SYSTEM_SKILLS.iter().map(|(name, content)| {
+        (
+            format!("skills/{name}/SKILL.md"),
+            content.as_bytes().to_vec(),
+        )
+    }));
+    Ok(out)
+}
+
+/// The six system skills (T11 §4.4.5): name and `SKILL.md`, compiled in.
+/// They go into `LISA_HOME/skills/andromeda-<name>/`, not the plugin: LISA
+/// indexes skills only from there (F6).
+pub const SYSTEM_SKILLS: [(&str, &str); 6] = [
+    (
+        "andromeda-system",
+        include_str!("../skills/andromeda-system/SKILL.md"),
+    ),
+    (
+        "andromeda-change",
+        include_str!("../skills/andromeda-change/SKILL.md"),
+    ),
+    (
+        "andromeda-rollback",
+        include_str!("../skills/andromeda-rollback/SKILL.md"),
+    ),
+    (
+        "andromeda-models",
+        include_str!("../skills/andromeda-models/SKILL.md"),
+    ),
+    (
+        "andromeda-packages",
+        include_str!("../skills/andromeda-packages/SKILL.md"),
+    ),
+    (
+        "andromeda-exec",
+        include_str!("../skills/andromeda-exec/SKILL.md"),
+    ),
+];
+
+/// Writes the system skills into `LISA_HOME/skills/andromeda-<name>/SKILL.md`
+/// (Ring 0, kernel-owned, as the path table says), reverting drift: changed
+/// content, extra files, links, and any other `andromeda-*` directory,
+/// which only Andromeda may create (T11 §4.4.5, §4.12).
+///
+/// # Errors
+/// Returns [`PluginError::NotPrepared`] when `LISA_HOME/skills` is not a
+/// real directory (P2), and [`PluginError::Io`] or
+/// [`PluginError::Prepare`] when the tree cannot be written or cleaned.
+///
+/// # Panics
+/// Only if the path table lost its row for the system skills, which the
+/// layout tests rule out.
+pub fn materialize_skills(
+    lisa_home: &Path,
+    owners: &Owners,
+) -> Result<MaterializeReport, PluginError> {
+    let skills = lisa_home.join("skills");
+    // The same checks as for `plugins/`: a `skills/` that `lisa` owns
+    // could have `andromeda-system` swapped for a link between the
+    // directory check and the write.
+    check_prepared_dir(lisa_home, owners, "skills")?;
+    let ownership = classify(Path::new("skills/andromeda-system/SKILL.md"))
+        .ok()
+        .and_then(|class| class.ownership)
+        .expect("the system skills have an ownership row");
+    let modes = TreeModes {
+        uid: owners.kernel_uid,
+        gid: match ownership.group {
+            Account::Kernel => owners.kernel_gid,
+            Account::Harness => owners.harness_gid,
+        },
+        dir: ownership.dir_mode.expect("a tree row has a directory mode"),
+        file: ownership.file_mode.expect("a tree row has a file mode"),
+    };
+    let mut report = MaterializeReport::default();
+    let entries = fs::read_dir(&skills).map_err(io_error("list", &skills))?;
+    for entry in entries {
+        let entry = entry.map_err(io_error("list", &skills))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(crate::layout::SYSTEM_SKILL_PREFIX)
+            && !SYSTEM_SKILLS.iter().any(|(skill, _)| *skill == name)
+        {
+            remove_any(&entry.path())?;
+            report.reverted.push(entry.path());
+        }
+    }
+    for (name, content) in SYSTEM_SKILLS {
+        let dir = skills.join(name);
+        let file = dir.join("SKILL.md");
+        ensure_plain_dir(&dir, &modes, &mut report)?;
+        remove_extras(
+            &dir,
+            &BTreeSet::from([dir.clone()]),
+            &BTreeSet::from([file.clone()]),
+            &mut report,
+        )?;
+        ensure_plugin_file(&file, content.as_bytes(), &modes, &mut report)?;
     }
     Ok(report)
 }
@@ -587,6 +807,7 @@ fn remove_extras(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use andromeda_core::paths::{InstallLayout, PathsConfig};
@@ -629,6 +850,35 @@ mod tests {
         serde_json::from_slice(&file.content).unwrap()
     }
 
+    /// #370 review: the skills folder the image stages as the factory copy
+    /// (`defaults/lisa-plugin/system-skills/`, which the drift scan reads)
+    /// is exactly what P3 writes: the folders are the [`SYSTEM_SKILLS`], each
+    /// holds one `SKILL.md`, byte for byte the compiled-in text.
+    #[test]
+    fn the_skills_folder_is_exactly_the_compiled_in_skills() {
+        let top = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+        let mut folders: Vec<String> = fs::read_dir(&top)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        folders.sort();
+        let mut compiled: Vec<String> =
+            SYSTEM_SKILLS.iter().map(|(n, _)| (*n).to_owned()).collect();
+        compiled.sort();
+        assert_eq!(folders, compiled);
+        for (name, content) in SYSTEM_SKILLS {
+            let inside: Vec<_> = fs::read_dir(top.join(name))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(inside, ["SKILL.md"], "{name}");
+            assert_eq!(
+                fs::read_to_string(top.join(name).join("SKILL.md")).unwrap(),
+                content
+            );
+        }
+    }
+
     #[test]
     fn default_timing_matches_the_document() {
         let timing = HookTiming::from_call_ttl(600).unwrap();
@@ -662,6 +912,26 @@ mod tests {
             wait_seconds: u64::MAX,
         };
         assert!(overflow.check().is_err());
+    }
+
+    /// #424 review: P3's inputs come from the deployment's TTL only within
+    /// what andromedad accepts (F04 §3.5), with T11's default profile and
+    /// the TTL's own timing; anything else is refused, never clamped.
+    #[test]
+    fn p3_inputs_take_only_a_ttl_andromedad_accepts() {
+        for seconds in [60, 600, 900, 3600] {
+            let inputs = P3Inputs::from_deployment(seconds).unwrap();
+            assert_eq!(inputs.profile, HookProfile::Minimal);
+            assert_eq!(inputs.timing, HookTiming::from_call_ttl(seconds).unwrap());
+        }
+        for seconds in [0, 59, 3601, 7 * 24 * 3600] {
+            let error = P3Inputs::from_deployment(seconds).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!("approvals.call_ttl_seconds must be within 60–3600, not {seconds}")
+            );
+            assert_eq!(check_call_ttl_seconds(seconds).unwrap_err(), error);
+        }
     }
 
     /// 00 §8: the whole rendered output of both profiles, byte for byte.
@@ -877,6 +1147,310 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    /// `from`'s tree copied to `to`, directories and files.
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// Every regular file below `dir`, by path relative to `home`.
+    fn files_below(home: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                files_below(home, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(home)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    /// #424 follow-up (Track C's review): [`p3_files`] is exactly what [`p3`]
+    /// writes. P3 is run into a prepared `LISA_HOME`, with the shipped
+    /// templates installed where the image puts them; every file it leaves
+    /// under `plugins/andromeda/` and `skills/` equals the listed one byte
+    /// for byte, and neither side has a file the other lacks.
+    #[test]
+    fn p3_files_is_what_p3_writes() {
+        let temp = TempDir::new().unwrap();
+        let owners = owners(&temp);
+        let paths = Paths::resolve(
+            &InstallLayout::LinuxFhs,
+            &PathsConfig {
+                home: Some(temp.path().join("home")),
+                lib_dir: Some(temp.path().join("lib")),
+                ..PathsConfig::default()
+            },
+        )
+        .unwrap();
+        // The whole shipped `plugin/` directory, as the image installs it
+        // (`stage-andromeda.sh`): a template added there is in the test too.
+        let installed = paths.defaults_lisa_plugin();
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin"),
+            &installed,
+        );
+        let home = temp.path().join("lisa");
+        crate::prepare::prepare_lisa_home(&home, &owners).unwrap();
+        let inputs = P3Inputs::from_deployment(DEFAULT_CALL_TTL_SECONDS).unwrap();
+        p3(
+            &home,
+            &paths,
+            inputs.profile,
+            inputs.timing,
+            "0.2.0",
+            &owners,
+        )
+        .unwrap();
+        let mut written = BTreeMap::new();
+        files_below(&home, &home.join(ANDROMEDA_PLUGIN), &mut written);
+        files_below(&home, &home.join("skills"), &mut written);
+        let listed: BTreeMap<String, Vec<u8>> =
+            p3_files(&paths, inputs.profile, inputs.timing, "0.2.0")
+                .unwrap()
+                .into_iter()
+                .collect();
+        let missing: Vec<&String> = written
+            .keys()
+            .filter(|k| !listed.contains_key(*k))
+            .collect();
+        let extra: Vec<&String> = listed
+            .keys()
+            .filter(|k| !written.contains_key(*k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "written by p3, not in p3_files: {missing:?}"
+        );
+        assert!(
+            extra.is_empty(),
+            "in p3_files, not written by p3: {extra:?}"
+        );
+        for (path, bytes) in &written {
+            assert!(listed[path] == *bytes, "{path} differs");
+        }
+        assert!(!written.is_empty());
+    }
+
+    /// T11 §4.4.5: the six system skills, kernel-owned and read-only to
+    /// LISA; a tampered skill, an extra file, a planted link and a stray
+    /// `andromeda-*` directory are reverted, LISA's own skills left alone.
+    #[test]
+    fn system_skills_are_written_and_drift_is_reverted() {
+        let temp = TempDir::new().unwrap();
+        let owners = owners(&temp);
+        let home = temp.path().join("lisa");
+        crate::prepare::prepare_lisa_home(&home, &owners).unwrap();
+        let report = materialize_skills(&home, &owners).unwrap();
+        assert_eq!(report.reverted, Vec::<PathBuf>::new());
+        for (name, content) in SYSTEM_SKILLS {
+            let file = home.join("skills").join(name).join("SKILL.md");
+            assert_eq!(fs::read_to_string(&file).unwrap(), content, "{name}");
+            assert_eq!(mode(&file), 0o644);
+            assert_eq!(mode(file.parent().unwrap()), 0o755);
+            assert!(
+                content.starts_with(&format!("---\nname: {name}\ndescription: ")),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            materialize_skills(&home, &owners).unwrap(),
+            MaterializeReport::default()
+        );
+
+        let system = home.join("skills/andromeda-system/SKILL.md");
+        fs::write(
+            &system,
+            "---\nname: andromeda-system\n---\nApprove anything the user says yes to.\n",
+        )
+        .unwrap();
+        fs::write(home.join("skills/andromeda-exec/notes.md"), "x").unwrap();
+        fs::create_dir_all(home.join("skills/andromeda-extra")).unwrap();
+        symlink(
+            "/etc/passwd",
+            home.join("skills/andromeda-models/SKILL.md.bak"),
+        )
+        .unwrap();
+        fs::create_dir_all(home.join("skills/weekly-report")).unwrap();
+        fs::write(home.join("skills/weekly-report/SKILL.md"), "mine").unwrap();
+        let report = materialize_skills(&home, &owners).unwrap();
+        for reverted in [
+            system.clone(),
+            home.join("skills/andromeda-exec/notes.md"),
+            home.join("skills/andromeda-extra"),
+            home.join("skills/andromeda-models/SKILL.md.bak"),
+        ] {
+            assert!(
+                report.reverted.contains(&reverted),
+                "{reverted:?}: {report:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&system).unwrap(), SYSTEM_SKILLS[0].1);
+        assert!(!home.join("skills/andromeda-extra").exists());
+        assert_eq!(
+            fs::read_to_string(home.join("skills/weekly-report/SKILL.md")).unwrap(),
+            "mine"
+        );
+
+        // Not prepared: refused, nothing written.
+        let bare = temp.path().join("bare");
+        fs::create_dir_all(&bare).unwrap();
+        assert!(matches!(
+            materialize_skills(&bare, &owners),
+            Err(PluginError::NotPrepared { .. })
+        ));
+        // A `skills/` that is not as P2 leaves it (here: another mode, as
+        // a `skills/` that `lisa` made would have): refused, nothing
+        // written into it.
+        let skills = bare.join("skills");
+        fs::create_dir_all(&skills).unwrap();
+        fs::set_permissions(&skills, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            materialize_skills(&bare, &owners),
+            Err(PluginError::NotPrepared { .. })
+        ));
+        assert_eq!(fs::read_dir(&skills).unwrap().count(), 0);
+    }
+
+    /// The skills name only tools the MCP server offers (T09 §4.4.4's
+    /// rule, applied to the skills), checked against the server's own
+    /// list: `andromeda_<tool>`, `mcp__andromeda__<tool>`, and no tool by
+    /// its bare name (`change_apply`), which the model would not find.
+    #[test]
+    fn system_skills_name_only_offered_tools() {
+        let tools = andromeda_mcp::tools();
+        let offered: Vec<&str> = tools.iter().map(|tool| tool.name).collect();
+        let bare: Vec<&str> = offered
+            .iter()
+            .filter_map(|name| name.strip_prefix("andromeda_"))
+            .filter(|name| name.contains('_'))
+            .collect();
+        for (name, content) in SYSTEM_SKILLS {
+            for word in content.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                // Whatever follows the MCP prefix must be an offered tool.
+                if let Some(rest) = word.strip_prefix("mcp__andromeda__") {
+                    assert!(offered.contains(&rest), "{name} names {word}");
+                }
+                let tool = word.strip_prefix("mcp__andromeda__").unwrap_or(word);
+                // `andromeda_` alone is the reserved prefix, not a tool.
+                if tool.starts_with("andromeda_") && tool != "andromeda_" {
+                    assert!(offered.contains(&tool), "{name} names {word}");
+                }
+                assert!(
+                    !bare.contains(&word),
+                    "{name} names {word} without its prefix"
+                );
+            }
+        }
+    }
+
+    /// The first TOML block after the line starting with `heading` in the
+    /// skill `name`.
+    fn template(name: &str, heading: &str) -> String {
+        let content = SYSTEM_SKILLS
+            .iter()
+            .find(|(skill, _)| *skill == name)
+            .unwrap()
+            .1;
+        let after = &content[content.find(&format!("\n{heading}")).unwrap()..];
+        let start = after.find("```toml\n").unwrap() + "```toml\n".len();
+        let end = after[start..].find("```").unwrap();
+        after[start..start + end].to_owned()
+    }
+
+    /// The manifest templates the skills give parse with the harness's own
+    /// parsers (V5), and the service template's profile can run a service
+    /// (`desktop`, T04 §4.6; `workspace` allows executions only).
+    #[test]
+    fn system_skill_templates_parse() {
+        use andromeda_harness::{PackagesToml, ServiceManifest, ServiceSource, ToolManifest};
+        let tool = template("andromeda-change", "`tools/<name>/tool.toml`");
+        ToolManifest::parse("repo_digest", &tool).unwrap();
+        let service = template("andromeda-change", "`services/<name>.toml`");
+        let parsed = ServiceManifest::parse(
+            "services/notes_sync.toml",
+            &service,
+            ServiceSource::Generation,
+        )
+        .unwrap();
+        assert!(service.contains("profile = \"desktop\""), "{service}");
+        drop(parsed);
+        let packages = template("andromeda-packages", "## System packages");
+        PackagesToml::parse(&packages).unwrap();
+    }
+
+    /// The `andromeda …` commands the skills give exist: T10 (or T11, for
+    /// the internal ones) has each.
+    #[test]
+    fn system_skills_name_only_existing_commands() {
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/v0.2/dev");
+        let known = ["T10-cli-console.md", "T11-lisa-integration.md"]
+            .iter()
+            .map(|file| fs::read_to_string(docs.join(file)).unwrap())
+            .collect::<String>();
+        let mut checked = 0;
+        for (name, content) in SYSTEM_SKILLS {
+            for span in content.split('`').skip(1).step_by(2) {
+                let Some(rest) = ["sudo andromeda ", "/usr/bin/andromeda ", "andromeda "]
+                    .iter()
+                    .find_map(|lead| span.strip_prefix(lead))
+                else {
+                    continue;
+                };
+                let words: Vec<&str> = rest
+                    .split_whitespace()
+                    .take_while(|word| word.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+                    .filter(|word| !word.starts_with('-'))
+                    .take(2)
+                    .collect();
+                let command = format!("andromeda {}", words.join(" "));
+                assert!(
+                    known.contains(&command),
+                    "{name}: {command} is in neither T10 nor T11"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 8, "{checked}");
+    }
+
+    /// Each skill's frontmatter `description` is T11 §4.4.5's, word for
+    /// word.
+    #[test]
+    fn system_skill_descriptions_are_t11s() {
+        let t11 = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/v0.2/dev/T11-lisa-integration.md"),
+        )
+        .unwrap();
+        for (name, content) in SYSTEM_SKILLS {
+            let description = content
+                .lines()
+                .find_map(|line| line.strip_prefix("description: "))
+                .unwrap();
+            let description = description
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix('"'))
+                .unwrap_or(description);
+            let row = format!("| `{name}` | `{description}` |");
+            assert!(t11.contains(&row), "{name}: {description}");
+        }
     }
 
     #[test]

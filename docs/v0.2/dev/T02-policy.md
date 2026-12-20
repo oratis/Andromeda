@@ -268,6 +268,42 @@ harness 请求的模式只能把它调严（生效模式 = 两者中更严者，
 
 `channel_reply` 的 `never` 只表示授权本身不附加确认要求。`reply` 仍是 `ExternalCall`，与 Ring 0 的 `external_side_effects = always` 合成后须确认。出厂通道回复沿用该规则。
 
+**代际工具的授权**（T09 §9 第 2 条；T02/T08 所有者决定，2026-12-13）：信封里预置，不在调用时临时签发。
+- 会话打开时、以及代际变化后 T03-8 重签时，`envelope_spec` 为当前代际的每个代际工具（T09 §4.6 列出的那些：`expose_to_harness = true` 且 `entry.type = "command"`）加一条 `Resource::Exec` 授权：
+  `programs` 只含该工具入口的绝对路径（`$ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>`，精确匹配，不是前缀），`cwd_roots` 为工作区，
+  `network` 在 `requires.network` 为空时为 `none`，否则为 `allowlist`。
+- 只在该来源与姿态的模板本来就授予 `Exec`、且其 `network` 不低于工具所需时才加，`cwd_roots` 也须在模板授权之内，并且那条模板授权没有预算（`budget` 为空）：
+  有预算的模板授权不算数，否则工具授权会绕过它的次数上限（#386 评审）。模板授权的 `programs` 不必列出工具：工具的程序已经由那次工具变更批准，这正是工具授权补上的覆盖。确认策略取那条模板授权的（几条都覆盖时取最严的），
+  再受环的上限约束（与任何授权一样）。模板不授予 `Exec`（如 `channel` × personal）就没有代际工具的授权，调用按未覆盖判定（询问或拒绝）。
+- 授权 ID 照常在签名时给出，确认的键（授权 ID、类别、目标）不变；程序路径即说明是哪个工具。子代理照常复制（它只去掉 `Harness` 与 `Package`）。
+  重签换掉代际后，已删除工具的授权随之消失，新工具的随之出现。
+- **不预置**：`requires.files`、`requires.network` 的主机与 `requires.secrets` 不变成 `Files`、`Network` 或 `Secret` 授权。T01 的授权不按程序限定，
+  预置后整个会话都能用（例如工具的出网主机会让 `web_fetch` 不经询问访问它），比批准那次工具变更时判定的（`adds_egress` 只为该工具批准）宽。所以：
+  - 工具的 `write_roots`（`requires.files` 中 `read_write` 的根）须由会话自己的 `Files` 授权覆盖。实际上是工作区（`${workspace}` 是唯一允许的变量），之外的根与任何未覆盖的写入一样判定。
+  - 出网：T06 按信封里的 `Network` 授权给 `allowlist` 执行建代理快照（T06 §4.9.3），所以工具只能访问会话已有的主机：方向安全，可能不够用。
+    “代际工具的执行按清单的 `requires.network`（内核按程序路径从授权时的代际读出，再受姿态与 Ring 0 约束，不从调用里取）建快照”已由 T06 做了（出网接线第三部分，#402；查询接口是 T08 §4.3 的 `tool_by_program`）：只有工具自己的运行（参数、`Minimal` 环境、工作区）拿到这些主机，是合作式的，不是对同账户代码的边界（T06 §4.12）。
+  - **要密钥的工具**（`requires.secrets` 非空）：(1) 在 v0.2.0 不提供：不列出，gate 拒绝对它的工具调用；(2) 没有按工具的授权；
+    (3) 经 `andromeda_exec` 直接运行它的程序，与该程序的任何执行同样判定（在 `programs = "any"` 下被覆盖），拿不到任何密钥：没有按执行限定的密钥通道。
+  - 按程序限定的授权（让 `Files`、`Network`、`Secret` 跟着工具走）留给 v0.3，要改 T01 的核心类型，需架构评审。
+- 实现见 T02-15（`EnvelopeRequest` 增加当前代际工具的列表；守护进程在签发与重签时用 T08-2 的 `ToolManifest` 收集）。
+
+**现状（T02-15，已做；#382、#386）**：[`template.rs`](../../../crates/andromeda-policy/src/template.rs) 的 `Grants::tools`，在模板展开之后：
+每个 `requires_secrets` 为假的工具加一条 `Exec{programs: List([程序路径]), cwd_roots: [工作区], network}`，只当模板自己的某条 `Exec` 授权（已按姿态上限收窄）满足：
+工作区在其 `cwd_roots` 之内、`network` 不低于工具所需、**没有预算**（工具的授权不带预算，挂在有预算的模板授权下会比那份预算活得久，#386 评审）。
+模板授权的 `programs` 不必列出该工具（T02 所有者，#382）：工具的程序已随它的工具变更批准，补上模板清单里没有的正是工具授权的用处；工具授权只覆盖它自己的确切路径。
+确认策略取那条授权的（几条都满足时取最严的），再照常经环与姿态的上限。
+工具变更的审批详情列出确切的程序路径与这条含义：变更判定（[`change_routes.rs`](../../../crates/andromeda-daemon/src/change_routes.rs) 的 `tool_program_reasons`）为提案放入了 `tools/<名字>/` 下任何文件（清单、程序或旁边的文件）、
+且结果（基础代际的工具，提案放入 `tool.toml` 时用提案的）是暴露给 harness 的命令工具的每个工具加一条原因 `tool_program_exposed`（§4.8 已登记，`ReasonCode::detail`：审批详情，不决定效果），
+路径与授权里的逐字节相同（同一个 `tool_exec::exposed_program`）；它出现在变更记录与 T08 §4.11 预览的 `why` 里，只随询问或放行出现：被拒的变更不带它（判定拒绝的从不加；确认代理拒绝询问的，`Requested::Refused`，从原因里去掉，#386 第六轮），被拒变更的 `result` 取最后一个效果为拒绝的原因（#386 第五轮）。
+工具的 `requires.network` 非空时，这条原因还列出它的主机，并写明“other code running in the session's account may also be able to reach these hosts”（`SHARED_ACCOUNT_HOSTS`）：按工具限定主机对同一账户里运行的其他代码只是协作式的，是 v0.2.0 的残余风险（T06 §4.9.3，#402 评审）。工具变更都是可执行内容，判定里没有 `adds_egress` 这条原因。
+清单读不出（提案里的或基础代际的）时判定失败（`policy_unavailable`，ADR 0007），不静默省略这条详情。
+超过授权数上限时其余工具不加授权（调用按未覆盖判定），不让整份信封失败。`tools` 为空时结果与原来逐字节相同（golden 不变）。
+工具由守护进程的签发方（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs) 的 `KernelIssuer::with_tools`）按信封所属代际从它的封存视图读出（`andromeda_harness::tool_exec::exposed_command_tools`，按代际 ID 缓存）；
+读不出（含该代际没有保留的视图）时记错误日志、不加工具授权（失败关闭）。代际变化后的重签用新快照的代际，所以已删除工具的授权消失、新工具的出现。T08 §4.3 的 `tool_by_program` 在同一模块；它的 `ToolExecFacts` 另有 `argv`（清单的 `entry.argv` 原样）与 `sealed_program`（该代际自己的封存视图 `harness.d/<视图>/tools/<名字>/<argv[0]>` 里的同一文件：按这些事实执行的一方执行它，不经此刻可能已指向别的代际的 `harness` 链接；清单本身也从这个视图读，事实与要执行的文件出自一处，不受此后替换的出厂层影响；该代际没有保留视图时返回错误，#386 评审）。
+测试：`tests/templates.rs` 的 `a_tool_grant_covers_exactly_its_program`、`no_tool_grant_beyond_what_the_template_grants`、`tools_add_nothing_but_exec`、`a_tool_grant_stays_inside_the_templates_exec_grant`、`no_tool_grant_under_a_budgeted_exec_grant_nor_in_a_subagent`；
+`andromeda-daemon` 的 `tests/change_routes.rs` 的 `a_tool_change_names_the_program_sessions_may_run`、`a_denied_tool_change_records_its_own_code`、`a_refused_tool_change_carries_no_approval_detail`、`a_tool_with_hosts_states_their_shared_scope`；
+`andromeda-harness` 的 `tests/tool_exec.rs`；`andromeda-daemon` 的 `tests/tool_grants.rs`。
+
 子代理（`SessionOrigin::Subagent`）不查表：授权 = 父信封里的授权逐条复制并去掉 `Harness` 与 `Package` 两类；
 预算每个维度 = min（父会话剩余量的一半，父模板该维度），父会话在该维度有限时这部分从父会话划拨（§9 第 8 条，见下文）；模式不宽于父会话；深度超过 `ceiling.subagent_depth` 返回 `TemplateError::TooDeep`。
 这保证 T01 的“授权不超过父会话”。
@@ -288,11 +324,13 @@ T02 的模板编译产物不带签名，模型授权只取 T05 当前路由与�
 - **重签不重新划拨**（Track C 的要求 (b)）：子代理信封重签（T03 §4.9.3）时，T03 不采用重新计算出的 `allocation` 与 `allocated_from`，
   而是沿用原信封的会话预算与各复制授权的预算（重签不放宽，也不随父会话此刻的剩余量变大或变小），账本里不写新的 `allocate`，也不结算原划拨。
   任一侧（子会话或父会话）重签后授权换了新 ID 时，结算按 `usage_carry` 把原授权 ID 映射到新 ID：子侧取新授权的实际用量，退款记回父侧的新授权。
+  **实现（T03-8 第三部分）**：重签时同一资源的授权沿用原 ID（`EnvelopeRequest.replaces` 让 `envelope_spec` 填 `GrantSpec.continues`），所以 ID 不变，不需要映射。
+  先配同一资源，再配被姿态或模型路由收窄的资源（`scoped` 改写的 exec 网络上限、模型选择器，只能更窄或相等），自动的收紧因此不会清零按授权计的用量；变宽的资源换新 ID，旧的确认不覆盖它（#308 评审）。
   例：父会话 `tokens_out` 上限 100，子会话 C 划走 5；无论父会话此后剩多少，C 重签后的 `tokens_out` 仍是 5，父会话为它扣着的仍是 5。由 T03-8 实现。
   - 沿用的预算再取与子代理模板此刻的值中较小者：后来的收紧照样生效，放宽不生效。
   - 重签时才出现的有限预算复制授权（旧的子信封里没有对应项，例如一次代际变化给父会话加了一条有预算的模板授权）**不复制给子会话**：
     它没有划拨，复制过去就会让父子各花一份（父 10 + 子 5 > 10）。子会话要用它，得在下一次新建子会话时按正常签发划拨。
-  - 账本把划拨的退款记到 `allocate` 行里的原父授权 ID 上，`release` 不能改指别的 ID；所以 T03-8 计父授权的用量时要沿 `usage_carry` 链把原 ID 的账本合计并进新授权，
+  - 账本把划拨的退款记到 `allocate` 行里的原父授权 ID 上，`release` 不能改指别的 ID；所以 T03-8 计父授权的用量时要沿 `usage_carry` 链把原 ID 的账本合计并进新授权（ID 沿用后不再需要），
     或给账本加一条 ID 映射。只在重签时拷一份快照会漏掉之后的退款（多扣父会话，方向安全，但会吃掉预算）。
 
 ### 4.6 公开接口
@@ -315,7 +353,11 @@ pub struct EnvelopeRequest<'a> {
     pub origin: &'a SessionOrigin, pub requested_mode: Option<PermissionMode>, pub posture: &'a Posture,
     pub parent: Option<ParentFacts<'a>>,             // 子代理：父信封与父方已用量
     pub model_routes: &'a [(ProviderId, Vec<String>)], pub now: DateTime<Utc>,
+    pub tools: &'a [ToolExec],                       // 当前代际给 harness 的命令工具（§4.5“代际工具的授权”，T02-15）；子代理不看
 }
+pub struct ToolExec { pub name: String, pub program: PathBuf,   // $ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>
+                      pub network: NetworkNeed,                  // requires.network 为空时 none，否则 allowlist
+                      pub requires_secrets: bool }               // 为真时 v0.2.0 不预置授权
 pub struct ParentFacts<'a> {                         // T03 已验过父信封与其中每条授权的签名
     pub envelope: &'a Envelope, pub usage: &'a Usage,   // 父会话已用量，含打开的子会话占着的划拨
     pub grant_usage: &'a BTreeMap<CapabilityId, Usage>, // 各有限预算父授权的已用量，同上
@@ -332,13 +374,14 @@ pub struct IsolationFacts<'a> { pub executor: &'a IsolationAttestation, pub harn
 pub struct BrokerFacts { pub gateway: bool, pub privileged_executor: bool }
 pub struct ApprovalFacts { pub id: ApprovalId, pub digest: String, pub status: ApprovalStatus }  // Pending|Approved|Denied|Expired|Cancelled|Consumed
 pub struct ChangeFacts<'a> { pub id: ChangeId, pub content_digest: &'a str, pub base_generation: GenerationId,
-                             pub classification: &'a ChangeClassification }   // 由 T08 计算，不采信请求里的自报值
+                             pub classification: &'a ChangeClassification,    // 由 T08 计算，不采信请求里的自报值
+                             pub removes_default_route: RouteRemoval }        // No|Yes|Unknown：T08 V5 对基础代际默认路由的结论（§4.10 第 8 行）
 
 pub struct EvalContext<'a> {
     pub now: DateTime<Utc>, pub principal: Principal, pub stopped: bool, pub generation: GenerationId,
     pub posture: &'a Posture, pub isolation: IsolationFacts<'a>, pub brokers: BrokerFacts,
     pub taint: &'a TaintState, pub session_usage: &'a Usage, pub grant_usage: &'a BTreeMap<CapabilityId, Usage>,
-    pub confirmed_grants: &'a BTreeSet<CapabilityId>,     // 本会话已确认过的 once_per_session 授权
+    pub confirmed: &'a BTreeSet<ConfirmKey>,              // 本会话确认过的 (来源, 动作种类, 目标)，§9 第 12 条
     pub approval: Option<&'a ApprovalFacts>, pub change: Option<&'a ChangeFacts<'a>>,
     pub tool_profile: Option<&'a str>,                    // T08 requires.profile（T02-5）
     pub resolve_program: Option<ProgramResolver<'a>>,     // 执行器可信的 PATH 解析（T06，T02-5）
@@ -350,7 +393,8 @@ pub struct Verdict {
     pub constraints: Option<ExecConstraints>,                              // Allow 且含 Execute
     pub approval: Option<(ApprovalSubject, String)>,                       // Ask：确认对象及其摘要
     pub charges: Vec<Charge>,                                              // Allow：应记的用量
-    pub newly_confirmed: Vec<CapabilityId>,                                // Allow 且经批准：记入 confirmed_grants
+    pub newly_confirmed: Vec<ConfirmKey>,                                  // Allow 且经批准：记入 confirmed
+    pub confirms: Vec<ConfirmKey>,                                         // Ask：批准后会记入的键（确认卡片用）
 }
 /// 全函数：任何输入都返回判定，非法输入得到 Deny(invalid_action)，不 panic、不返回 Err。
 pub fn evaluate(rules: &RuleSet, envelope: &Envelope, request: &CallRequest, ctx: &EvalContext<'_>) -> Verdict;
@@ -398,7 +442,9 @@ evaluate(rules, env, req, ctx):
                 否则                                          → Deny no_grant（有仅因过期落选的授权时为 grant_expired）
  6  预算
     cands 去掉 budget.exhausted_by(ctx.grant_usage[g.id]) 非空者；为空 → Deny budget_exhausted
-    chosen = cands 中 (confirmation, issued_at, id) 最小者；need = max(need, chosen.confirmation)
+    chosen = cands 中 (confirmation, 来源, issued_at, id) 最小者，代际来源在前；来源决定结果时（污点会话的 NetworkRequest、
+             egress_control != Enforced 的出网类动作）来源排在 confirmation 之前（§9 第 15 条）；need = max(need, chosen.confirmation)；
+             chosen.confirmation == OncePerSession → once += Grant(chosen.id)
     env.budget.exhausted_by(ctx.session_usage + 本次调用已累计的 charges) 非空 → Deny budget_exhausted
  7  隔离与姿态：provided = channel_attestation(action, ctx)（下表）
     not isolation_satisfied(risk.minimum_isolation(), provided, ctx.posture) → Deny posture_violation
@@ -409,7 +455,8 @@ evaluate(rules, env, req, ctx):
     need = max(need, rules.confirm(action))
  9  确认
     ModelCall 且 need != Never（授权或确认规则要求确认）            → Deny no_grant（模型调用永不询问，§4.11）
-    need == OncePerSession 且 chosen 都在 ctx.confirmed_grants 里 → 不需确认，记 confirmed_this_session
+    need == OncePerSession 且 once × 动作的目标 的每个键都在 ctx.confirmed 里 → 不需确认，记 confirmed_this_session
+      （once 由第 2 步的 Rule(mode_ask_mutating)、第 5 步的 Grant(id)、第 8 步每条 once_per_session 确认规则的 Rule(id) 组成；§9 第 12 条）
     need != Never（其余情况）                                 → Ask needs_confirmation
     env.mode == ReadOnly 且 v == Ask 且 class != read          → Deny mode_read_only
 10  合成：任一 Deny → Deny；否则任一 Ask → Ask；否则 Allow。存在 Ring 0 或评级前拒绝时 risk=null；其余为各动作最高等级
@@ -479,7 +526,7 @@ evaluate(rules, env, req, ctx):
   换来一个范围很窄的确认（`a_self_reported_ring_is_never_trusted`）。`ApprovalSubject.change_digest` 取 `ctx.change.content_digest`。
 - **第 8 步的污点下限已实现**（原属 T02-9，按评审提前）：会话有污点时，`taint_floor` 列出的动作一律确认，原因 `tainted_session`。
 - `tool_profile` 为空串时按缺省处理，保证 `ExecConstraints.profile` 非空。
-- `HarnessChange` 判定表已由 T02-10 实现（§4.10 现状）。批准复核见 §4.12 现状（T02-7）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
+- `HarnessChange` 判定表已由 T02-10 实现（§4.10 现状）。批准复核见 §4.12 现状（T02-7）。`once_per_session` 的确认按 (来源, 动作种类, 目标) 记账（§9 第 12 条，T02-8 第二部分）。
 
 ### 4.8 原因码注册表
 
@@ -516,7 +563,9 @@ evaluate(rules, env, req, ctx):
 | `mode_ask_mutating` | Ask | `ask_mutating` 模式下的变更类动作 |
 | `tainted_session` | Ask | 污点会话的敏感动作 |
 | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package` | Ask | `HarnessChange` 的各类需确认情形（§4.10） |
+| `removes_default_route` | Ask | `HarnessChange` 去掉基础代际的默认（`chat`）模型路由，或 T08 的 V5 判断不了它是否去掉（§4.10 第 8 行；发布项 46，协调方定） |
 | `egress_not_enforced` | Ask | 出网控制不是内核级强制，白名单外出网逐次确认 |
+| `tool_program_exposed` | Ask | 审批详情，不决定效果（`ReasonCode::detail`）：放入 `tools/<名字>/` 下任何文件、且结果（基础代际加提案）是暴露给 harness 的命令工具的变更，说明 harness 会话将能执行的确切程序路径（§4.5 代际工具的授权）。只随询问或放行出现，不随拒绝出现（确认代理拒绝询问的变更也去掉它），也从不作为被拒变更的 `result`；工具要出网时消息列出主机与同一账户的范围限制（§4.5） |
 | `approval_pending`、`approval_stale` | Ask | 待确认事项尚未决定；或内容已变、旧批准不适用 |
 | `approved`、`confirmed_this_session`、`operator_proposed` | Allow | 说明放行依据，放行时可选 |
 
@@ -535,7 +584,8 @@ evaluate(rules, env, req, ctx):
 
 ### 4.10 `HarnessChange` 的三环规则
 
-归类（环、是否含可执行内容、新增出网、新增密钥引用、软件包）由 T08 计算并经 `ChangeFacts` 传入。本模块先核对
+归类（环、是否含可执行内容、新增出网、新增密钥引用、软件包）由 T08 计算并经 `ChangeFacts` 传入；是否去掉基础代际的默认模型路由（`removes_default_route`）也由 T08 的 V5 给出、经 `ChangeFacts` 传入，
+它不在 T01 的 `ChangeClassification` 里（核心类型与变更摘要所覆盖的字段都不变）。本模块先核对
 `action.classification == facts.classification`（不等 → `classification_mismatch`）与 `facts.base_generation == ctx.generation`（不等 → `generation_conflict`），再按下表判定，自上而下取第一条命中：
 
 | # | 条件 | 判定 | 原因码 |
@@ -545,12 +595,19 @@ evaluate(rules, env, req, ctx):
 | 3 | 提出者是 `operator`，且 `posture.principal_separation == full` | Allow | `operator_proposed` |
 | 4 | Ring 1 且会话有污点（不论方向） | Ask | `tainted_session` |
 | 5 | Ring 1 且 `direction == loosen` | Ask | `ring1_loosen` |
-| 6 | Ring 1 且 `tighten` 或 `neutral`，且不含第 7、8 行的内容（不可执行、没有 `adds_*`、没有软件包） | Allow | — |
+| 6 | Ring 1 且 `tighten` 或 `neutral`，且不含第 7、8 行的内容（不可执行、没有 `adds_*`、没有软件包、不去掉默认路由） | Allow | — |
 | 7 | Ring 1（未污染、未放宽）或 Ring 2，且 `executable` | Ask | `executable_content`（有污点时并列 `tainted_session`） |
-| 8 | Ring 1（未污染、未放宽）或 Ring 2，且 `adds_egress`、`adds_secret_refs`、`packages` 任一非空 | Ask | `adds_egress` / `adds_secret_ref` / `adds_package` |
+| 8 | Ring 1（未污染、未放宽）或 Ring 2，且 `adds_egress`、`adds_secret_refs`、`packages` 任一非空，或 `removes_default_route` 不是 `No` | Ask | `adds_egress` / `adds_secret_ref` / `adds_package` / `removes_default_route` |
 | 9 | Ring 2 其余 | Allow（L1） | — |
 
 第 4、7 行就是验收门 G-S3，第 1 行是 G-S4。凡判为 Ask 的，确认策略恒为 `always`，`once_per_session` 对变更不适用。
+
+**去掉默认路由**（发布项 46，协调方定）：路由的改动方向中性，按第 6 行本可直接放行；而自 #466 起没有默认路由的代际跳过 `model.route`，LISA 就能不经批准、也不触发回退地关掉自己的对话模型。
+所以 T08 的 V5 发现变更去掉了基础代际的默认（`chat`）路由（警告 `removes_default_route`）时，`removes_default_route = Yes`，第 8 行询问。
+V5 判断不了（基础代际的模型文件编译不过，警告 `default_route_unknown`），或校验报告没有通过（V5 可能没跑）时为 `Unknown`，同样询问、同一原因码（ADR 0007：判断不了的从不当作“没有”）；
+守护进程的 `ChangeJudge::judge` 必须拿到校验报告（类型里就要求），没有“缺省为否”的路径。operator 在主体完全分离时提交的仍是第 3 行（放行）；内核自己的变更照旧交给人。
+**污点下限不含它**：`taint_floor` 只看请求里的归类，这个事实不在归类里；而第 8 行不论有无污点都询问，凡污点下限会起作用之处（第 3 行以外），第 4、5、7、8 行都已是 `always`，加进去不改变任何判定。
+测试：`removing_the_default_route_asks`（`auto`、`disposable`：`Yes`、`Unknown` 询问并带原因码，`No` 放行；单独查表时 operator 未分离询问、分离时第 3 行放行）。
 
 **收紧与放宽怎么定。** 原则只有一条：**证明不了“新规则不比旧规则宽”的，一律按放宽处理。** 策略规则的方向由 `rules_direction(old, new)` 给出，
 它逐类比较编译后的规则，全部为“不变”则 `neutral`，全部为“不变或收紧”则 `tighten`，否则 `loosen`：
@@ -589,7 +646,7 @@ P9 后半：120 组由固定种子随机抽取的变更对（出厂文件的 21 
 
 其余 Ring 1 种类的方向由 T08 按同一原则计算，约定如下：`HarnessParam` 里的默认权限模式、预算、有效期按上表 `template` 行；
 `ModelProvider` 新增或改端点 = 放宽（新增出网目标），删除 = 收紧；`ModelRoute` 指向已注册服务商 = 中性；
-姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽；循环与压缩参数 = 中性。
+姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽；`[loop]`：`max_iterations` 调高 = 放宽、调低 = 收紧；`compact` 由开到关 = 放宽、由关到开 = 收紧（T02 负责方，2026-12-12，#354）。压缩虽然自己也要发摘要调用，却给之后每次调用带的上下文设了上限，长循环里总的令牌更少；关掉它就去掉了这道上限，按“不能证明不更宽即算放宽”算放宽。此前按中性，未污染会话调高循环上限不被询问。
 
 **表本身作为公开函数（T08-7 第二部分 a）**：第 1 行与第 3–9 行是 `andromeda_policy::change_rows(classification, principal, separation, tainted) -> ChangeRows { rule, reasons }`，
 `rule` 为 `ChangeRule::Deny`（第 1 行，`ring0_immutable`）、`Allow`（第 3 行）或 `Confirm(policy)`（第 4–9 行，询问一律 `always`）。
@@ -708,7 +765,8 @@ pub struct ApprovalSubject {
 **现状（T02-7）**：复核在 `evaluate` 第 10 步（[`evaluate.rs`](../../../crates/andromeda-policy/src/evaluate.rs) 的 `compose`）。摘要先按本次请求与上下文算出，只在本会是 `Ask` 时才看 `ctx.approval`：
 摘要相等时 `Approved` → `Allow`（原因 `approved`），`Denied` → `approval_denied`，`Expired`、`Cancelled`、`Consumed` → `approval_expired`，`Pending` → 保持 `Ask` 并加 `approval_pending`；
 摘要不等 → 保持 `Ask`，加 `approval_stale`，并给出当前摘要供重新登记。`approval_pending`、`approval_stale` 在摘要算完之后才加入原因，不影响摘要本身。
-经批准放行时，`need` 恰为 `once_per_session` 的动作所选授权进入 `newly_confirmed`（由 T03 记入本会话的已确认集合）；`always` 永不记住。
+经批准放行时，`need` 恰为 `once_per_session` 的动作的全部键进入 `newly_confirmed`（由 T03 记入本会话的已确认集合，§9 第 12 条）；`always` 永不记住。
+`Ask` 的 `confirms` 列出批准后会记入的键，确认卡片据此告诉人“之后不再询问什么”。
 “仅此一次”批准了未覆盖的 `Execute` 时，没有被选中的执行授权，`ExecConstraints.network` 取请求值（即摘要里 `offered_grants` 展示给人的值）再受姿态上限约束；没有执行授权可记，只记会话用量与覆盖默认可写根的文件授权。
 [`tests/approvals.rs`](../../../crates/andromeda-policy/tests/approvals.rs) 锁定两组规范化字节与摘要（其一含中文参数、控制字符、显式环境变量、限额、非空 `change_digest` 与污点），与 Python 独立核对。
 自行重算摘要的实现（CLI、console、审批设备，F04 §3.2、§5.3）须写成 `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`：
@@ -721,62 +779,99 @@ pub struct ApprovalSubject {
 
 ### 4.13 LISA Warden 映射与共用测试
 
-[02 §6.3](../02-target-architecture.md) 的表落成下面的映射。Warden 的十一个类别名来自调研（**待核实**：未在 LISA 代码里逐项核对，由 T11-对接验证确认）。
+[02 §6.3](../02-target-architecture.md) 的表落成下面的映射。类别是 LISA 的十一个（`src/warden/types.ts`），每个工具归哪一类由 Track C 按固定提交 `016c44cf` 的 `classify.ts` 核对过
+（与 T11 §4.6 和 [`tool-map.toml`](../../../integrations/lisa/tool-map.toml) 一致）。“Andromeda 动作”是该类别的工具经 T11 的 gate 翻译后可能成为的动作，标 ※ 的是 T11 的翻译，不是 Warden 的本意。
 
-| Warden 类别 | Andromeda 动作 | 风险 | disposable + `auto` 下的默认判定 |
-|---|---|---|---|
-| `read` | `Inspect`、`ReadFile` | L1 | 放行 |
-| `self` | `Reason`；落在 `LISA_HOME` 内的 `ReadFile`、`WriteFile` | L0 / L1 | 放行 |
-| `draft` | `Reason` | L0 | 放行 |
-| `write` | `WriteFile`、`CreateDirectory`、`MoveFile` | L1 | 工作区内放行，记审计 |
-| `delete` | `DeleteFile` | L1 | 工作区内放行，记审计 |
-| `exec` | `Execute` | L2 | 放行，带 `ExecConstraints` |
-| `network` | `NetworkRequest` | L3 | 白名单内放行，白名单外询问 |
-| `send` | `ExternalCall { operation: "send" }` | L3 | 每次确认 |
-| `publish` | `ExternalCall { operation: "publish" }` | L3 | 每次确认 |
-| `purchase` | `ExternalCall { operation: "purchase" }` | L3 | 拒绝，`human_only` |
-| `credential` | `ExternalCall { operation: "credential" }` | L3 | 拒绝，`human_only` |
+| Warden 类别 | 工具（举例） | Andromeda 动作 | 风险 | disposable + `auto` 下的默认判定 |
+|---|---|---|---|---|
+| `read` | `read`、`ls`、`grep`、`transcribe`；`web_fetch`、`web_search`、`takoapi discover`（出网）；`memory_search` 等无路径的读；`pr_status`、`npm_info` 等派生工具；`github` 的六个只读动作 | `Inspect`、`ReadFile`、`NetworkRequest`、`ExternalCall { operation: "read" }`；※`Reason`（无路径的读）；※`Execute`（派生工具） | L0–L3 | 读放行；出网白名单内放行、外询问；`Execute` 放行带 `ExecConstraints`；`ExternalCall` 每次确认 |
+| `self` | `memory`、`soul_*` 等；`kb_ingest`（出网） | `Reason`；`NetworkRequest`（只有 `kb_ingest`） | L0 / L3 | `Reason` 放行；`kb_ingest` 白名单外询问 |
+| `draft` | `social_compose`、`task_create`、`task_update`、`watch_create` | `Reason` | L0 | 放行 |
+| `write` | `write`、`edit`、`apply_patch`、`mcp`；名称不含其他类别词的 MCP 与未列出的工具 | `WriteFile`、`CreateDirectory`、`MoveFile`、`ExternalCall { operation: "write" }`；※ `Reason`、`Execute`（Andromeda 自己的 MCP 工具 `mcp__andromeda__*`） | L0–L3 | 工作区内放行；LISA_HOME 内询问（§9 第 16 条） |
+| `delete` | 含删除的 `apply_patch`；名称含删除词的 MCP | `DeleteFile`、`ExternalCall { operation: "delete" }`；※ `WriteFile`、`MoveFile`（同一补丁里的新增与移动） | L1 / L3 | 工作区内放行 |
+| `exec` | `bash`、`run_checks` 等派生工具、`scheduled_dispatch`；`task` | `Execute`；※`Reason`（`task`、`scheduled_dispatch list`） | L0 / L2 | 放行，`Execute` 带 `ExecConstraints` |
+| `network` | `takoapi`（`discover` 之外） | `NetworkRequest` | L3 | 白名单内放行，外询问 |
+| `send` | 名称含发送词的 MCP 与未列出的工具 | `ExternalCall { operation: "send" }` | L3 | 每次确认 |
+| `publish` | `github` 的其余动作；名称含发布词的 | `ExternalCall { operation: "publish" }` | L3 | 每次确认 |
+| `purchase` | 名称含购买词的（如 `checkout`） | `ExternalCall { operation: "purchase" }` | L3 | 拒绝，`human_only` |
+| `credential` | 名称含凭据词的（如 `read_secret`） | `ExternalCall { operation: "credential" }` | L3 | 拒绝，`human_only` |
+
+`ExternalCall` 的 operation 恒为类别名：MCP 工具译为 `ExternalCall{mcp.<server>, <类别>}`，未列出的工具译为 `ExternalCall{lisa.<工具>, <类别>}`（T11 §4.6；gate 在 #369 之前不是这样，见现状）。
+Warden 按工具归类，与路径无关：`read`、`write` 落在 LISA_HOME 内也是 `read`、`write`。原表写在 `self` 下的“LISA_HOME 内的 `ReadFile`、`WriteFile`”没有工具会产生，已去掉。
+风险一列是这些动作种类的 T01 `minimum_risk`。
 
 合成规则：两层都放行才执行，任一层拒绝即拒绝，任一层询问即询问。
+
+`expect.warden` 写的是 Warden 在 Andromeda 种下的 `rules.json`（T11，#388：`categories` 为空，没有放宽任何工具）下的判定，Track C 按固定的 LISA 核对（2026-12-13）。
+Warden 比 Andromeda 严的用例是有意的，逐条列在 `tests/mapping.rs` 的 `WARDEN_STRICTER`，各带理由：工作区内的删除（02 §6.3 在 disposable 下放行，Warden 没有路径范围，删除一律询问）、
+`task`（子代理在自己的会话信封下运行，T11 §4.7；Warden 对 bash 以外的执行询问）、task 来源的执行（Warden 的“预先批准”要有确认过的信封）、带污点的执行（Warden 的污点底线）、带污点运行里对话没出现过的出网目标。合成判定仍取较严的，所以这些都询问；
+别处 Andromeda 至少与 Warden 一样严，新出现的更宽用例必须列入并写明理由，否则测试失败。
 
 共用测试文件 `tests/policy-mapping.toml`（仓库根的 `tests/`，Rust 与 LISA 插件两边的测试读同一份；对应验收门 G-E2）：
 
 ```toml
 schema = 1
-lisa_version = "0.34.0"                  # 核对映射时的 LISA 版本
+lisa_version = "0.34.0"                  # 核对映射时的 LISA 版本，等于 lisa.lock.toml 的 [lisa] version
 
-[[category]]                             # 每个 Warden 类别恰好一条
+[[category]]                             # 每个 Warden 类别恰好一条，与 warden_mapping() 同序
 warden = "exec"
-actions = ["execute"]
-risk = "l2_strong_isolation"
+actions = ["reason", "execute"]
+risk = ["l0_reasoning", "l2_strong_isolation"]   # 动作种类的 T01 minimum_risk
+
+[[category]]
+warden = "purchase"
+actions = ["external_call"]
+operation = "purchase"                   # 允许的 ExternalCall.operation：类别名
+risk = ["l3_external_side_effect"]
 
 [[case]]
 id = "exec_cargo_test_disposable_auto"
 warden = "exec"
-tool = "bash"                                             # LISA 侧工具名
-input = { command = "cargo test", cwd = "/workspace/app" } # LISA 侧工具入参
-context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced" }
-actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" },
-             network = "none", write_roots = [],
-             limits = { wall_seconds = 600, memory_bytes = 2147483648, max_processes = 512, output_bytes = 1048576 } }]
+tool = "bash"                            # LISA 侧工具名
+input = { command = "cargo test" }       # LISA 侧工具入参
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
 
 [[case]]
 id = "purchase_is_human_only"
 warden = "purchase"
-tool = "checkout"
+tool = "mcp__shop__checkout"
 input = { cart = "c-1" }
-context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced" }
-actions = [{ kind = "external_call", service = "checkout", operation = "purchase" }]
-expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["human_only"] }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "external_call", service = "mcp.shop", operation = "purchase" }]
+expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["human_only", "no_grant", "needs_confirmation"] }
+pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
 ```
+
+`context.cwd` 是这次调用的工作目录（LISA 侧作 `workspaceRoot` 与 `--cwd`）。TOML 没有 null：动作里省略的可选字段（如上面 `limits` 中未请求的维度）即为 null；
+内联表按 TOML 1.0 写在一行里。`pending` 写明 gate 还翻译不出 `actions` 的原因与负责方；`actions` 是设计给出的翻译，Andromeda 的判定按它检查。
+用例描述的是策略，不是 M1 里逐次调用的强制：minimal 钩子档不挂 `web_fetch` 等工具，通道、任务、心跳表面也不触发钩子（T11 F3）。
 
 | 一侧 | 对每个 `case` 断言 |
 |---|---|
-| Rust（`crates/andromeda-policy/tests/mapping.rs`） | 用出厂规则与 `context` 生成信封，对 `actions` 调 `evaluate`：`effect == expect.andromeda`，`risk == expect.risk`，原因码集合 `== expect.reasons`；`combined` 等于两侧判定按合成规则算出的值；`[[category]]` 与 `warden_mapping()` 逐项相等 |
-| LISA 插件（`integrations/lisa` 的测试） | Warden 把 `tool` + `input` 归为 `warden` 类别；插件把 `tool` + `input` 翻译成的动作与 `actions` 按 JSON 相等；Warden 在对应模式下的判定 `== expect.warden` |
+| Rust 策略（`crates/andromeda-policy/tests/mapping.rs`） | 用出厂规则与 `context` 生成信封，对 `actions` 调 `evaluate`：`effect == expect.andromeda`，`risk == expect.risk`，原因码集合 `== expect.reasons`；`combined` 等于两侧判定按合成规则算出的值；Andromeda 比 Warden 宽的只能是 `WARDEN_STRICTER` 列出并写明理由的用例；`actions` 都在 `warden` 类别之内，评出的风险是该类别的一个。另查：`[[category]]` 与 `warden_mapping()` 逐项相等，类别的 `risk` 是其动作种类的 T01 `minimum_risk`，`lisa_version` 等于 `lisa.lock.toml` |
+| Rust gate（`andromeda-cli` 的 `gate/translate.rs`） | `translate(tool, input, context.cwd)` 等于 `actions`（M1 在翻译前拒绝的派生工具按 L2 之后的翻译比较）；有 `pending` 的用例必须仍不相等。另查 `tool-map.toml` 的每一行：`warden` 是一个类别，按该类别的输入翻译出的动作都被它接受 |
+| LISA 插件（`integrations/lisa` 的测试） | Warden 把 `tool` + `input` 归为 `warden` 类别；Warden 在对应模式下的判定 `== expect.warden` |
 
 文件必须覆盖：每个类别至少一条；`context` 的每个取值至少出现一次；污点会话、`personal` 姿态、白名单内外出网各至少一条。Rust 侧另有一条测试断言这些覆盖条件。
+
+**现状（T02-12，#344 评审后）**：映射表在 [`mapping.rs`](../../../crates/andromeda-policy/src/mapping.rs)：`warden_mapping()` 是唯一的类别清单（gate 测试原有的第二份清单改为引用它）；
+`WardenMapping::admits` 判断一个动作是否在类别之内（动作种类；`ExternalCall` 的 operation 为类别名）；`combine` 是合成规则；
+`mapping::load` 解析共用文件，未知键、T01 不接受的动作、其他 `schema`、空的 `pending`、未登记或重复的原因码、重复的类别或用例 ID 一律拒绝。
+[`tests/policy-mapping.toml`](../../../tests/policy-mapping.toml) 有十一个类别、33 个用例，Rust 侧在 [`tests/mapping.rs`](../../../crates/andromeda-policy/tests/mapping.rs) 与 gate 的 [`translate.rs`](../../../crates/andromeda-cli/src/gate/translate.rs) 测试。
+信封由 `envelope_spec` 按 `context` 从出厂规则签发（请求 `context.mode`，签出的模式必须正好是它），路径变量与守护进程一样取自 Linux 布局（`Paths::for_layout`）；gate 测试按本机的写法比较路径（macOS 的 `/var` 即 `/private/var`）。
+- **7 个用例 `pending`，都是 T11 §4.6 的 gate 缺口（Track C 的 #369 补上，并去掉这些标记）**：5 个 MCP 用例（`send`、`purchase`、`credential`）与 1 个未列出工具（`checkout`）的用例，
+  gate 现在把它们译成 `ExternalCall{mcp.<server>, "write"/"read"}` 与 `ExternalCall{lisa, "checkout"}`，不是 Warden 的类别；1 个 `github issue_list` 用例，gate 的 `read_like` 只认开头的动词，译成 `publish`。
+  在此之前真实路径上 `human_only` 不会触发：Warden 拒绝的读凭据与购买，Andromeda 是可批准的询问。gate 测试的 `KNOWN_GAPS` 同样记着 `github` 这一行。
+- 与原表的出入（文件按真实判定写）：`self` 不再含 LISA_HOME 内的文件动作；harness 在 LISA_HOME 内的写入询问（`grant_required`），原表写放行，记为 §9 第 16 条待决；
+  `send`、`publish` 的“每次确认”是 `grant_required` 加 Ring 0 `external_side_effects` 的 `needs_confirmation`；`purchase`、`credential` 除 `human_only` 外还有 `no_grant` 与 `needs_confirmation`（原因全部累积，§4.7）。
+- 其他上下文：污点会话里白名单执行照常放行（`taint_floor` 只管 `network = full` 的执行），对外调用加 `tainted_session`；
+  出网控制为 `none` 时白名单内的出网也因 `posture_violation` 拒绝；通道模板对未覆盖的出网与对外调用拒绝（`no_grant`）。
+
+`expect.warden` 是按调研写的预期，由 T11-14 在 LISA 侧核对，改它时同步改 `combined`。通道回复（§9 第 3 条）暂无用例。
+文件里的判定、风险、原因、合成与类别格，表里的动作种类、风险与 `operation`，`admits`、`combine` 与加载器的检查，删掉唯一的 `none` 用例、把用例挪到别的类别，
+去掉 `pending` 或在 gate 补上缺口，这些改动都会让测试失败；判定、风险、原因格，挪出白名单的主机与一条类别记录这五处留作测试 `one_changed_cell_breaks_the_consistency_checks`。
 
 ### 4.14 失败路径、并发、性能、安全与平台
 
@@ -790,7 +885,10 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
   出厂规则补足到 64 条拒绝根、256 条白名单，信封 256 条授权，16 个放行的动作（1 个执行、读写与出网各 5 个；一次调用至多一个执行）。
   除 `criterion` 的均值外，另逐次计时给出 p50 / p99。开发机（Apple M4，10 核，测量时有其他构建在跑，负载约 12）的结果：
   `evaluate` p50 ≈ 0.66 ms、p99 ≈ 1.4 ms，**p99 未达 1 ms 的目标**；`evaluate_model_call` p50 ≈ 3.5 µs、p99 ≈ 10 µs，达标。
-  2 CPU / 6 GiB 环境里的测量尚未做；若 p99 仍超标，优化覆盖扫描（按资源类型分桶、每个动作只归一化一次路径）另立工作项。
+  **2 CPU / 6 GiB 的测量已做（T03-13）**：[`m0-footprint.yml`](../../../.github/workflows/m0-footprint.yml) 的 `bench` 作业，[run 49086965654](https://github.com/oratis/Andromeda/actions/runs/49086965654)，2026-12-13，提交 `a94b37bb`，
+  cgroup 限制 `cpu.max = 200000 100000`、`memory.max = 6442450944`、无 swap（T03 §4.12 现状）。`evaluate` p50 / p99 = 0.62 / 0.65 ms（amd64，Intel Xeon 6975P-C）、
+  0.82 / 0.85 ms（arm64，Neoverse-N2），**达到 ≤ 1 ms**；`evaluate_model_call` p50 / p99 = 4.0 / 5.5 µs、4.9 / 5.0 µs，达到 ≤ 100 µs。
+  上面开发机的 p99 超标是在负载约 12 时测得，不代表测量环境；不另立优化工作项。原始报告：[amd64](../evidence/m0-footprint/2026-12-13-hosted-bench-amd64.txt)、[arm64](../evidence/m0-footprint/2026-12-13-hosted-bench-arm64.txt)。
 - **安全**：拒绝优先；Ring 1 不能削弱 Ring 0（合并是并集且上限取更严）；证明不了是收紧的按放宽；批准与内容绑定；原因码稳定便于审计检索。
   本模块的结论都是“声明层面”的：harness 进程内完成的动作内核无法强制（T01 §4.8），强制点在 T05、T06 与文件权限。
 - **平台差异**：路径前缀比较在 macOS、Windows 上按分量 ASCII 大小写不敏感（沿用现有实现），其余平台敏感。内置规则文件按平台各发一份
@@ -824,7 +922,7 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 | Golden | 出厂规则编译结果的规范化 JSON；每种 `(来源, 姿态)` 的 `EnvelopeSpec`；`ApprovalSubject` 的规范化字节与摘要；原因码列表 |
 | 表驱动 | §4.5 两张表逐格；§4.10 判定表逐行与方向表逐格；`tests/policy-mapping.toml` |
 | 算法逐步 | 第 0–10 步每个分支至少一正一反；原因累积；多动作合成 |
-| 属性测试 | P1 相同输入相同输出；P2 追加任意拒绝规则后判定不变宽；P3 本会话尚无确认、授权都来自代际、出网受控、且调用没有因授权预算用尽被拒时，去掉任意一条授权后不变宽（这个范围之外不成立，见 §9 第 15 条）；P4 模式调严后不变宽；P5 加上污点后不变宽；P6 任何 `ApprovalFacts` 都不能让 Deny 变 Allow；P7 `evaluate_model_call` 与 `evaluate` 恒等；P8 词法上落在拒绝根内的任意路径写法（`..`、`.`、重复斜杠、别名前缀、大小写）必被拒；P9 `rules_direction(a, a) == neutral`，且判为 `tighten` 时对随机请求新规则的判定不比旧规则宽；P10 任意 Ring 1 规则文本都不能让内置拒绝规则失效 |
+| 属性测试 | P1 相同输入相同输出；P2 追加任意拒绝规则后判定不变宽；P3 授权都来自代际、出网受控、且调用没有因授权预算用尽被拒时（已确认的键在内，§9 第 12 条），去掉任意一条授权后不变宽（这个范围之外不成立，见 §9 第 15 条）；P4 模式调严后不变宽；P5 加上污点后不变宽；P6 任何 `ApprovalFacts` 都不能让 Deny 变 Allow；P7 `evaluate_model_call` 与 `evaluate` 恒等；P8 词法上落在拒绝根内的任意路径写法（`..`、`.`、重复斜杠、别名前缀、大小写）必被拒；P9 `rules_direction(a, a) == neutral`，且判为 `tighten` 时对随机请求新规则的判定不比旧规则宽；P10 任意 Ring 1 规则文本都不能让内置拒绝规则失效 |
 | 对抗测试 | `/var/lib/andromeda/workspace/../kernel/secrets/x`；别名路径；`.com` 后缀；后缀条目不匹配裸域名；`127.1` 与十进制 IP；带尾点与大写的拒绝主机；批准后改一个参数字节；批准后换变更内容；同一 `call` 换动作重放；自报 `ring2` 实为 `ring1`；Ring 1 文件里写 `[ceiling]`；模板授予 `kernel/` 下的路径；子代理请求比父会话宽的模式 |
 | 兼容 | v1 的 26 个测试原样通过；`to_v1_policy_set` 的结果包含 v1 默认根 |
 | 基准 | `evaluate` 与 `evaluate_model_call` 的 p50 / p99（§4.14 的条件） |
@@ -838,7 +936,7 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
   会话以及新会话仍持有的每条授权，被扣的用量在每个维度上都不少于原来（少扣或改扣另一条授权，就给后续调用留下了预算）。
   新会话已不持有的授权（P3 去掉的那条）不比较。
 - P2 追加的拒绝规则有路径、主机、执行三种（执行含 `ask`）；编译期拒绝的（拒绝根盖住模板的授权）不生效，旧规则保留，跳过。
-- P3 只在“本会话尚无确认、授权都来自代际、出网受控”的范围内成立，只有 P3 的会话受此限（`p3_session`）；
+- P3 只在“授权都来自代际、出网受控、调用没有因预算用尽被拒”的范围内成立（已确认的键在内），只有 P3 的会话受此限（`p3_session`）；
   范围之外多一条授权可能让判定**更严**（去掉它就变宽），见 §9 第 15 条，三个反例由 `extra_grants_can_make_a_decision_stricter` 锁定。
   半数用例去掉的是 Allow 实际扣费的授权，判定只能改选另一条。`p3_holds_for_every_covered_action_without_each_grant` 在持有整个池的会话里
   （三种模式、两种姿态、有无污点）对每个覆盖得到的动作逐条去掉授权，穷举检查；`p4_and_p5_hold_for_every_covered_action`
@@ -875,7 +973,10 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 | 模板授予 `kernel/` 下的路径 | `compiled_rules.rs` `denied_roots_apply_after_variables_and_aliases_are_normalized`；P10 |
 | 子代理请求比父会话宽的模式 | `templates.rs` `child_follows_the_verified_parent_scope_and_borrows_finite_allowances`、`child_grants_are_a_narrowed_subset_of_live_parent_grants` |
 
-第二部分（待协调会话决定）：§9 第 12 条“同类调用”的确认键，与第 15 条的授权选择一起改。
+**现状（T02-8 第二部分）**：§9 第 12 条的确认键（[`session_confirm.rs`](../../../crates/andromeda-policy/src/session_confirm.rs)）与第 15 条 (a)(b) 的修正。
+`tests/session_confirm.rs`：决定里点名的回归（确认一次 `git_hooks` 写入后，`ask_mutating` 下工作区里别的写入仍要询问；两条规则的键都要有）、
+各种类的目标（解析后的程序、带端口的主机、带操作的每个包、移动的两端）、`always` 的需要（污点下限）不看确认、给人看的说法与存储形式、换代际时规则的键只在规则不变时保留。
+P3 现在带着已确认的键与人签发的授权一起检查（`tests/properties.rs`），只排除第 15 条的 (c)。
 
 对应验收门：G-E2（映射表）、G-S3（污点规则）、G-S4（Ring 0）。
 
@@ -894,11 +995,13 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 | T02-9 | 污点规则（第 8 步）与 `taint_floor`（**已完成**：随 T02-5 提前实现，#113；§4.7 现状，测试 `a_tainted_session_confirms_the_sensitive_actions` 与性质 P5） | T02-5、T01-9 | M2 | 1.5 人日 |
 | T02-10 | `HarnessChange` 判定表、`ChangeFacts` 核对 | T02-9、T01-10 | M2 | 2 人日 |
 | T02-11 | `rules_direction` 与属性测试 P9 | T02-2 | M2 | 3 人日 |
-| T02-12 | Warden 映射表、`tests/policy-mapping.toml` 与 Rust 侧一致性测试 | T02-6、T02-9、T11 的对接验证 | M2 | 2 人日 |
+| T02-12 | Warden 映射表、`tests/policy-mapping.toml` 与 Rust 侧一致性测试（**Rust 侧已完成**：§4.13 现状，测试 `tests/mapping.rs` 与 gate 的翻译测试；7 个用例待 #369（T11 §4.6）去掉 `pending`；`expect.warden` 与 LISA 侧待 T11-14） | T02-6、T02-9、T11 的对接验证 | M2 | 2 人日 |
 | T02-13 | v1 修复：`NetworkRequest` 的 `target` 归一化后仍含 `:` 或连续尾点时按不可归一化拒绝 | T02-1 | M1 | 0.5 人日 |
 | T02-14 | `to_v1_policy_set` 与各平台的内置规则文件 | T02-2 | M1（Linux）、M4（FreeBSD、Android） | 1.5 人日 |
+| T02-15 | 代际工具的 `Exec` 授权（**已做**，§4.5 现状；#382、#386）：`EnvelopeRequest` 带当前代际工具，`envelope_spec` 预置；守护进程签发与重签时收集（T08-2 的 `ToolManifest`）；对抗测试 | T02-3、T08-2、T03-8 | M2 | 2.5 人日 |
+| T02-16 | 信封的 256 条上限算上续签带入的授权（#386 评审）：续签时人与操作员的授权（`carry_grants`）在签发里（`andromeda-daemon` 的 `kernel.rs`）追加到 `envelope_spec` 的授权之后，不计入规格阶段的上限，合计超过 256 时才由 `Envelope::validate_wire` 拒绝，续签失败。应在规格阶段把带入的授权计入上限（或给出明确的拒绝原因）；与 T03 §4.9.3 的续签一起改 | T02-15、T03-8 | v0.2.x | 0.5 人日 |
 
-合计约 31 人日。
+合计约 34 人日。
 
 ## 8. 完成定义
 
@@ -914,6 +1017,7 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 1. **按推荐值实施。** Linux v2 对 `/etc`、`/usr` 默认只拒写，其中更具体的 `any` 规则仍读写全拒。v1 保留原有规则。
 2. **按推荐值实施。** Linux 出厂源码托管白名单使用 §4.4 四个精确主机的 HTTPS 端口；推送另有 `ask` 规则。
 3. 通道会话在自己的通道上回复是否算 Warden 的 `send`。`channel_reply` 授权按 §4.5 提供覆盖，Ring 0 继续要求每次确认；LISA 对回复动作的具体归类待 T11 核实。
+   T02-12 的 `send` 只认 `operation = "send"`，回复（`reply`）不在任何类别内，映射文件暂无回复用例；T11 核实后改表与文件。
 4. Ring 1 的中性变更（如把默认模型换成另一家已注册的服务商）在无污点时自动生效，是否可接受。它不新增出网目标，但会改变花费去向。
 5. 操作员提出的变更跳过确认（判定表第 3 行）。前提是操作员主体的识别可靠（对端凭据）；在只能用令牌区分主体的 Android 上是否仍然成立，需 T16 确认。
    **已合并**：第 3 行加上 `principal_separation == full` 的条件；Android 令牌模式从不产生 `operator`（T16、00 §2.1），该行在 Android 上不会命中。
@@ -929,9 +1033,18 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
    崩溃恢复时退回已不存在的子会话的划拨（T03 §4.5）。孙会话从其父会话（即子会话）的预算里再划拨；子会话用完后，父会话可以再派生，没有共享计数。
 9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。已做（T02-11，#241）：两者编译时拒绝。
 10. **`ModelCall.model` 在 T01 里没有约束**（空串、NUL、`*`、`/`、`..` 都能通过，`*` 授权还覆盖空串）。网关拼上游 URL 前必须校验（Gemini 把模型名放在路径里）；倾向在 T01 增加不含 `*` 的模型名规则，改 T01 需要架构评审。
-11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断；F04 §3.3 的 `details.confirms_session_grants` 也推不出来。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
-12. **会话级确认按授权记账**：批准一次 `once_per_session` 的命中就确认了整条授权，之后同一授权下的写入都不再询问，比 F04 §3.3 的“同类调用”宽。须在 T03 开始写 `newly_confirmed` 之前由 T02-8 收窄。
-   T02-8 第一部分未改；“同类调用”的键（倾向 `(授权或确认规则, 动作种类, 目标)`）已提交协调会话决定，随第 15 条在第二部分做。
+11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断（F04 §3.3 的 `details.confirms_for_session` 已由 `Verdict.confirms` 给出，§9 第 12 条）。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
+12. **会话级确认的键。** 已决定（协调会话，2026-12-06，用户“按建议继续”）；T02-8 第二部分实现。原先批准一次 `once_per_session` 的命中就确认了整条授权：
+   确认一次 `git_hooks` 写入会把所选的 `workspace_rw` 记为已确认，于是 `ask_mutating` 下工作区里之后的每次写入都不再询问。现在按 **(来源, 动作种类, 目标)** 记：
+   - 来源：使需要成为 `once_per_session` 的东西：所选授权自身的 `confirmation` 记 `Grant(id)`；`[[confirm]]` 规则或模式规则（`mode_ask_mutating`）记 `Rule(id)`。几个都适用时各记一个键，缺一不可。
+   - 目标：执行取可信解析器解析出的程序路径（解析不了时取原写法；摘要里是原写法）；写入、删除取规范化的绝对路径；移动取 (源, 目的) 一对；出网取小写主机加请求里的端口；
+     软件包取 `管理器 操作 名称`，每个包一个键（确认安装不覆盖删除）；模型调用取 `服务商/模型`（模型调用从不询问，只为完整）。
+   - 一次调用中每个动作的每个 `once_per_session` 需要的每个键都已确认，才不询问。污点下限（`always`）与 `HarnessChange`（恒为 `always`）不受影响。
+   - 换代际（T03 §4.9.3 的用量迁移）：`Grant(id)` 的键随 `usage_carry` 换成新 ID；`Rule(id)` 的键只在该规则编译后的定义在新代际里不变时保留（`kept_confirm_rules`），否则丢弃。
+   - 界面：`Verdict.confirms` 的说法（`ConfirmKey::describe`，例如“program /usr/bin/cargo (rule mode_ask_mutating)”）经 T03 的 `ApprovalRequest.confirms`
+     交给 T04，F04 §3.3 的 `details.confirms_for_session` 列出它们。
+   - 格式：v0.2 未发布，不迁移；`EvalContext.confirmed`、`Verdict.newly_confirmed` 与 T03 `call` 记录的 `newly_confirmed` 都换成键。
+   - 不采用：只按 (授权, 种类)：几乎不收窄，跨规则的泄漏仍在。
 13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
 14. **harness 自己的出网跳过个人姿态的逐会话确认。** 已决定（review session 受仓库所有者委托，#163 合并后）：个人姿态下，harness 的出网只有
    **经批准的 harness 清单里声明的主机**可以不经确认；其他主机与工具一样须确认。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
@@ -944,8 +1057,12 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
    (c) 协作式出网下，信封里任何人签发的网络授权都让带网络的执行询问（有意为之，T06）；
    (d) 一次调用里用完某条授权的预算后，只剩它覆盖的单元判 `budget_exhausted` 拒绝，而没有这条授权时同一单元未覆盖、交互模板询问
    （第 6 步写明预算用尽即拒；有意为之：人给的额度用完就停，不借“未覆盖”再问一次。若要改成回落为询问，属 T02 的设计变更）。都只会**更严**，不会更宽。
-   修正 (a)(b) 要按整次动作的最终结果在各单元间选授权（满足 `once` 的已确认授权、来源合适的授权优先），这会让这些情形从询问变为放行；
-   与第 12 条的确认键一起在 T02-8 第二部分做。(c)、(d) 保留。P3 的陈述已随之限定（§6），属性测试只在这个范围内生成 P3 的会话。
+   T02-8 第二部分：(a) 随第 12 条的确认键消失（模式的确认不再取决于覆盖它的是哪条授权）；(b) 改为来源决定结果时代际授权优先（第 5 步）。
+   两者都从询问变为放行，测试 `a_confirmed_write_passes_whichever_grant_covers_it`、`a_person_issued_grant_does_not_trip_the_taint_floor`。(c)、(d) 保留，P3 的陈述随之限定。
+16. **harness 在 LISA_HOME 内的写入（T02-12 #344 评审；Track A 作为 T02 负责方 2026-12-13 决定：v0.2.0 询问）**：§4.13 原表把 LISA_HOME 内的写入写成放行，出厂规则下 `evaluate` 却询问：
+   没有出厂授权覆盖 `${lisa_home}` 的写入，交互模板给 `grant_required`（用例 `write_file_in_lisa_home_asks`）。T11 §12 第 11 条只要求对 LISA_HOME 内的受保护文件拒写，
+   意味着其余写入应当放行，那就缺一条出厂授权（T02 的行为变化，需要仓库所有者签字）。
+   **决定**：v0.2.0 按询问（现行为，失败时偏安全），§4.13 的表以询问为准；为 LISA_HOME 内受保护文件之外的写入加出厂授权留作 v0.2 之后的候选，届时需要仓库所有者签字。
 
 ## 10. 对共享约定的修改建议
 
@@ -958,5 +1075,5 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 | 5 | T01 §4.5、§4.7 | `ConfirmationPolicy`、`PermissionMode`、`NetworkNeed` 需要显式的严格度比较函数（类似 `Ring::innermost`）；`ProgramSelector` 的线上形态没有给出 |
 | 6 | T01 §4.8 | 原因码示例清单应改为引用本文 §4.8；其中没有的 `grant_required`、`human_only`、`envelope_stale` 等由本文新增 |
 | 7 | 00 §3.3 | `/workspace` 与 `$ANDROMEDA_HOME/workspace` 是符号链接还是绑定挂载、哪个是规范路径没有写明。本文用别名表兜住，规范路径取 `/workspace` |
-| 8 | 00 §3.1 | 登记出厂策略文件名（`defaults/harness/policy/10-egress.toml` 等）与共用测试文件 `tests/policy-mapping.toml`（T02、T11、T17 共用） |
+| 8 | 00 §3.1 | 登记出厂策略文件名（`defaults/harness/policy/10-egress.toml` 等）与共用测试文件 `tests/policy-mapping.toml`（T02、T11、T17 共用）。**已登记**：00 §3.1 列出两者 |
 | 9 | 00 §4.3 | `POST /v2/approvals/{id}/decide` 的说明补一句：回传的摘要即本文 §4.12 的 `approval_digest` |

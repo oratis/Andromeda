@@ -9,20 +9,27 @@
 //! - [`prepare`]: creates and repairs the structural and Ring 0 parts of
 //!   `LISA_HOME` before LISA starts (preflight P2 and the fixed part of P3).
 //! - [`plugin`]: renders the `andromeda` LISA plugin (hooks, MCP
-//!   registration) and materializes it into `plugins/andromeda/` (P3).
+//!   registration) and materializes it into `plugins/andromeda/` (P3), and
+//!   writes the six system skills into `skills/andromeda-*/` (T11-13).
 //! - [`launch`]: the built-in `lisa` service's command line and
 //!   environment, and preflight P1 and P5 (T11 §4.2.2–§4.2.4).
+//! - [`schedule`]: the scheduler's `lisa_heartbeat` and `lisa_prompt`
+//!   runs: command line, environment, birth check (T11 §4.3).
 
 pub mod launch;
 pub mod layout;
 pub mod plugin;
 pub mod prepare;
+pub mod schedule;
 
 pub use layout::{
     Account, Category, Classification, Ownership, PathError, Restart, classify, valid_skill_slug,
 };
 pub use plugin::{
-    HookProfile, HookTiming, MaterializeReport, PluginError, PluginFile, PluginTemplates,
-    materialize, render,
+    CALL_TTL_SECONDS_RANGE, DEFAULT_CALL_TTL_SECONDS, HookProfile, HookTiming, MaterializeReport,
+    P3Inputs, PluginError, PluginFile, PluginTemplates, SYSTEM_SKILLS, check_call_ttl_seconds,
+    materialize, materialize_skills, p3, p3_files, render,
 };
-pub use prepare::{Owners, PrepareError, PrepareReport, prepare_lisa_home};
+pub use prepare::{
+    Owners, PrepareError, PrepareReport, SEED_DIRS, Seeded, prepare_lisa_home, seed_files,
+};

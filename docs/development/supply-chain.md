@@ -34,7 +34,7 @@ A 级的顺序是硬约束：① 接入刷新自动化 → ② 证明它确实�
 | Rust 工具链 | `rust-toolchain.toml`、Containerfile 标签、workflow 注释 | A | 版本号 | 手动 PR，三处一起改 | [`check-toolchain-pins.sh`](../../tests/ci/check-toolchain-pins.sh) 在 `supply-chain` 作业里核对三处一致 |
 | Debian 软件包 | Containerfile 的 `ARG DEBIAN_SNAPSHOT` | B | snapshot.debian.org 时间戳 | `pins.yml` 每周推进（`--snapshot`） | 已固定 |
 | Node 运行时 | [`integrations/lisa/lisa.lock.toml`](../../integrations/lisa/lisa.lock.toml) 的 `[node]` | A | 版本 + 每架构 sha256 | `pins.yml` 每周（`--node`）：只有 `SHASUMS256.txt.asc` 经固定的发布者公钥校验通过才写入 | 已固定；构建时 `fetch-node.sh` 只信锁文件里的校验和 |
-| LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 的 `package-lock.json` 固定 | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之 | 已固定 |
+| LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 的 `package-lock.json` 固定，[`integrations/lisa/runtime/package-lock.json`](../../integrations/lisa/runtime/package-lock.json) 取它在该 commit 上的非开发项加 `@oratis/lisa` 一项（来源 `https://raw.githubusercontent.com/oratis/LISA/016c44cfbb052d82f49e8f15c3247ad26446549a/package-lock.json`，T11 §4.2.1） | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之 | 已固定 |
 | Rust crate | `Cargo.lock` | A | 锁文件 | Dependabot 每周；Renovate 装上后由它的 cargo manager 接手（每周一组，不自动合并） | 变更都经过 `cargo audit` 与 `cargo deny`（见下） |
 | GitHub Actions | `.github/workflows/*` | A | 第三方按 SHA、一方按主版本 | Dependabot 每周 | 已固定 |
 | CI 工具（cargo-audit、cargo-deny、syft；发布用的 cosign、oras） | workflow 里的版本字符串；syft 在 `tests/ci/install-syft.sh`，cosign 与 oras 在 `tests/ci/install-release-tools.sh`，各带每平台的 sha256 | A | 精确版本 + 校验和 | Renovate 的 regex manager（装上后）；校验和随版本手工更新，不一致时脚本在下载之前停下 | 已固定 |
@@ -113,23 +113,14 @@ apt 层的缓存随这个值失效，不需要另做周期性的缓存失效。
     快照给出的是那个时间之前最后发布的 `Release`，所以 `Date:` 总是更早一些，不会正好相等。
 - 只有镜像运行时的 apt（`rolling` 模式）不关这项检查，不受影响。镜像里预装的包是构建时经同一条可被重放的路径装进去的，同样受这项风险影响。
 
-**`lisa-build` 阶段的 `npm ci` 会运行依赖的安装脚本，包括 dev 依赖**（[`Containerfile`](../../images/linux/Containerfile) 的 `lisa-build`）。
+**LISA 不再从源码构建（#413，已关闭此前 `lisa-build` 阶段的残余风险）**。
 
-- 从源码构建 LISA 需要 dev 依赖和它们的安装脚本。运行阶段 `lisa` 用的是 `npm ci --omit=dev --omit=optional --ignore-scripts`，不运行任何安装脚本。
-- 这是本文档记录的已知残余风险，构建阶段的写法见 [T12 §4.2](../v0.2/dev/T12-linux-images.md#42-containerfile注释草图) 的 `lisa-build`。依赖由 LISA 的 `package-lock.json` 按 integrity 固定，被攻陷的依赖仍可能在构建容器里执行任意代码。
-- 后续二选一：在构建阶段也加 `--ignore-scripts`（要先让 LISA 的构建不再依赖安装脚本），或者由 owner 明确接受这项风险。
-- 影响范围：最终镜像只从构建阶段拷 `package.json`、`package-lock.json`（决定运行阶段的 `npm ci` 装什么）和 `dist`、`contracts`、`src/web/assets`。安装脚本能改这些文件，但碰不到别的阶段；Containerfile 没有任何 secret 挂载，脚本也拿不到 secret。
-- G-E1 只能发现意外的改动，挡不住有意规避的安装脚本。
-  - **它是什么**：同一个 `RUN` 末尾的 `git diff --exit-code HEAD`，只在那一刻把工作区与 `HEAD` 比较。
-  - **能发现的**：`npm ci` 和构建留下的、对受跟踪文件（包括 `package.json`、`package-lock.json`）的普通改动。
-  - **挡不住的**：安装脚本和检查在同一个容器里运行，`.git` 也可写，所以脚本可以：
-    - 先改、后复原；
-    - 改完再改写 `HEAD`（`git rev-parse HEAD` 与 `LISA_COMMIT` 的核对只在 `npm ci` 之前做一次）；
-    - 留下后台进程，在检查之后再改。
-  - **发现不了的**：新增的未跟踪文件，以及对 `dist` 的改动（`dist` 不受跟踪）。
-  - 所以对一个被攻陷的依赖，它不是防线，上面的残余风险仍然存在。在检查之后再核对一次 `HEAD`，能挡住改写 `HEAD` 那一种，但挡不住另外两种。
+- 此前的 `lisa-build` 阶段从 git 构建 LISA，`npm ci` 会运行全部依赖（含 dev）的安装脚本，G-E1 的 `git diff --exit-code` 挡不住有意规避的脚本。这个阶段已去掉。
+- 现在 [`Containerfile`](../../images/linux/Containerfile) 的 `lisa` 阶段只对 [`integrations/lisa/runtime/`](../../integrations/lisa/runtime/package.json) 运行 `npm ci --omit=dev --omit=optional --ignore-scripts`：不运行任何安装脚本，每个 tarball 都按锁文件的 sha512 核对，全部来自 `https://registry.npmjs.org/`（`integrations/lisa/tests/runtime_lock.rs` 核对来源与 integrity）。
+- **新的信任根**是这份锁文件：LISA 的代码就是 npm 上 `@oratis/lisa` 发布包里的字节，由锁文件里它的 integrity 固定；`verify-lisa.py`（G-E1）证明装上的包与这个 tarball 逐文件一致，只少 `lisa-prune.txt` 所列。
+- **`lisa.lock.toml` 的 `commit` 与构建参数 `LISA_COMMIT` 不再被核对**：镜像不从那个 commit 构建，也不证明发布包是从它构建的。发布包与源码之间的对应只能靠上游的发布流程与锁文件的来历（T11 §4.2.1：锁文件取自 LISA 仓库在固定 commit 上的 `package-lock.json`）。要恢复源码层面的保证，需要上游提供可复现构建或 npm provenance，再加一条核对。
 
-**信任根的变更需要专门审查。** [`node-release-keys.txt`](../../images/linux/scripts/node-release-keys.txt)（Node 发布者公钥指纹）、`apt-sources.sh` 写入的 `Signed-By` keyring 路径，以及 `lisa.lock.toml` 的 commit，决定了哪些上游产物会被信任。
+**信任根的变更需要专门审查。** [`node-release-keys.txt`](../../images/linux/scripts/node-release-keys.txt)（Node 发布者公钥指纹）、`apt-sources.sh` 写入的 `Signed-By` keyring 路径、`lisa.lock.toml` 的版本，以及 [`integrations/lisa/runtime/package-lock.json`](../../integrations/lisa/runtime/package-lock.json)（每个 npm 包的 integrity），决定了哪些上游产物会被信任。
 改动它们的 PR 要在描述里写明来源，并由维护者单独审查，不能随刷新 PR 一起顺带合并。仓库目前没有 CODEOWNERS；以后加上时，这些路径应列入。
 
 ## Rust 依赖审计

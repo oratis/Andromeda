@@ -21,6 +21,7 @@
 //!   that cannot be reached is already absent. These never fail because of
 //!   what `lisa` did, so a failed apply can always be put back.
 
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -636,6 +637,21 @@ pub(crate) fn preflight(root: &Path, changes: &[Change]) -> Result<Vec<String>, 
     Ok(drifted)
 }
 
+/// What a tracked path holds on disk now, reached strictly: the `before`
+/// of a rollback from a generation whose own content cannot be read (T08
+/// §4.10). A directory, a link or a special file there is refused.
+pub(crate) fn disk_content(root: &Path, path: &str) -> Result<Option<(u32, Vec<u8>)>, LisaError> {
+    check_tracked(path)?;
+    match look(root, path, WalkMode::Strict, None)? {
+        Found::Absent => Ok(None),
+        Found::File(bytes) => Ok(Some((expected_mode(path, 0o644), bytes))),
+        Found::Sized(_) | Found::Other => Err(LisaError::Unsafe {
+            path: path.to_owned(),
+            why: "not a regular file of the kernel account".into(),
+        }),
+    }
+}
+
 /// The order a set of changes is written in: removals first, the deepest
 /// first, then the rest by path, so a file that replaces a directory (or
 /// the other way round) in one change finds its place free.
@@ -992,6 +1008,173 @@ pub(crate) fn empty_dir(dir: &OwnedFd, name: &str, path: &str) -> bool {
         Ok(Some(sub)) => matches!(raw_names(&sub, 1), Ok((names, false)) if names.is_empty()),
         _ => false,
     }
+}
+
+/// Rescue's clearing of `LISA_HOME` (F07 §3.8): remove everything under
+/// `root` but the paths in `keep` (relative to it; each kept whole,
+/// whatever it is now) and the directories on the way to them, which are
+/// descended into, never removed; so are the directories in `structure`.
+/// Through descriptors only, never through a link, with [`remove_tree`]
+/// and [`Closed::MoveAside`]: a directory `lisa` closed is moved aside in
+/// the kernel's directory that holds it. Returns the top of each removed
+/// subtree, sorted.
+pub(crate) fn remove_untracked(
+    root: &Path,
+    keep: &[String],
+    structure: &[&str],
+) -> Result<Vec<String>, LisaError> {
+    let mut removed = Vec::new();
+    walk_untracked(root, keep, structure, &mut |dir, raw, path| {
+        remove_tree(dir, raw, path, Closed::MoveAside)?;
+        removed.push(path.to_owned());
+        Ok(())
+    })?;
+    removed.sort();
+    Ok(removed)
+}
+
+/// What [`remove_untracked`] would remove, removing nothing (the same
+/// walk): every entry it would remove, a removed directory and everything
+/// in it, each with whether it is a directory, sorted. A directory that
+/// cannot be opened is an error, never taken for an empty one. At most
+/// [`MAX_SCAN_ENTRIES`] entries.
+pub(crate) fn untracked(
+    root: &Path,
+    keep: &[String],
+    structure: &[&str],
+) -> Result<Vec<(String, bool)>, LisaError> {
+    let mut found = Vec::new();
+    walk_untracked(root, keep, structure, &mut |dir, raw, path| {
+        list_tree(dir, raw, path, &mut found, 0)
+    })?;
+    found.sort();
+    Ok(found)
+}
+
+/// `name` in `dir` and everything below it, into `found`.
+fn list_tree(
+    dir: &OwnedFd,
+    raw: &CStr,
+    path: &str,
+    found: &mut Vec<(String, bool)>,
+    depth: usize,
+) -> Result<(), LisaError> {
+    if found.len() >= MAX_SCAN_ENTRIES || depth >= MAX_DEPTH {
+        return Err(LisaError::Unsafe {
+            path: path.to_owned(),
+            why: format!("holds more than {MAX_SCAN_ENTRIES} entries or is nested too deep"),
+        });
+    }
+    let Ok(name) = raw.to_str() else {
+        found.push((path.to_owned(), false));
+        return Ok(());
+    };
+    if !matches!(stat_at(dir, name, path)?, Node::Directory) {
+        found.push((path.to_owned(), false));
+        return Ok(());
+    }
+    found.push((path.to_owned(), true));
+    // A directory that cannot be opened is not taken for an empty one.
+    let Some(sub) = open_dir_at(dir, name, path)? else {
+        // Gone meanwhile.
+        return Ok(());
+    };
+    let (entries, more) = names(&sub, path, MAX_SCAN_ENTRIES)?;
+    if more {
+        return Err(LisaError::Unsafe {
+            path: path.to_owned(),
+            why: format!("has more than {MAX_SCAN_ENTRIES} entries"),
+        });
+    }
+    for entry in entries {
+        let raw = match entry {
+            Ok(name) => CString::new(name).map_err(|_| LisaError::Unsafe {
+                path: path.to_owned(),
+                why: "has a NUL in a name".into(),
+            })?,
+            Err(raw) => raw,
+        };
+        let below = format!("{path}/{}", raw.to_string_lossy());
+        list_tree(&sub, &raw, &below, found, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// The walk of [`remove_untracked`]: `untracked` is called for each entry
+/// it does not keep (and so does not descend into).
+fn walk_untracked(
+    root: &Path,
+    keep: &[String],
+    structure: &[&str],
+    untracked: &mut dyn FnMut(&OwnedFd, &CStr, &str) -> Result<(), LisaError>,
+) -> Result<(), LisaError> {
+    let keep: BTreeSet<&str> = keep.iter().map(String::as_str).collect();
+    let mut on_way: BTreeSet<String> = structure.iter().map(|s| (*s).to_owned()).collect();
+    for path in &keep {
+        let mut at = 0;
+        while let Some(slash) = path[at..].find('/') {
+            on_way.insert(path[..at + slash].to_owned());
+            at += slash + 1;
+        }
+    }
+    let top = open_root(root)?;
+    clear_below(&top, "", &keep, &on_way, untracked, 0)
+}
+
+fn clear_below(
+    dir: &OwnedFd,
+    prefix: &str,
+    keep: &BTreeSet<&str>,
+    on_way: &BTreeSet<String>,
+    untracked: &mut dyn FnMut(&OwnedFd, &CStr, &str) -> Result<(), LisaError>,
+    depth: usize,
+) -> Result<(), LisaError> {
+    let shown = if prefix.is_empty() { "." } else { prefix };
+    if depth >= MAX_DEPTH {
+        return Err(LisaError::Unsafe {
+            path: shown.to_owned(),
+            why: "is nested too deep to clear".into(),
+        });
+    }
+    let (entries, more) = names(dir, shown, MAX_SCAN_ENTRIES)?;
+    if more {
+        return Err(LisaError::Unsafe {
+            path: shown.to_owned(),
+            why: format!("has more than {MAX_SCAN_ENTRIES} entries"),
+        });
+    }
+    for entry in entries {
+        let (raw, name) = match entry {
+            Ok(name) => (
+                CString::new(name.as_bytes()).map_err(|_| LisaError::Unsafe {
+                    path: format!("{prefix}/{name}"),
+                    why: "has a NUL in its name".into(),
+                })?,
+                name,
+            ),
+            // Not UTF-8: no path T11 classifies, so never kept.
+            Err(raw) => {
+                let name = raw.to_string_lossy().into_owned();
+                (raw, name)
+            }
+        };
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if keep.contains(path.as_str()) {
+            continue;
+        }
+        if on_way.contains(&path) && matches!(stat_at(dir, &name, &path)?, Node::Directory) {
+            if let Some(sub) = open_dir_at(dir, &name, &path)? {
+                clear_below(&sub, &path, keep, on_way, untracked, depth + 1)?;
+            }
+            continue;
+        }
+        untracked(dir, &raw, &path)?;
+    }
+    Ok(())
 }
 
 /// Remove the directory `name` in `dir` only if it is empty at that

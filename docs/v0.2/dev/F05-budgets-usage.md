@@ -54,7 +54,7 @@
 | 会话 | `policy/40-templates.toml` 各模板的 `budget`（T02 §4.5 表 A） | 全部八个 | 不重置；会话结束即作废 | T02 判定；模型维度见下 |
 | 子代理 | 父会话剩余量的一半与父模板取小（T02 §4.5）。**仓库所有者决定（2026-12-05）：(b)**（[Q14](./README.md#7-需要你决定的问题)）：签发子信封时从父会话与父授权原子划拨，子会话关闭时退回未用部分 | 全部 | 同会话 | T02、T03 |
 | 授权 | `grant_set.<名称>.budget` 或已签发 Grant 的 `budget` | 全部 | 随授权过期 | T02 |
-| 日程的一次运行 | `schedules/<name>.toml` 的 `[budget]`（T04 §4.7） | `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros` | 每次运行 | 网关（T05 令牌预算） |
+| 日程的一次运行 | `schedules/<name>.toml` 的 `[budget]`（T04 §4.7） | `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`；另有 `wall_seconds` | 每次运行 | 网关（T05 令牌预算）；`wall_seconds` 由调度器执行 |
 
 一次调用的批准绑定事项摘要。harness 以同一个 `call` 重试，通过复核并将放行结果落盘后消费该事项。`once` 范围仅覆盖本次调用。当事项允许且批准人选择 `session` 范围时，才将 `offered_grants` 签入会话信封。同一已放行调用的幂等重放返回原判定，用量只记一次。[T02 §4.12](./T02-policy.md) · [T03 §4.9.2](./T03-runtime-storage.md)
 
@@ -103,7 +103,8 @@ tokens_out = 1000000
 
 规则：每个段都 `deny_unknown_fields`；只接受上表“可用维度”列出的键，写了 `uses`、`wall_seconds` 等键是校验错误
 （机器级的执行与出网合计 v0.2 不做）；省略的维度不限；值为 0 表示该维度完全禁止（例如 `requests = 0` 即停用全部模型调用）；
-设了 `cost_usd_micros` 而价格表未启用时，T08 校验给出警告 `cost_budget_without_pricing`，该维度不执行。
+设了 `cost_usd_micros` 而价格表未启用时，T08 校验给出警告 `cost_budget_without_pricing`：金额无从计算，所以该作用域里的调用一律被拒绝（`unpriced_model`）；
+设了 `[pricing] unpriced = "allow"` 时才放行，那时金额维度不约束它们，只有 token 与请求数约束（T05 §4.8.3）。
 
 会话预算在策略文件里，示例与完整默认表见 T02 §4.5：
 
@@ -119,7 +120,8 @@ grants = ["workspace_rw", "system_read", "exec_gateway_only", "@egress", "@model
 budget = { uses = 1000, requests = 200, tokens_in = 4000000, tokens_out = 400000, wall_seconds = 1800, egress_bytes = 134217728 }
 ```
 
-日程的一次运行：
+日程的一次运行（`wall_seconds` 与会话预算里的同名维度含义不同：它是**这一次运行**的墙钟上限，1 到 14 400 秒，不是累计、不经网关计，0 或越界在加载时拒绝；
+到时由调度器经特权助手终止运行，取它与会话预算中较小的正值，T04 §4.7）：
 
 ```toml
 # harness/schedules/daily_digest.toml（节选）
@@ -212,7 +214,7 @@ $ andromeda usage --by day --since 7d
 2026-12-03   212     14     1.84M        96k          —
 合计         5,880   41     44.3M        3.40M        —
 
-$ andromeda usage --by session          # A 模式下的样子；B 模式下模型列显示“—（未归属）”
+$ andromeda usage --by session          # 设计中的样子（A 模式；B 模式下模型列显示“—（未归属）”）：v0.2.0 不记录，见下
 会话      来源          请求       输入 token    输出 token   调用       执行墙钟        出网
 7979a783  interactive   41/5000    402k/100M     18k/5M       122/20000  311s/28800s     12.0M/2.0G
 c0a4e1f2  heartbeat     6/200      51k/4M        2k/400k      9/1000     40s/1800s       0/128M
@@ -221,6 +223,9 @@ c0a4e1f2  heartbeat     6/200      51k/4M        2k/400k      9/1000     40s/180
 价格表启用后，“花费”列显示 `$3.12/$20.00`；没有价格行的模型在服务商表里显示 `未定价`。
 `估算` 列是用量靠保守估计入账的请求数（T05 §4.8.1），非零说明该服务商没返回用量或返回不完整。
 以 harness 身份调用时只看得到全局预算与自己的会话；只读接口（viewer）不能按会话查看（T05 §4.11.4）。
+
+**v0.2.0 不记录按会话的用量历史**：账本只有按服务商、模型的小时合计，没有会话。`andromeda usage --by session`（以及 `--session`）在 v0.2.0 说明“本版本不记录”，
+守护进程对 operator、host 的这种问法答 400 `bad_request`、`details.reason` 为 `per_session_usage_not_recorded`。记录按会话的历史是 v0.2.x 的工作项。
 
 ### 3.8 价格表（可选，默认关闭）
 
@@ -302,7 +307,7 @@ LISA                    网关（T05）                         账本（T03） 
 | 服务商没返回用量 | `usage` 的“估算”列非零 | 按保守估计记账（偏多） |
 | 账本写入失败（磁盘满） | LISA 收到 500 `internal_error` | 网关拒绝新请求，宁可不可用也不漏计（T05 §4.8.4） |
 | `[budget]` 写错（未知键、负数、不可用的维度） | 变更被拒：`manifest_invalid`，指出哪一行 | T08 V5 |
-| 设了金额上限但价格表未启用 | 变更给出警告 `cost_budget_without_pricing` | 金额维度不执行 |
+| 设了金额上限但价格表未启用 | 变更给出警告 `cost_budget_without_pricing` | 该作用域里的调用一律被拒绝（`unpriced_model`）；`unpriced = "allow"` 时放行且金额维度不约束 |
 | 某个值为 0 | 该维度的请求全部被拒，消息里写明上限为 0 | 正常行为，可用作临时停用模型调用 |
 | 预算用尽期间想做救援 | 不受影响 | 控制接口、`rescue`、`doctor` 都不经网关 |
 | 紧急停止 | 网关返回 `stopped` 而不是 `budget_exhausted` | 停止优先（T05 G3 在 G12 之前） |
@@ -332,7 +337,7 @@ LISA                    网关（T05）                         账本（T03） 
 | F05-A11 | 让 LISA 把某模型价格降为 0 | 提交变更 | 判为放宽，进入待确认 | — |
 | F05-A12 | 心跳会话模板 `wall_seconds = 60` | 心跳会话运行累计超过 60 秒的命令 | 下一次工具调用被 `gate pre` 阻断，原因 `budget_exhausted`（`wall_seconds`） | — |
 | F05-A13 | 有用量 | 重启 `andromedad` | `usage` 的数字不变（允许少于 1 秒的批量损失） | — |
-| F05-A14 | B 模式 | `andromeda usage --by session` | 模型列显示未归属；`attribution` 为 `unattributed` | — |
+| F05-A14 | B 模式 | `andromeda usage --by session` | v0.2.0 不记录按会话的用量：说明本版本不记录（守护进程 400 `per_session_usage_not_recorded`）；按会话的历史随 v0.2.x | — |
 | F05-A15 | 日程 `[budget] requests = 2` | 该日程一次运行中发出第三个模型请求 | 429；下一次运行重新计数 | — |
 
 ## 9. 涉及的技术模块与工作项

@@ -1,4 +1,4 @@
-//! `andromeda keys add|list|rm` (T10 §4.6.1, F01 §3.5, T10-5).
+//! `andromeda keys add|list|rm|test` (T10 §4.6.1, F01 §3.5, T10-5).
 //!
 //! - **A key never reaches an argument, a log, the screen or a core dump**:
 //!   typed with echo off (and the terminal restored on SIGINT, SIGTERM or
@@ -25,6 +25,10 @@
 //!   (the probe would test the other key). An andromedad that does not
 //!   serve the providers list or the probe yet (404) is noted, not treated
 //!   as a failure.
+//! - **Testing** (`keys test`): probes the provider given, or every
+//!   provider whose key is stored, each with the model its routes use
+//!   (chat first). A failed probe, or a routed model the provider does not
+//!   list (T08's `model.route` would fail it too), exits 8.
 
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::os::fd::AsFd as _;
@@ -45,7 +49,7 @@ use crate::output::{Output, sanitize_line, table, when};
 
 /// Longest key (F01 §3.2's local check), and how much is read to tell.
 const MAX_KEY_BYTES: usize = 8192;
-const READ_LIMIT: usize = MAX_KEY_BYTES + 3;
+pub(crate) const READ_LIMIT: usize = MAX_KEY_BYTES + 3;
 /// The shipped provider registry: the ids `keys add` accepts when
 /// andromedad does not list providers yet.
 const SHIPPED_PROVIDERS: &str = include_str!("../../../andromeda-gateway/builtin/providers.toml");
@@ -60,6 +64,8 @@ pub(crate) enum KeysCommand {
     List,
     /// Delete a stored key (asks first; --yes does not).
     Rm(RmArgs),
+    /// Probe a provider with its stored key, or every provider that has one.
+    Test(TestArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -86,6 +92,13 @@ pub(crate) struct AddArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub(crate) struct TestArgs {
+    /// The provider to probe; every provider with a stored key when
+    /// omitted.
+    provider: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
 pub(crate) struct RmArgs {
     /// The key's name, as `andromeda keys list` shows it.
     name: String,
@@ -100,10 +113,11 @@ pub(crate) fn run(context: &Context, command: &KeysCommand) -> Result<(), CliErr
         KeysCommand::Add(args) => add(context, args),
         KeysCommand::List => list(context),
         KeysCommand::Rm(args) => remove(context, args),
+        KeysCommand::Test(args) => test(context, args),
     }
 }
 
-fn failed(output: Output, exit: u8, message: &KeysMsg) -> CliError {
+pub(crate) fn failed(output: Output, exit: u8, message: &KeysMsg) -> CliError {
     CliError {
         exit,
         code: None,
@@ -112,7 +126,7 @@ fn failed(output: Output, exit: u8, message: &KeysMsg) -> CliError {
     }
 }
 
-fn note(output: Output, message: KeysMsg) {
+pub(crate) fn note(output: Output, message: KeysMsg) {
     output.note(&Msg::Keys(message));
 }
 
@@ -123,7 +137,7 @@ fn secret_name(output: Output, name: &str) -> Result<SecretName, CliError> {
 }
 
 /// T10 §4.6.1's default: the provider id with `-` as `_`, then `_api_key`.
-fn default_name(provider: &ProviderId) -> String {
+pub(crate) fn default_name(provider: &ProviderId) -> String {
     format!("{}_api_key", provider.as_str().replace('-', "_"))
 }
 
@@ -148,7 +162,7 @@ fn shipped(provider: &ProviderId) -> bool {
 }
 
 /// Whether andromedad answered that it does not serve this request yet.
-fn unserved(error: &ClientError) -> bool {
+pub(crate) fn unserved(error: &ClientError) -> bool {
     error.status() == Some(404)
 }
 
@@ -230,7 +244,7 @@ fn confirm(output: Output, prompt: &KeysMsg) -> Result<bool, CliError> {
 
 /// F01 §3.2's local check: 1 to 8192 bytes, each in `0x21..=0x7E`. The
 /// failure names a position, never a byte.
-fn check_key(bytes: &[u8]) -> Result<(), KeysMsg> {
+pub(crate) fn check_key(bytes: &[u8]) -> Result<(), KeysMsg> {
     if bytes.is_empty() {
         return Err(KeysMsg::Empty);
     }
@@ -246,7 +260,7 @@ fn check_key(bytes: &[u8]) -> Result<(), KeysMsg> {
 }
 
 /// The length without one trailing newline (`\n`, or `\r\n`).
-fn chomped(bytes: &[u8]) -> usize {
+pub(crate) fn chomped(bytes: &[u8]) -> usize {
     match bytes {
         [rest @ .., b'\r', b'\n'] | [rest @ .., b'\n'] => rest.len(),
         _ => bytes.len(),
@@ -258,6 +272,16 @@ fn chomped(bytes: &[u8]) -> usize {
 /// blocking, so a FIFO is refused rather than waited on. The error never
 /// repeats the path: it could be a key in the wrong place.
 fn read_file(output: Output, path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    read_key_file(output, path, false)
+}
+
+/// [`read_file`], and with `owned` the file must belong to this user or
+/// to root (`setup --key-file`, F01 §3.4), checked on the same open file.
+pub(crate) fn read_key_file(
+    output: Output,
+    path: &Path,
+    owned: bool,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let unreadable = |error: std::io::Error| {
         failed(
             output,
@@ -279,12 +303,25 @@ fn read_file(output: Output, path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError
     if meta.permissions().mode() & 0o077 != 0 {
         return Err(failed(output, exit::USAGE, &KeysMsg::FileExposed));
     }
+    if owned
+        && !owned_by(
+            std::os::unix::fs::MetadataExt::uid(&meta),
+            rustix::process::geteuid().as_raw(),
+        )
+    {
+        return Err(failed(output, exit::USAGE, &KeysMsg::FileNotOwned));
+    }
     let mut out = Zeroizing::new(Vec::with_capacity(READ_LIMIT + 1));
     (&mut file)
         .take(READ_LIMIT as u64)
         .read_to_end(&mut out)
         .map_err(unreadable)?;
     Ok(out)
+}
+
+/// F01 §3.4: a key file belongs to the user running setup, or to root.
+fn owned_by(file_uid: u32, euid: u32) -> bool {
+    file_uid == 0 || file_uid == euid
 }
 
 /// The terminal settings to put back if a signal ends the process while
@@ -345,7 +382,10 @@ fn restore_on_signals() -> Result<(), CliError> {
 
 /// Asks for the key on the terminal, echo off, until it passes the local
 /// check; end of input cancels.
-fn read_typed(output: Output, provider: Option<&str>) -> Result<Zeroizing<Vec<u8>>, CliError> {
+pub(crate) fn read_typed(
+    output: Output,
+    provider: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
     restore_on_signals()?;
     let terminal = |error: std::io::Error| {
         CliError::runtime(format!("cannot read the key from the terminal: {error}"))
@@ -407,7 +447,7 @@ fn read_key(
 
 /// `{"value":…,"source":…}` as bytes in a wiped buffer. The key holds only
 /// `0x21..=0x7E` (checked), so `"` and `\` are all there is to escape.
-fn put_body(key: &[u8], source: &str) -> Zeroizing<Vec<u8>> {
+pub(crate) fn put_body(key: &[u8], source: &str) -> Zeroizing<Vec<u8>> {
     let mut body = Zeroizing::new(Vec::with_capacity(2 * key.len() + 48));
     body.extend_from_slice(b"{\"value\":\"");
     for &byte in key {
@@ -424,7 +464,7 @@ fn put_body(key: &[u8], source: &str) -> Zeroizing<Vec<u8>> {
 
 /// No core file can hold the key: the process is not dumpable (Linux) and
 /// its core size limit is 0.
-fn no_core_dumps() {
+pub(crate) fn no_core_dumps() {
     let _ = rustix::process::setrlimit(
         rustix::process::Resource::Core,
         rustix::process::Rlimit {
@@ -652,13 +692,13 @@ fn add(context: &Context, args: &AddArgs) -> Result<(), CliError> {
     }
 }
 
-fn status_of(result: &Value) -> Option<u16> {
+pub(crate) fn status_of(result: &Value) -> Option<u16> {
     result["http_status"]
         .as_u64()
         .and_then(|status| u16::try_from(status).ok())
 }
 
-fn probe_failure(provider: &ProviderId, result: &Value) -> KeysMsg {
+pub(crate) fn probe_failure(provider: &ProviderId, result: &Value) -> KeysMsg {
     KeysMsg::ProbeFailed {
         provider: provider.to_string(),
         kind: sanitize_line(result["error"]["kind"].as_str().unwrap_or("unknown")),
@@ -795,9 +835,213 @@ fn remove(context: &Context, args: &RmArgs) -> Result<(), CliError> {
     }))
 }
 
+/// The model `provider`'s routes use, chat first, from
+/// `GET /v2/models/routes` (T05 §4.11.2); `None` when no route names it or
+/// andromedad does not serve the routes yet.
+fn routed_model(routes: &[Value], provider: &ProviderId) -> Option<String> {
+    let mine = || {
+        routes
+            .iter()
+            .filter(|route| route["provider"] == provider.as_str())
+    };
+    mine()
+        .find(|route| route["purpose"] == "chat")
+        .or_else(|| mine().next())
+        .and_then(|route| route["model"].as_str())
+        .map(str::to_owned)
+}
+
+/// The providers to test: the one given, or every provider a stored key
+/// serves (`GET /v2/secrets`), in order. The one given must be registered
+/// (or shipped, while andromedad does not list providers) before it is
+/// sent or shown: it may be a key typed in the wrong place.
+fn to_test(
+    context: &Context,
+    client: &Client,
+    args: &TestArgs,
+) -> Result<Vec<ProviderId>, CliError> {
+    let output = context.output;
+    if let Some(provider) = &args.provider {
+        let provider = ProviderId::new(provider.as_str())
+            .map_err(|_| failed(output, exit::USAGE, &KeysMsg::BadProvider))?;
+        registered(context, client, &provider, false)?;
+        return Ok(vec![provider]);
+    }
+    let (_, secrets) = secrets(context, client)?;
+    let providers: std::collections::BTreeSet<String> = secrets
+        .iter()
+        .flat_map(|secret| names(&secret["providers"]))
+        .collect();
+    let providers: Vec<ProviderId> = providers
+        .iter()
+        .filter_map(|id| ProviderId::new(id.as_str()).ok())
+        .collect();
+    if providers.is_empty() {
+        return Err(failed(output, exit::NOT_FOUND, &KeysMsg::NothingToTest));
+    }
+    Ok(providers)
+}
+
+/// One probe for `keys test`.
+fn test_probe(
+    client: &Client,
+    provider: &ProviderId,
+    model: Option<&str>,
+) -> Result<Value, ClientError> {
+    let mut body = json!({"provider": provider});
+    if let Some(model) = model {
+        body["model"] = json!(model);
+    }
+    client.send(Method::Post, "/v2/models/probe", Some(&body))
+}
+
+/// A probe andromedad refused, testing one provider: a provider it does
+/// not know (exit 7, listing the registered ones), a probe it does not
+/// serve yet (exit 7), anything else as usual.
+fn single_refused(context: &Context, client: &Client, error: &ClientError) -> CliError {
+    let output = context.output;
+    match error {
+        error if error.code() == Some("provider_unknown") => {
+            let registered = match providers(context, client) {
+                Ok(list) => list
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|entry| entry["id"].as_str())
+                    .map(sanitize_line)
+                    .collect(),
+                Err(error) => return error,
+            };
+            failed(
+                output,
+                exit::NOT_FOUND,
+                &KeysMsg::ProviderNotRegistered { registered },
+            )
+        }
+        error if unserved(error) => failed(output, exit::NOT_FOUND, &KeysMsg::TestUnavailable),
+        error => CliError::from_client(error, client, output),
+    }
+}
+
+/// Whether andromedad answered a probe with a refusal of that probe
+/// (`provider_unknown`, a bad request, its own failure), not of the caller.
+fn refused_one(error: &ClientError) -> bool {
+    error
+        .status()
+        .is_some_and(|status| status != 401 && status != 403)
+}
+
+/// `andromeda keys test [<PROVIDER>]` (F01 §3.5): one line per provider on
+/// stdout; exit 8 when any failed.
+/// `keys test` with no provider: every provider with a stored key
+/// (`setup`'s menu, F01 §3.1).
+pub(crate) fn test_all(context: &Context) -> Result<(), CliError> {
+    test(context, &TestArgs { provider: None })
+}
+
+fn test(context: &Context, args: &TestArgs) -> Result<(), CliError> {
+    let output = context.output;
+    let client = context.client();
+    let providers = to_test(context, &client, args)?;
+    let routes = match client.send(Method::Get, "/v2/models/routes", None) {
+        Ok(answer) => answer["routes"].as_array().cloned().unwrap_or_default(),
+        Err(error) if unserved(&error) => Vec::new(),
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    // Testing every provider with a key: one that is not enabled is noted,
+    // not failed, and andromedad refusing one provider's probe does not end
+    // the run or lose the results before it. A refusal of the caller (401,
+    // 403) or no answer at all still ends it: the next probe would fare no
+    // better.
+    let every = args.provider.is_none();
+    let mut results = Vec::new();
+    let mut failures = 0;
+    let mut tested = 0;
+    for provider in &providers {
+        let model = routed_model(&routes, provider);
+        let result = match test_probe(&client, provider, model.as_deref()) {
+            Ok(result) => result,
+            Err(error) if !every || unserved(&error) || !refused_one(&error) => {
+                return Err(single_refused(context, &client, &error));
+            }
+            Err(error) => {
+                let detail = CliError::from_client(&error, &client, output).message;
+                tested += 1;
+                failures += 1;
+                if !output.json {
+                    output.line(&Msg::Keys(KeysMsg::ProbeRefused {
+                        provider: provider.to_string(),
+                        detail: sanitize_line(&detail),
+                    }))?;
+                }
+                results.push(json!({"provider": provider, "ok": false,
+                    "error": {"code": error.code(), "message": detail}}));
+                continue;
+            }
+        };
+        if every && result["ok"] != true && result["error"]["kind"] == "disabled" {
+            if !output.json {
+                output.line(&Msg::Keys(KeysMsg::NotEnabled {
+                    provider: provider.to_string(),
+                }))?;
+            }
+            results.push(result);
+            continue;
+        }
+        tested += 1;
+        let works = result["ok"] == true;
+        let message = if works {
+            let model = result["model"]
+                .as_str()
+                .or(model.as_deref())
+                .map(sanitize_line);
+            KeysMsg::KeyWorks {
+                provider: provider.to_string(),
+                status: status_of(&result),
+                latency_ms: result["latency_ms"].as_u64(),
+                listed: result["model_listed"].as_bool(),
+                model,
+            }
+        } else {
+            probe_failure(provider, &result)
+        };
+        if !works || result["model_listed"] == false {
+            failures += 1;
+        }
+        if !output.json {
+            output.line(&Msg::Keys(message))?;
+        }
+        results.push(result);
+    }
+    if output.json {
+        Output::data(&json!({"results": results}))?;
+    }
+    if failures > 0 {
+        return Err(failed(
+            output,
+            exit::CHECK_FAILED,
+            &KeysMsg::TestFailed {
+                failed: failures,
+                total: tested,
+            },
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F01 §3.4: root's file or the caller's own, never another user's
+    /// (as root, setup could read any of them).
+    #[test]
+    fn a_key_file_is_the_callers_or_roots() {
+        assert!(owned_by(0, 1000));
+        assert!(owned_by(1000, 1000));
+        assert!(owned_by(0, 0));
+        assert!(!owned_by(1001, 1000));
+        assert!(!owned_by(1000, 0));
+    }
 
     #[test]
     fn the_local_check_names_positions_not_bytes() {

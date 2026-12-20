@@ -24,7 +24,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use andromeda_harness::reload::{Activation, Check, Outcome, ReloadPlan, checks, verify_result};
-use andromeda_harness::store::{StoreLock, VerifyResult};
+use andromeda_harness::store::VerifyResult;
 use tokio::time::Instant;
 
 /// A port's answer.
@@ -60,7 +60,8 @@ pub trait ReloadPorts: Send + Sync {
     fn start_service(&self, name: String) -> PortFuture<'_, Result<(), String>>;
     /// The scheduler (T04 §4.7).
     fn schedules(&self) -> PortFuture<'_, Result<(), String>>;
-    /// `notifications/tools/list_changed` (T09).
+    /// The tools (T09): the restart of `lisa` every `Tool` change plans is
+    /// their reload; nothing is sent (T09 §4.6, T08 §4.8).
     fn tools(&self) -> PortFuture<'_, Result<(), String>>;
     /// Interface panels (T13).
     fn ui_panels(&self) -> PortFuture<'_, Result<(), String>>;
@@ -78,6 +79,23 @@ pub trait CheckPorts: Send + Sync {
     fn route_key_stored(&self) -> bool;
     /// Run `check`, giving up after `limit`.
     fn run(&self, check: Check, limit: Duration) -> PortFuture<'_, Result<(), String>>;
+    /// Whether `check` does not apply to the generation being verified, and
+    /// why: it is then recorded passed with that reason
+    /// ([`VerifyCheck::skipped`](andromeda_harness::store::VerifyCheck)),
+    /// not run. `model.route` on a generation that routes no default
+    /// (`chat`) model is `no_default_route` (release item 46): a factory
+    /// state without a route must verify, or every first failed change
+    /// would strand the system. A change that removes the base's default
+    /// route is warned of at validation (`removes_default_route`).
+    fn skipped(&self, _check: &Check) -> Option<String> {
+        None
+    }
+    /// The checks that passed without running, and why: a service a
+    /// reload kept parked (held by safe mode, or parked by an emergency
+    /// stop) has no run to verify (#340 re-review).
+    fn not_run(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// `harness.toml`'s `[verify]`.
@@ -109,14 +127,31 @@ pub struct Verification {
     pub failures: Vec<(String, String)>,
     /// Step 8 restarted (or tried to restart) `lisa`.
     pub lisa_restarted: bool,
+    /// Checks that passed without running ([`CheckPorts::not_run`]):
+    /// recorded "not run (parked)", so they are never read as a pass of
+    /// their own.
+    pub not_run: Vec<(String, String)>,
 }
 
-/// Steps 8 and 9 for `a`, under the store's lock (§4.8: the whole apply
-/// holds `generations/.lock`). `selftests`: the changed tools that declare
-/// a selftest in the new generation. Both steps share one deadline,
-/// `limits.total` from now.
+impl Verification {
+    /// Whether `lisa.health` ran and passed. A `lisa` kept parked passes
+    /// the verification (the change is not rolled back for it) but is not
+    /// healthy: a fallback must ask this, never `result.ok`, before it
+    /// counts LISA as healthy (ADR 0007, #340 re-review).
+    #[must_use]
+    pub fn lisa_healthy(&self) -> bool {
+        let name = Check::LisaHealth.name();
+        self.result.checks.iter().any(|c| c.name == name && c.ok)
+            && !self.not_run.iter().any(|(n, _)| *n == name)
+    }
+}
+
+/// Steps 8 and 9 for `a`. Not under the store's lock (item 45, T08 §4.8):
+/// a restarted `lisa`'s preflight takes it; the caller holds it to read
+/// and to record (`activation::verify_with`). `selftests`: the changed
+/// tools that declare a selftest in the new generation. Both steps share
+/// one deadline, `limits.total` from now.
 pub async fn reload_and_verify(
-    _lock: &StoreLock,
     a: &Activation,
     selftests: &BTreeSet<String>,
     reloads: &dyn ReloadPorts,
@@ -130,6 +165,9 @@ pub async fn reload_and_verify(
         outcomes: Vec::new(),
     };
     let lisa_restarted = reload(&plan, reloads, &mut run).await;
+    // A failed reload is recorded, a successful one is not: whether the
+    // gateway holds this generation's routes (#466 review).
+    let gateway_failed = run.outcomes.iter().any(|o| o.name == "reload.gateway");
     for check in checks(
         &plan,
         a,
@@ -139,6 +177,28 @@ pub async fn reload_and_verify(
     ) {
         let own = (check == Check::LisaHealth).then_some(limits.lisa_health);
         let name = check.name();
+        // `model.route` (and whether it applies) is read from the gateway:
+        // when its reload failed or never started, the gateway still holds
+        // the previous generation's routes, and neither a probe nor a skip
+        // would say anything true of this one (#466 review, ADR 0007).
+        if check == Check::ModelRoute && gateway_failed {
+            run.outcomes.push(Outcome {
+                name,
+                failure: Some(GATEWAY_NOT_RELOADED.to_owned()),
+                ms: 0,
+                skipped: None,
+            });
+            continue;
+        }
+        if let Some(reason) = ports.skipped(&check) {
+            run.outcomes.push(Outcome {
+                name,
+                failure: None,
+                ms: 0,
+                skipped: Some(reason),
+            });
+            continue;
+        }
         run.step(name, own, |limit| ports.run(check, limit)).await;
     }
     let outcomes = run.outcomes;
@@ -149,8 +209,12 @@ pub async fn reload_and_verify(
             .filter_map(|o| Some((o.name.clone(), o.failure.clone()?)))
             .collect(),
         lisa_restarted,
+        not_run: ports.not_run(),
     }
 }
+
+/// `model.route`'s failure when `reload.gateway` did not succeed.
+pub const GATEWAY_NOT_RELOADED: &str = "not run: reload.gateway did not succeed, so the gateway does not hold this generation's routes";
 
 /// One deadline for steps 8 and 9, and what they recorded.
 struct Run {
@@ -179,6 +243,7 @@ impl Run {
                     self.total
                 )),
                 ms: 0,
+                skipped: None,
             });
             return None;
         }
@@ -193,6 +258,7 @@ impl Run {
                         name,
                         failure: None,
                         ms,
+                        skipped: None,
                     });
                 }
                 Some(value)
@@ -202,6 +268,7 @@ impl Run {
                     name,
                     failure: Some(failure),
                     ms,
+                    skipped: None,
                 });
                 None
             }

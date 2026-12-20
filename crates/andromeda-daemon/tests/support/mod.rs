@@ -16,6 +16,10 @@ use andromeda_daemon::startup::StartupFailure;
 use chrono::Utc;
 use serde_json::Value;
 
+pub mod ports;
+
+use ports::free_port;
+
 const POLICY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../andromeda-policy/builtin");
 const PROVIDERS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -75,7 +79,14 @@ impl Fixture {
     /// with the factory policy where the layout expects it. `None` when the
     /// test runs as root (the kernel account is never root).
     pub fn new() -> Option<Self> {
-        let dir = tempfile::tempdir().unwrap();
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    /// [`Fixture::new`] under `base`. Under `/tmp` the factory sandbox
+    /// profiles, which grant `/tmp`, overlap the volume and are refused;
+    /// a test that needs the default profile uses `/var/tmp`.
+    pub fn new_in(base: &Path) -> Option<Self> {
+        let dir = tempfile::tempdir_in(base).unwrap();
         mode(dir.path(), 0o755);
         let me = fs::metadata(dir.path()).unwrap().uid();
         if me == 0 {
@@ -90,6 +101,9 @@ impl Fixture {
         .unwrap();
         fs::create_dir_all(lib.join("providers")).unwrap();
         fs::copy(PROVIDERS, lib.join("providers/builtin.toml")).unwrap();
+        // The factory's system skills, as an install ships them (none here):
+        // without the directory every drift scan refuses.
+        fs::create_dir_all(lib.join("defaults/lisa-plugin/system-skills")).unwrap();
         let defaults = lib.join("defaults/harness/policy");
         fs::create_dir_all(&defaults).unwrap();
         for entry in fs::read_dir(Path::new(POLICY).join("defaults")).unwrap() {
@@ -102,7 +116,9 @@ impl Fixture {
             &config,
             format!(
                 "schema = 1\n[paths]\nhome = \"{root}/home\"\nruntime_dir = \"{root}/run\"\n\
-                 lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n"
+                 lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n\
+                 [listen]\ngateway = \"127.0.0.1:{port}\"\n",
+                port = free_port(),
             ),
         )
         .unwrap();
@@ -209,6 +225,7 @@ pub async fn call(
                 uid,
                 gid: uid,
                 pid: None,
+                pid_start: None,
             },
         ))));
     let response = router.clone().oneshot(request).await.unwrap();

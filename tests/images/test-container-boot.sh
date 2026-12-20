@@ -48,6 +48,8 @@
 #           and neither an andromedad process nor andromedad.sock may show up,
 #           checked after the first boot and again just before the stop.
 #   GENERATION  ${home}/harness (step 8's link) may not exist.
+#   GENERATIONS_ROUTE  where the CLI has `gen list`, andromedad must refuse
+#           `andromeda --json gen list` with 404 (the CLI exits 7).
 # Any of these failing fails the test, whatever the reason: a step that
 # runs, or that fails some other way, is no longer what the entry says.
 #
@@ -123,11 +125,18 @@ WAITING_DAEMON=''
 #           #274): cleared, so the link is a hard check. While an entry
 #           waits the link must not exist (the tripwire below).
 WAITING_GENERATION=''
+#   GENERATIONS_ROUTE  andromedad serves GET /v2/generations (T08 §4.11,
+#           with T08-11's rollback, pin and mark-good). The CLI's `gen`
+#           (T10-13, #299) came first. Landed (release item 41, #464):
+#           cleared, so the restart's generation check is a hard one. While
+#           an entry waits the route must answer 404 (the tripwire in
+#           section 9, still tested on a copy that restores it).
+WAITING_GENERATIONS_ROUTE=''
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in
     '') ;;
-    none) WAITING_DAEMON='' WAITING_GENERATION='' ;;
+    none) WAITING_DAEMON='' WAITING_GENERATION='' WAITING_GENERATIONS_ROUTE='' ;;
     *)
         echo "ANDROMEDA_BOOT_WAITING may only be 'none'" >&2
         exit 2
@@ -188,6 +197,20 @@ has_cli() {
         return 1
     fi
     fail "andromeda $* --help failed with status ${status}" "${err}"
+}
+
+# generations_route_waits: WAITING_GENERATIONS_ROUTE's tripwire. andromedad
+# must refuse GET /v2/generations with 404 (the CLI exits 7); an answer means
+# the route has landed and the entry has outlived it. Anything else fails.
+generations_route_waits() {
+    local status=0
+    in_container andromeda --json gen list --limit 1 >/dev/null 2>&1 || status=$?
+    case "${status}" in
+        7) ;;
+        0) fail "andromedad serves /v2/generations, yet WAITING_GENERATIONS_ROUTE is set (${WAITING_GENERATIONS_ROUTE})" \
+            "the route has landed: clear WAITING_GENERATIONS_ROUTE in tests/images/test-container-boot.sh" ;;
+        *) fail "andromeda --json gen list --limit 1 failed with status ${status}" ;;
+    esac
 }
 
 # start <container> <docker run options...>: the §4.6 run parameters, detached.
@@ -681,8 +704,10 @@ ok STATELESS
 
 # --- 8. LISA version (the setuid and secret scans are their own scripts) ---------------------
 lock="$(toml_value "${root}/integrations/lisa/lisa.lock.toml" lisa version)"
-package="$(in_container cat /usr/lib/andromeda/lisa/current/package.json)" \
-    || fail "cannot read /usr/lib/andromeda/lisa/current/package.json"
+# Where andromedad's preflight reads it (launch.rs `lisa_package`): runtime/
+# installed by npm ci (T11 §4.2.1).
+package="$(in_container cat /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json)" \
+    || fail "cannot read /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json"
 installed="$("${PYTHON}" -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "${package}")"
 [[ "${installed}" == "${lock}" ]] || fail "LISA ${installed} is installed; lisa.lock.toml pins ${lock}"
 ok LISA_VERSION "version=${installed}"
@@ -695,12 +720,18 @@ generation() {
         || fail "andromeda --json gen list gave no current generation" "${out}"
 }
 before=''
+restart_generation=no-gen-list-command
 refused=0
 if waiting DAEMON; then
     # The restart must log a refusal of its own.
     refused="$(step5 "${a}")" || fail "docker logs ${a} failed"
 elif has_cli gen list; then
-    before="$(generation)"
+    if waiting GENERATIONS_ROUTE; then
+        generations_route_waits
+        restart_generation="$(why GENERATIONS_ROUTE no-generations-route)"
+    else
+        before="$(generation)"
+    fi
 fi
 require "restart ${a}" docker restart "${a}" >/dev/null
 wait_ready "${a}" "$(now)" "${refused}"
@@ -712,7 +743,7 @@ else
         after="$(generation)"
         [[ "${after}" == "${before}" ]] || fail "the current generation was ${before} before the restart and is ${after} after it"
     else
-        pending_item RESTART_GENERATION "no-gen-list-command"
+        pending_item RESTART_GENERATION "${restart_generation}"
     fi
     if has_cli audit verify; then
         in_container andromeda audit verify >/dev/null || fail "andromeda audit verify failed after the restart"
@@ -732,24 +763,49 @@ if waiting DAEMON; then
 else
     doctor_mode=online
 fi
+# What closes LISA's owner port, as T07 reports it (Q3, release item 36):
+# `nft`, `landlock_port` or `none`; `unreported` when the posture has no
+# such field (an andromedad before it) or cannot be read.
+owner_isolation=unreported
+if [[ "${doctor_mode}" == online ]]; then
+    owner_isolation="$(in_container curl -sS --max-time 10 --unix-socket "${run}/andromedad.sock" \
+        http://localhost/v2/posture 2>/dev/null | "${PYTHON}" -c '
+import json, sys
+try:
+    print((json.load(sys.stdin).get("explain") or {}).get("owner_isolation") or "unreported")
+except (ValueError, AttributeError):
+    print("unreported")')" || owner_isolation=unreported
+fi
 # The verdict, one line each: `problem: <text>` fails the item; `pending:
 # <NAME> <reason>` goes through pending_item like every other pending check
 # (#245 re-review), so a run with a pending doctor check is never OK.
-verdict="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" <<'PY'
+verdict="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" "${owner_isolation}" <<'PY'
 import json, sys
 # Checks doctor may skip in a running container, each with what lands it
 # (#245 review): a skip of anything else fails, and so does an entry that
-# no longer skips, so no entry outlives its step. When posture is served
-# (T07-10), posture.lisa_web skips until T07 reports its code (T11-10).
+# no longer skips, so no entry outlives its step. The posture is served
+# since startup step 7 (T07-9, T07-10): its checks are hard ones.
 PENDING_SKIPS = {
-    "posture": "T07-10:posture-not-served",
-    "sandbox": "T04-6:services-not-served",
-    "services": "T04-6:services-not-served",
-    "providers": "T05-13:providers-not-served",
-    "generation": "T04-3:health-generation-null",
+    "sandbox": "T04-6:spawner-not-reported",
     "approvals": "T04-3:health-approvals-null",
     "disk": "T04-3:health-disk-null",
 }
+# Posture checks that fail in a default container until a step lands, the
+# same way: a failure of anything else fails, and so does an entry that no
+# longer fails. Tool processes reach the LISA web server on the loopback
+# (T07 reports it) until T11-10 hardens it. Without CAP_NET_ADMIN egress is
+# cooperative now that the egress proxy runs (T06 §4.9.3): posture.egress
+# warns, and a failure of it fails.
+PENDING_FAILS = {
+    "posture.lisa_web": "T11-10:lisa-web-loopback-trusted",
+}
+# Unless something closes the LISA owner port for the tools the executor
+# starts (Q3, release item 36: the packet filter, or the Landlock connect
+# rule on a kernel with ABI 4 and seccomp): T07 then raises no
+# lisa_web_loopback_trusted, and doctor reads explain.owner_isolation
+# (T10-6, #458) and passes the check, so nothing is pending.
+if sys.argv[4] in ("nft", "landlock_port"):
+    del PENDING_FAILS["posture.lisa_web"]
 # Skips that are not a pending step: docker exec gives doctor no terminal.
 ALLOWED_SKIPS = {"operator_tty"}
 def problem(text):
@@ -774,23 +830,33 @@ if mode == "offline":
         problem("a start failed: " + json.dumps(offline.get("startup_failure")))
 else:
     passed = [name for name in ("daemon", "api_version", "identity") if checks.get(name) != "pass"]
-    failed = sorted(name for name, state in checks.items() if state == "fail")
+    failed = sorted(name for name, state in checks.items()
+                    if state == "fail" and name not in PENDING_FAILS)
     skipped = sorted(name for name, state in checks.items() if state == "skip")
     unexplained = [name for name in skipped if name not in PENDING_SKIPS and name not in ALLOWED_SKIPS]
     outlived = sorted(name for name in PENDING_SKIPS if checks.get(name) != "skip")
+    no_longer_failing = sorted(name for name in PENDING_FAILS if checks.get(name) != "fail")
     if status not in (0, 8):
         problem(f"exit {status}, not 0 or 8")
     elif passed:
         problem("not passed: " + ", ".join(passed))
-    elif failed not in ([], ["providers"]):
+    elif checks.get("providers") != "fail":
+        # GET /v2/models/providers is served (T05-12, #453): a new container
+        # has no provider key, so doctor says so (ProvidersNoKey).
+        problem("providers: a new container has no key, so expected fail; got "
+                + str(checks.get("providers")))
+    elif failed != ["providers"]:
         problem("failed: " + ", ".join(failed))
     elif unexplained:
         problem("skipped without a pending step: " + ", ".join(unexplained))
     elif outlived:
         problem("no longer skipped, clear PENDING_SKIPS: " + ", ".join(outlived))
-    for name in skipped:
-        if name in PENDING_SKIPS:
-            print(f"pending: DOCTOR_{name.upper()} {PENDING_SKIPS[name]}")
+    elif no_longer_failing:
+        problem("no longer failing, clear PENDING_FAILS: " + ", ".join(no_longer_failing))
+    pending = {**{name: PENDING_SKIPS[name] for name in skipped if name in PENDING_SKIPS},
+               **PENDING_FAILS}
+    for name in sorted(pending):
+        print(f"pending: DOCTOR_{name.upper().replace('.', '_')} {pending[name]}")
 PY
 )"
 problem="$(sed -n 's/^problem: //p' <<<"${verdict}")"

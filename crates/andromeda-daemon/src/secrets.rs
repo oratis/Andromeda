@@ -12,10 +12,10 @@
 use std::sync::Arc;
 
 use andromeda_core::Paths;
-use andromeda_gateway::registry::{CompiledModels, compile_models};
+use andromeda_gateway::registry::{CompiledModels, Finding, compile_models};
 use andromeda_gateway::secrets::api::{self, ApiError, AuditRecord};
 use andromeda_gateway::secrets::{FileBackend, SecretStore};
-use andromeda_gateway::{BackendKind, SecretsConfig};
+use andromeda_gateway::{BackendKind, SecretsConfig, TokenStore, TokensLoad};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability};
 use axum::Json;
 use axum::body::Bytes;
@@ -34,7 +34,9 @@ use crate::startup::{StartupFailure, Step};
 #[derive(Clone)]
 pub struct SecretsState {
     pub store: Arc<SecretStore>,
-    pub models: Arc<CompiledModels>,
+    /// The model gateway: which providers name a key is read from the
+    /// registry it serves now, a reloaded generation's included (T05-14).
+    pub gateway: Arc<andromeda_gateway::proxy::Gateway>,
     pub audit: AuditLog,
 }
 
@@ -75,25 +77,32 @@ pub fn settings(config: &DeploymentConfig) -> Result<SecretsConfig, StartupFailu
     Ok(settings)
 }
 
+/// The active generation's model layer (`harness/models/`, T08 §4.2):
+/// the providers overlay and the routes, each `None` when absent, and how
+/// a layer that does not compile is refused.
+pub struct ModelLayer<'a> {
+    pub overlay: Option<String>,
+    pub routes: Option<String>,
+    pub invalid: &'a dyn Fn(String) -> StartupFailure,
+}
+
 /// Step 10, first part: the `[secrets]` backend (only `file` in this
-/// build), the store under `kernel/secrets/`, and the built-in providers
-/// registry the endpoints name users from (a generation's overlay and
-/// routes come with T08).
+/// build), the store under `kernel/secrets/` with the gateway tokens'
+/// hashes beside it, and the models: the built-in providers registry with
+/// the active generation's overlay and routes (without routes every model
+/// request is refused `no_routes`, T05 §4.5).
 ///
 /// # Errors
-/// `secrets_config_invalid` (78), `secrets_unavailable` (65) or
-/// `builtin_providers_invalid` (65).
+/// `secrets_config_invalid` (78), `secrets_unavailable` (65),
+/// `builtin_providers_invalid` (65) when the built-in registry alone does
+/// not compile, else `layer.invalid` when the generation's layer does not.
 pub fn open(
     paths: &Paths,
     config: &DeploymentConfig,
-) -> Result<(SecretStore, CompiledModels), StartupFailure> {
-    let settings = settings(config)?;
-    if let Some(dir) = &settings.import_dir {
-        tracing::warn!(
-            dir = %dir.display(),
-            "[secrets] import_dir is not imported yet: that comes with the gateway wiring (T05)"
-        );
-    }
+    now: chrono::DateTime<Utc>,
+    layer: &ModelLayer<'_>,
+) -> Result<(SecretStore, CompiledModels, Vec<Finding>, TokenStore), StartupFailure> {
+    settings(config)?;
     let root = paths.secrets_dir();
     let unavailable = |e: &dyn std::fmt::Display| {
         StartupFailure::new(
@@ -114,6 +123,13 @@ pub fn open(
             "the secret store recovered from an interrupted write or found stray files"
         );
     }
+    // Before the store takes the backend: the hashes live beside it
+    // (`gateway_tokens.json`). A damaged file is dropped and logged; LISA
+    // gets a new token at its next start (T05 §4.12).
+    let (tokens, load) = TokenStore::open(&backend, now).map_err(|e| unavailable(&e))?;
+    if load == TokensLoad::Corrupt {
+        tracing::warn!("gateway_tokens.json could not be read: every gateway token is dropped");
+    }
     let store = SecretStore::open(Box::new(backend)).map_err(|e| unavailable(&e))?;
     let builtin = paths.builtin_providers();
     let invalid = |message: String| {
@@ -126,17 +142,125 @@ pub fn open(
     };
     let text = std::fs::read_to_string(&builtin)
         .map_err(|e| invalid(format!("cannot read {}: {e}", builtin.display())))?;
-    let (models, _findings) = compile_models(&text, None, None, &store.index())
+    let index = store.index();
+    compile_models(&text, None, None, &index)
         .map_err(|e| invalid(format!("{} does not compile: {e}", builtin.display())))?;
-    Ok((store, models))
+    let (models, findings) = compile_models(
+        &text,
+        layer.overlay.as_deref(),
+        layer.routes.as_deref(),
+        &index,
+    )
+    .map_err(|e| (layer.invalid)(format!("models/: {e}")))?;
+    for finding in &findings {
+        tracing::warn!(?finding, "model routes");
+    }
+    Ok((store, models, findings, tokens))
 }
 
-fn api_error(error: &ApiError) -> Response {
+/// Where the import's `secret.set` records go: the kernel's audit log, or a
+/// stand-in in tests.
+pub trait Record: Send + Sync {
+    /// Append `event`, synced.
+    ///
+    /// # Errors
+    /// It could not be written.
+    fn record(&self, event: AuditEvent) -> crate::supervisor::BoxFut<'_, Result<(), String>>;
+}
+
+impl Record for AuditLog {
+    fn record(&self, event: AuditEvent) -> crate::supervisor::BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.append(event, Durability::Sync, Utc::now())
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// Step 10: `[secrets] import_dir` (T05 §4.2.2, read-only volumes of
+/// orchestrator-injected keys). Audit first: each secret's `secret.set`
+/// record (`source = "import"`, set by the kernel) is written and synced
+/// before its value is stored. Unusable entries are logged by name and
+/// path only.
+///
+/// # Errors
+/// `secrets_unavailable` (65) when the directory cannot be listed, a
+/// record cannot be written (that secret and the ones after it are not
+/// stored), or a value cannot be stored after its record (the next start
+/// imports it again, with a new record).
+pub async fn import(
+    config: &DeploymentConfig,
+    store: &Arc<SecretStore>,
+    audit: &dyn Record,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), StartupFailure> {
+    let settings = settings(config)?;
+    let Some(dir) = settings.import_dir.clone() else {
+        return Ok(());
+    };
+    let failed = |message: String, fix: &str| {
+        StartupFailure::new(Step::Gateway, "secrets_unavailable", message, fix)
+    };
+    let shown = dir.display().to_string();
+    let planned = Arc::clone(store);
+    let plan = tokio::task::spawn_blocking(move || andromeda_gateway::plan_import(&planned, &dir))
+        .await
+        .map_err(|e| failed(format!("cannot import {shown}: {e}"), "start again"))?
+        .map_err(|e| {
+            failed(
+                format!("cannot import [secrets] import_dir {shown}: {e}"),
+                "mount the directory, readable by the kernel account, or empty [secrets] import_dir",
+            )
+        })?;
+    for (path, reason) in &plan.skipped {
+        tracing::warn!(path = %path.display(), %reason, "[secrets] import_dir: entry skipped");
+    }
+    let count = plan.pending.len();
+    for pending in plan.pending {
+        let name = pending.name.as_str().to_owned();
+        let mut event = AuditEvent::new(
+            "secret.set",
+            andromeda_core::Principal::Kernel,
+            "secret set",
+        );
+        event.data = serde_json::json!({
+            "name": name,
+            "created": pending.created,
+            "source": "import",
+            "backend": settings.backend.as_str(),
+            "set_by": "kernel",
+        });
+        audit.record(event).await.map_err(|e| {
+            failed(
+                format!("cannot audit the import of {name}, so it was not stored: {e}"),
+                "free space or fix the audit log, then start again",
+            )
+        })?;
+        let target = Arc::clone(store);
+        tokio::task::spawn_blocking(move || pending.store(&target, now))
+            .await
+            .map_err(|e| failed(format!("cannot import {name}: {e}"), "start again"))?
+            .map_err(|e| {
+                failed(
+                    format!("{name} was recorded as imported but could not be stored: {e}"),
+                    "free space or fix kernel/secrets, then start again (it is imported again)",
+                )
+            })?;
+    }
+    if count > 0 {
+        tracing::info!(count, "[secrets] import_dir imported");
+    }
+    Ok(())
+}
+
+pub(crate) fn api_error(error: &ApiError) -> Response {
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(error.body())).into_response()
 }
 
-fn reply(status: u16, body: Value) -> Response {
+pub(crate) fn reply(status: u16, body: Value) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     (status, Json(body)).into_response()
 }
@@ -164,7 +288,8 @@ fn audit_with(
 
 /// `GET /v2/secrets`.
 pub async fn list(State(s): State<SecretsState>) -> Response {
-    let view = api::list(&s.store, s.models.providers());
+    let models = s.gateway.models();
+    let view = api::list(&s.store, models.providers());
     Json(view).into_response()
 }
 
@@ -177,9 +302,10 @@ pub async fn put(
 ) -> Response {
     let body = Zeroizing::new(body.to_vec());
     let done = tokio::task::spawn_blocking(move || {
+        let models = s.gateway.models();
         api::put(
             &s.store,
-            s.models.providers(),
+            models.providers(),
             &name,
             &body,
             caller.principal,
@@ -203,9 +329,10 @@ pub async fn delete(
     Path(name): Path<String>,
 ) -> Response {
     let done = tokio::task::spawn_blocking(move || {
+        let models = s.gateway.models();
         api::delete(
             &s.store,
-            s.models.providers(),
+            models.providers(),
             &name,
             caller.principal,
             |record| audit_with(&s.audit, caller.principal, record),
@@ -220,11 +347,104 @@ pub async fn delete(
     }
 }
 
-fn internal() -> ApiError {
+pub(crate) fn internal() -> ApiError {
     ApiError {
         status: 500,
         code: "internal_error",
         message: "the request did not complete".into(),
         details: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use andromeda_core::{InstallLayout, SecretName};
+
+    use super::*;
+
+    /// The import's records: refused, or kept with what the store held
+    /// when each was written.
+    struct Recorder {
+        refuse: bool,
+        store: Arc<SecretStore>,
+        seen: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl Record for Recorder {
+        fn record(&self, event: AuditEvent) -> crate::supervisor::BoxFut<'_, Result<(), String>> {
+            Box::pin(async move {
+                if self.refuse {
+                    return Err("the audit log is full".into());
+                }
+                let name = event.data["name"].as_str().unwrap().to_owned();
+                let stored = self.store.meta(&SecretName::new(&name).unwrap()).is_some();
+                self.seen.lock().unwrap().push((name, stored));
+                Ok(())
+            })
+        }
+    }
+
+    fn setup() -> (tempfile::TempDir, DeploymentConfig, Arc<SecretStore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display();
+        let import = dir.path().join("import");
+        std::fs::create_dir_all(&import).unwrap();
+        std::fs::write(import.join("anthropic_api_key"), "sk-ant-one\n").unwrap();
+        std::fs::write(import.join("openai_api_key"), "sk-two\n").unwrap();
+        let text = format!(
+            "schema = 1\n[paths]\nhome = \"{root}/home\"\nruntime_dir = \"{root}/run\"\n\
+             lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n\
+             [secrets]\nimport_dir = \"{root}/import\"\n"
+        );
+        let (config, _) = crate::config::parse(&text, &InstallLayout::LinuxFhs).unwrap();
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::set_permissions(
+            &secrets,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let (backend, _) = FileBackend::open(&secrets).unwrap();
+        let store = Arc::new(SecretStore::open(Box::new(backend)).unwrap());
+        (dir, config, store)
+    }
+
+    /// Audit first (#315 review): each `secret.set` is written while the
+    /// store does not hold the value yet; when the record cannot be
+    /// written the start is refused and nothing is stored.
+    #[tokio::test]
+    async fn an_import_is_audited_before_it_is_stored() {
+        let (_dir, config, store) = setup();
+        let refusing = Recorder {
+            refuse: true,
+            store: Arc::clone(&store),
+            seen: Mutex::new(Vec::new()),
+        };
+        let failure = import(&config, &store, &refusing, Utc::now())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, "secrets_unavailable");
+        assert!(failure.message.contains("not stored"), "{failure}");
+        assert!(store.list().is_empty(), "nothing stored unaudited");
+
+        let recorder = Recorder {
+            refuse: false,
+            store: Arc::clone(&store),
+            seen: Mutex::new(Vec::new()),
+        };
+        import(&config, &store, &recorder, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            *recorder.seen.lock().unwrap(),
+            [
+                ("anthropic_api_key".to_owned(), false),
+                ("openai_api_key".to_owned(), false)
+            ],
+            "each record written before its value"
+        );
+        assert_eq!(store.list().len(), 2);
     }
 }
