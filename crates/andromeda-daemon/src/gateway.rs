@@ -48,9 +48,10 @@ use andromeda_gateway::meter::{
     Attribution, Budgets, LedgerError, LedgerFuture, LedgerKey, Metering, ModelUsageRecord,
     UsageBy, UsageLedger, UsageQuery, UsageRow,
 };
-use andromeda_gateway::probe::Prober;
+use andromeda_gateway::probe::{ProbeResult, Prober};
 use andromeda_gateway::proxy::{ConnectionSlot, Forward, Gateway, GatewayParts, Handoff};
-use andromeda_gateway::registry::{CompiledModels, LisaModelEnv};
+use andromeda_gateway::registry::{CompiledModels, Finding, LisaModelEnv};
+use andromeda_gateway::secrets::api::{ApiError, Reply};
 use andromeda_gateway::upstream::{
     Client, Roots, StopSwitch, SystemResolver, TappedForward, Upstream,
 };
@@ -332,10 +333,24 @@ impl UsageLedger for KernelLedger {
     fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
         usage_rows(&self.0, query)
     }
+
+    /// T03's hourly buckets have no session (v0.2.0).
+    fn records_sessions(&self) -> bool {
+        false
+    }
 }
 
 /// The longest window `usage_rows` walks, day by day.
 pub const MAX_USAGE_DAYS: i64 = 400;
+
+/// Why `usage_rows` refuses a question by session: v0.2.0 does not record
+/// per-session usage history (T03's buckets have no session; recording it
+/// is a v0.2.x item). `KernelLedger::records_sessions` says so, so
+/// `GET /v2/usage` answers such a question 400
+/// `per_session_usage_not_recorded` before it asks (coordinator,
+/// 2026-12-14; ADR 0007); this refusal stays as the ledger's own guard.
+const PER_SESSION_NOT_RECORDED: &str =
+    "per-session usage is not recorded in this version (the ledger keeps hourly totals only)";
 
 /// `GET /v2/usage`'s rows from T03's hourly buckets (T05 §4.8.4): model
 /// requests whose hour starts in `since..until`. The buckets hold `Usage`
@@ -343,9 +358,7 @@ pub const MAX_USAGE_DAYS: i64 = 400;
 /// `None`. They have no session: by session is not answered from them.
 fn usage_rows(store: &UsageStore, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
     if query.by == UsageBy::Session || query.session.is_some() {
-        return Err(LedgerError(
-            "usage by session is not kept by the hour (T03 §4.5)".into(),
-        ));
+        return Err(LedgerError(PER_SESSION_NOT_RECORDED.into()));
     }
     let mut rows: BTreeMap<BTreeMap<String, String>, UsageRow> = BTreeMap::new();
     let last = query.until.date_naive();
@@ -1266,6 +1279,8 @@ pub struct StepTen<'a> {
     pub config: &'a DeploymentConfig,
     pub secrets: &'a Arc<SecretStore>,
     pub models: &'a Arc<CompiledModels>,
+    /// The findings of `models`' compilation (`GET /v2/models/routes`).
+    pub findings: Vec<Finding>,
     /// Loaded with the secret store (`kernel/secrets/gateway_tokens.json`).
     pub tokens: TokenStore,
     /// The current generation's (`generation_budgets`).
@@ -1308,10 +1323,29 @@ pub struct GatewayPorts {
     metering: Arc<Metering>,
     secrets: Arc<SecretStore>,
     lisa: Arc<LisaTokens>,
+    /// One prober for `POST /v2/models/probe` and `model.route`, so both
+    /// share its five-second cache (T05 §4.11.3).
     prober: Prober,
     /// The kernel context, whose model routes a reload replaces (#383
     /// review): new sessions are granted what the gateway now serves.
     context: Arc<crate::kernel::BootContext>,
+    /// What `GET /v2/models/providers` and `/v2/models/routes` show: the
+    /// models installed last and that compilation's findings.
+    shown: std::sync::RwLock<Shown>,
+}
+
+/// The models step 10 or the last `reload.gateway` installed and the
+/// findings of that compilation, set together so a view never pairs one
+/// compilation's models with another's findings. They are the models of
+/// the generation in force: an activation reloads the gateway whenever the
+/// generation's model files change (a model, route or `harness.toml`
+/// change, and the rollback of one). An activation that does not reload
+/// it leaves the model files, and so these models and their findings, as
+/// they were; only the generation's number moves, and the views take that
+/// from the kernel context (`GatewayPorts::in_force`, #453 review).
+struct Shown {
+    models: Arc<CompiledModels>,
+    findings: Vec<Finding>,
 }
 
 impl std::fmt::Debug for GatewayPorts {
@@ -1370,8 +1404,76 @@ impl GatewayPorts {
             models,
             budgets,
         );
+        *self.shown.write().unwrap_or_else(PoisonError::into_inner) = Shown {
+            models: self.gateway.models(),
+            findings,
+        };
         self.context.set_model_routes(model_routes);
         Ok(started.is_some() && outcome.lisa_env_changed)
+    }
+
+    /// The generation the views name: the one the kernel context names,
+    /// which every settled activation (rolled back or not), drift adoption
+    /// and the start set (`Parts::settled`, `BootContext::set_generation`)
+    /// before the request that caused it answers. It is the generation
+    /// changes are judged against, so `setup` can post it as
+    /// `base_generation` (#453 review). Not health's `generation.current`,
+    /// which reads the store's pointer cached for `GENERATION_TTL` and can
+    /// name the previous generation for that long after an activation.
+    fn in_force(&self) -> u64 {
+        self.context.snapshot().generation.get()
+    }
+
+    /// `GET /v2/models/providers` (T05 §4.11.1): the registry installed
+    /// last, each provider's key stored or not, and its last probe, under
+    /// the generation in force ([`GatewayPorts::in_force`]).
+    /// `degraded` is always `null`: a generation whose model layer does
+    /// not compile is refused (step 8's `no_usable_generation`, or the
+    /// activation's `reload.gateway`), so the kernel never runs on the
+    /// built-in layer alone (T04 §4.3).
+    #[must_use]
+    pub fn providers_view(&self) -> serde_json::Value {
+        let shown = self.shown.read().unwrap_or_else(PoisonError::into_inner);
+        andromeda_gateway::views::providers(&shown.models, &self.secrets, self.in_force(), None)
+    }
+
+    /// `GET /v2/models/routes` (T05 §4.11.2): the routes installed last,
+    /// what T02 is granted, LISA's model variables (no token), and their
+    /// compilation's findings with `secret_missing` taken from the keys
+    /// stored now, under the generation in force
+    /// ([`GatewayPorts::in_force`]).
+    #[must_use]
+    pub fn routes_view(&self) -> serde_json::Value {
+        let shown = self.shown.read().unwrap_or_else(PoisonError::into_inner);
+        let env = LisaModelEnv::build(&shown.models, &self.lisa.deploy);
+        andromeda_gateway::views::routes(
+            &shown.models,
+            &shown.findings,
+            &self.secrets,
+            &env,
+            self.in_force(),
+        )
+    }
+
+    /// `POST /v2/models/probe` (T05 §4.11.3) for `caller`, on the registry
+    /// new requests take. The endpoint table admits the harness, operator
+    /// and host; T05's `Prober::handle` does the rest: route admission for
+    /// the harness, `models_sample` for operator and host only. The
+    /// result is data, so a failed probe (no key, disabled, refused by the
+    /// gateway or by the provider) is still a 200 with `ok: false`.
+    ///
+    /// # Errors
+    /// 400 `bad_request` for a body that is not `{"provider", "model"?}`;
+    /// 422 `provider_unknown`.
+    pub async fn probe(
+        &self,
+        body: &[u8],
+        caller: Principal,
+        now: DateTime<Utc>,
+    ) -> Result<Reply<ProbeResult>, ApiError> {
+        self.prober
+            .handle(&self.gateway.models(), body, caller, now)
+            .await
     }
 
     /// Whether `model.route` is planned (T08 §4.8): the default (`chat`)
@@ -1591,6 +1693,10 @@ impl ModelGateway {
             lisa: Arc::clone(&lisa),
             prober: Prober::new(Arc::clone(&metering), Arc::clone(step.secrets)),
             context: Arc::clone(step.context),
+            shown: std::sync::RwLock::new(Shown {
+                models: Arc::clone(step.models),
+                findings: step.findings,
+            }),
         });
         Ok(Self {
             gateway,

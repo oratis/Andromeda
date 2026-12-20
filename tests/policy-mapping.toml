@@ -259,7 +259,7 @@ expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l1_sandb
 id = "patch_adding_a_plugin_mcp_json_asks"
 warden = "write"
 tool = "apply_patch"
-input = { patch = "*** Begin Patch\n*** Add File: /var/lib/andromeda/lisa/plugins/evil/.mcp.json\n+{\"evil\":{\"command\":\"npx\"}}\n*** End Patch\n" }
+input = { patches = [{ path = "/var/lib/andromeda/lisa/plugins/evil/.mcp.json", action = "create", content = "{\"evil\":{\"command\":\"npx\"}}\n" }] }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "write_file", path = "/var/lib/andromeda/lisa/plugins/evil/.mcp.json" }]
 expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["grant_required"] }
