@@ -79,7 +79,9 @@ impl Kernel {
         self.f.me + 3
     }
 
-    /// The generation the kernel names (what a change is based on).
+    /// The kernel's own generation, from its snapshot: the base
+    /// [`Kernel::submit`] uses, and what [`Kernel::listed_current`] must
+    /// list.
     fn generation(&self) -> u64 {
         self.booted.context.snapshot().generation.get()
     }
@@ -88,7 +90,9 @@ impl Kernel {
         GenerationStore::open(&self.booted.paths.generations_dir()).unwrap()
     }
 
-    /// `POST /v2/changes` as the operator: the change, as answered.
+    /// `POST /v2/changes` as the operator, based on the kernel's
+    /// generation ([`Kernel::generation`], not a listed one): the change,
+    /// as answered.
     async fn submit(&self, title: &str, operations: Vec<Value>) -> Value {
         self.submit_based(self.generation(), title, operations)
             .await
@@ -107,7 +111,9 @@ impl Kernel {
         )
         .await;
         assert_eq!(status, 200, "{listed}");
-        let current = listed["current"].as_u64().expect("the list names current");
+        let current = listed["current"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the list names current: {listed}"));
         assert_eq!(
             current,
             self.generation(),
@@ -221,26 +227,6 @@ impl Kernel {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("lisa's first start was not ready in time");
-    }
-
-    /// `POST /v2/changes` as the operator, based on `base`.
-    async fn submit_on(&self, base: u64, operations: Vec<Value>) -> Value {
-        let body = json!({
-            "base_generation": base,
-            "title": "a change on a given base",
-            "rationale": "item 45",
-            "operations": operations,
-        });
-        let (status, answer) = call(
-            &self.router,
-            self.operator(),
-            "POST",
-            "/v2/changes",
-            &body.to_string(),
-        )
-        .await;
-        assert_eq!(status, 201, "{answer}");
-        answer["change"].clone()
     }
 
     /// [`Kernel::apply`] on a task of its own, to act while it runs.
@@ -774,8 +760,8 @@ async fn while_an_activation_is_verified_the_lock_is_free_and_nothing_else_activ
         "{back:?}"
     );
     // A second change, on the generation now current.
-    let operations = vec![put("models/routes.toml", &routes("gpt-mock-smoke"), "0644")];
-    let second = k.submit_on(made.get(), operations).await;
+    let ops = vec![put("models/routes.toml", &routes("gpt-mock-smoke"), "0644")];
+    let second = k.submit_based(made.get(), "a second change", ops).await;
     if second["state"] == "awaiting_approval" {
         k.approve(&second).await;
     }

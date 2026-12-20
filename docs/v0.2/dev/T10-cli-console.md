@@ -1509,7 +1509,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   `as_root_factory_reset_lisa_removes_lisas_own_directories`（属另一个 uid、`0700` 的 `memory/`、`soul/` 删掉，不留任何 `.andromeda-removing-*`，重跑删除 0 项）与
   `as_root_the_harness_group_must_be_the_kernel_accounts`（`LISA_HOME` 属内核账户不在的组 100 时，什么都不做就拒绝，连 `rescue.invoked` 也不写）。
   以 root 运行时（`run-root-tests-docker.sh`）状态卷属 `nobody`，同样的测试走真正的降权与补充组。
-  在线 `reset-routes` 经守护进程真正应用的端到端（`model.route` 验证通过、密钥不变，F07-A7）随 #378 的应用端到端补上。
+  在线 `reset-routes` 经守护进程真正应用的端到端（`model.route` 验证通过、密钥不变，F07-A7）在 `andromeda-daemon` 的 [`tests/e2e_apply.rs`](../../../crates/andromeda-daemon/tests/e2e_apply.rs)：`an_online_reset_routes_puts_the_factory_routes_back`，基础代际与 CLI 一样取 `GET /v2/generations?limit=1` 的 `current`；出厂不带默认路由时的同一重置是 `an_online_reset_routes_to_the_routeless_factory_skips_model_route`（T08 §6）。
 
 ### 4.9 消息目录
 
