@@ -769,10 +769,15 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **通道关闭时推迟**（V11 的决定，协调方 2026-12-06；T06 §4.4.3）：调用方按能力报告给出通道状态。`closed`（关闭、不可用，或 `auto` 下的个人姿态）时 apt 步骤不运行，记进 `deferred`，npm、pip、cargo 照常执行，变更不失败；新代际的 `[[apt]]` 由 `andromeda-init` 在下次启动时安装，审批详情写明“下次启动时生效”。通道报告可用、执行器却以 `package_manager_unavailable` 或 `posture_violation` 拒绝时同样处理，之后的 apt 步骤也不再尝试。`withdrawn`（完整性失败后被撤回）时第一个 apt 步骤失败（`channel_unavailable`），只有操作员能恢复。执行器对关闭与撤回都回 `package_manager_unavailable`：`ExecRunner` 遇到它时看助手的通道报告（`ExecService::package_channel`），已撤回就改报 `package_channel_withdrawn`，按失败处理而不推迟（#225 re-review NOTE：能力报告之后、运行之前才撤回的情形）。
   推迟的 apt **卸载**不会在下次启动时发生：`andromeda-init --apply-apt` 只安装。这些包留在系统上，也仍在“已归 Andromeda 的 apt 包”里；之后由 init 在启动时卸掉“已归 Andromeda 却没有任何代际声明”的包，或由操作员处理（T04-7 的后续，Track A）。
 - **家目录一致**：执行者报告自己运行的家目录（`ExecRunner` 报 `RunnerConfig.home`），与计划的不同就什么都不执行（`home_mismatch`）。
-- **失败原因**：apt 的 `failed` → `failed`；`refused` → `preflight_refused`（只能留到下次启动）；`integrity` → `integrity`；`integrity_unknown` → `integrity_unknown`；`killed` → `killed`。执行器以 `package_manager_unavailable` 或 `posture_violation` 拒绝 → 通道撤回时为 `channel_unavailable`，否则推迟（见上）；`package_channel_withdrawn`（执行者判定的撤回）→ `channel_unavailable`；其他拒绝 → `rejected`，带原码；流在结束行之前断开 → `lost`。执行的 `output_limit`（只有终端会话会有，包步骤不开终端）→ `failed`；`timeout`、`cpu_limit` → `timeout`；`oom` → `out_of_memory`；`killed`、`stopped`、`posture_changed`、`client_disconnected` → `killed`。成功但带错误（例如 `exec.finished` 没写进去）也算 `failed`。
+- **安装前的查询跑不起来就不装**（发布项 57 第 3 部分，协调方裁定）：查询没有开始（`NotStarted`）、流断了（`Lost`）、返回了 apt 状态（查询不该有），或执行带错误、不是自己退出的（被杀、停止、超时、超内存、启动失败、助手丢失）、退出却没有退出码，都算“没跑起来”（`query_not_run`）。
+  这时在第一步之前失败（`query_not_run`，`error` 是查询的执行器错误），所有步骤列为未执行，什么都不装：按“存在”处理会让应用装上一个包，撤销却把它当作原本就有、留在系统上且没有记录（默认容器里每个 `dpkg-query` 都以 `spawn_failed`/125 失败，回滚后 `apt:hello` 还在）。
+  查询到此为止：`found` 列出已查询的包，失败的那个排最后、记为 `unknown`；与家目录不一致时一样不调用 `记录`（什么都没执行，没有要撤销的）。查询跑起来了、但回答读不懂的（dpkg 的 `iU`、`iF`、`iiR` 等）仍按“存在”处理，照常应用。
+  已知通道关闭（调用方传入 `closed`）时**不查询 apt 包**：它们的安装推迟到下次启动、不在这次应用里执行，不会留下需要“安装前”记录的东西，`found` 也不列它们（`new` 与撤销都不要求每个待装的包都有 `found`：没有的既不算新装、也不会被卸）。
+  npm、pip、cargo 的查询，以及通道未知关闭时 apt 的查询，跑不起来仍让应用失败。
+- **失败原因**：apt 的 `failed` → `failed`；`refused` → `preflight_refused`（只能留到下次启动）；`integrity` → `integrity`；`integrity_unknown` → `integrity_unknown`；`killed` → `killed`。执行器以 `package_manager_unavailable` 或 `posture_violation` 拒绝 → 通道撤回时为 `channel_unavailable`，否则推迟（见上）；`package_channel_withdrawn`（执行者判定的撤回）→ `channel_unavailable`；其他拒绝 → `rejected`，带原码；流在结束行之前断开 → `lost`。执行的 `output_limit`（只有终端会话会有，包步骤不开终端）→ `failed`；`timeout`、`cpu_limit` → `timeout`；`oom` → `out_of_memory`；`killed`、`stopped`、`posture_changed`、`client_disconnected` → `killed`。成功但带错误（例如 `exec.finished` 没写进去）也算 `failed`。安装前的查询没跑起来 → `query_not_run`（见上）；家目录不一致 → `home_mismatch`。
 - **撤销**：`undo(报告)` 用报告里的计划，只卸同时满足以下条件的包：
   - 在计划的安装列表里；
-  - 安装前查询为“不存在”（查询失败或读不懂按“存在”处理）；
+  - 安装前查询为“不存在”（回答读不懂按“存在”处理；查询没跑起来时应用根本不会开始，见上）；
   - 不在 `PackageDiff.replaced` 里（旧清单已声明、只改了版本）；
   - 它的安装步骤成功了。
 
