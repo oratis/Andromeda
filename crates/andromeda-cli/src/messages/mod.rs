@@ -82,10 +82,14 @@ pub(crate) enum Code {
     ExecNotAuthorized,
     HostManaged,
     NotFound,
+    GenerationUnknown,
     AlreadyExists,
     RevisionConflict,
     GenerationConflict,
     ApprovalDigestMismatch,
+    NothingToRollBack,
+    DriftPending,
+    RecoveryPending,
     InvalidTask,
     InvalidChange,
     ApprovalRequired,
@@ -94,6 +98,7 @@ pub(crate) enum Code {
     PostureViolation,
     ActionMismatch,
     AuthorizationStale,
+    PackageFailed,
     BudgetExhausted,
     LimitExceeded,
     SandboxUnavailable,
@@ -103,15 +108,19 @@ pub(crate) enum Code {
 }
 
 impl Code {
-    pub(crate) const ALL: [Self; 22] = [
+    pub(crate) const ALL: [Self; 27] = [
         Self::BadRequest,
         Self::ExecNotAuthorized,
         Self::HostManaged,
         Self::NotFound,
+        Self::GenerationUnknown,
         Self::AlreadyExists,
         Self::RevisionConflict,
         Self::GenerationConflict,
         Self::ApprovalDigestMismatch,
+        Self::NothingToRollBack,
+        Self::DriftPending,
+        Self::RecoveryPending,
         Self::InvalidTask,
         Self::InvalidChange,
         Self::ApprovalRequired,
@@ -120,6 +129,7 @@ impl Code {
         Self::PostureViolation,
         Self::ActionMismatch,
         Self::AuthorizationStale,
+        Self::PackageFailed,
         Self::BudgetExhausted,
         Self::LimitExceeded,
         Self::SandboxUnavailable,
@@ -135,10 +145,14 @@ impl Code {
             Self::ExecNotAuthorized => "exec_not_authorized",
             Self::HostManaged => "host_managed",
             Self::NotFound => "not_found",
+            Self::GenerationUnknown => "generation_unknown",
             Self::AlreadyExists => "already_exists",
             Self::RevisionConflict => "revision_conflict",
             Self::GenerationConflict => "generation_conflict",
             Self::ApprovalDigestMismatch => "approval_digest_mismatch",
+            Self::NothingToRollBack => "nothing_to_roll_back",
+            Self::DriftPending => "drift_pending",
+            Self::RecoveryPending => "recovery_pending",
             Self::InvalidTask => "invalid_task",
             Self::InvalidChange => "invalid_change",
             Self::ApprovalRequired => "approval_required",
@@ -147,6 +161,7 @@ impl Code {
             Self::PostureViolation => "posture_violation",
             Self::ActionMismatch => "action_mismatch",
             Self::AuthorizationStale => "authorization_stale",
+            Self::PackageFailed => "package_failed",
             Self::BudgetExhausted => "budget_exhausted",
             Self::LimitExceeded => "limit_exceeded",
             Self::SandboxUnavailable => "sandbox_unavailable",
@@ -2448,8 +2463,15 @@ pub(crate) enum DoctorMsg {
     HarnessUnknown,
     /// T11 §4.11: tools can reach LISA's loopback-trusting web server.
     LisaWebReachable,
-    /// Nothing reports whether tools can reach it yet (T11-10).
+    /// Nothing says whether tools can reach it (an andromedad before Q3's
+    /// `explain.owner_isolation`, or no mechanism named).
     LisaWebNotReported,
+    /// LISA's owner port is closed: to the tool account by the packet filter
+    /// (`nft`), or to the tools the executor starts by Landlock's connect
+    /// rule (`landlock_port`) (Q3).
+    LisaWebClosed {
+        mechanism: String,
+    },
     /// The posture has no `degraded` list: what it would say is unknown.
     DegradedMissing,
     /// #187/#188: "integrity unknown" or "integrity", and where to clear it.
@@ -2583,6 +2605,26 @@ pub(crate) enum DoctorMsg {
     AuditUnwritable,
     Disk {
         free_bytes: u64,
+    },
+    /// `drift.adoption` (release item 37, T04 §4.6): skill-text drift is not
+    /// held from adoption.
+    AdoptionNotHeld,
+    /// Held while the start verifies the generation in force, for less than
+    /// doctor's threshold (`verify_pending`).
+    AdoptionVerifying {
+        since: String,
+    },
+    /// `verify_pending` past the threshold (or since an unknown time): the
+    /// verification will not come on its own (T04 §4.6's stuck case).
+    AdoptionStuck {
+        since: Option<String>,
+    },
+    /// `current_unverified`: a generation whose verification failed is in
+    /// force.
+    AdoptionFailedInForce,
+    /// A hold code this CLI does not know (a newer andromedad).
+    AdoptionUnknown {
+        code: String,
     },
     CliPath {
         path: String,
@@ -6040,6 +6082,7 @@ mod tests {
             DoctorMsg::HarnessUnknown => "HarnessUnknown",
             DoctorMsg::LisaWebReachable => "LisaWebReachable",
             DoctorMsg::LisaWebNotReported => "LisaWebNotReported",
+            DoctorMsg::LisaWebClosed { .. } => "LisaWebClosed",
             DoctorMsg::DegradedMissing => "DegradedMissing",
             DoctorMsg::ChannelWithdrawn { .. } => "ChannelWithdrawn",
             DoctorMsg::ChannelDetectionOnly => "ChannelDetectionOnly",
@@ -6077,6 +6120,11 @@ mod tests {
             DoctorMsg::AuditWritable => "AuditWritable",
             DoctorMsg::AuditUnwritable => "AuditUnwritable",
             DoctorMsg::Disk { .. } => "Disk",
+            DoctorMsg::AdoptionNotHeld => "AdoptionNotHeld",
+            DoctorMsg::AdoptionVerifying { .. } => "AdoptionVerifying",
+            DoctorMsg::AdoptionStuck { .. } => "AdoptionStuck",
+            DoctorMsg::AdoptionFailedInForce => "AdoptionFailedInForce",
+            DoctorMsg::AdoptionUnknown { .. } => "AdoptionUnknown",
             DoctorMsg::CliPath { .. } => "CliPath",
             DoctorMsg::CliPathOther { .. } => "CliPathOther",
             DoctorMsg::CliPathMissing => "CliPathMissing",
@@ -6111,6 +6159,11 @@ mod tests {
     /// reported by name (and two branches adding names rarely touch
     /// the same line).
     const DOCTOR_NAMES: &[&str] = &[
+        "AdoptionFailedInForce",
+        "AdoptionNotHeld",
+        "AdoptionStuck",
+        "AdoptionUnknown",
+        "AdoptionVerifying",
         "ApiVersion",
         "ApiVersionMismatch",
         "Approvals",
@@ -6156,6 +6209,7 @@ mod tests {
         "Identity",
         "LimitsDelegated",
         "LimitsNotDelegated",
+        "LisaWebClosed",
         "LisaWebNotReported",
         "LisaWebReachable",
         "McpServersNone",
@@ -6450,6 +6504,12 @@ mod tests {
             DoctorMsg::HarnessUnknown,
             DoctorMsg::LisaWebReachable,
             DoctorMsg::LisaWebNotReported,
+            DoctorMsg::LisaWebClosed {
+                mechanism: "nft".into(),
+            },
+            DoctorMsg::LisaWebClosed {
+                mechanism: "landlock_port".into(),
+            },
             DoctorMsg::DegradedMissing,
             DoctorMsg::ChannelWithdrawn {
                 integrity_unknown: true,
@@ -6612,6 +6672,18 @@ mod tests {
             DoctorMsg::AuditUnwritable,
             DoctorMsg::Disk {
                 free_bytes: 44_236_001_280,
+            },
+            DoctorMsg::AdoptionNotHeld,
+            DoctorMsg::AdoptionVerifying {
+                since: "2026-12-14T09:30:00Z".into(),
+            },
+            DoctorMsg::AdoptionStuck {
+                since: Some("2026-12-14T09:30:00Z".into()),
+            },
+            DoctorMsg::AdoptionStuck { since: None },
+            DoctorMsg::AdoptionFailedInForce,
+            DoctorMsg::AdoptionUnknown {
+                code: "checks_pending".into(),
             },
             DoctorMsg::CliPath {
                 path: "/opt/andromeda/bin/andromeda".into(),

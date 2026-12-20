@@ -479,6 +479,32 @@ pub trait Applier: Send + Sync + 'static {
         change: &'a ApprovedChange,
         now: DateTime<Utc>,
     ) -> PortFuture<'a, Result<Activated, ApplyFailure>>;
+
+    /// `POST /v2/generations/rollback` for `by` (T08 §4.10): generation
+    /// `to`'s content current again as a new generation (T08-11's
+    /// `rollback`), recorded and settled as an apply is, answered the
+    /// same way. One that cannot (the slot's default) refuses with
+    /// [`APPLY_NOT_WIRED`], nothing changed.
+    ///
+    /// # Errors
+    /// See [`ApplyFailure`]; T08-11's own refusals by their codes
+    /// (`generation_unknown`, `nothing_to_roll_back`, `recovery_pending`,
+    /// …).
+    fn roll_back(
+        &self,
+        to: GenerationId,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> PortFuture<'_, Result<Activated, ApplyFailure>> {
+        let _ = (to, by, now);
+        Box::pin(async {
+            Err(ApplyFailure {
+                code: APPLY_NOT_WIRED.into(),
+                message: "rolling back is not wired in this build".into(),
+                activated: None,
+            })
+        })
+    }
 }
 
 /// Why a change operation was refused.
@@ -528,9 +554,13 @@ impl ChangeError {
             Self::DigestMismatch => (409, "approval_digest_mismatch"),
             Self::Forbidden => (403, "forbidden"),
             Self::Apply { code, .. } => match code.as_str() {
-                "generation_conflict" | "drift_pending" | "approval_digest_mismatch" => {
-                    (409, code.as_str())
-                }
+                // `recovery_pending`: another activation's journal is
+                // pending (it is settling, or was interrupted); nothing
+                // moved, the change stays `approved`, to retry (00 §4.4).
+                "generation_conflict"
+                | "drift_pending"
+                | "recovery_pending"
+                | "approval_digest_mismatch" => (409, code.as_str()),
                 // Not superseded (no generation moved): a short window at
                 // the start, to retry (coordinator, 2026-12-14).
                 START_VERIFICATION_PENDING => (409, "generation_conflict"),

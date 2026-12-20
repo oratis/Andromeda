@@ -27,6 +27,27 @@ echo "ENV nproc=$(nproc) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -n1)"
 echo "ENV volume=$(findmnt -no SOURCE,FSTYPE,OPTIONS -T "$dir")"
 echo "ENV limits cpus=$cpus memory_bytes=$memory swap_bytes=$swap"
 echo "ENV libc=$(ldd --version 2>&1 | head -n1)"
+# T03-18: the machine type, so results can be split by it (hosted amd64
+# runners come in several kinds: CPU, disk and virtualization differ).
+# Each probe is best effort and never fails the run.
+machine_cpu=$(sed -n 's/^model name[[:space:]]*: *//p' /proc/cpuinfo 2>/dev/null | head -n1 || true)
+machine_cpu=${machine_cpu:-$(lscpu 2>/dev/null | sed -n 's/^Model name: *//p' | head -n1 || true)}
+machine_dev=$(findmnt -no SOURCE -T "$dir" 2>/dev/null || true)
+machine_disk=$(lsblk -sno NAME,TYPE "$machine_dev" 2>/dev/null | awk '$2 == "disk" {print $1; exit}' || true)
+machine_disk=${machine_disk:-$(basename "$machine_dev")}
+machine_model=$(tr -s ' ' < "/sys/block/$machine_disk/device/model" 2>/dev/null || true)
+machine_rot=$(cat "/sys/block/$machine_disk/queue/rotational" 2>/dev/null || true)
+machine_sched=$(cat "/sys/block/$machine_disk/queue/scheduler" 2>/dev/null || true)
+machine_vm=$(curl -fs -m 2 -H Metadata:true \
+    'http://169.254.169.254/metadata/instance/compute/vmSize?api-version=2021-02-01&format=text' 2>/dev/null || true)
+echo "ENV cpuinfo=$machine_cpu"
+echo "ENV blockdev=$machine_dev disk=$machine_disk model=$machine_model rotational=$machine_rot scheduler=$machine_sched"
+echo "ENV vmsize=${machine_vm:-unknown}"
+MACHINE_CPU=$machine_cpu MACHINE_DEV=$machine_dev MACHINE_DISK=$machine_disk MACHINE_MODEL=$machine_model \
+MACHINE_VM=$machine_vm python3 -c '
+import json, os
+print("MACHINE " + json.dumps({k.lower()[8:]: os.environ.get(k, "").strip() or None for k in
+    ("MACHINE_CPU", "MACHINE_DEV", "MACHINE_DISK", "MACHINE_MODEL", "MACHINE_VM")}, sort_keys=True))'
 
 mapfile -t benches < <(cargo bench -p andromeda-runtime -p andromeda-policy -p andromeda-daemon --locked --no-run \
     --message-format=json | python3 -c '

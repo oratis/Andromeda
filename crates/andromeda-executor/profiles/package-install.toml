@@ -17,7 +17,7 @@ hide_personal_mounts = true
 [network]
 default = "allowlist"
 max = "allowlist"
-landlock_net = false
+landlock_net = true
 
 [syscalls]
 policy = "standard"
