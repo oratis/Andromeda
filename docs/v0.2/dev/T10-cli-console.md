@@ -220,7 +220,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | 5 | 被策略拒绝或需要先获批准：403 `ring0_immutable`、422 `approval_required`、`posture_violation`、等待的批准被拒绝或过期 |
 | 6 | 冲突：409 的各个码 |
 | 7 | 不存在：404 |
-| 8 | 检查未通过：`doctor` 有失败项、`audit verify` 链损坏、`keys test` 探测失败、`rescue reset-routes` 在线应用的新代际没有通过验证（已回滚，或没能回滚、需要人处理） |
+| 8 | 检查未通过：`doctor` 有失败项、`audit verify` 或 `rescue audit-verify` 链损坏（链的错误优先于一切会话日志的结果）、`rescue audit-verify --sessions` 有会话日志校验不通过、`keys test` 探测失败、`rescue reset-routes` 在线应用的新代际没有通过验证（已回滚，或没能回滚、需要人处理） |
 | 9 | 系统处于紧急停止，或预算用尽（429） |
 | — | `exec` 透传子进程退出码；自身的失败用 125（连接或内部）、126（被拒绝）、127（程序不存在）、128+n（被信号 n 终止） |
 
@@ -1358,7 +1358,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 | `rescue rollback (--last-good \| --to <N>)` | T08 离线回滚：生成来源为 `rollback` 的新代际、物化、对齐 LISA 域、切换指针。**不跑验证，不动软件包**，留待下次启动 | `POST /v2/generations/rollback` | 是 |
 | `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更，T02 允许时应用，由守护进程验证（T02 要求批准时暂时撤回变更、指向直接模式；发布事项 35 让 `approvals approve` 能批准变更后，改为留着待批准、打印 `andromeda approvals approve <id>` 与 `andromeda change apply <id>`、退出 6）；与直接模式不同，两处覆盖条目留着、等于今天的出厂内容（见第三部分现状）。出厂层没有默认路由时，换回出厂路由就是去掉默认路由（`removes_default_route`，T02 §4.10 第 8 行一律要批准，#472），主体分离降级时 operator 批准不了，在线方式总是撤回、退出 5，只能用直接模式 | 是 |
 | `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对 `kernel/` 的属主与权限，先列出将要做的修改，确认后执行（现状见下） | 不适用（守护进程在跑说明权限没问题） | 是 |
-| `rescue audit-verify` | 直接读 `kernel/audit/` 校验（F06 §3.5） | 等同 `audit verify` | 否 |
+| `rescue audit-verify [--sessions]` | 直接读 `kernel/audit/` 校验（F06 §3.5）；`--sessions` 另校验全部会话日志（T03 §4.3.5） | 同样直接读（只读，守护进程在写时也安全） | 否 |
 | `rescue clear-stop` | 删除 `kernel/stopped` 与 `kernel/stopped.resuming`（两者都在或只剩一个都删；中途断开时重跑即可） | `POST /v2/resume` | 是 |
 | `rescue clear-safe-mode` | 删除安全模式标记（F07 §5.1） | 重启标记扣住的那个服务（`/v2/health` 的 `safe_mode.service`；#311 只在重启它时结束安全模式） | 是 |
 | `rescue restore-backup [<NAME>]` | 见 F07 §4.5 | 不适用 | 是 |
@@ -1377,7 +1377,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   VM 里是 `systemctl start andromedad`。
 
 **现状（T10-17 第一部分，[`cmd/rescue/`](../../../crates/andromeda-cli/src/cmd/rescue/mod.rs)，依赖 T03-15 的 `audit_offline`）**：
-- **已有的步骤**：`rescue status [--json]`、`rescue audit-verify`、`rescue clear-stop [--without-audit]`、`rescue clear-safe-mode [--without-audit]`；不带子命令等于 `status`。
+- **已有的步骤**：`rescue status [--json]`、`rescue audit-verify [--sessions]`、`rescue clear-stop [--without-audit]`、`rescue clear-safe-mode [--without-audit]`；不带子命令等于 `status`。
   `fix-perms`、`restore-backup` 与 `factory-reset` 见下面第二部分，`rollback`、`reset-routes` 与直接模式的 `factory-reset --level harness|lisa` 见第三部分；交互菜单随后续部分。
 - **模式判定**按上面的顺序：
   - 不是 root 时只有经 socket 的 `status`；守护进程不应答时也拒绝（退出 4）。
@@ -1410,6 +1410,16 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 最近 20 条审计记录（最新两个分段各自的最后 1 MiB，不跟随链接、只读普通文件）；
   - 以 root 运行时另有 `andromedad --check`（与 `doctor` 的离线分支共用）。
 - **`audit-verify`**：两种模式都以内核账户直接读 `kernel/audit/`（T03 `verify_all`，只读，守护进程在写时也安全）；完整 → 退出 0，不完整 → 退出 8。
+  - **`--sessions`**（发布项 21，T03 §4.3.5、T03-19）：链之后再以内核账户读 `kernel/keys/signing.key` 推出内核的验证密钥（`kernel_keyring`，只返回公钥），用 `verify_session_logs` 从创世起校验每个打开与关闭的会话日志（链、折叠、每个信封与授权的签名），同样只读。
+    人读输出先给链的那一行（完整时），再给“会话日志：N 个会话、R 条记录”与损坏的个数，每个损坏的会话一行：会话 ID、稳定码（`chain_break`、`seq_gap`、`invalid_record`、`unreadable_line`、`fold_error`、`missing_log`、`set_aside`、`unreadable`、`signature_invalid`）与它的说明；
+    之后是只供参考、不算发现的几行：以不完整记录结尾的日志（正在写入，或启动恢复会截掉的残尾）、缺少的调用索引文件个数（调用索引出现之前就关闭的会话不计）、与日志不符的调用索引文件（会话、块、应有与实有的 ID 个数，数不出时为 `null`；日志仍然完好）。
+    两者都只说明情况：打开的会话在下次启动或查找回退到整条扫描时重写这些文件，已关闭的会话从不重写，不对应任何块的多余文件也从不删除（T03 §4.3.5，#457 审查）。
+    `--json` 在原有的链字段（链不完整时为 `{"intact": false, "error": …}`）之外加 `sessions`：T03 的 `SessionsVerifyReport` 原样（`sessions`、`records`、`intact`、`broken[]`、`torn_tails[]`、`sidecars_missing`、`index_mismatches[]`）；读不了内核密钥或列不出会话目录时 `sessions` 为 `{"intact": false, "error": …}`，链字段照样给出。
+    链先报告、先判定，与会话日志的结果无关：链不完整 → 退出 8，报链的错误，读不了内核密钥或列不出会话目录时把它作为原因（`caused by:`、`--json` 的 `causes`）附上（#457 审查）；
+    链完整时：读不了内核密钥或列不出会话目录 → 退出 1，不把任何日志当作已校验；有会话日志不完整 → 退出 8。
+    损坏码的名称与两种语言的说明对 `BrokenLogCode` 穷举匹配（新增一个码，不补上就编译不过；单元测试 `every_broken_log_code_is_named_and_explained`）。
+    测试 `audit_verify_sessions_checks_every_session_log`（没有会话时完好；一个日志的非 JSON 行后还有记录为 `unreadable_line`、关闭会话只有检查点为 `missing_log`，退出 8 并逐个点名；`--json` 的报告；卷上除锁文件外不变；没有内核密钥时退出 1；）、`a_broken_chain_comes_first_whatever_the_session_logs_say`（链断时不论有没有密钥都退出 8、报链的错误，有密钥时仍报告会话日志，没有时密钥缺失作为原因，`--json` 两边的结果都在）、`online_audit_verify_sessions_reads_the_logs_directly`（在线模式同样直接读、校验，不向守护进程发任何 POST）与单元测试 `session_lines_name_every_finding`（损坏、残尾、缺少与不符的索引文件各一行）。
+    在线的 `audit verify --sessions` 拒绝并指向这里（退出 2）是 T10-14（#281）的后续项，见 §7 T10-14 一行。
 - **`rescue.invoked`**：
   - 改动前经 `OfflineAudit` 追加并同步，`data` 为 `{"mode":"direct","action":…,"args":{"without_audit":…},"uid":…,"sudo_user":…}`，打开审计时对断链一律拒绝、不隔离。
     `uid` 是启动 rescue 的真实 uid（降权之前取得，容器里是 0），不是执行这一步的内核账户。
@@ -1682,7 +1692,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-11 | `audit tail|query`、`usage`、`services`、`stop`、`resume`、`harness describe` | T03、T05、T04-8、T08-4 | M1 | 3 人日 |
 | T10-12 | `approvals` 四条子命令：确认码、摘要回传、文本转义 | T04-10、F04 | M2 | 3 人日 |
 | T10-13 | `gen`、`change`、`session` | T08-5 至 T08-12 | M2 | 3 人日 |
-| T10-14 | `audit verify|export`、`doctor --footprint` | T03、F06 | M2 | 2.5 人日 |
+| T10-14 | `audit verify|export`、`doctor --footprint`。后续项（#281 合入之后，Track C）：在线的 `audit verify --sessions` 拒绝，说明会话日志只由 `sudo andromeda rescue audit-verify --sessions` 校验（退出 2，§4.8） | T03、F06 | M2 | 2.5 人日 |
 | T10-15 | console 框架：事件循环、轮询线程、顶栏、待确认列表与两种详情。现状见 §4.7 | T10-12 | M2 | 5 人日 |
 | T10-16 | console 其余各屏与 `--viewer` 模式。现状：方案 A 下 `--viewer` 属 v0.3（图形桌面的面板），其余各屏在 v0.2.0；各屏的现状见 §4.7 | T10-15、T04-13 | M2（`--viewer` 在 M3） | 4 人日 |
 | T10-17 | rescue：模式判定、直接模式各步骤、在线模式 | T03 与 T08 的离线接口、F07 | M2 | 5 人日 |

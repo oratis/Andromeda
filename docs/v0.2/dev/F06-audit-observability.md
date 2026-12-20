@@ -179,7 +179,7 @@ operator、host、viewer 可调（00 §4.3），三者看到的内容相同。
 
 ### 3.5 `audit verify`：按哈希链校验
 
-`audit verify` 只校验内核审计日志（`kernel/audit/`）。会话日志在启动恢复与每次完整读取时从创世起整条校验（关闭会话的载入或 `GET`、`find_newest`、冷路径的整条扫描回退），见 T03 §4.3.3；按需校验会话日志另行跟进。
+`audit verify` 只校验内核审计日志（`kernel/audit/`）。会话日志在启动恢复与每次完整读取时从创世起整条校验（关闭会话的载入或 `GET`、`find_newest`、冷路径的整条扫描回退），见 T03 §4.3.3；按需校验全部会话日志是 `sudo andromeda rescue audit-verify --sessions`，见本节末。
 
 依据（T03 §4.3.1、§4.4）：分段 `kernel/audit/<首序号,20 位补零>.jsonl` 按首序号排列，链跨分段连续；每条的 `prev` 是上一行**不含结尾换行符的原始字节**的 sha256，首条为 64 个 `0`；
 清理早期分段时先写 `audit.pruned`，再向 `audit/anchors.jsonl` 追加 `{"pruned_through_seq","last_hash","ts"}`，再删文件。
@@ -205,7 +205,7 @@ for 每一行 L（去掉结尾 \n 的字节）:
 | 模式 | 命令 | 读什么 | 尾部核对 |
 |---|---|---|---|
 | 在线 | `andromeda audit verify [--from-seq N] [--to-seq M]` | 对 `POST /v2/audit/export` 以 `ndjson`、不带 `kinds` 流式读取，边读边算，不落盘 | 见下 |
-| 直接 | `sudo andromeda rescue audit-verify` | 经 T03 的离线接口（`AuditLog::open_offline`、`verify`）直接读 `kernel/audit/` | 无（守护进程不在） |
+| 直接 | `sudo andromeda rescue audit-verify [--sessions]` | 经 T03 的离线接口（`AuditLog::open_offline`、`verify`）直接读 `kernel/audit/`；`--sessions` 另校验全部会话日志（本节末） | 无（守护进程不在，或在写也安全） |
 | 文件 | `andromeda audit verify --file <PATH>` | 一份导出的 NDJSON | 用首行的 `anchor_prev` 与末行的 `last_hash`、`sha256` |
 
 在线模式的额外检查：导出首行 `chain_verifiable` 必须为真（范围可能跨过隔离时为假，§3.6：隔离点两侧分开校验，或用认得隔离桥接的直接模式）；首条记录的 `prev` 等于首行的 `anchor_prev`；末行的 `records`、`last_seq`、`last_hash` 与读到的一致，`sha256` 等于此前全部行的 sha256；
@@ -224,8 +224,9 @@ for 每一行 L（去掉结尾 \n 的字节）:
 在线的 `audit verify` 只校验 `kernel/audit/`（审计日志）：operator 读不了 `kernel/`（0700），会话日志不在它的范围里。
 会话日志由三处校验：启动恢复（每个打开的会话从创世起）、每次完整读取，以及按需的 `sudo andromeda rescue audit-verify --sessions`（v0.2.0 只在 rescue 里，守护进程起着或停着都行，没有端点；协调方裁定）。
 后者把每个会话日志（打开的与已关闭的）从头到尾校验一遍（T03 §4.3.5 的 `verify_session_logs`：链、折叠，以及每个信封与授权的签名，只读，守护进程写着时也安全），
-输出 `{"sessions","records","intact","broken":[{"session","code"}],"torn_tails":[…],"sidecars_missing","index_mismatches":[{"session","code","block","expected","found"}]}`，`intact` 为假即失败
+`--json` 在链的字段之外给 `sessions`：`{"sessions","records","intact","broken":[{"session","code"}],"torn_tails":[…],"sidecars_missing","index_mismatches":[{"session","code","block","expected","found"}]}`，`intact` 为假即失败（退出 8）
 （调用索引的附属文件只供参考：缺失只计数，不符报 `index_mismatch`，都不影响 `intact`，T03 §4.3.5）；日常查找不会顺带校验整条会话日志，所以要知道有没有坏的，就跑它。
+链先报告、先判定：链断时退出 8、报链的错误，不论会话日志如何；读不了内核密钥或列不出会话目录时 `sessions` 为 `{"intact": false, "error"}`，链完整则退出 1，链断则作为原因附在链的错误后（T10 §4.8）。
 **它证明不了什么**：拥有 root 或 `andromeda` 账户的人可以重写整条链（00 §7）；守护进程停止期间从尾部整条删除记录，离线校验发现不了。
 对后者的缓解是把在线校验输出的链尾（`last_seq` 与 `last_hash`）存到机器之外，下次核对它仍在链上。
 
@@ -389,7 +390,7 @@ andromeda audit verify（在线）
 | LISA 不回话 | `andromeda services list` | `lisa` 为 `backoff` 或 `failed`；`health.status = safe_mode` | `tail -n 100 /var/lib/andromeda/logs/lisa.log`；F07 §4.6 运行手册 A |
 | LISA 回话但每次都说模型出错 | `andromeda keys test` | 某服务商 401、404 或连不上 | 401：`andromeda keys add <服务商>`；路由坏了：F07 运行手册 B |
 | 模型请求被拦 429 | `andromeda usage` | 某维度用尽 | 调预算（Ring 1 放宽，需确认）或等下一周期（F05） |
-| 工具调用一直被拒 | `andromeda audit query --kind call.authorized --session <ID> --limit 5` | `data.reason_codes` | `deny_rule`：看拒绝原因里的规则 id；`posture_violation`：`andromeda doctor`；`budget_exhausted`：`andromeda usage`；`no_grant`：该来源的会话不可询问 |
+| 工具调用一直被拒 | `andromeda audit query --kind call.authorized --session <ID> --limit 5` | `data.reason_codes` | `deny_rule`：看拒绝原因里的规则 id；`posture_violation`：`andromeda doctor`；`budget_exhausted`：`andromeda usage`；`no_grant`：该来源的会话不可询问；或 LISA 自己的出网到它的列表外主机（T02 §4.11 第 9b 步），按原因消息里的补救做（个人姿态下只到得了清单主机；条目或模板要求确认；其余经变更把主机加进 `[[egress]]`） |
 | 工具调用一直卡住 | `andromeda approvals list` | 有待定事项 | 在 console 处理；无人处理时它按时过期并被拒（F04 §3.5） |
 | `sandbox_unavailable` | `andromeda services list` | `spawner` 不是 `ready` | 容器：看 `andromeda-init` 的输出；VM：`systemctl status andromeda-sandbox`；降级原因见 `andromeda doctor` |
 | `doctor` 报姿态降级 | `andromeda doctor --probe` | T07 的原始探测：缺哪项内核能力或权限 | 按 T07 的平台说明补权限，或接受降级 |

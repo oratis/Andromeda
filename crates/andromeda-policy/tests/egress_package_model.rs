@@ -54,15 +54,21 @@ fn hosts_are_normalized_and_malformed_ones_are_invalid() {
     }
 }
 
+/// Generation text putting the hosts below on LISA's own list, on any port,
+/// so what decides them here is the envelope's grants (release item 56).
+const LISTED: &str = "schema = 1\negress = [{ id = \"listed\", hosts = [\"github.com\", \"example.org\", \".example.org\", \"badexample.org\"], confirmation = \"never\" }]\n";
+
 #[test]
 fn exact_suffix_and_port_entries_match_as_specified() {
-    let f = fixture();
-    // Exact entries never cover subdomains; a port-limited entry needs that explicit port.
-    for (host, port) in [
-        ("api.github.com", Some(443)),
-        ("github.com", None),
-        ("github.com", Some(80)),
-    ] {
+    let f = Fixture {
+        rules: rules_with(LISTED),
+        ..fixture()
+    };
+    // Exact entries never cover subdomains; a port-limited entry needs that
+    // port. A harness request naming none is an https fetch, on 443 (#492
+    // review), so the envelope's `github.com:443` covers it.
+    assert_eq!(f.one(net("github.com", None)).effect, Effect::Allow);
+    for (host, port) in [("api.github.com", Some(443)), ("github.com", Some(80))] {
         assert_eq!(
             codes(&f.one(net(host, port))),
             ["grant_required"],
@@ -70,7 +76,10 @@ fn exact_suffix_and_port_entries_match_as_specified() {
         );
     }
     let f = with(
-        without_network(fixture()),
+        without_network(Fixture {
+            rules: rules_with(LISTED),
+            ..fixture()
+        }),
         grant(
             80,
             json!({"type":"network","host":{"match":"suffix","suffix":".example.org"},"port":null}),
@@ -88,7 +97,7 @@ fn exact_suffix_and_port_entries_match_as_specified() {
 }
 
 #[test]
-fn deny_wins_and_unlisted_hosts_ask_or_deny_by_session() {
+fn deny_wins_and_unlisted_hosts_are_refused_in_every_session() {
     let f = with(
         fixture(),
         grant(
@@ -100,13 +109,15 @@ fn deny_wins_and_unlisted_hosts_ask_or_deny_by_session() {
         codes(&f.one(net("metadata.google.internal", Some(80)))),
         ["deny_rule"]
     );
-    // Model providers are not on the allowlist: model traffic only uses the gateway.
+    // Model providers are not on the allowlist: model traffic only uses the
+    // gateway. LISA's list does not hold the host either, so an approval
+    // could never let it connect, and none is offered (release item 56).
     let v = f.one(net("api.anthropic.com", Some(443)));
-    assert_eq!((v.effect, codes(&v)), (Effect::Ask, vec!["grant_required"]));
-    let (subject, _) = v.approval.unwrap();
-    assert_eq!(
-        serde_json::to_value(&subject.offered_grants).unwrap(),
-        json!([{"type":"network","host":{"match":"exact","host":"api.anthropic.com"},"port":443}])
+    assert_eq!((v.effect, codes(&v)), (Effect::Deny, vec!["no_grant"]));
+    assert!(v.approval.is_none(), "{v:?}");
+    assert!(
+        v.reasons[0].message.contains("andromeda change propose"),
+        "{v:?}"
     );
     let mut f = f;
     f.env.origin = serde_json::from_value(json!({"origin":"channel","name":"room"})).unwrap();

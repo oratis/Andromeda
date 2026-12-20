@@ -40,7 +40,7 @@ pub use change::{ChangeClassification, ChangeDirection, HarnessKind, InvalidClas
 pub use envelope::{Envelope, PermissionMode, SessionOrigin};
 pub use grant::{
     ConfirmationPolicy, Coverage, Grant, GrantSource, HostPattern, InvalidHostPattern,
-    PackageOperations, ProgramSelector, Resource,
+    PackageOperations, ProgramSelector, Resource, default_port,
 };
 pub use ids::{
     ApprovalId, CallId, ChangeId, EnvelopeId, GenerationId, InvalidId, ItemName, ProviderId,
