@@ -454,6 +454,27 @@ fn list_or_none(items: Option<&[String]>) -> String {
     }
 }
 
+/// 出厂更新没有之前的清单时，对计数的说明。
+fn inexact(exact: bool) -> &'static str {
+    if exact {
+        ""
+    } else {
+        "（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）"
+    }
+}
+
+/// 当前已是更新之后的代际时：说的是当时的情形。
+fn later(since: Option<u64>) -> String {
+    since.map_or_else(String::new, |now| {
+        format!("；那是当时的情形：现在的当前代际是 {now}，它们是否仍不同没有核对")
+    })
+}
+
+/// A number, or "未知".
+fn known(value: Option<u64>) -> String {
+    value.map_or_else(|| "未知".to_owned(), |v| v.to_string())
+}
+
 fn or_unknown(value: Option<&str>) -> &str {
     value.unwrap_or("未知")
 }
@@ -1647,6 +1668,64 @@ fn doctor(message: &DoctorMsg) -> String {
                 line.push_str("，待复核");
             }
             line
+        }
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+            since,
+            exact,
+        } => {
+            let more = if *unlisted == 0 {
+                String::new()
+            } else {
+                format!(" 等，另有 {unlisted} 个")
+            };
+            format!(
+                "镜像更新到代际 {} 时，{count} 个文件保留了覆盖的内容，没有用较新的出厂版本：{}{more}{}{}；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）",
+                known(*generation),
+                paths.join("、"),
+                inexact(*exact),
+                later(*since)
+            )
+        }
+        DoctorMsg::FactoryCounted {
+            generation,
+            count,
+            since,
+            exact,
+        } => format!(
+            "镜像更新到代际 {} 时，{count} 个文件保留了覆盖的内容，没有用较新的出厂版本{}{}；operator 的 `andromeda doctor` 会列出它们",
+            known(*generation),
+            inexact(*exact),
+            later(*since)
+        ),
+        DoctorMsg::FactoryOverlayDropped {
+            generation,
+            previous,
+            reason,
+        } => {
+            let why = reason.as_ref().map_or_else(String::new, |r| format!("：{r}"));
+            let earlier = previous.map_or_else(|| "更早的代际".to_owned(), |p| format!("代际 {p}"));
+            format!(
+                "镜像更新（代际 {}）丢弃了覆盖，它在新的出厂层上没有通过检查{why}；覆盖的文件现在都是出厂的内容。覆盖仍在{earlier}里：修好失败的原因后可以回滚过去",
+                known(*generation)
+            )
+        }
+        DoctorMsg::FactoryKept { generation } => format!(
+            "最近的出厂层（代际 {}）没有在它改过的文件上保留覆盖",
+            known(*generation)
+        ),
+        DoctorMsg::FactoryNoUpdate => "没有记录到镜像更新".to_owned(),
+        DoctorMsg::FactoryPruned => {
+            "审计日志现存的记录里既没有镜像更新，也没有首次启动：更早的记录已被清理，镜像更新保留了什么无从知道".to_owned()
+        }
+        DoctorMsg::FactoryNotRecent { looked } => {
+            format!("最近 {looked} 次代际激活里没有镜像更新；更早的没有读")
+        }
+        DoctorMsg::FactoryNotRecorded => {
+            "这个 andromedad 不记录镜像更新保留了什么".to_owned()
         }
         DoctorMsg::GenerationUnverified { current } => format!(
             "代际 {current}（或它所基于的某个失败代际）没通过验证：需要人处理。`andromeda gen show {current}` 显示它的来源与没通过的检查项，`andromeda gen list` 标出哪一代没通过验证。变更或回滚产生的代际：`andromeda gen rollback --last-good`，或批准一个修好它的变更。出厂层（镜像）更新失败时回滚没用：在当前代际上批准修正，或按 F07 §4.1 处理（`sudo andromeda rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）"

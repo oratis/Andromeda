@@ -92,6 +92,11 @@ const APPROVAL_WARN_SECONDS: u64 = 300;
 const ADOPTION_HELD_WARN_SECONDS: i64 = 600;
 /// How long `andromedad --check` may take in the offline branch.
 const CHECK_SECONDS: u64 = 10;
+/// `factory_update` reads `generation.activated` newest first, this many
+/// pages of [`ACTIVATIONS_PER_PAGE`] (the audit query's most), looking for
+/// the latest image update.
+const ACTIVATION_PAGES: u64 = 5;
+const ACTIVATIONS_PER_PAGE: u64 = 1000;
 
 /// What a request to andromedad gave.
 enum Answer {
@@ -869,6 +874,116 @@ fn name_unreverted(checks: &mut [Check], client: &Client, output: Output) {
     }
 }
 
+/// `factory_update` (release item 30, F06 §3.1): what the latest image
+/// update did with the overlay, from its `generation.activated` record
+/// (`GET /v2/audit`, newest first; there is no health field). Only the
+/// activations a start makes carry `source`, for every principal: the
+/// first `factory_update` is the one; reaching `factory` (the first start)
+/// means there was none. Other activations (changes, rollbacks, recovery,
+/// rescue) are passed over.
+fn factory_update(client: &Client, output: Output, principal: &str, current: Option<u64>) -> Check {
+    const NAME: &str = "factory_update";
+    let mut cursor = None;
+    for _ in 0..ACTIVATION_PAGES {
+        let path = format!(
+            "/v2/audit?kind=generation.activated&limit={ACTIVATIONS_PER_PAGE}{}",
+            cursor.map_or_else(String::new, |before| format!("&before_seq={before}"))
+        );
+        let body = match ask(client, output, &path) {
+            Answer::Body(body) => body,
+            other => {
+                return unanswered(NAME, &other, principal)
+                    .unwrap_or_else(|| check(NAME, Status::Skip, DoctorMsg::NotReported));
+            }
+        };
+        for record in body["records"].as_array().into_iter().flatten() {
+            let data = &record["data"];
+            match data["source"].as_str() {
+                Some("factory_update") => return factory_conflicts(NAME, data, current),
+                Some("factory") => return check(NAME, Status::Pass, DoctorMsg::FactoryNoUpdate),
+                _ => {}
+            }
+        }
+        cursor = body["next"]["before_seq"].as_u64();
+        if cursor.is_none() {
+            // Neither an image update nor the first start in what the log
+            // still holds: retention pruned the older records (ADR 0007:
+            // unknown, never "none").
+            return check(NAME, Status::Skip, DoctorMsg::FactoryPruned);
+        }
+    }
+    check(
+        NAME,
+        Status::Skip,
+        DoctorMsg::FactoryNotRecent {
+            looked: ACTIVATION_PAGES * ACTIVATIONS_PER_PAGE,
+        },
+    )
+}
+
+/// One image update's `generation.activated` data, as [`factory_update`]
+/// found it (#410): `overlay` is `kept` or `dropped`; `conflicts` counts
+/// the overlay files that kept their content over a changed factory file
+/// (0 when dropped). `conflict_paths` and the `overlay_dropped` reason are
+/// the operator's only: without them only the count is said.
+fn factory_conflicts(name: &'static str, data: &Value, current: Option<u64>) -> Check {
+    let generation = data["generation"].as_u64();
+    if data["overlay"] == "dropped" || !data["overlay_dropped"].is_null() {
+        return check(
+            name,
+            Status::Warn,
+            DoctorMsg::FactoryOverlayDropped {
+                generation,
+                previous: data["previous"].as_u64(),
+                reason: text(&data["overlay_dropped"]),
+            },
+        );
+    }
+    let Some(count) = data["conflicts"].as_u64() else {
+        return check(name, Status::Skip, DoctorMsg::FactoryNotRecorded);
+    };
+    if count == 0 {
+        return check(name, Status::Pass, DoctorMsg::FactoryKept { generation });
+    }
+    // The record says what the update did then; a later generation is
+    // said, since a rollback or a reset may have changed it since. The count
+    // is exact unless the old factory list was missing (#410: every path of
+    // the new layer then counts as changed).
+    let since = current.filter(|now| Some(*now) != generation);
+    let exact = data["conflicts_exact"] != false;
+    let Some(listed) = data.get("conflict_paths").and_then(Value::as_array) else {
+        return check(
+            name,
+            Status::Warn,
+            DoctorMsg::FactoryCounted {
+                generation,
+                count,
+                since,
+                exact,
+            },
+        );
+    };
+    let paths = listed.iter().filter_map(text).collect::<Vec<_>>();
+    let shown = u64::try_from(paths.len()).unwrap_or(u64::MAX);
+    // What the record counts beyond its list, or beyond what it listed.
+    let unlisted = data["conflicts_unlisted"]
+        .as_u64()
+        .unwrap_or(0)
+        .max(count.saturating_sub(shown));
+    check(
+        name,
+        Status::Warn,
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+            since,
+            exact,
+        },
+    )
+}
+
 /// `drift.adoption` (release item 37, T04 §4.6's adoption gate): why
 /// skill-text drift is not adopted now, from `GET /v2/health`'s
 /// `drift.adoption_held` (the hold's code, or `null`) and
@@ -1448,6 +1563,12 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(from_health(&health));
     name_unreverted(&mut checks, &client, output);
     checks.push(drift_adoption(&health, chrono::Utc::now()));
+    checks.push(factory_update(
+        &client,
+        output,
+        &principal,
+        health["generation"]["current"].as_u64(),
+    ));
     checks.extend(local_checks());
     let mut bodies = Map::new();
     for (key, answer) in [
