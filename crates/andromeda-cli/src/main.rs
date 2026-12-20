@@ -134,6 +134,11 @@ enum Command {
         #[command(subcommand)]
         command: cmd::generation::GenCommand,
     },
+    /// Changes to the harness: list, inspect, propose, preview, apply.
+    Change {
+        #[command(subcommand)]
+        command: cmd::change::ChangeCommand,
+    },
     /// The supervised processes: list them, restart one (operator).
     Services {
         #[command(subcommand)]
@@ -686,6 +691,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Setup(args) => cmd::setup::run(&context, &args),
         Command::Keys { command } => cmd::keys::run(&context, &command),
         Command::Gen { command } => cmd::generation::run(&context, &command),
+        Command::Change { command } => cmd::change::run(&context, &command),
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Approvals { command } => cmd::approvals::run(&context, &command),
