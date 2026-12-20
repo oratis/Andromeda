@@ -3153,6 +3153,7 @@ fn state(message: &StateMsg) -> String {
             "the audit record cannot be written: {error}; nothing was done (--without-audit writes it to logs/rescue.log instead)"
         ),
         StateMsg::Refused { error } => format!("refused: {error}"),
+        StateMsg::Unfinished { error } => format!("not finished: {error}"),
         StateMsg::Verify { error } => format!("verification failed: {error}"),
         StateMsg::Version { error } => format!("not an archive this release can import: {error}"),
         StateMsg::Target { error } => format!("this volume cannot take an import: {error}"),

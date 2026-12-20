@@ -630,7 +630,6 @@ fn an_import_cut_short_is_resumed_first() {
     );
 }
 
-/// What the target check renders andromedad's start with: the defaults.
 /// #424 review: `[approvals] call_ttl_seconds` reaches the target check's
 /// rendering. A target whose plugin was rendered with 900 s imports with
 /// 900 in the configuration, and is refused with the default (the hook
@@ -722,6 +721,7 @@ fn an_invalid_call_ttl_is_refused_never_defaulted() {
     assert!(text(&out.stdout).contains("nothing to resume"));
 }
 
+/// What the target check renders andromedad's start with: the defaults.
 fn target_settings() -> andromeda_state::import::TargetSettings {
     andromeda_state::import::TargetSettings {
         call_ttl_seconds: andromeda_state::import::DEFAULT_CALL_TTL_SECONDS,

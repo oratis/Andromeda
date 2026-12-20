@@ -2747,6 +2747,7 @@ fn state(message: &StateMsg) -> String {
             "审计记录写不进去：{error}；什么都没做（--without-audit 会改写到 logs/rescue.log）"
         ),
         StateMsg::Refused { error } => format!("拒绝：{error}"),
+        StateMsg::Unfinished { error } => format!("尚未完成：{error}"),
         StateMsg::Verify { error } => format!("校验未通过：{error}"),
         StateMsg::Version { error } => format!("不是本版本能导入的导出包：{error}"),
         StateMsg::Target { error } => format!("这个卷不能接受导入：{error}"),
