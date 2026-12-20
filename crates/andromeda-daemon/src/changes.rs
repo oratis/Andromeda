@@ -628,17 +628,17 @@ pub struct Refusal {
 }
 
 /// One character as a listed path shows it: a backslash doubled; a
-/// control character escaped (`\n`, `\u{1b}`); a character that reorders
-/// or breaks the line a person reads it on (the bidi embeddings, overrides
-/// and isolates U+202A–U+202E and U+2066–U+2069, the line and paragraph
-/// separators U+2028 and U+2029) as `\u{…}`; anything else as itself.
+/// control character escaped (`\n`, `\u{1b}`); a character that hides,
+/// reorders or breaks the line a person reads it on
+/// ([`andromeda_core::text::is_invisible`], shared with the CLI and the
+/// harness: bidi controls and marks, zero-width characters, separators,
+/// variation selectors, tag characters) as `\u{…}`; anything else as
+/// itself.
 fn listed_char(c: char) -> String {
     match c {
         '\\' => "\\\\".to_owned(),
         c if c.is_control() => c.escape_default().collect(),
-        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' => {
-            c.escape_unicode().collect()
-        }
+        c if andromeda_core::text::is_invisible(c) => c.escape_unicode().collect(),
         c => c.to_string(),
     }
 }

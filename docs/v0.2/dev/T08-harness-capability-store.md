@@ -468,7 +468,7 @@ T08-5/6/12 的拒绝（400、403 `ring0_immutable`、404、409 `generation_confl
 写不进去就答 503 `storage_unavailable`，不答那个拒绝。每个被拒请求恰好一条，受已有的请求速率限制。`data` 是 `proposer`、`session`、`tainted`、`code`（拒绝的码，纯字符串）、`paths_count`、`ring`（`ring0_immutable` 时为 `"ring0"`，否则 `null`）
 与 `paths`（请求里的路径 `<域>:<路径>`，至多 8 条，`paths_count` 是真实条数），不含内容，也不含内容的摘要。
 被拒的那条已知时（路径的环、归类拒绝）排第一：按域与路径一起找（同一路径在两个域里时不会认错），即请求顺序里第一个按自己的域归类得到同一拒绝的操作。
-列出的路径里反斜杠写成两个，控制字符转义（`\n`、`\u{1b}`），会改变人读到的顺序或断行的字符（双向文本的嵌入、覆盖与隔离 U+202A–U+202E、U+2066–U+2069，行与段落分隔符 U+2028、U+2029）写成 `\u{…}`；
+列出的路径里反斜杠写成两个，控制字符转义（`\n`、`\u{1b}`），会隐藏文字、改变人读到的顺序或断行的字符写成 `\u{…}`：与 CLI 的 `output::sanitize` 同一个集合，`andromeda_core::text::is_invisible`（双向文本的嵌入、覆盖、隔离 U+202A–U+202E、U+2066–U+2069 与标记 U+200E、U+200F、U+061C，零宽与不可见的格式字符，行与段落分隔符 U+2028、U+2029，变体选择符，标签字符，韩文填充符）；
 每条至多 256 字符，超过时在转义之间截断（不切开一个转义），以 `…` 结尾。被拒的 `rollback_to` 没有路径，它的目标代际写在记录的顶层 `generation`。
 事件的主体是提出者的；`session` 只在 harness 带的确是它自己的打开会话时填（否则那个会话号是请求方给的，不能让它把记录挂到别人的会话上），`tainted` 取自该会话
 （operator 为 `false`；内核自己的提议为 `true`，与 T02 §4.10 和 `KernelJudge` 一样按带污点处理；没有自己的会话或读不出时为 `null`）。
@@ -783,7 +783,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - cargo：`cargo install --locked --root ${agent_home}/.cargo [--version <版本>] -- <名>`；卸载用 `cargo uninstall --root … -- <名>`；查询用 `cargo install --list --root …`。镜像里没有 cargo，需要先声明 `[[apt]] cargo`，或者由 agent 自己在 `~/.cargo/bin` 装 rustup。
   - apt：不构造命令行，名称交给 root 通道（它把名称放在 `--` 之后）。查询为 `/usr/bin/dpkg-query --show --showformat=${db:Status-Abbrev}\n -- <名>`：`ii` 为已装，`rc`、`un` 与 “no packages found” 为未装，其余为未知。
   - npm、pip、cargo 按工具账户的 `PATH` 查找程序：它们本来就以该账户、在它的沙箱里、带它的环境运行，该账户能改的东西只影响它自己的家目录。dpkg-query 例外，用绝对路径：它的结果决定撤销时是否请 root 通道卸载，不能运行该账户可写目录里的程序（`PATH` 以 `~/.local/bin` 等开头）。
-- **`packages.present`**：`check_present(报告)` 对报告里计划的每个待装的包跑同一个查询，都必须“存在”，推迟到下次启动的 apt 安装除外（#225 re-review：通道关闭时加的 `[[apt]]` 否则会让验证失败、变更被回滚，“下次启动时生效”永远等不到）；查询失败或读不懂算不通过，失败说明写明原因（发布清单第 57 项）：执行器没启动时的码，或退出原因、退出码、信号与错误（码、步骤与说明），再加 stderr 与 stdout 的结尾（像第 53 项那样转义控制与双向字符，另外还转义双向标记 U+200E、U+200F、U+061C 与零宽字符 U+200B–U+200D、U+FEFF——第 53 项的 `listed_char` 还没有这些，已交给 Track A 跟进；各限 160 个字符）、哪路输出被截断，以及 `exec.finished` 的记录号。只看在不在，不比对版本。查询都经执行器、离线（`purpose = query`）。
+- **`packages.present`**：`check_present(报告)` 对报告里计划的每个待装的包跑同一个查询，都必须“存在”，推迟到下次启动的 apt 安装除外（#225 re-review：通道关闭时加的 `[[apt]]` 否则会让验证失败、变更被回滚，“下次启动时生效”永远等不到）；查询失败或读不懂算不通过，失败说明写明原因（发布清单第 57 项）：执行器没启动时的码，或退出原因、退出码、信号与错误（码、步骤与说明），再加 stderr 与 stdout 的结尾（像第 53 项那样转义控制字符与隐藏或重排文字的字符，同一个 `andromeda_core::text::is_invisible`；各限 160 个字符）、哪路输出被截断，以及 `exec.finished` 的记录号。只看在不在，不比对版本。查询都经执行器、离线（`purpose = query`）。
 - **真实执行器**：`ExecRunner::new(&ExecService, RunnerConfig { home, install_limits, quick_limits, apt_wall_seconds, egress })`，实现在本 crate 里（`andromeda-harness` 依赖 `andromeda-executor` 不成环）。apt 走 `ExecService::apt`；命令行走 `ExecService::start(ExecOrigin::Kernel, …)`，档位 `package-install`，工作目录为家目录，环境 `minimal`；安装用 `allowlist` 网络，卸载与查询不出网。
 - **接线（T08-8，#243）**：#243 的 `PackageStep` 在第 4 步调用 `apply_recorded`，把每次记录写进日志，在第 9 步验证失败时调用 `undo`，并保存 `owned_after` 的结果；`packages.present` 由 T08-9 接入验证表，`andromedad` 的端口经包步骤（`ExecPackages`，`PresentProbe`）对新增的包跑 `check_present`（#380 review；没有执行器时仍回答“未接线”）。#243 的 `PackageStep::run` 为此加一个记录回调。适配层（守护进程）只需在两边之间搬运序列化的 `ApplyReport`：#243 的 `undo(change, generation, run)` 把 `run` 读回 `ApplyReport`、核对计划的 `Approval`，再调用 `undo(报告, 执行者)`。
 - **andromedad 里的软件包步骤（[`packages.rs`](../../../crates/andromeda-daemon/src/packages.rs)，测试在 [`tests/packages.rs`](../../../crates/andromeda-daemon/tests/packages.rs)）**：`ExecPackages` 实现 `PackageStep`，生产 `Applier` 用它跑变更与回滚（`settle` 的回滚同一个步骤反向跑）。
