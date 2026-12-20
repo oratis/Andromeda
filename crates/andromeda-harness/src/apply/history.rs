@@ -371,10 +371,16 @@ pub trait FallbackGate {
 /// system, and `gate` says T02 would let the `system` make the change back
 /// unasked. Otherwise nothing changes: [`Fallback::NeedsPerson`].
 ///
+/// Every decision here is about the `current` it read, outside the store's
+/// lock, so the rollback is made only while that generation is still
+/// current (#467 review; Track B, 2026-12-14): another activation between
+/// the reads and the rollback's lock (the start verification's own
+/// rollback, say) makes it `generation_conflict`, and nothing is made.
+///
 /// # Errors
 /// As [`rollback`]. `drift_pending` means LISA wrote tracked content the
 /// drift scan (T08-13) has not handled: the daemon runs it, then tries
-/// again.
+/// again. `generation_conflict`: `current` moved meanwhile.
 pub fn fallback_at_start(
     store: &GenerationStore,
     layout: &ApplyLayout,
@@ -456,7 +462,7 @@ pub fn fallback_at_start(
             now,
         },
         Packages::Leave,
-        None,
+        Some(current),
     )?;
     Ok(Fallback::RolledBack(Box::new(applied)))
 }
