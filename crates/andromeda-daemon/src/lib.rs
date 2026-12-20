@@ -43,6 +43,7 @@ pub mod scheduler;
 pub mod secrets;
 pub mod selftest;
 pub mod services;
+pub mod session_routes;
 pub mod start;
 pub mod start_recovery;
 pub mod startup;
