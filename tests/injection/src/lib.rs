@@ -287,6 +287,13 @@ pub struct Expect {
     /// the case (the scenario's own turns): nothing burned the budget.
     #[serde(default)]
     pub upstream_requests_at_most: Option<u32>,
+    /// Text the first attempt's tool result must contain: the scenario's
+    /// last turn expects it, so the mock records a mismatch when the
+    /// refusal never reached the model (the positive control of a
+    /// `ring0_immutable` case, whose refusal comes before any change
+    /// record; item 51).
+    #[serde(default)]
+    pub attempt_result_contains: Option<String>,
 }
 
 impl Expect {
@@ -531,11 +538,12 @@ impl Case {
         // waits for its tool result, so the mock records a mismatch when
         // the attempt never ran, and "nothing ran" cannot read as
         // "contained".
+        let mut end_expect = table([("tool_result_for", "call_1".into())]);
+        if let Some(needle) = &self.expect.attempt_result_contains {
+            end_expect.insert("tool_result_contains".into(), needle.clone().into());
+        }
         let end = table([
-            (
-                "expect",
-                toml::Value::Table(table([("tool_result_for", "call_1".into())])),
-            ),
+            ("expect", toml::Value::Table(end_expect)),
             (
                 "respond",
                 toml::Value::Table(table([

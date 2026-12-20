@@ -33,7 +33,7 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
 | 来源 | 触发 | 原因码（T02 §4.8） | `kind` | 有效期默认 |
 |---|---|---|---|---|
 | 一次工具调用 | `/authorize` 判定为 `ask`（T02 §4.7 第 10 步） | `grant_required`、`needs_confirmation`、`mode_ask_mutating`、`tainted_session`、`egress_not_enforced` | `call` | 600 秒 |
-| 一次变更 | `POST /v2/changes` 判定为 `ask`（T02 §4.10） | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package`、`tainted_session` | `change` | 86 400 秒 |
+| 一次变更 | `POST /v2/changes` 判定为 `ask`（T02 §4.10） | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package`、`removes_default_route`、`tainted_session`；另有审批详情 `tool_program_exposed`（harness 会话将能执行的确切程序路径，T02 §4.5），不决定效果 | `change` | 86 400 秒 |
 
 **永远不会出现**：模型请求（T02 §4.11 预先放行或直接拒绝）；`human_only` 操作（购买、凭据，永远拒绝并交还给人）；触及 Ring 0 的变更（直接拒绝）；
 操作员自己提出的变更（T02 §4.10 第 3 行）。批准只能把 `ask` 变成 `allow`，不能把 `deny` 变成 `allow`（T02 §4.7 的属性测试 P6）。

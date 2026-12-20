@@ -35,6 +35,16 @@ compile_error!(
 /// the x32 filter.
 pub const FILTERS: u32 = if cfg!(target_arch = "x86_64") { 3 } else { 2 };
 
+/// `kexec_file_load`, spelled out: the libc crate has no
+/// `SYS_kexec_file_load` for aarch64 musl, the static CLI's target, so the
+/// Release workflow's build failed there. `x86_64` has its own table
+/// (320); `aarch64` and `riscv64` share the generic one (294). Where libc
+/// has it, a test checks the two agree.
+#[cfg(target_arch = "x86_64")]
+const SYS_KEXEC_FILE_LOAD: i64 = 320;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+const SYS_KEXEC_FILE_LOAD: i64 = 294;
+
 /// Calls refused outright.
 pub const DENIED: &[i64] = &[
     // Kernel and system.
@@ -42,7 +52,7 @@ pub const DENIED: &[i64] = &[
     libc::SYS_finit_module,
     libc::SYS_delete_module,
     libc::SYS_kexec_load,
-    libc::SYS_kexec_file_load,
+    SYS_KEXEC_FILE_LOAD,
     libc::SYS_reboot,
     libc::SYS_swapon,
     libc::SYS_swapoff,
@@ -131,6 +141,25 @@ const AF_BLUETOOTH: u64 = 31;
 const AF_VSOCK: u64 = 40;
 const SOCK_DGRAM: u64 = 2;
 const SOCK_RAW: u64 = 3;
+/// Every socket type but `SOCK_STREAM` (1): datagram, raw, reliable
+/// datagram, sequenced packet, DCCP, packet.
+const NOT_STREAM: [u64; 6] = [SOCK_DGRAM, SOCK_RAW, 4, 5, 6, 10];
+/// The protocols an IP stream socket may name under `deny_dgram_raw`: the
+/// default (0) and TCP (6). MPTCP (262) and SCTP (132) are other transports
+/// whose connects Landlock's TCP hooks do not see (#452 review).
+const TCP_PROTOCOLS: [u64; 2] = [0, 6];
+/// `MSG_FASTOPEN`: a send that opens the connection itself. TCP Fast Open
+/// connects through `tcp_sendmsg_fastopen` and never reaches the
+/// `socket_connect` hook Landlock's rule lives in (#452 review), so under
+/// `deny_dgram_raw` a send with it is refused. `TCP_FASTOPEN_CONNECT` goes
+/// through `connect`, which the rule sees.
+const MSG_FASTOPEN: u64 = 0x2000_0000;
+/// The one netlink protocol an allowlisted `AF_NETLINK` may name:
+/// `NETLINK_ROUTE` (0), the kernel's routes and addresses, which
+/// `getaddrinfo`'s `AI_ADDRCONFIG` and runtimes read. The others (user
+/// sockets, audit, uevents, netfilter, …) widen the kernel's surface or
+/// reach listeners in user space, for no need (coordinator, #452).
+const NETLINK_ROUTE: u64 = 0;
 
 /// The address families `socket` and `socketpair` may use, by tier.
 /// `deny_all` and `deny_dgram_raw` are allowlists: a family that opens its
@@ -199,6 +228,75 @@ pub fn build_package_manager(inet: InetRule) -> Result<[BpfProgram; 2], String> 
     build_for(inet, Some(package_manager_families(inet)))
 }
 
+/// The `socket` and `socketpair` rules: the family allowlist (or the fixed
+/// denials), netlink's one protocol, and `deny_dgram_raw`'s TCP-only IP.
+fn socket_rules(inet: InetRule, families: Option<&[u64]>) -> Result<Vec<SeccompRule>, String> {
+    let mut socket: Vec<SeccompRule> = match families {
+        // One rule: the family is none of the allowed ones; and an allowed
+        // netlink socket names NETLINK_ROUTE only.
+        Some(allowed) => {
+            let mut rules = vec![rule(
+                allowed
+                    .iter()
+                    .map(|f| cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, *f))
+                    .collect::<Result<_, _>>()?,
+            )?];
+            if allowed.contains(&AF_NETLINK) {
+                rules.push(rule(vec![
+                    cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, AF_NETLINK)?,
+                    cond(2, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, NETLINK_ROUTE)?,
+                ])?);
+            }
+            rules
+        }
+        None => [AF_PACKET, AF_KEY, AF_VSOCK, AF_BLUETOOTH]
+            .iter()
+            .map(|f| socket_family(*f))
+            .collect::<Result<_, _>>()?,
+    };
+    // `deny_dgram_raw`: an IP socket is TCP or nothing. Every other type
+    // is refused, and a stream socket naming another protocol (MPTCP,
+    // SCTP) too: Landlock's connect rule (release item 36) covers TCP only.
+    if inet == InetRule::DenyDgramRaw {
+        for family in [AF_INET, AF_INET6] {
+            for kind in NOT_STREAM {
+                socket.push(rule(vec![
+                    cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, family)?,
+                    cond(
+                        1,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::MaskedEq(0xf),
+                        kind,
+                    )?,
+                ])?);
+            }
+            let mut other_protocol =
+                vec![cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, family)?];
+            for protocol in TCP_PROTOCOLS {
+                other_protocol.push(cond(
+                    2,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Ne,
+                    protocol,
+                )?);
+            }
+            socket.push(rule(other_protocol)?);
+        }
+    }
+    Ok(socket)
+}
+
+/// A send whose flags (argument `arg`) carry `MSG_FASTOPEN`: it opens the
+/// connection itself, past Landlock's `socket_connect` hook (#452).
+fn fast_open_send(arg: u8) -> Result<Vec<SeccompRule>, String> {
+    Ok(vec![rule(vec![cond(
+        arg,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::MaskedEq(MSG_FASTOPEN),
+        MSG_FASTOPEN,
+    )?])?])
+}
+
 fn build_for(inet: InetRule, families: Option<&[u64]>) -> Result<[BpfProgram; 2], String> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
         DENIED.iter().map(|nr| (*nr, Vec::new())).collect();
@@ -230,36 +328,16 @@ fn build_for(inet: InetRule, families: Option<&[u64]>) -> Result<[BpfProgram; 2]
             })
             .collect::<Result<_, _>>()?,
     );
-    let mut socket: Vec<SeccompRule> = match families {
-        // One rule: the family is none of the allowed ones.
-        Some(allowed) => vec![rule(
-            allowed
-                .iter()
-                .map(|f| cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, *f))
-                .collect::<Result<_, _>>()?,
-        )?],
-        None => [AF_PACKET, AF_KEY, AF_VSOCK, AF_BLUETOOTH]
-            .iter()
-            .map(|f| socket_family(*f))
-            .collect::<Result<_, _>>()?,
-    };
-    if inet == InetRule::DenyDgramRaw {
-        for family in [AF_INET, AF_INET6] {
-            for kind in [SOCK_DGRAM, SOCK_RAW] {
-                socket.push(rule(vec![
-                    cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, family)?,
-                    cond(
-                        1,
-                        SeccompCmpArgLen::Dword,
-                        SeccompCmpOp::MaskedEq(0xf),
-                        kind,
-                    )?,
-                ])?);
-            }
-        }
-    }
+    let socket = socket_rules(inet, families)?;
     rules.insert(libc::SYS_socketpair, socket.clone());
     rules.insert(libc::SYS_socket, socket);
+    if inet == InetRule::DenyDgramRaw {
+        // The flags are sendto's and sendmmsg's fourth argument, sendmsg's
+        // third.
+        rules.insert(libc::SYS_sendto, fast_open_send(3)?);
+        rules.insert(libc::SYS_sendmsg, fast_open_send(2)?);
+        rules.insert(libc::SYS_sendmmsg, fast_open_send(3)?);
+    }
     let eperm = SeccompFilter::new(
         rules,
         SeccompAction::Allow,
@@ -356,6 +434,16 @@ fn install(programs: [BpfProgram; 2]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The spelled-out `kexec_file_load` is libc's wherever libc has it
+    /// (every target here but aarch64 musl), and it is refused.
+    #[test]
+    fn kexec_file_load_is_the_kernels_number_and_refused() {
+        #[cfg(not(all(target_arch = "aarch64", target_env = "musl")))]
+        assert_eq!(SYS_KEXEC_FILE_LOAD, libc::SYS_kexec_file_load);
+        assert!(DENIED.contains(&SYS_KEXEC_FILE_LOAD));
+        assert!(DENIED.contains(&libc::SYS_kexec_load));
+    }
 
     #[test]
     fn every_variant_compiles() {
@@ -564,8 +652,20 @@ mod tests {
         for family in [AF_INET, AF_INET6] {
             assert_eq!(socket(InetRule::DenyDgramRaw, family, SOCK_STREAM), ALLOW);
             // SOCK_NONBLOCK | SOCK_CLOEXEC do not hide the type.
-            for kind in [SOCK_DGRAM, SOCK_RAW, SOCK_DGRAM | 0o4_000 | 0o2_000_000] {
-                assert_eq!(socket(InetRule::DenyDgramRaw, family, kind), EPERM);
+            for kind in [
+                SOCK_DGRAM,
+                SOCK_RAW,
+                SOCK_DGRAM | 0o4_000 | 0o2_000_000,
+                4,
+                5,
+                6,
+                10,
+            ] {
+                assert_eq!(
+                    socket(InetRule::DenyDgramRaw, family, kind),
+                    EPERM,
+                    "{kind}"
+                );
             }
             assert_eq!(socket(InetRule::Allow, family, SOCK_DGRAM), ALLOW);
         }
@@ -582,6 +682,124 @@ mod tests {
             ),
             ALLOW
         );
+    }
+
+    /// #452 review: under `deny_dgram_raw` an IP stream socket is TCP or
+    /// nothing: protocol 0 and 6 pass; MPTCP (262) and SCTP (132), whose
+    /// connects Landlock's TCP hooks do not see, are refused, as `AF_SMC`
+    /// (43) is. `allow` keeps them (the packet filter governs those runs).
+    #[test]
+    fn ip_stream_sockets_are_tcp_only_under_deny_dgram_raw() {
+        const SOCK_STREAM: u64 = 1;
+        const IPPROTO_MPTCP: u64 = 262;
+        const IPPROTO_SCTP: u64 = 132;
+        const AF_SMC: u64 = 43;
+        let socket = |inet, family, kind, protocol| {
+            verdict(inet, libc::SYS_socket, [family, kind, protocol, 0, 0, 0])
+        };
+        for family in [AF_INET, AF_INET6] {
+            for protocol in [0, 6] {
+                assert_eq!(
+                    socket(InetRule::DenyDgramRaw, family, SOCK_STREAM, protocol),
+                    ALLOW
+                );
+            }
+            for protocol in [IPPROTO_MPTCP, IPPROTO_SCTP, 17] {
+                assert_eq!(
+                    socket(InetRule::DenyDgramRaw, family, SOCK_STREAM, protocol),
+                    EPERM,
+                    "{family}/{protocol}"
+                );
+                assert_eq!(
+                    socket(InetRule::Allow, family, SOCK_STREAM, protocol),
+                    ALLOW
+                );
+            }
+            // SCTP's one-to-many style is a sequenced-packet socket.
+            assert_eq!(
+                socket(InetRule::DenyDgramRaw, family, 5, IPPROTO_SCTP),
+                EPERM
+            );
+        }
+        assert_eq!(
+            socket(InetRule::DenyDgramRaw, AF_SMC, SOCK_STREAM, 0),
+            EPERM
+        );
+    }
+
+    /// #452 (coordinator): an allowlisted netlink socket names
+    /// `NETLINK_ROUTE` only; `NETLINK_USERSOCK` (2), audit (9), uevents
+    /// (15) and netfilter (12) are refused, in both deny tiers and the apt
+    /// channel's; `allow` keeps them.
+    #[test]
+    fn netlink_is_route_only_where_it_is_allowlisted() {
+        const SOCK_RAW_: u64 = 3;
+        let netlink = |inet, protocol| {
+            verdict(
+                inet,
+                libc::SYS_socket,
+                [AF_NETLINK, SOCK_RAW_ | 0o2_000_000, protocol, 0, 0, 0],
+            )
+        };
+        let apt = |inet, protocol| {
+            build_package_manager(inet)
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    let nr = u32::try_from(libc::SYS_socket).unwrap();
+                    run(
+                        p,
+                        nr,
+                        native_arch(),
+                        [AF_NETLINK, SOCK_RAW_, protocol, 0, 0, 0],
+                    )
+                })
+                .min_by_key(|ret| (ret & 0xffff_0000).cast_signed())
+                .unwrap()
+        };
+        for inet in [InetRule::DenyAll, InetRule::DenyDgramRaw] {
+            assert_eq!(netlink(inet, 0), ALLOW, "{inet:?}");
+            assert_eq!(apt(inet, 0), ALLOW, "apt {inet:?}");
+            for protocol in [2, 9, 12, 15] {
+                assert_eq!(netlink(inet, protocol), EPERM, "{inet:?}/{protocol}");
+                assert_eq!(apt(inet, protocol), EPERM, "apt {inet:?}/{protocol}");
+            }
+        }
+        assert_eq!(netlink(InetRule::Allow, 2), ALLOW);
+    }
+
+    /// #452 re-review: TCP Fast Open connects from a send, past Landlock's
+    /// connect hook, so under `deny_dgram_raw` a send with `MSG_FASTOPEN`
+    /// is refused (with other flags too); a plain send passes, and `allow`
+    /// keeps it. An ordinary stream socket (non-blocking, close-on-exec,
+    /// protocol 0) passes.
+    #[test]
+    fn fast_open_sends_are_refused_under_deny_dgram_raw() {
+        const MSG_NOSIGNAL: u64 = 0x4000;
+        for (nr, at) in [
+            (libc::SYS_sendto, 3),
+            (libc::SYS_sendmsg, 2),
+            (libc::SYS_sendmmsg, 3),
+        ] {
+            let mut args = [3, 0, 1, 0, 0, 0];
+            assert_eq!(verdict(InetRule::DenyDgramRaw, nr, args), ALLOW, "{nr}");
+            args[at] = MSG_FASTOPEN;
+            assert_eq!(verdict(InetRule::DenyDgramRaw, nr, args), EPERM, "{nr}");
+            args[at] = MSG_FASTOPEN | MSG_NOSIGNAL;
+            assert_eq!(verdict(InetRule::DenyDgramRaw, nr, args), EPERM, "{nr}");
+            assert_eq!(verdict(InetRule::Allow, nr, args), ALLOW, "{nr}");
+        }
+        for family in [AF_INET, AF_INET6] {
+            let kind = 1 | 0o4_000 | 0o2_000_000; // STREAM | NONBLOCK | CLOEXEC
+            assert_eq!(
+                verdict(
+                    InetRule::DenyDgramRaw,
+                    libc::SYS_socket,
+                    [family, kind, 0, 0, 0, 0]
+                ),
+                ALLOW
+            );
+        }
     }
 
     /// T06-17 threat 1: the apt channel refuses `AF_UNIX` for `socket`

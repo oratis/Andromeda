@@ -56,7 +56,7 @@ use andromeda_harness::change::{
 };
 use andromeda_harness::store::{GenerationStore, Source};
 use andromeda_harness::view::ViewDamage;
-use andromeda_lisa::{HookProfile, HookTiming, Owners, PluginTemplates};
+use andromeda_lisa::{Owners, P3Inputs};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -188,7 +188,10 @@ impl std::fmt::Debug for ChangeProposals {
 
 impl ChangeProposals {
     /// Stage the change and wait for what it came to: the change id, or
-    /// why it was not proposed (already logged and audited).
+    /// why it was not proposed (already logged and audited). A refused
+    /// proposal leaves two records: its own `change.refused` (written by
+    /// `stage` before it answers, release item 53) and this scan's
+    /// `drift.reverted` with `proposed: false` (what was put back).
     async fn submit(
         &self,
         base: GenerationId,
@@ -503,6 +506,19 @@ pub struct AdoptionHeld {
     pub generation: GenerationId,
 }
 
+/// A hold on adopting skill text as the drift handling last decided it
+/// ([`DriftGuard::adoption_hold`], `GET /v2/health`'s
+/// `drift.adoption_held`, release item 37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdoptionHold {
+    /// [`adoption_held`]'s code: [`VERIFY_PENDING`] or
+    /// [`CURRENT_UNVERIFIED`].
+    pub code: &'static str,
+    /// When the hold with this code began (another code is another hold,
+    /// as its `drift.reverted{held: "adoption"}` record is another).
+    pub since: DateTime<Utc>,
+}
+
 /// May drift be adopted over the current generation? The one place that
 /// says (#372 review): not while a generation whose verification failed is
 /// in force, whatever its source ([`failed_in_force`], [`CURRENT_UNVERIFIED`]):
@@ -554,8 +570,8 @@ fn owners(paths: &Paths) -> Result<Owners, String> {
 /// The kernel's drift handling: P2–P4 and the periodic scan.
 pub struct DriftGuard {
     paths: Paths,
-    timing: Result<HookTiming, String>,
-    profile: HookProfile,
+    /// P3's hook profile and timing (`andromeda_lisa::P3Inputs`).
+    inputs: Result<P3Inputs, String>,
     audit: AuditLog,
     /// The generation the kernel names, set after an adoption made here
     /// (#372 review blocker 2).
@@ -576,8 +592,9 @@ pub struct DriftGuard {
     first_free: StdMutex<Option<tokio::time::Instant>>,
     /// Names that are not UTF-8 outside `skills/` already audited.
     unnamed_seen: StdMutex<BTreeSet<String>>,
-    /// The reason skill text is held back now, once recorded.
-    held: StdMutex<Option<&'static str>>,
+    /// The hold on skill text now, once recorded: its reason and when it
+    /// began (`GET /v2/health`).
+    held: StdMutex<Option<AdoptionHold>>,
 }
 
 impl std::fmt::Debug for DriftGuard {
@@ -598,11 +615,13 @@ fn joined<T>(r: Result<T, tokio::task::JoinError>) -> Result<T, String> {
 }
 
 impl DriftGuard {
-    /// `call_ttl_seconds` is `[approvals]`'s: the plugin's hook timings
-    /// derive from it (T11 §4.4.2). The hook profile is T11's default,
-    /// `minimal`, until the deployment configuration has `[lisa]
-    /// hook_profile` (T11 §12 item 8). What was reverted is proposed
-    /// through `proposals`.
+    /// `call_ttl_seconds` is `[approvals]`'s: P3's inputs, the hook timings
+    /// (T11 §4.4.2) and the hook profile (T11's default, `minimal`, until
+    /// the deployment configuration has `[lisa] hook_profile`, T11 §12
+    /// item 8), come from it through `andromeda_lisa::P3Inputs`, the one
+    /// place `andromeda state import`'s target check takes them from too
+    /// (`p3_files`, #424 review): the two never render differently. What
+    /// was reverted is proposed through `proposals`.
     #[must_use]
     pub fn new(
         paths: Paths,
@@ -613,8 +632,7 @@ impl DriftGuard {
     ) -> Self {
         Self {
             paths,
-            timing: HookTiming::from_call_ttl(call_ttl_seconds).map_err(|e| e.to_string()),
-            profile: HookProfile::default(),
+            inputs: P3Inputs::from_deployment(call_ttl_seconds).map_err(|e| e.to_string()),
             audit,
             context,
             proposals,
@@ -664,6 +682,20 @@ impl DriftGuard {
 
     fn checked(&self) {
         *lock(&self.checked_at) = Some(Utc::now());
+    }
+
+    /// The hold on adopting skill text as the drift handling last decided
+    /// it, for `GET /v2/health` (release item 37), not a new walk of the
+    /// store. Set when a pass or P4 holds skill text back
+    /// ([`adoption_held`], [`DriftGuard::hold`]); cleared by a pass or P4
+    /// that finds adoption allowed. A pass with no skill text to adopt
+    /// changes nothing, nor does one that cannot read the store (that holds
+    /// too, and shows as health's `generation: null`). In memory only:
+    /// `None` after a restart until a pass or P4 holds skill text again,
+    /// which audits the hold again and starts a new `since`.
+    #[must_use]
+    pub fn adoption_hold(&self) -> Option<AdoptionHold> {
+        *lock(&self.held)
     }
 
     fn escalate(&self, unreverted: Vec<String>, truncated: Vec<String>) {
@@ -873,9 +905,15 @@ impl DriftGuard {
     /// review). Nothing is escalated: the generation in force is for a
     /// person.
     async fn hold(&self, check: &str, held: AdoptionHeld, free: &[String]) {
-        let new = lock(&self.held).replace(held.code) != Some(held.code);
-        if !new {
-            return;
+        {
+            let mut current = lock(&self.held);
+            if current.is_some_and(|hold| hold.code == held.code) {
+                return;
+            }
+            *current = Some(AdoptionHold {
+                code: held.code,
+                since: Utc::now(),
+            });
         }
         let why = match held.code {
             VERIFY_PENDING => format!(
@@ -1015,27 +1053,21 @@ impl DriftGuard {
     /// system skills.
     async fn materialize(&self, owners: Owners) -> Result<(), RequestError> {
         let p3 = |e: String| RequestError::Fatal(format!("preflight P3: {e}"));
-        let timing = self.timing.clone().map_err(p3)?;
+        let inputs = self.inputs.clone().map_err(p3)?;
         let paths = self.paths.clone();
-        let profile = self.profile;
         let reverted = joined(
+            // `andromeda_lisa::p3`: what `andromeda state import` renders
+            // a target's lisa/ against (`p3_files`, #424).
             tokio::task::spawn_blocking(move || {
-                let templates = PluginTemplates::load(&paths.defaults_lisa_plugin())
-                    .map_err(|e| e.to_string())?;
-                let files = andromeda_lisa::render(
-                    &templates,
-                    profile,
-                    timing,
+                andromeda_lisa::p3(
+                    &paths.lisa_home(),
                     &paths,
+                    inputs.profile,
+                    inputs.timing,
                     env!("CARGO_PKG_VERSION"),
+                    &owners,
                 )
-                .map_err(|e| e.to_string())?;
-                let home = paths.lisa_home();
-                let plugin = andromeda_lisa::materialize(&home, &files, &owners)
-                    .map_err(|e| e.to_string())?;
-                let skills = andromeda_lisa::materialize_skills(&home, &owners)
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>([plugin.reverted, skills.reverted].concat())
+                .map_err(|e| e.to_string())
             })
             .await,
         )

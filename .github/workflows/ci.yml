@@ -61,12 +61,42 @@ jobs:
       # executor's dependencies (#199 review). Stable, no instrumentation.
       - run: cargo check --locked --manifest-path crates/andromeda-executor/fuzz/Cargo.toml --bins
         if: matrix.runner == 'ubuntu-24.04'
+      # The state archive reader's cargo-fuzz crate (T10-18), the same way.
+      - run: cargo check --locked --manifest-path crates/andromeda-pax/fuzz/Cargo.toml --bins
+        if: matrix.runner == 'ubuntu-24.04'
       - run: cargo test --workspace --locked
       - run: tests/ci/check-cli-deps.sh
         if: runner.os == 'Linux'
       - name: Run root-only executor tests
         if: runner.os == 'Linux'
         run: tests/ci/run-root-tests.sh
+
+  cli-musl:
+    # The static CLI's Linux targets, which release.yml builds (release item
+    # 54): a break only one target has (libc lacked SYS_kexec_file_load for
+    # aarch64 musl) shows on every pull request, not first at a release
+    # (crate-only pull requests do not run the Release dry run).
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked --package andromeda-cli --target "$TARGET"
 
   executor-docker:
     # T06 §6: the root-only executor tests also run in a default Docker
@@ -148,6 +178,28 @@ jobs:
         run: >-
           "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/plugin.mjs
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6, T11-11: the MCP handshake (T09) between this LISA's own MCP
+      # client and the andromeda server, replayed from the server's goldens.
+      - name: MCP handshake (T11 §6)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/mcp.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6, T11-11: the gateway's LisaModelEnv against this LISA's own
+      # router and providers (F24's two tiers, F25's aliases).
+      - name: Model variables (T11 §6)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/models.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6.1 (LD4): this LISA's real web server, started as L1/L4 would
+      # be switched on, against LD1–LD3; the answer must be lisa.lock.toml's
+      # desktop_view.
+      - name: LD checks (T11 §6.1)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/ld/check.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
       - name: Upgrade checks (T11 §6)
         # Every check reports, whichever failed first.
         if: ${{ !cancelled() }}
@@ -155,6 +207,16 @@ jobs:
           python3 integrations/lisa/conformance/upgrade/check.py
           --node "$RUNNER_TEMP/node/bin/node"
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # G-E2, the LISA side (T11 §8, T11-14): every case of the shared
+      # mapping file through this LISA's own Warden; the Rust side is the
+      # rust job's `mapping` test.
+      - name: G-E2, the LISA side (T11 §8)
+        # Like the steps above: it reports whichever of them failed.
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/run.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+          --mapping tests/policy-mapping.toml
 
   supply-chain:
     runs-on: ubuntu-24.04

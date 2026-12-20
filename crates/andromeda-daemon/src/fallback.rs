@@ -171,8 +171,20 @@ impl FallbackToGood {
                 self.fallback(earlier).await?
             }
             made => made,
-        }
-        .map_err(|e| format!("{}: {e}", e.code()))?;
+        };
+        let made = match made {
+            // Another activation moved `current` after T08-11 decided about
+            // the one it read: nothing was made, and no decision is made
+            // about the new one, which is not the one that crash-looped.
+            Err(ApplyError::GenerationConflict { base, current }) => {
+                return Ok(Outcome::NotMade(format!(
+                    "current moved from generation {base} to {} while the fallback decided: \
+                     nothing made",
+                    current.map_or_else(|| "none".to_owned(), |g| g.to_string())
+                )));
+            }
+            made => made.map_err(|e| format!("{}: {e}", e.code()))?,
+        };
         Ok(match made {
             Made::RolledBack(applied, to) => {
                 self.made(&applied, to).await;

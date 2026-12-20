@@ -24,8 +24,9 @@ status=0
 extra=()
 anchors=detection
 sys_admin=0
-# The state volume's root tests (T03-15's offline audit log and T10-17's
-# rescue, #319 review) need no capability: they run in the default
+# The state volume's root tests (T03-15's offline audit log, T10-17's
+# rescue, #319 review, and T10-18's state export/import) need no
+# capability: they run in the default
 # container, the way most users run the image, and again with
 # CAP_SYS_ADMIN, where rescue's bind-mount test can mount (#342 review).
 volume=0
@@ -65,6 +66,7 @@ docker run --rm "${extra[@]}" \
       # plant reaching nothing root owns.
       cargo test -p andromeda-runtime --locked --test audit_offline || failed=1
       cargo test -p andromeda-cli --locked --test rescue || failed=1
+      cargo test -p andromeda-state --locked --test state_root || failed=1
     fi
     exit "$failed"
   ' || status=$?
@@ -75,7 +77,9 @@ if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
 fi
 # A default container has no NET_ADMIN, so no pf; the rest must have been
 # asserted, with every generated probe (#159 re-review).
-expected='adversarial (docker): asserted dac, seccomp, landlock; 14 generated probes'
+# Release item 36: without the filter, Landlock's connect rule (ABI >= 4, as
+# on the hosted runners' kernels) refuses LISA's port and direct connects.
+expected='adversarial (docker): asserted dac, seccomp, landlock, landlock_port; 14 generated probes'
 if ! grep -qF "$expected" "$summary"; then
   echo "the summary lacks: $expected" >&2
   status=1

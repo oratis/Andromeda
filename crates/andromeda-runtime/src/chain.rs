@@ -116,6 +116,88 @@ struct Link {
     prev: String,
 }
 
+/// What [`classify`] needs of a line's first JSON value: whether it is an
+/// object. Read through the same `deserialize_any` calls as a
+/// `serde_json::Value` (strings as `&str`, so their UTF-8 and escapes are
+/// checked as for a `Value`; numbers, nesting depth and syntax by the same
+/// parser), it accepts exactly what reading a `Value` accepts, but keeps
+/// nothing of it: a `Value` of a session's `opened` line is its whole
+/// 256-grant envelope as a tree, built on every chain walk (startup
+/// recovery, the cold path's whole-log reads, `audit verify`) and retained
+/// by the allocator (T03 §4.12, #406 review).
+struct Shape {
+    object: bool,
+}
+
+impl<'de> Deserialize<'de> for Shape {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_any(ShapeVisitor)
+            .map(|object| Self { object })
+    }
+}
+
+/// A nested value of a [`Shape`], read and dropped.
+struct Discard;
+
+impl<'de> Deserialize<'de> for Discard {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ShapeVisitor).map(|_| Self)
+    }
+}
+
+/// Visits any JSON value as `Value`'s visitor does, keeping only whether
+/// it is an object.
+struct ShapeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ShapeVisitor {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_unit<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_none<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while seq.next_element::<Discard>()?.is_some() {}
+        Ok(false)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_key::<Discard>()?.is_some() {
+            map.next_value::<Discard>()?;
+        }
+        Ok(true)
+    }
+}
+
 /// How one line classifies.
 enum Line {
     /// A version 1 record with the link fields.
@@ -133,9 +215,9 @@ fn classify(line: &[u8], complete: bool) -> Line {
     }
     // Every strict prefix of a record is invalid JSON, so a complete line that
     // starts with any JSON value was written whole: it is never a torn write.
-    let mut stream = serde_json::Deserializer::from_slice(line).into_iter::<serde_json::Value>();
+    let mut stream = serde_json::Deserializer::from_slice(line).into_iter::<Shape>();
     let is_object = match stream.next() {
-        Some(Ok(value)) => value.is_object(),
+        Some(Ok(shape)) => shape.object,
         _ => return Line::Garbage,
     };
     // A value followed by more bytes on the same line (a removed LF), an
@@ -510,6 +592,21 @@ pub fn verify(
     scan(&mut file, path, &start.head(), accept)
 }
 
+/// [`verify`] on a file already open (`path` names it in errors): a reader
+/// that must check the same file it reads next uses one handle for both,
+/// whatever a rename or an unlink does to the path meanwhile.
+///
+/// # Errors
+/// As [`verify`].
+pub fn verify_open(
+    file: &mut File,
+    path: &Path,
+    start: &ChainStart,
+    accept: Accept,
+) -> Result<(ChainHead, Recovery), ChainError> {
+    scan(file, path, &start.head(), accept)
+}
+
 /// Confirm that `head` ends a record of this file: the byte before its
 /// offset is LF and that line has its seq and hash. Offset 0 is the start.
 fn check_head(file: &mut File, path: &Path, head: &ChainHead) -> Result<(), ChainError> {
@@ -588,7 +685,10 @@ fn scan(
     let len = file.metadata().map_err(io_error(path))?.len();
     file.seek(SeekFrom::Start(from.offset))
         .map_err(io_error(path))?;
-    let mut reader = BufReader::new(&mut *file);
+    // Only the bytes there when the walk began: a record appended while it
+    // runs (`verify` beside the writer) is not walked, and the head never
+    // passes `len` (a partial line at that boundary is a torn tail).
+    let mut reader = BufReader::new((&mut *file).take(len.saturating_sub(from.offset)));
     let mut head = from.clone();
     let mut offset = from.offset;
     let mut buf = Vec::new();
@@ -637,5 +737,192 @@ fn scan(
                 dropped_bytes: len - head.offset,
             },
         )),
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::{Line, classify};
+
+    /// The classification as it was, with a `serde_json::Value` (the
+    /// oracle for [`super::Shape`]).
+    fn classify_with_value(line: &[u8], complete: bool) -> Line {
+        if !complete {
+            return Line::Garbage;
+        }
+        let mut stream =
+            serde_json::Deserializer::from_slice(line).into_iter::<serde_json::Value>();
+        let is_object = match stream.next() {
+            Some(Ok(value)) => value.is_object(),
+            _ => return Line::Garbage,
+        };
+        if stream.byte_offset() != line.len() || !is_object || line.first() != Some(&b'{') {
+            return Line::Foreign;
+        }
+        match serde_json::from_slice::<super::Link>(line) {
+            Ok(fields) if fields.v == 1 => Line::Record(fields),
+            _ => Line::Foreign,
+        }
+    }
+
+    fn kind(line: &Line) -> (u8, Option<(u64, u64, String)>) {
+        match line {
+            Line::Record(l) => (0, Some((l.v, l.seq, l.prev.clone()))),
+            Line::Foreign => (1, None),
+            Line::Garbage => (2, None),
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+    }
+
+    /// Lines like the logs hold: a session's `opened` with a 256-grant
+    /// envelope, a call, an audit record, a ledger record.
+    fn real() -> Vec<String> {
+        let grants: Vec<serde_json::Value> = (0..256)
+            .map(|n| {
+                serde_json::json!({"id": format!("7979a783-3202-4c37-8300-{n:012x}"),
+                    "resource": {"type": "files", "root": "/workspace/\u{e9}t\u{e9}", "access": "read"},
+                    "issued_to": "harness", "confirmation": "never", "budget": null,
+                    "source": {"from": "generation", "generation": 1},
+                    "signature": {"key_id": "kernel", "sig": "ab".repeat(64)}})
+            })
+            .collect();
+        let prev = "0".repeat(64);
+        vec![
+            serde_json::json!({"v": 1, "seq": 1, "ts": "2026-12-03T00:00:00Z", "prev": prev,
+                "rec": {"type": "opened", "envelope": {"grants": grants, "posture_digest": "a".repeat(64)},
+                        "audit_seq": 1}}).to_string(),
+            serde_json::json!({"v": 1, "seq": 2, "ts": "2026-12-03T00:00:01Z", "prev": prev,
+                "rec": {"type": "call", "tool": "bash", "request_digest": "f".repeat(64),
+                        "decision": {"effect": "allow", "reasons": [], "risk": 1.5e-3, "n": -7,
+                                     "big": 18_446_744_073_709_551_615_u64}}}).to_string(),
+            serde_json::json!({"v": 1, "seq": 3, "ts": "2026-12-03T00:00:02Z", "prev": prev,
+                "kind": "daemon.started", "summary": "quoted \"text\" and \\ and \n",
+                "data": {"empty": {}, "list": [[], [{}], 0, false, null]}}).to_string(),
+        ]
+    }
+
+    /// Classifying with a `Shape` is classifying with a `Value`: the same
+    /// kind (record with the same link, foreign, garbage) for real lines and
+    /// a fixed-seed corpus of what can differ between reading a value and
+    /// skipping one: invalid UTF-8 and lone surrogates inside strings,
+    /// control characters, nesting at and past the depth limit, numbers out
+    /// of range, several values, and truncations and byte changes.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one corpus
+    fn classify_with_a_shape_is_classify_with_a_value() {
+        let mut inputs: Vec<Vec<u8>> = Vec::new();
+        let mut rng = Rng(0x5eed_0f00_dead_beef);
+        for line in real() {
+            let bytes = line.into_bytes();
+            inputs.push(bytes.clone());
+            let step = (bytes.len() / 64).max(1);
+            for cut in (0..bytes.len()).step_by(step) {
+                inputs.push(bytes[..cut].to_vec());
+            }
+            for _ in 0..160 {
+                let mut changed = bytes.clone();
+                let at = usize::try_from(rng.next() % bytes.len() as u64).unwrap();
+                let noise = [
+                    b'{', b'}', b'"', b',', b':', b'\\', 0x80, 0xc3, 0xff, 0x00, 0x1f, b'u',
+                ];
+                changed[at] = noise[usize::try_from(rng.next() % noise.len() as u64).unwrap()];
+                inputs.push(changed);
+            }
+        }
+        let wrap = |inner: &str| format!(r#"{{"v":1,"seq":1,"prev":"x","s":{inner}}}"#);
+        for inner in [
+            r#""\ud800""#,
+            r#""\udc00""#,
+            r#""\ud800\udc00""#,
+            r#""\ud800x""#,
+            r#""\u0000""#,
+            r#""\uZZZZ""#,
+            r#""\x""#,
+            "\"tab\there\"",
+            "1e400",
+            "-1e400",
+            "1e308",
+            "0.0e-400",
+            "18446744073709551616",
+            "-9223372036854775809",
+            "-0",
+            "01",
+            "1.",
+            ".5",
+            "NaN",
+            "Infinity",
+            "true",
+            "nul",
+            "[1,]",
+            "{\"a\":1,}",
+            "{\"a\":1,\"a\":2}",
+        ] {
+            inputs.push(wrap(inner).into_bytes());
+        }
+        let mut invalid = wrap(r#""xx""#).into_bytes();
+        let at = invalid.len() - 3;
+        invalid[at] = 0xff;
+        inputs.push(invalid.clone());
+        invalid[at] = 0xc3;
+        inputs.push(invalid);
+        for depth in [126, 127, 128, 129, 200] {
+            let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+            inputs.push(wrap(&nested).into_bytes());
+            let objects = format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
+            inputs.push(wrap(&objects).into_bytes());
+        }
+        for text in [
+            "",
+            " ",
+            "{}",
+            "[]",
+            "null",
+            "1",
+            "\"x\"",
+            "{} {}",
+            "{}x",
+            " {}",
+            "{} ",
+            "\u{feff}{}",
+            "{\"v\":1}\r",
+            "{\"v\":2,\"seq\":1,\"prev\":\"x\"}",
+            "{\"v\":1,\"seq\":-1,\"prev\":\"x\"}",
+            "{\"v\":1,\"seq\":1}",
+        ] {
+            inputs.push(text.as_bytes().to_vec());
+        }
+        let (mut records, mut foreign, mut garbage) = (0, 0, 0);
+        for input in &inputs {
+            for complete in [true, false] {
+                let old = kind(&classify_with_value(input, complete));
+                let new = kind(&classify(input, complete));
+                assert_eq!(
+                    old,
+                    new,
+                    "{}",
+                    String::from_utf8_lossy(&input[..input.len().min(200)])
+                );
+                match new.0 {
+                    0 => records += 1,
+                    1 => foreign += 1,
+                    _ => garbage += 1,
+                }
+            }
+        }
+        assert!(inputs.len() > 600, "{}", inputs.len());
+        assert!(
+            records > 3 && foreign > 10 && garbage > 300,
+            "{records} {foreign} {garbage}"
+        );
     }
 }

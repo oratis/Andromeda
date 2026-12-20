@@ -105,6 +105,13 @@ pub struct Reservation {
     pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub usage: Usage,
+    /// A model request booked without a price (no price row, or the price
+    /// table off): its `cost_usd_micros` is 0 because no cost is known, not
+    /// because it cost nothing. Counted per hourly bucket as
+    /// `unpriced_requests` (T05 §4.11.4); absent when false, so earlier
+    /// records read as priced (00 §8).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpriced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +296,48 @@ struct DayAcc {
     by_origin: BTreeMap<String, Acc>,
     #[serde(with = "buckets")]
     hours: BTreeMap<BucketKey, Acc>,
+    /// The requests of each bucket booked without a price
+    /// ([`Reservation::unpriced`]); only buckets that have some, and absent
+    /// when none has, so an earlier `aggregates.json` reads as all priced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "counts")]
+    unpriced: BTreeMap<BucketKey, u128>,
+}
+
+mod counts {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::BucketKey;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Count {
+        key: BucketKey,
+        requests: u128,
+    }
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<BucketKey, u128>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        map.iter()
+            .map(|(key, requests)| Count {
+                key: key.clone(),
+                requests: *requests,
+            })
+            .collect::<Vec<_>>()
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<BucketKey, u128>, D::Error> {
+        Ok(Vec::<Count>::deserialize(d)?
+            .into_iter()
+            .map(|c| (c.key, c.requests))
+            .collect())
+    }
 }
 
 /// One day's totals.
@@ -302,6 +351,9 @@ pub struct DayTotals {
     pub by_origin: BTreeMap<String, Usage>,
     pub by_source: BTreeMap<Source, Usage>,
     pub hours: BTreeMap<BucketKey, Usage>,
+    /// Of each hourly bucket, the requests booked without a price (only
+    /// buckets that have some; T05 §4.11.4's `unpriced_requests`).
+    pub unpriced: BTreeMap<BucketKey, u64>,
 }
 
 impl DayAcc {
@@ -331,6 +383,11 @@ impl DayAcc {
                 .hours
                 .iter()
                 .map(|(k, a)| (k.clone(), a.usage()))
+                .collect(),
+            unpriced: self
+                .unpriced
+                .iter()
+                .map(|(k, n)| (k.clone(), sat(*n)))
                 .collect(),
         }
     }
@@ -425,6 +482,18 @@ impl Totals {
             model: what.model.clone(),
             origin: what.origin.clone(),
         };
+        if what.unpriced {
+            let count = day.unpriced.entry(key.clone()).or_default();
+            let requests = u128::from(usage.requests);
+            *count = if add {
+                count.saturating_add(requests)
+            } else {
+                count.saturating_sub(requests)
+            };
+            if *count == 0 {
+                day.unpriced.remove(&key);
+            }
+        }
         let bucket = day.hours.entry(key.clone()).or_default();
         adjust(bucket, usage, add);
         if bucket.is_zero() {
@@ -741,6 +810,111 @@ pub fn open_ledger(dir: &Path, now: DateTime<Utc>) -> Result<OpenedLedger, Usage
         totals,
         snapshot_through,
     })
+}
+
+/// What [`verify_ledger`] found: the files a copy of the ledger takes and
+/// how much of each.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerCheck {
+    /// `aggregates.json`, when there is one.
+    pub snapshot: Option<PathBuf>,
+    /// Each retained day file, oldest first, with its verified length: the
+    /// last may end in a torn record, which that length leaves out.
+    pub files: Vec<(PathBuf, u64)>,
+    /// Records in the files, up to those lengths.
+    pub records: u64,
+    /// The last record's seq and hash (the snapshot's, or genesis, when no
+    /// file has one).
+    pub head: (u64, String),
+    /// The last file ends in a torn record.
+    pub torn_tail: bool,
+}
+
+/// Verify the ledger at `dir` without changing anything (`state export`
+/// and `state import`, T10-18): the snapshot, every retained day file
+/// chained across days (only the last may end in a torn record), and every
+/// record read and replayed with this release's types, as [`open_ledger`]
+/// does. Files an interrupted compaction already folded into the snapshot
+/// are left out, as [`open_ledger`] deletes them. No directory is an empty
+/// ledger.
+///
+/// # Errors
+/// I/O errors, a broken chain, a torn record before the last file's end,
+/// or records that do not parse or add up.
+pub fn verify_ledger(dir: &Path) -> Result<LedgerCheck, UsageError> {
+    if !dir.exists() {
+        return Ok(LedgerCheck {
+            head: (0, ChainStart::genesis().prev),
+            ..LedgerCheck::default()
+        });
+    }
+    let snapshot = read_snapshot(dir)?;
+    let mut totals = seeded(snapshot.as_ref());
+    let carried: Vec<Reservation> = totals
+        .open
+        .values()
+        .map(|o| o.reservation.clone())
+        .collect();
+    for what in &carried {
+        totals.charge_parties(what, &what.usage, true);
+    }
+    let lent: Vec<Allocation> = totals.held.values().cloned().collect();
+    for a in &lent {
+        totals.charge_holder(a, &a.usage, true);
+    }
+    let mut start = snapshot
+        .as_ref()
+        .map_or_else(ChainStart::genesis, |s| ChainStart {
+            first_seq: s.through_seq + 1,
+            prev: s.through_hash.clone(),
+        });
+    let through = start.first_seq - 1;
+    let mut files = ledger_files(dir)?;
+    if snapshot.is_some() {
+        while files.len() > 1 {
+            let last = read_lines(&files[0].1)?.last().map(|(l, _)| l.seq);
+            if last.is_none_or(|seq| seq > through) {
+                break;
+            }
+            files.remove(0);
+        }
+    }
+    let mut check = LedgerCheck {
+        snapshot: snapshot.as_ref().map(|_| dir.join(AGGREGATES)),
+        head: (start.first_seq - 1, start.prev.clone()),
+        ..LedgerCheck::default()
+    };
+    let count = files.len();
+    for (i, (_, path)) in files.into_iter().enumerate() {
+        let (head, recovery) = chain::verify(&path, &start, valid_line)?;
+        if recovery != Recovery::Clean {
+            if i + 1 < count {
+                return Err(UsageError::Corrupt(format!(
+                    "{} ends in a torn record",
+                    path.display()
+                )));
+            }
+            check.torn_tail = true;
+        }
+        let bytes = fs::read(&path).map_err(io(&path))?;
+        let verified = usize::try_from(head.offset)
+            .ok()
+            .and_then(|end| bytes.get(..end))
+            .ok_or_else(|| UsageError::Corrupt(format!("{} shrank", path.display())))?;
+        for l in verified.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let line: Line = serde_json::from_slice(l)
+                .map_err(|e| UsageError::Corrupt(format!("{}: {e}", path.display())))?;
+            totals.apply(&line.rec, line.ts)?;
+            check.records += 1;
+        }
+        check.files.push((path, head.offset));
+        check.head = (head.seq, head.hash.clone());
+        start = ChainStart {
+            first_seq: head.seq + 1,
+            prev: head.hash,
+        };
+    }
+    Ok(check)
 }
 
 struct Inner {

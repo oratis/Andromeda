@@ -38,7 +38,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
-use andromeda_core::{ApprovalId, ChangeId, GenerationId, Principal, SessionId};
+use andromeda_core::{ApprovalId, ChangeId, GenerationId, Principal, Ring, SessionId};
 use andromeda_harness::change::{Operation, Preview, Proposal, Submitter, Validation};
 use andromeda_harness::store::Digest;
 use andromeda_runtime::sessions::{PortFuture, Requested};
@@ -243,12 +243,17 @@ pub struct Judgement {
 /// with its taint; an operator untainted, a person present (T02 §4.10
 /// row 3); the kernel's own changes (drift reverts) as tainted.
 pub trait ChangeJudge: Send + Sync + 'static {
+    /// `validation` is the T08-6 report the change passed: required, so
+    /// what T02 reads from it (V5's `removes_default_route`) is never
+    /// judged without it (ADR 0007).
+    ///
     /// # Errors
     /// T02 or the session service is unavailable.
     fn judge<'a>(
         &'a self,
         change: ChangeId,
         proposal: &'a Proposal,
+        validation: &'a Validation,
     ) -> PortFuture<'a, Result<Judgement, String>>;
 }
 
@@ -359,6 +364,26 @@ pub struct Activated {
     pub previous: GenerationId,
 }
 
+/// The reason a rejected change records as its `result` (#386 review): the
+/// last one whose registered effect is a denial, the code that decided
+/// (T02 lists a verdict's other reasons, e.g. `needs_confirmation`, after
+/// it); otherwise the last that is not an approval detail
+/// (`ReasonCode::detail`, which never decides).
+fn deciding(reasons: &[Reason]) -> Option<&Reason> {
+    use andromeda_policy::ReasonCode;
+    let code = |r: &Reason| ReasonCode::from_code(&r.code);
+    reasons
+        .iter()
+        .rev()
+        .find(|r| code(r).is_some_and(|c| c.effect() == andromeda_core::Effect::Deny))
+        .or_else(|| {
+            reasons
+                .iter()
+                .rev()
+                .find(|r| code(r).is_none_or(|c| !c.detail()))
+        })
+}
+
 /// T08-8 refused or failed; `code` is `ApplyError::code()`, or one of
 /// T08-9's: [`VERIFICATION_FAILED`] (rolled back), [`VERIFICATION_UNRECOVERED`]
 /// (current, unverified), or [`APPLY_NOT_WIRED`] and
@@ -396,6 +421,18 @@ pub const APPLY_NOT_WIRED: &str = "not_wired";
 /// (before steps 13 and 14): 503 `apply_unavailable` with this
 /// `details.reason`, the change `approved`, to retry.
 pub const COMPONENTS_NOT_READY: &str = "components_not_ready";
+
+/// The start's verification of the current generation (T04 §4.3 step 8,
+/// after steps 13 and 14) is in flight: it holds no journal, so nothing
+/// else may activate until it is done (coordinator, 2026-12-14, #467).
+/// 409 `generation_conflict` with this `details.reason`; nothing moved, the
+/// change stays `approved`, its approval unused, to retry.
+pub const START_VERIFICATION_PENDING: &str = "start_verification_pending";
+
+/// An unverified `applied` record's `result.reason` once another activation
+/// superseded its generation during the start's verification
+/// ([`ChangeService::superseded_at_start`]).
+pub const SUPERSEDED_AT_START: &str = "superseded_at_start";
 
 /// What step 8's recovery (#345) found for a change a crash left being
 /// applied ([`ChangeService::recovered`]). The variants and fields are
@@ -442,6 +479,32 @@ pub trait Applier: Send + Sync + 'static {
         change: &'a ApprovedChange,
         now: DateTime<Utc>,
     ) -> PortFuture<'a, Result<Activated, ApplyFailure>>;
+
+    /// `POST /v2/generations/rollback` for `by` (T08 §4.10): generation
+    /// `to`'s content current again as a new generation (T08-11's
+    /// `rollback`), recorded and settled as an apply is, answered the
+    /// same way. One that cannot (the slot's default) refuses with
+    /// [`APPLY_NOT_WIRED`], nothing changed.
+    ///
+    /// # Errors
+    /// See [`ApplyFailure`]; T08-11's own refusals by their codes
+    /// (`generation_unknown`, `nothing_to_roll_back`, `recovery_pending`,
+    /// …).
+    fn roll_back(
+        &self,
+        to: GenerationId,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> PortFuture<'_, Result<Activated, ApplyFailure>> {
+        let _ = (to, by, now);
+        Box::pin(async {
+            Err(ApplyFailure {
+                code: APPLY_NOT_WIRED.into(),
+                message: "rolling back is not wired in this build".into(),
+                activated: None,
+            })
+        })
+    }
 }
 
 /// Why a change operation was refused.
@@ -491,9 +554,16 @@ impl ChangeError {
             Self::DigestMismatch => (409, "approval_digest_mismatch"),
             Self::Forbidden => (403, "forbidden"),
             Self::Apply { code, .. } => match code.as_str() {
-                "generation_conflict" | "drift_pending" | "approval_digest_mismatch" => {
-                    (409, code.as_str())
-                }
+                // `recovery_pending`: another activation's journal is
+                // pending (it is settling, or was interrupted); nothing
+                // moved, the change stays `approved`, to retry (00 §4.4).
+                "generation_conflict"
+                | "drift_pending"
+                | "recovery_pending"
+                | "approval_digest_mismatch" => (409, code.as_str()),
+                // Not superseded (no generation moved): a short window at
+                // the start, to retry (coordinator, 2026-12-14).
+                START_VERIFICATION_PENDING => (409, "generation_conflict"),
                 "package_failed" => (422, code.as_str()),
                 // The verification failed: rolled back, like a change that
                 // does not pass its checks (00 §4.4).
@@ -521,6 +591,114 @@ const fn proposer(p: &Proposal) -> Principal {
         Submitter::Harness => Principal::Harness,
         Submitter::Operator => Principal::Operator,
         Submitter::System => Principal::Kernel,
+    }
+}
+
+/// The most paths a `change.refused` record lists; `paths_count` gives
+/// how many the request named (release item 53).
+pub const REFUSED_PATHS: usize = 8;
+
+/// The most characters of each path a `change.refused` record lists,
+/// counted after escaping; a longer one ends in `…`.
+pub const REFUSED_PATH_CHARS: usize = 256;
+
+/// A parsed change request refused before it became a change (T08 §4.5,
+/// release item 53): what its `change.refused` record says. No content,
+/// and no digest of any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub proposer: Submitter,
+    /// The harness's own open session it proposed in; `None` for an
+    /// operator, the kernel, or a harness that named no session of its own.
+    pub session: Option<SessionId>,
+    /// That session's taint; `false` for an operator, `true` for the
+    /// kernel's own proposals (they count as tainted, T02 §4.10), `None`
+    /// when it is not known (no session of its own, or it could not be read).
+    pub tainted: Option<bool>,
+    /// The refusal's code (T08 §4.7, 00 §4.4), as a plain string.
+    pub code: String,
+    /// The ring of the refused path: Ring 0 for `ring0_immutable`.
+    pub ring: Option<Ring>,
+    /// Every path the request named, `<domain>:<path>`, the refused one first
+    /// when the refusal names it; listed escaped and capped.
+    pub paths: Vec<String>,
+    /// A refused `rollback_to`'s target (it names no paths): the record's
+    /// `generation`.
+    pub rollback_to: Option<GenerationId>,
+}
+
+/// One character as a listed path shows it: a backslash doubled; a
+/// control character escaped (`\n`, `\u{1b}`); a character that reorders
+/// or breaks the line a person reads it on (the bidi embeddings, overrides
+/// and isolates U+202A–U+202E and U+2066–U+2069, the line and paragraph
+/// separators U+2028 and U+2029) as `\u{…}`; anything else as itself.
+fn listed_char(c: char) -> String {
+    match c {
+        '\\' => "\\\\".to_owned(),
+        c if c.is_control() => c.escape_default().collect(),
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' => {
+            c.escape_unicode().collect()
+        }
+        c => c.to_string(),
+    }
+}
+
+/// A path as a `change.refused` record lists it, each character as
+/// [`listed_char`] shows it, at most [`REFUSED_PATH_CHARS`] characters: a
+/// longer one is cut between escapes, never inside one, and ends in `…`.
+fn listed_path(path: &str) -> String {
+    let units: Vec<String> = path.chars().map(listed_char).collect();
+    if units.iter().map(|u| u.chars().count()).sum::<usize>() <= REFUSED_PATH_CHARS {
+        return units.concat();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for unit in units {
+        let n = unit.chars().count();
+        if used + n > REFUSED_PATH_CHARS - 1 {
+            break;
+        }
+        out.push_str(&unit);
+        used += n;
+    }
+    out.push('…');
+    out
+}
+
+/// `change.refused`: who proposed, in which session, whether it was
+/// tainted, the code, the ring of a Ring 0 path, and the paths (at most
+/// [`REFUSED_PATHS`], with the true count). Its principal is the
+/// proposer's and its session the proposer's own; no call ID reaches
+/// `POST /v2/changes`, so it has none.
+fn refused_entry(r: &Refusal) -> AuditEntry {
+    let principal = match r.proposer {
+        Submitter::Harness => Principal::Harness,
+        Submitter::Operator => Principal::Operator,
+        Submitter::System => Principal::Kernel,
+    };
+    let paths: Vec<String> = r
+        .paths
+        .iter()
+        .take(REFUSED_PATHS)
+        .map(|p| listed_path(p))
+        .collect();
+    AuditEntry {
+        kind: "change.refused",
+        principal,
+        session: r.session,
+        call: None,
+        change: None,
+        generation: r.rollback_to,
+        summary: format!("change refused: {}", listed_path(&r.code)),
+        data: json!({
+            "proposer": r.proposer,
+            "session": r.session,
+            "tainted": r.tainted,
+            "code": r.code,
+            "paths_count": r.paths.len(),
+            "ring": r.ring,
+            "paths": paths,
+        }),
     }
 }
 
@@ -561,8 +739,9 @@ fn proposed_entry(rec: &ChangeRecord, validation: &Validation) -> AuditEntry {
     }
 }
 
-/// The record of a move into a final state. 00 §7 registers four change
-/// kinds, so `superseded` and `rolled_back` are `change.rejected` too, and
+/// The record of a move into a final state. 00 §7 registers four kinds for
+/// a change's life (`change.refused` is for a request that never became
+/// one), so `superseded` and `rolled_back` are `change.rejected` too, and
 /// `data.state` says which. `by` is who asked (a withdrawal, an apply);
 /// otherwise the kernel ended the change.
 fn final_entry(
@@ -769,6 +948,21 @@ impl ChangeService {
         self
     }
 
+    /// `change.refused` for a proposal refused before it was recorded
+    /// (T08 §4.5, release item 53): written synced, before the refusal is
+    /// answered. One per refused request.
+    ///
+    /// # Errors
+    /// [`ChangeError::Unavailable`] when the audit log refuses it: the
+    /// answer is then 503, never the refusal.
+    pub async fn refused(&self, refusal: &Refusal) -> Result<(), ChangeError> {
+        self.audit
+            .record(refused_entry(refusal))
+            .await
+            .map(|_| ())
+            .map_err(unavailable)
+    }
+
     /// Whether a new change may be staged now, asked before T08-5 writes
     /// its content (T08 §4.12, §4.14): fewer than [`MAX_PENDING`] waiting,
     /// and the content kept of finished changes that did not take effect
@@ -934,7 +1128,7 @@ impl ChangeService {
             return self.end(rec, ChangeState::Rejected, None, now).await;
         }
         let mut rec = self.advance(rec, ChangeState::Validated, now)?;
-        let judged = match self.judge.judge(id, &rec.proposal).await {
+        let judged = match self.judge.judge(id, &rec.proposal, validation).await {
             Ok(j) => j,
             Err(e) => return Err(self.give_up(rec, "policy_unavailable", e, now).await),
         };
@@ -962,6 +1156,13 @@ impl ChangeService {
                         ChangeState::AwaitingApproval
                     }
                     Requested::Refused { code, message } => {
+                        // The approval details are for the person who
+                        // would approve (T02 §4.5): a request the broker
+                        // refused has none, so they leave the reasons as
+                        // they do for a denied change.
+                        decision.reasons.retain(|r| {
+                            r.code != andromeda_policy::ReasonCode::ToolProgramExposed.as_str()
+                        });
                         decision.reasons.push(Reason {
                             code: code.as_str().to_owned(),
                             message,
@@ -972,10 +1173,8 @@ impl ChangeService {
             }
         };
         if next == ChangeState::Rejected {
-            rec.result = decision
-                .reasons
-                .last()
-                .map(|r| json!({"code": r.code, "message": r.message}));
+            rec.result =
+                deciding(&decision.reasons).map(|r| json!({"code": r.code, "message": r.message}));
             rec.decision = Some(decision);
             return self.end(rec, next, None, now).await;
         }
@@ -1491,6 +1690,33 @@ impl ChangeService {
         self.book.store(rec).map(Some)
     }
 
+    /// An `applied` record marked `verified: false` whose generation another
+    /// activation superseded during the start's verification (coordinator,
+    /// 2026-12-14, #467): its `result` keeps `verified: false` and gains
+    /// `reason: "superseded_at_start"`, so it is not taken for a failure.
+    /// Any other record is left as it is: `Ok(None)`.
+    ///
+    /// # Errors
+    /// The record could not be stored.
+    pub async fn superseded_at_start(
+        &self,
+        change: ChangeId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ChangeRecord>, ChangeError> {
+        let _w = self.writes.lock().await;
+        let Some(mut rec) = self.get(change) else {
+            return Ok(None);
+        };
+        if !unverified_applied(&rec) {
+            return Ok(None);
+        }
+        if let Some(result) = rec.result.as_mut().and_then(Value::as_object_mut) {
+            result.insert("reason".into(), json!(SUPERSEDED_AT_START));
+        }
+        rec.updated_at = now;
+        self.book.store(rec).map(Some)
+    }
+
     /// An `applied` record marked `verified: false` whose generation a
     /// start rolled back (step 8's `failed_current`, T04-12's person's
     /// item, coordinator 2026-12-13): `rolled_back`, its `result` keeping
@@ -1587,7 +1813,8 @@ impl ChangeService {
     }
 
     /// T08-8 refused or failed: nothing it made is active. One that
-    /// changed nothing (`drift_pending`, an internal error) leaves the
+    /// changed nothing (`drift_pending`, [`START_VERIFICATION_PENDING`], an
+    /// internal error) leaves the
     /// change `approved` to retry, its item unused; `generation_conflict`
     /// supersedes it (its item cancelled, `change_superseded`) and
     /// `package_failed` rolls it back. A rollback used the approval (the
@@ -1700,5 +1927,49 @@ impl ChangeService {
             crate::approvals::sync_dir(&self.book.dir).map_err(unavailable)?;
         }
         Ok(gone)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #484 review: a listed path shows a backslash doubled, control
+    /// characters escaped, and the bidi controls and line separators that
+    /// would reorder or break what a person reads as `\u{…}`.
+    #[test]
+    fn a_listed_path_escapes_what_could_mislead_a_reader() {
+        for (path, want) in [
+            ("a\\b", "a\\\\b"),
+            ("a\nb", "a\\nb"),
+            ("a\u{1}b", "a\\u{1}b"),
+            ("a\u{7f}b", "a\\u{7f}b"),
+            ("a\u{202a}b", "a\\u{202a}b"),
+            ("a\u{202e}b", "a\\u{202e}b"),
+            ("a\u{2066}b", "a\\u{2066}b"),
+            ("a\u{2069}b", "a\\u{2069}b"),
+            ("a\u{2028}b", "a\\u{2028}b"),
+            ("a\u{2029}b", "a\\u{2029}b"),
+            ("plain/é.toml", "plain/é.toml"),
+        ] {
+            assert_eq!(listed_path(path), want, "{path:?}");
+        }
+    }
+
+    /// The cut falls between escapes: one that would straddle the cap is
+    /// left out whole, one that fits is kept whole, and nothing listed is
+    /// longer than [`REFUSED_PATH_CHARS`].
+    #[test]
+    fn the_cut_never_splits_an_escape() {
+        let a = |n: usize| "a".repeat(n);
+        let straddles = format!("{}\u{1}{}", a(252), "b".repeat(10));
+        assert_eq!(listed_path(&straddles), format!("{}…", a(252)));
+        let fits = format!("{}\u{1}{}", a(250), "b".repeat(10));
+        assert_eq!(listed_path(&fits), format!("{}\\u{{1}}…", a(250)));
+        let exact = a(REFUSED_PATH_CHARS);
+        assert_eq!(listed_path(&exact), exact, "at the cap: not cut");
+        for path in [straddles, fits, a(1000)] {
+            assert!(listed_path(&path).chars().count() <= REFUSED_PATH_CHARS);
+        }
     }
 }

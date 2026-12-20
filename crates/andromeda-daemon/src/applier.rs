@@ -27,7 +27,10 @@
 //! - T08-8 refused (`drift_pending`, `generation_conflict`, …): its code,
 //!   nothing switched;
 //! - before steps 13 and 14 have parts to reload ([`PartsCell`] empty):
-//!   [`COMPONENTS_NOT_READY`], the change still `approved`.
+//!   [`COMPONENTS_NOT_READY`], the change still `approved`;
+//! - while the start's verification runs ([`PartsCell::start_verifying`]):
+//!   [`START_VERIFICATION_PENDING`] (409 `generation_conflict`), nothing
+//!   moved, the change still `approved` (coordinator, 2026-12-14, #467).
 //!
 //! **Packages:** T08-10's package step runs through the executor
 //! (`crate::packages::ExecPackages`). Only without an executor service is a
@@ -38,9 +41,10 @@
 //! rollback could not undo what a package step installed.
 
 use std::os::unix::fs::MetadataExt as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use andromeda_core::{Paths, Principal};
+use andromeda_core::{GenerationId, Paths, Principal};
 use andromeda_harness::apply::{self, Applied, ApplyLayout, Groups, NoPackages, PackageStep};
 use andromeda_harness::change::Proposal;
 use andromeda_harness::store::{Domain, GenerationStore};
@@ -52,18 +56,23 @@ use serde_json::json;
 use crate::activation::{self, Parts, Settle, Settled};
 use crate::changes::{
     APPLY_NOT_WIRED, Activated, Applier, ApplyFailure, ApprovedChange, COMPONENTS_NOT_READY,
-    VERIFICATION_FAILED, VERIFICATION_UNRECOVERED,
+    START_VERIFICATION_PENDING, VERIFICATION_FAILED, VERIFICATION_UNRECOVERED,
 };
 
 /// The parts an activation reloads, once `serve` has them (steps 13 and
-/// 14; `Booted::set_parts`). Shared between the kernel and its applier.
+/// 14; `Booted::set_parts`), and whether the start's verification is in
+/// flight. Shared between the kernel and its applier.
 #[derive(Clone, Default)]
-pub struct PartsCell(Arc<RwLock<Option<Arc<dyn Parts>>>>);
+pub struct PartsCell {
+    parts: Arc<RwLock<Option<Arc<dyn Parts>>>>,
+    start_verifying: Arc<AtomicBool>,
+}
 
 impl std::fmt::Debug for PartsCell {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PartsCell")
             .field("ready", &self.get().is_some())
+            .field("start_verifying", &self.start_verification_pending())
             .finish()
     }
 }
@@ -71,14 +80,43 @@ impl std::fmt::Debug for PartsCell {
 impl PartsCell {
     /// From now on, applies reload and verify through `parts`.
     pub fn set(&self, parts: Arc<dyn Parts>) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(parts);
+        *self.parts.write().unwrap_or_else(PoisonError::into_inner) = Some(parts);
     }
 
     fn get(&self) -> Option<Arc<dyn Parts>> {
-        self.0
+        self.parts
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The start's verification begins (`Booted::verify_at_start`, before
+    /// the listeners serve): until the guard is dropped, with the
+    /// verification's task however it ends, applies answer
+    /// [`START_VERIFICATION_PENDING`]. It holds no journal, so this is what
+    /// keeps an operator's apply or rollback out meanwhile (coordinator,
+    /// 2026-12-14, #467).
+    #[must_use]
+    pub fn start_verifying(&self) -> StartVerifying {
+        self.start_verifying.store(true, Ordering::SeqCst);
+        StartVerifying(Arc::clone(&self.start_verifying))
+    }
+
+    /// Whether the start's verification is in flight.
+    #[must_use]
+    pub fn start_verification_pending(&self) -> bool {
+        self.start_verifying.load(Ordering::SeqCst)
+    }
+}
+
+/// While held, the start's verification is in flight
+/// ([`PartsCell::start_verifying`]).
+#[derive(Debug)]
+pub struct StartVerifying(Arc<AtomicBool>);
+
+impl Drop for StartVerifying {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -108,6 +146,19 @@ impl KernelApplier {
         }
     }
 
+    /// [`START_VERIFICATION_PENDING`] while the start's verification runs:
+    /// nothing may activate then, an apply or a rollback alike.
+    fn refuse_while_start_verifies(&self) -> Result<(), ApplyFailure> {
+        if self.parts.start_verification_pending() {
+            return Err(failure(
+                START_VERIFICATION_PENDING,
+                "the current generation's verification at the start is running: nothing \
+                 activates until it is done; apply it again shortly",
+            ));
+        }
+        Ok(())
+    }
+
     async fn run(
         &self,
         change: &ApprovedChange,
@@ -120,6 +171,7 @@ impl KernelApplier {
                  and 14): apply it again once the kernel serves",
             ));
         };
+        self.refuse_while_start_verifies()?;
         if self.packages.is_none() && touches_packages(change.proposal()) {
             return Err(failure(
                 APPLY_NOT_WIRED,
@@ -130,10 +182,7 @@ impl KernelApplier {
         let store = GenerationStore::open(&self.paths.generations_dir())
             .map_err(|e| failure("internal", format!("the generation store: {e}")))?;
         let layout = layout(&self.paths)?;
-        let packages: Arc<dyn PackageStep + Send + Sync> = match &self.packages {
-            Some(step) => Arc::clone(step) as Arc<dyn PackageStep + Send + Sync>,
-            None => Arc::new(NoPackages),
-        };
+        let packages = self.package_step();
         let applied = {
             let (store, layout, packages) = (store.clone(), layout.clone(), Arc::clone(&packages));
             let (id, proposal, digest, tainted) = (
@@ -171,6 +220,97 @@ impl KernelApplier {
             })?
             .map_err(|e| failure(e.code(), e.to_string()))?
         };
+        let event = activated_event(change, &applied);
+        self.settle_activation(&*parts, store, layout, packages, &applied, event, now)
+            .await
+    }
+
+    /// T08-10's package step over the executor, or none.
+    fn package_step(&self) -> Arc<dyn PackageStep + Send + Sync> {
+        match &self.packages {
+            Some(step) => Arc::clone(step) as Arc<dyn PackageStep + Send + Sync>,
+            None => Arc::new(NoPackages),
+        }
+    }
+
+    /// `POST /v2/generations/rollback` (T08 §4.10): T08-11's `rollback`
+    /// (generation N+1 with `to`'s overlay, proposed by `by`, the package
+    /// step included), then the same tail as an apply: `generation.activated`
+    /// (`source: "rollback"`), settle (reload, verify, acknowledge; a
+    /// rollback whose verification fails is rolled back in turn), and the
+    /// same answers.
+    async fn rollback(
+        &self,
+        to: GenerationId,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> Result<Activated, ApplyFailure> {
+        let Some(parts) = self.parts.get() else {
+            return Err(failure(
+                COMPONENTS_NOT_READY,
+                "the kernel's parts an activation reloads are not up yet (startup steps 13 \
+                 and 14): roll back again once the kernel serves",
+            ));
+        };
+        // The start's verification holds no journal: nothing activates
+        // meanwhile, a rollback no more than an apply (#467).
+        self.refuse_while_start_verifies()?;
+        // The endpoint table admits only a person (00 §4.3); anyone else
+        // here is a wiring error, refused before anything moves.
+        let proposer = match by {
+            Principal::Operator => "operator",
+            Principal::Host => "host",
+            Principal::Harness | Principal::Tool | Principal::Kernel | Principal::Viewer => {
+                return Err(failure(
+                    "internal",
+                    "a rollback is a person's: the operator's or the host's",
+                ));
+            }
+        };
+        let store = GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| failure("internal", format!("the generation store: {e}")))?;
+        let layout = layout(&self.paths)?;
+        let packages = self.package_step();
+        let applied = {
+            let (store, layout, packages) = (store.clone(), layout.clone(), Arc::clone(&packages));
+            tokio::task::spawn_blocking(move || {
+                apply::rollback(
+                    &store,
+                    &layout,
+                    &apply::Rollback { to, proposer, now },
+                    &*packages,
+                )
+            })
+            .await
+            // As for an apply: whether it switched is unknown, never "not
+            // rolled back" (ADR 0007).
+            .map_err(|e| ApplyFailure {
+                code: VERIFICATION_UNRECOVERED.into(),
+                message: format!(
+                    "the rollback did not finish ({e}): whether it switched is unknown"
+                ),
+                activated: None,
+            })?
+            .map_err(|e| failure(e.code(), e.to_string()))?
+        };
+        let event = rollback_event(to, by, &applied);
+        self.settle_activation(&*parts, store, layout, packages, &applied, event, now)
+            .await
+    }
+
+    /// What follows the switch, for an apply and a rollback alike:
+    /// `event` (`generation.activated`) recorded, then T04-11's settle.
+    #[allow(clippy::too_many_arguments)] // one activation's parts
+    async fn settle_activation(
+        &self,
+        parts: &dyn Parts,
+        store: GenerationStore,
+        layout: ApplyLayout,
+        packages: Arc<dyn PackageStep + Send + Sync>,
+        applied: &Applied,
+        event: AuditEvent,
+        now: DateTime<Utc>,
+    ) -> Result<Activated, ApplyFailure> {
         let activated = Activated {
             generation: applied.generation,
             previous: applied.previous,
@@ -181,9 +321,9 @@ impl KernelApplier {
         // acknowledge the journal and lose the record for good: the journal
         // stays for step 8's recovery to record it, and the context names
         // the generation, which is current (#378 re-review).
-        let mut recorded = record_activated(&self.audit, change, &applied, now).await;
+        let mut recorded = record(&self.audit, event.clone(), now).await;
         if recorded.is_err() {
-            recorded = record_activated(&self.audit, change, &applied, now).await;
+            recorded = record(&self.audit, event, now).await;
         }
         if let Err(e) = recorded {
             tracing::error!(generation = %applied.generation, error = %e, "generation.activated could not be recorded: the journal stays for the next start");
@@ -212,8 +352,8 @@ impl KernelApplier {
                 .as_ref()
                 .is_some_and(|(_, run)| deferred_apt(run)),
         };
-        let settled = activation::settle(&settle, &*parts, &applied, now).await;
-        answer(settled, activated, &*parts)
+        let settled = activation::settle(&settle, parts, applied, now).await;
+        answer(settled, activated, parts)
     }
 }
 
@@ -310,6 +450,15 @@ impl Applier for KernelApplier {
     ) -> PortFuture<'a, Result<Activated, ApplyFailure>> {
         Box::pin(self.run(change, now))
     }
+
+    fn roll_back(
+        &self,
+        to: GenerationId,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> PortFuture<'_, Result<Activated, ApplyFailure>> {
+        Box::pin(self.rollback(to, by, now))
+    }
 }
 
 fn failure(code: &str, message: impl Into<String>) -> ApplyFailure {
@@ -366,12 +515,37 @@ fn layout(paths: &Paths) -> Result<ApplyLayout, ApplyFailure> {
 
 /// `generation.activated` for an applied change, with the approval it used
 /// (T08 §4.7 part 1: written before `acknowledge`).
-async fn record_activated(
-    audit: &AuditLog,
-    change: &ApprovedChange,
-    applied: &Applied,
-    now: DateTime<Utc>,
-) -> Result<u64, String> {
+/// Append `event`, synced.
+async fn record(audit: &AuditLog, event: AuditEvent, now: DateTime<Utc>) -> Result<u64, String> {
+    audit
+        .append(event, Durability::Sync, now)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// `generation.activated` for a person's rollback to `to` (T08 §4.10).
+fn rollback_event(to: GenerationId, by: Principal, applied: &Applied) -> AuditEvent {
+    let generation = applied.generation;
+    let mut event = AuditEvent::new(
+        "generation.activated",
+        Principal::Kernel,
+        format!("generation {generation}: rolled back to generation {to}"),
+    );
+    event.generation = Some(generation);
+    event.data = json!({
+        "generation": generation,
+        "previous": applied.previous,
+        "source": "rollback",
+        "to": to,
+        "by": by,
+        "view": applied.view,
+        "warnings": applied.warnings,
+    });
+    event
+}
+
+/// `generation.activated` for an applied change.
+fn activated_event(change: &ApprovedChange, applied: &Applied) -> AuditEvent {
     let generation = applied.generation;
     let mut event = AuditEvent::new(
         "generation.activated",
@@ -395,10 +569,7 @@ async fn record_activated(
         "view": applied.view,
         "warnings": applied.warnings,
     });
-    audit
-        .append(event, Durability::Sync, now)
-        .await
-        .map_err(|e| e.to_string())
+    event
 }
 
 #[cfg(test)]

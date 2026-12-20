@@ -47,6 +47,7 @@ dependencies = [
  "andromeda-mcp",
  "andromeda-policy",
  "andromeda-runtime",
+ "andromeda-state",
  "axum",
  "chrono",
  "clap",
@@ -256,6 +257,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "andromeda-pax"
+version = "0.1.0"
+
+[[package]]
 name = "andromeda-policy"
 version = "0.1.0"
 dependencies = [
@@ -287,6 +292,26 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "andromeda-state"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "andromeda-harness",
+ "andromeda-lisa",
+ "andromeda-pax",
+ "andromeda-runtime",
+ "andromeda-state",
+ "chrono",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
  "uuid",
 ]
 

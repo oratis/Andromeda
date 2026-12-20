@@ -260,7 +260,17 @@ fn the_socket_comes_from_the_flag_then_the_environment_then_the_default() {
 fn a_socket_without_a_listener_exits_3() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("andromedad.sock");
-    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    // Bound, never listening: refused whoever holds the descriptor. A
+    // listener bound and dropped outlives the drop in a child another test
+    // thread forks before its exec (copied at fork, closed at exec): the
+    // connect is then accepted and closed unanswered (seen once under load).
+    let socket = rustix::net::socket(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        None,
+    )
+    .unwrap();
+    rustix::net::bind(&socket, &rustix::net::SocketAddrUnix::new(&path).unwrap()).unwrap();
     let output = andromeda(&path, &["whoami"]);
     assert_eq!(output.status.code(), Some(3));
     assert!(
