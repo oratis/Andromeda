@@ -1595,6 +1595,27 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::ServicesReady { count } => format!("{count} 个服务就绪"),
         DoctorMsg::ServicesNotReady { services } => format!("未就绪：{}", list(services)),
         DoctorMsg::ServicesFailed { services } => format!("关键服务失败：{}", list(services)),
+        DoctorMsg::SafeModeNeedsPerson {
+            service,
+            from,
+            to,
+            why,
+        } => {
+            let number = |n: &Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let held = service.as_deref().unwrap_or("它扣住的服务");
+            format!(
+                "处于安全模式{}：从第 {} 代回到第 {} 代需要人来决定{}。在线：`andromeda gen rollback {to}`；\
+                 停掉 andromedad 时：`sudo andromeda rescue rollback --to {to}`，再 `sudo andromeda rescue clear-safe-mode`，\
+                 然后启动 andromedad；要在当前代际上重试：`andromeda services restart {held}`",
+                service
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!("（因为 {s}）")),
+                number(from),
+                number(to),
+                why.as_deref().map_or_else(String::new, |why| format!("：{why}")),
+                to = number(to),
+            )
+        }
         DoctorMsg::SafeMode { service } => match service {
             Some(service) => format!("处于安全模式（因 {service}）"),
             None => "处于安全模式".to_owned(),

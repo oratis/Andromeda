@@ -456,6 +456,10 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   为 0 时 `pass`；为 1 时 `warn`（不是 `fail`，其他功能照常），说明从这个 shell 做出的每个批准决定都会被拒（失败关闭），点名常见原因（以 `--security-opt no-new-privileges` 启动的容器，`docker exec` 进来的 shell 会继承；
   从带 `NoNewPrivileges=` 的 systemd 单元里起的终端），并让操作员换一个不带它的 shell 批准；读不到、没有这一行或层数过深时也是 `warn`（“未知”，andromedad 同样拒绝）；只有根本没有 `/proc` 时 `skip`（#318 评审）。CLI 自己从不设置这个标志（`src/privs.rs`；测试见下）；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
+- **安全模式等人决定**（#336 的 `safe_mode.needs_person`，协调方接受 `AskFirst` 的条件）：`/v2/health` 报告回滚到 `good` 要等人时，`services` 一项失败，写明扣住的服务、
+  从第几代回到第几代、原因（`why`，给 `viewer` 时为 `null` 就不写）与出路：在线 `andromeda gen rollback <N>`；停掉守护进程时 `sudo andromeda rescue rollback --to <N>`，
+  再 `sudo andromeda rescue clear-safe-mode` 后启动（回滚之后标记不再提供回滚，不清除就一直扣着）；要在当前代际上重试则 `andromeda services restart <服务>`。
+  这些命令按 F07 §3.3 与本文的描述点名，尚未全部实现。没有这个字段的守护进程照旧只报“处于安全模式”。单元测试 `safe_mode_waiting_for_a_person_says_what_to_do`。
 - **`--footprint`**（T10-14，F06 §3.10，[`cmd/footprint.rs`](../../../crates/andromeda-cli/src/cmd/footprint.rs)）：预算读镜像里的 `budgets.toml`（`Paths::footprint_budgets`），`--budgets <PATH>` 可以换一份（须与 `--footprint` 同用；F06 没有这个参数，测试和开发时用）。
   profile 与形态取 `health.image`（没有时按 `cli`、`container`）。预算文件按 schema 1 严格解析：嵌套表不认识的键、缺 `settle_seconds`、非有限或为负的预算一律拒绝（预算读不到，#285 评审后）。
   先判断空闲：运行时间不到 `settle_seconds` 为 `settling`；`GET /v2/services` 的 `tool` 组有进程、`GET /v2/audit` 最近 60 秒有 `model.request` 为不空闲；
