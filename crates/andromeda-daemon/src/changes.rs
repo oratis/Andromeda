@@ -47,7 +47,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::approvals::{
-    ApprovalAudit, ApprovalBroker, AuditEntry, ChangeApprovalRequest, State as ItemState, Unsynced,
+    ApprovalAudit, ApprovalBroker, AuditEntry, ChangeApprovalRequest, ChangeFollower,
+    State as ItemState, Unsynced,
 };
 
 /// The record's file inside `kernel/changes/<id>/` (T08-8 keeps
@@ -141,6 +142,19 @@ impl ChangeState {
     }
 }
 
+/// `applied`, but its generation was never verified (T08-9
+/// `verification_unrecovered`, or recovered at start without a result):
+/// `result.verified` is `false`.
+fn unverified_applied(rec: &ChangeRecord) -> bool {
+    rec.state == ChangeState::Applied
+        && rec
+            .result
+            .as_ref()
+            .and_then(|r| r.get("verified"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+}
+
 /// T02's effect on a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,12 +243,17 @@ pub struct Judgement {
 /// with its taint; an operator untainted, a person present (T02 §4.10
 /// row 3); the kernel's own changes (drift reverts) as tainted.
 pub trait ChangeJudge: Send + Sync + 'static {
+    /// `validation` is the T08-6 report the change passed: required, so
+    /// what T02 reads from it (V5's `removes_default_route`) is never
+    /// judged without it (ADR 0007).
+    ///
     /// # Errors
     /// T02 or the session service is unavailable.
     fn judge<'a>(
         &'a self,
         change: ChangeId,
         proposal: &'a Proposal,
+        validation: &'a Validation,
     ) -> PortFuture<'a, Result<Judgement, String>>;
 }
 
@@ -345,6 +364,26 @@ pub struct Activated {
     pub previous: GenerationId,
 }
 
+/// The reason a rejected change records as its `result` (#386 review): the
+/// last one whose registered effect is a denial, the code that decided
+/// (T02 lists a verdict's other reasons, e.g. `needs_confirmation`, after
+/// it); otherwise the last that is not an approval detail
+/// (`ReasonCode::detail`, which never decides).
+fn deciding(reasons: &[Reason]) -> Option<&Reason> {
+    use andromeda_policy::ReasonCode;
+    let code = |r: &Reason| ReasonCode::from_code(&r.code);
+    reasons
+        .iter()
+        .rev()
+        .find(|r| code(r).is_some_and(|c| c.effect() == andromeda_core::Effect::Deny))
+        .or_else(|| {
+            reasons
+                .iter()
+                .rev()
+                .find(|r| code(r).is_none_or(|c| !c.detail()))
+        })
+}
+
 /// T08-8 refused or failed; `code` is `ApplyError::code()`, or one of
 /// T08-9's: [`VERIFICATION_FAILED`] (rolled back), [`VERIFICATION_UNRECOVERED`]
 /// (current, unverified), or [`APPLY_NOT_WIRED`] and
@@ -369,16 +408,31 @@ pub const VERIFICATION_FAILED: &str = "verification_failed";
 /// `applied`, its `result` marked `verified: false` with the failure.
 pub const VERIFICATION_UNRECOVERED: &str = "verification_unrecovered";
 
-/// No production [`Applier`] in this build (T08-7 part 2, Track B's): an
-/// apply answers 503 `apply_unavailable` with this `details.reason`, and
-/// the change stays `approved`, untouched. A production build never
-/// answers it once Track B's applier is in.
+/// The applier cannot apply the change: there is none ([`Applier::wired`],
+/// the slot's [`crate::change_routes::NotWired`]), or not this part of it
+/// ([`Applier::unwired_part`], then with `details.part`). An apply answers
+/// 503 `apply_unavailable` with this `details.reason`, and the change stays
+/// `approved`, untouched. A production build answers it only for a change
+/// to `packages.toml` (`part: "packages"`) when its executor service could
+/// not open, so there is no package step.
 pub const APPLY_NOT_WIRED: &str = "not_wired";
 
 /// The applier is wired but the kernel's parts it reloads are not up yet
 /// (before steps 13 and 14): 503 `apply_unavailable` with this
 /// `details.reason`, the change `approved`, to retry.
 pub const COMPONENTS_NOT_READY: &str = "components_not_ready";
+
+/// The start's verification of the current generation (T04 §4.3 step 8,
+/// after steps 13 and 14) is in flight: it holds no journal, so nothing
+/// else may activate until it is done (coordinator, 2026-12-14, #467).
+/// 409 `generation_conflict` with this `details.reason`; nothing moved, the
+/// change stays `approved`, its approval unused, to retry.
+pub const START_VERIFICATION_PENDING: &str = "start_verification_pending";
+
+/// An unverified `applied` record's `result.reason` once another activation
+/// superseded its generation during the start's verification
+/// ([`ChangeService::superseded_at_start`]).
+pub const SUPERSEDED_AT_START: &str = "superseded_at_start";
 
 /// What step 8's recovery (#345) found for a change a crash left being
 /// applied ([`ChangeService::recovered`]). The variants and fields are
@@ -410,6 +464,14 @@ pub trait Applier: Send + Sync + 'static {
         true
     }
 
+    /// The part of `proposal` this applier cannot apply yet (`"packages"`),
+    /// asked like [`Applier::wired`] before the change moves: the change
+    /// stays `approved`, untouched, and the apply answers 503
+    /// `apply_unavailable` with `details.part` (coordinator, 2026-12-13).
+    fn unwired_part(&self, _proposal: &Proposal) -> Option<&'static str> {
+        None
+    }
+
     /// # Errors
     /// See [`ApplyFailure`].
     fn apply<'a>(
@@ -417,6 +479,32 @@ pub trait Applier: Send + Sync + 'static {
         change: &'a ApprovedChange,
         now: DateTime<Utc>,
     ) -> PortFuture<'a, Result<Activated, ApplyFailure>>;
+
+    /// `POST /v2/generations/rollback` for `by` (T08 §4.10): generation
+    /// `to`'s content current again as a new generation (T08-11's
+    /// `rollback`), recorded and settled as an apply is, answered the
+    /// same way. One that cannot (the slot's default) refuses with
+    /// [`APPLY_NOT_WIRED`], nothing changed.
+    ///
+    /// # Errors
+    /// See [`ApplyFailure`]; T08-11's own refusals by their codes
+    /// (`generation_unknown`, `nothing_to_roll_back`, `recovery_pending`,
+    /// …).
+    fn roll_back(
+        &self,
+        to: GenerationId,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> PortFuture<'_, Result<Activated, ApplyFailure>> {
+        let _ = (to, by, now);
+        Box::pin(async {
+            Err(ApplyFailure {
+                code: APPLY_NOT_WIRED.into(),
+                message: "rolling back is not wired in this build".into(),
+                activated: None,
+            })
+        })
+    }
 }
 
 /// Why a change operation was refused.
@@ -442,6 +530,10 @@ pub enum ChangeError {
     Forbidden,
     #[error("apply failed ({code}): {message}")]
     Apply { code: String, message: String },
+    /// The applier cannot apply this part of the change yet
+    /// ([`Applier::unwired_part`]): `not_wired` with the part.
+    #[error("applying a change to its {0} is not wired in this build: it stays approved")]
+    PartNotWired(&'static str),
     /// The kernel's own inputs disagree (an unsealed proposal, a preview
     /// of other content); nothing was recorded.
     #[error("internal error: {0}")]
@@ -462,9 +554,16 @@ impl ChangeError {
             Self::DigestMismatch => (409, "approval_digest_mismatch"),
             Self::Forbidden => (403, "forbidden"),
             Self::Apply { code, .. } => match code.as_str() {
-                "generation_conflict" | "drift_pending" | "approval_digest_mismatch" => {
-                    (409, code.as_str())
-                }
+                // `recovery_pending`: another activation's journal is
+                // pending (it is settling, or was interrupted); nothing
+                // moved, the change stays `approved`, to retry (00 §4.4).
+                "generation_conflict"
+                | "drift_pending"
+                | "recovery_pending"
+                | "approval_digest_mismatch" => (409, code.as_str()),
+                // Not superseded (no generation moved): a short window at
+                // the start, to retry (coordinator, 2026-12-14).
+                START_VERIFICATION_PENDING => (409, "generation_conflict"),
                 "package_failed" => (422, code.as_str()),
                 // The verification failed: rolled back, like a change that
                 // does not pass its checks (00 §4.4).
@@ -475,6 +574,7 @@ impl ChangeError {
                 APPLY_NOT_WIRED | COMPONENTS_NOT_READY => (503, "apply_unavailable"),
                 _ => (500, "internal_error"),
             },
+            Self::PartNotWired(_) => (503, "apply_unavailable"),
             Self::Internal(_) => (500, "internal_error"),
             Self::Unavailable(_) => (503, "storage_unavailable"),
         }
@@ -668,6 +768,21 @@ impl std::fmt::Debug for ChangeService {
         f.debug_struct("ChangeService")
             .field("dir", &self.book.dir)
             .finish_non_exhaustive()
+    }
+}
+
+/// The broker's [`ChangeFollower`]: each change whose item moved follows
+/// it at once (T08 §4.6). What fails is logged; the periodic follow
+/// (`change_routes::maintain`) tries again.
+impl ChangeFollower for ChangeService {
+    fn items_moved(&self, changes: Vec<ChangeId>, now: DateTime<Utc>) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            for change in changes {
+                if let Err(e) = self.sync_change(change, now).await {
+                    tracing::warn!(%change, error = %e, "a change could not follow its item");
+                }
+            }
+        })
     }
 }
 
@@ -889,7 +1004,7 @@ impl ChangeService {
             return self.end(rec, ChangeState::Rejected, None, now).await;
         }
         let mut rec = self.advance(rec, ChangeState::Validated, now)?;
-        let judged = match self.judge.judge(id, &rec.proposal).await {
+        let judged = match self.judge.judge(id, &rec.proposal, validation).await {
             Ok(j) => j,
             Err(e) => return Err(self.give_up(rec, "policy_unavailable", e, now).await),
         };
@@ -917,6 +1032,13 @@ impl ChangeService {
                         ChangeState::AwaitingApproval
                     }
                     Requested::Refused { code, message } => {
+                        // The approval details are for the person who
+                        // would approve (T02 §4.5): a request the broker
+                        // refused has none, so they leave the reasons as
+                        // they do for a denied change.
+                        decision.reasons.retain(|r| {
+                            r.code != andromeda_policy::ReasonCode::ToolProgramExposed.as_str()
+                        });
                         decision.reasons.push(Reason {
                             code: code.as_str().to_owned(),
                             message,
@@ -927,10 +1049,8 @@ impl ChangeService {
             }
         };
         if next == ChangeState::Rejected {
-            rec.result = decision
-                .reasons
-                .last()
-                .map(|r| json!({"code": r.code, "message": r.message}));
+            rec.result =
+                deciding(&decision.reasons).map(|r| json!({"code": r.code, "message": r.message}));
             rec.decision = Some(decision);
             return self.end(rec, next, None, now).await;
         }
@@ -1036,8 +1156,11 @@ impl ChangeService {
     /// interrupted `submit` left (it holds the write lock throughout, so
     /// nothing else is seen here): it is rejected (`submit_interrupted`)
     /// and an item it made cancelled (`change_rejected`). Idempotent; run
-    /// at start and after every decision and closed session. Returns the
-    /// changes moved.
+    /// at start, every 30 seconds (`change_routes::maintain`) and after
+    /// every change request; the broker has one change follow at once when
+    /// it decides, cancels or expires its item or closes its session
+    /// ([`ChangeFollower`], [`Self::sync_change`]), and `apply` follows
+    /// its change before looking at its state. Returns the changes moved.
     ///
     /// # Errors
     /// A record could not be stored or audited, or an item cancelled.
@@ -1051,37 +1174,61 @@ impl ChangeService {
             .cloned()
             .collect();
         let mut moved = Vec::new();
-        for mut rec in open {
+        for rec in open {
             let id = rec.id;
-            if matches!(rec.state, ChangeState::Proposed | ChangeState::Validated) {
-                self.broker
-                    .cancel_change(id, "change_rejected", now)
-                    .await
-                    .map_err(ChangeError::Unavailable)?;
-                rec.result = Some(json!({"code": "submit_interrupted"}));
-                self.end(rec, ChangeState::Rejected, None, now).await?;
+            if self.follow_locked(rec, now).await?.1 {
                 moved.push(id);
-                continue;
             }
-            // Allowed by T02: no item to follow.
-            let Some(approval) = rec.decision.as_ref().and_then(|d| d.approval) else {
-                continue;
-            };
-            let state = match self.grant(id, approval) {
-                Grant::Granted { .. } if rec.state == ChangeState::AwaitingApproval => {
-                    self.advance(rec, ChangeState::Approved, now)?;
-                    moved.push(id);
-                    continue;
-                }
-                Grant::Pending | Grant::Granted { .. } => continue,
-                Grant::Gone(state) => state,
-                Grant::Foreign => "foreign",
-            };
-            rec.result = Some(not_granted(approval, state));
-            self.end(rec, ChangeState::Rejected, None, now).await?;
-            moved.push(id);
         }
         Ok(moved)
+    }
+
+    /// [`Self::sync`] for one change: whether it moved. A change not
+    /// pending, or unknown, is left as it is.
+    ///
+    /// # Errors
+    /// As [`Self::sync`].
+    pub async fn sync_change(&self, id: ChangeId, now: DateTime<Utc>) -> Result<bool, ChangeError> {
+        let _w = self.writes.lock().await;
+        match self.get(id) {
+            Some(rec) => Ok(self.follow_locked(rec, now).await?.1),
+            None => Ok(false),
+        }
+    }
+
+    /// One record's step of [`Self::sync`], the write lock held: the
+    /// record as it now stands, and whether it moved.
+    async fn follow_locked(
+        &self,
+        mut rec: ChangeRecord,
+        now: DateTime<Utc>,
+    ) -> Result<(ChangeRecord, bool), ChangeError> {
+        if !rec.state.pending() {
+            return Ok((rec, false));
+        }
+        let id = rec.id;
+        if matches!(rec.state, ChangeState::Proposed | ChangeState::Validated) {
+            self.broker
+                .cancel_change(id, "change_rejected", now)
+                .await
+                .map_err(ChangeError::Unavailable)?;
+            rec.result = Some(json!({"code": "submit_interrupted"}));
+            return Ok((self.end(rec, ChangeState::Rejected, None, now).await?, true));
+        }
+        // Allowed by T02: no item to follow.
+        let Some(approval) = rec.decision.as_ref().and_then(|d| d.approval) else {
+            return Ok((rec, false));
+        };
+        let state = match self.grant(id, approval) {
+            Grant::Granted { .. } if rec.state == ChangeState::AwaitingApproval => {
+                return Ok((self.advance(rec, ChangeState::Approved, now)?, true));
+            }
+            Grant::Pending | Grant::Granted { .. } => return Ok((rec, false)),
+            Grant::Gone(state) => state,
+            Grant::Foreign => "foreign",
+        };
+        rec.result = Some(not_granted(approval, state));
+        Ok((self.end(rec, ChangeState::Rejected, None, now).await?, true))
     }
 
     /// `POST /v2/changes/{id}/withdraw` (T08 §4.11): by the proposing
@@ -1193,6 +1340,14 @@ impl ChangeService {
             {
                 return Err(ChangeError::Forbidden);
             }
+            // Its item first (#409 review): what the broker's follower did
+            // not pass on is the change's state before it is looked at: a
+            // follow that failed (logged; the periodic one tries again), no
+            // follower registered (a service opened alone), and a decision
+            // a long-poll waiter saw before the follower moved its change
+            // (the broker wakes waiters as it commits, `send_replace`, and
+            // tells the follower only once its lock is let go).
+            let (rec, _) = self.follow_locked(rec, now).await?;
             match rec.state {
                 ChangeState::Approved => {}
                 s if s.terminal() => return Err(ChangeError::Finished(s.as_str())),
@@ -1211,6 +1366,9 @@ impl ChangeService {
                         .into(),
                 });
             }
+            if let Some(part) = self.applier.unwired_part(&rec.proposal) {
+                return Err(ChangeError::PartNotWired(part));
+            }
             let decision = rec
                 .decision
                 .as_ref()
@@ -1226,6 +1384,11 @@ impl ChangeService {
                         let rec = self.end(rec, ChangeState::Rejected, None, now).await?;
                         return Err(ChangeError::Finished(rec.state.as_str()));
                     }
+                    // Pending: only a record `approved` while its item still
+                    // waits, i.e. one changed on disk (`follow_locked` moves
+                    // nothing for it). Foreign: `follow_locked` has just
+                    // rejected it (an item's kind and change never change),
+                    // so this is a second guard, kept.
                     Grant::Pending | Grant::Foreign => {
                         return Err(ChangeError::ApprovalRequired(
                             "approved, not by its own item",
@@ -1292,7 +1455,12 @@ impl ChangeService {
     ///   `verified: false` when not verified), `change.applied` (by the
     ///   kernel), its approval used, older changes superseded;
     /// - [`Recovered::RolledBack`]: `rolled_back` with the failures, its
-    ///   approval used;
+    ///   approval used; also for an `applied` record marked
+    ///   `verified: false` (its generation stayed current unverified, T08-9
+    ///   `verification_unrecovered`, or was recovered without a result),
+    ///   whose generation a later start rolled back (step 8's
+    ///   `failed_current`): the one exception to "a final state never
+    ///   changes" ([`Self::unverified_rolled_back`]);
     /// - [`Recovered::NotActivated`]: back to `approved`, its item unused.
     ///
     /// # Errors
@@ -1308,6 +1476,14 @@ impl ChangeService {
             tracing::debug!(%change, "recovered: not a change of ours (a rollback or an adoption)");
             return Ok(None);
         };
+        if let Recovered::RolledBack { failures } = &outcome
+            && unverified_applied(&rec)
+        {
+            return self
+                .unverified_rolled_back(rec, failures.clone(), now)
+                .await
+                .map(Some);
+        }
         if !matches!(rec.state, ChangeState::Applying | ChangeState::Verifying) {
             tracing::debug!(%change, state = rec.state.as_str(), "recovered: not being applied");
             return Ok(None);
@@ -1358,6 +1534,96 @@ impl ChangeService {
                 self.advance(rec, ChangeState::Approved, now)?
             }
         }))
+    }
+
+    /// An `applied` record marked `verified: false` whose generation the
+    /// start's verification passed (T04 §4.3 step 8, #395 review): its
+    /// `result` says `verified: true` from now on (`verified_at: "start"`),
+    /// so it is not taken for unverified at every later start. Any other
+    /// record is left as it is: `Ok(None)`.
+    ///
+    /// # Errors
+    /// The record could not be stored.
+    pub async fn verified_at_start(
+        &self,
+        change: ChangeId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ChangeRecord>, ChangeError> {
+        let _w = self.writes.lock().await;
+        let Some(mut rec) = self.get(change) else {
+            return Ok(None);
+        };
+        if !unverified_applied(&rec) {
+            return Ok(None);
+        }
+        if let Some(result) = rec.result.as_mut().and_then(Value::as_object_mut) {
+            result.remove("code");
+            result.remove("message");
+            result.insert("verified".into(), json!(true));
+            result.insert("verified_at".into(), json!("start"));
+        }
+        rec.updated_at = now;
+        self.book.store(rec).map(Some)
+    }
+
+    /// An `applied` record marked `verified: false` whose generation another
+    /// activation superseded during the start's verification (coordinator,
+    /// 2026-12-14, #467): its `result` keeps `verified: false` and gains
+    /// `reason: "superseded_at_start"`, so it is not taken for a failure.
+    /// Any other record is left as it is: `Ok(None)`.
+    ///
+    /// # Errors
+    /// The record could not be stored.
+    pub async fn superseded_at_start(
+        &self,
+        change: ChangeId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ChangeRecord>, ChangeError> {
+        let _w = self.writes.lock().await;
+        let Some(mut rec) = self.get(change) else {
+            return Ok(None);
+        };
+        if !unverified_applied(&rec) {
+            return Ok(None);
+        }
+        if let Some(result) = rec.result.as_mut().and_then(Value::as_object_mut) {
+            result.insert("reason".into(), json!(SUPERSEDED_AT_START));
+        }
+        rec.updated_at = now;
+        self.book.store(rec).map(Some)
+    }
+
+    /// An `applied` record marked `verified: false` whose generation a
+    /// start rolled back (step 8's `failed_current`, T04-12's person's
+    /// item, coordinator 2026-12-13): `rolled_back`, its `result` keeping
+    /// the generation it made, audited `change.rejected` by the kernel.
+    /// The only way out of a final state, and only from this one: an
+    /// applied change that verified is never rolled back here (a person's
+    /// rollback is a change of its own). Its approval was used when it
+    /// applied.
+    async fn unverified_rolled_back(
+        &self,
+        mut rec: ChangeRecord,
+        failures: Vec<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ChangeRecord, ChangeError> {
+        debug_assert!(unverified_applied(&rec));
+        let from = rec.state;
+        let made = rec.result.as_ref().map(|r| r["generation"].clone());
+        rec.result = Some(json!({
+            "code": VERIFICATION_FAILED,
+            "failures": failures,
+            "generation": made,
+            "rolled_back_at": "start",
+        }));
+        rec.state = ChangeState::RolledBack;
+        rec.updated_at = now;
+        rec.finished_at = Some(now);
+        self.audit
+            .record(final_entry(&rec, from, None, None))
+            .await
+            .map_err(unavailable)?;
+        self.book.store(rec)
     }
 
     /// The generation `done` is active: the change is applied, whatever
@@ -1423,7 +1689,8 @@ impl ChangeService {
     }
 
     /// T08-8 refused or failed: nothing it made is active. One that
-    /// changed nothing (`drift_pending`, an internal error) leaves the
+    /// changed nothing (`drift_pending`, [`START_VERIFICATION_PENDING`], an
+    /// internal error) leaves the
     /// change `approved` to retry, its item unused; `generation_conflict`
     /// supersedes it (its item cancelled, `change_superseded`) and
     /// `package_failed` rolls it back. A rollback used the approval (the

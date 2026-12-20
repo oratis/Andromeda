@@ -35,6 +35,39 @@ pub struct Explain {
     pub boundary_signals: Vec<Signal>,
     /// `assume_boundary`, `not_personal`, `force_personal`.
     pub overrides_applied: Vec<String>,
+    /// How LISA's owner port is kept from executor-started tools (Q3).
+    #[serde(default)]
+    pub owner_isolation: OwnerIsolation,
+}
+
+/// How LISA's owner port (5757) is kept from tools the executor starts (Q3,
+/// T11 §4.11; the user's decision, 2026-12-13): the packet filter's reject
+/// of the tool account (`nft`, `NET_ADMIN`), Landlock's connect rule that
+/// allows only the egress proxy's port with seccomp keeping IP sockets TCP
+/// only (`landlock_port`, ABI ≥ 4, kernel 6.7+), or nothing (`none`). Not a network namespace, and nothing for a
+/// process the executor did not start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerIsolation {
+    Nft,
+    LandlockPort,
+    #[default]
+    None,
+}
+
+fn owner_isolation(report: &EnvReport, features: &BTreeSet<SandboxFeature>) -> OwnerIsolation {
+    match &report.sandbox {
+        Some(s) if s.egress_filter => OwnerIsolation::Nft,
+        // The connect rule needs Landlock ABI 4; the TCP-only socket rule
+        // that keeps MPTCP and AF_SMC from going round it needs seccomp.
+        Some(_)
+            if has_landlock(features).is_some_and(|abi| abi >= 4)
+                && features.contains(&SandboxFeature::Seccomp) =>
+        {
+            OwnerIsolation::LandlockPort
+        }
+        _ => OwnerIsolation::None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +195,7 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     degraded.extend(workspace_looks_like_home(found, &personal));
     degraded.sort_by(|a, b| a.code.cmp(&b.code));
 
+    let owner = owner_isolation(report, &features);
     let wanted = suggests(boundary);
     let boundary_signals = report
         .boundary
@@ -188,6 +222,7 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
             kind_reasons,
             boundary_signals,
             overrides_applied: overrides,
+            owner_isolation: owner,
         },
     }
 }
@@ -293,10 +328,11 @@ fn degraded(
         EgressControl::None => out.push(reason("egress_uncontrolled", None)),
         EgressControl::Enforced => {}
     }
-    // T11 §4.11, F02: without enforced egress a tool process can reach
-    // LISA's web server on the loopback, which the pinned LISA treats as
-    // its owner (it could approve its own Warden questions).
-    if LISA_TRUSTS_LOOPBACK && egress != EgressControl::Enforced {
+    // T11 §4.11, F02: without the packet filter's reject or Landlock's
+    // connect rule (Q3), a tool process can reach LISA's web server on the
+    // loopback, which the pinned LISA treats as its owner (it could approve
+    // its own Warden questions).
+    if LISA_TRUSTS_LOOPBACK && owner_isolation(report, features) == OwnerIsolation::None {
         out.push(reason("lisa_web_loopback_trusted", None));
     }
     match boundary {

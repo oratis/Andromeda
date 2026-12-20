@@ -82,7 +82,7 @@ impl Output {
 
     /// Reports a failure on stderr in the selected format. The message and
     /// every cause are sanitized here, whatever produced them (the v2
-    /// commands, `task --connect` relaying taskd, `hardware`).
+    /// commands, `task --connect` relaying taskd, the removed commands' placeholders).
     pub(crate) fn fail(self, error: &CliError) {
         let message = sanitize_line(&error.message);
         let causes: Vec<String> = error

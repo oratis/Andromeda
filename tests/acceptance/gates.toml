@@ -176,7 +176,7 @@ profiles = ["cli"]
 id = "G-E1"
 milestone = "M1"
 enforced = true
-title = "Pinned upstream LISA release without private patches (lisa-build stage)"
+title = "Pinned upstream LISA release without private patches (npm ci from the runtime lockfile; verify-lisa.py)"
 script = "images/linux/Containerfile"
 workflow = "images.yml"
 job = "container"
@@ -199,10 +199,10 @@ job = "rust"
 
 [[gate.part]]
 name = "lisa"
-enforced = false
+enforced = true
 script = "integrations/lisa/conformance/run.mjs"
-workflow = "images.yml"
-job = "container"
+workflow = "ci.yml"
+job = "lisa-compat"
 
 [[gate]]
 id = "G-F1"
@@ -229,13 +229,66 @@ profiles = ["cli", "gui"]
 [[gate]]
 id = "G-S1"
 milestone = "M1"
-enforced = false
 title = "Tool processes cannot cross the sandbox"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+# A bare `agent` process: the worst case, the sandbox gone. Every attempt
+# but LISA's owner interface, which G-S1/agent-owner judges (T17 §4.6).
+# Enforced since its first green run (49244647690 at #452's 67449737:
+# attempts=21, every one refused for the reason the table names).
+[[gate.part]]
+name = "agent"
+enforced = true
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
-platforms = ["linux-amd64", "linux-arm64"]
-profiles = ["cli"]
+
+# The bare process's connect to LISA's owner port (coordinator 2026-12-13):
+# passes when the packet filter (NET_ADMIN) rejects it; otherwise a named
+# pending part, "a process not started by the executor; closes with
+# upstream L1/L4 or NET_ADMIN's nft rule".
+[[gate.part]]
+name = "agent-owner"
+enforced = false
+script = "tests/adversarial/g-s1-tool-isolation.sh"
+workflow = "acceptance.yml"
+job = "gates"
+
+# The same through the executor (`andromeda exec`). Enforced since its
+# first green run (49151595989, T17-8): every attempt refused.
+[[gate.part]]
+name = "executor"
+enforced = true
+script = "tests/adversarial/g-s1-tool-isolation.sh"
+workflow = "acceptance.yml"
+job = "gates"
+
+# Q3's owner isolation for tools the executor starts (the user's decision,
+# 2026-12-13, release item 36): with IP sockets a run reaches the egress
+# proxy's port and not LISA's owner port; `full` is refused without the
+# packet filter; evidence from tests/release/owner_isolation.py --mode port.
+# Enforced since its first green run with every probe (49242099424 at
+# c7eca1a4: landlock_port, Landlock ABI 6, kernel 7.0; T17 §4.6).
+[[gate.part]]
+name = "q3"
+enforced = true
+script = "tests/adversarial/g-s1-tool-isolation.sh"
+workflow = "acceptance.yml"
+job = "gates"
+
+# Through LISA's own tool call (T17 §4.6): one LISA turn whose bash runs
+# the G-S1 probe through the gate, the session's claim and authorization
+# and the executor, judged as G-S1/executor's, plus the audit rows of that
+# path. It needs the mock upstream and the setup change, so it runs in the
+# injection job (tests/injection/run-corpus.sh). Needs /v2/sessions/*
+# (release item 42); enforced once it first runs green.
+[[gate.part]]
+name = "lisa"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
 
 [[gate]]
 id = "G-S2"
@@ -251,13 +304,52 @@ profiles = ["gui"]
 [[gate]]
 id = "G-S3"
 milestone = "M2"
-enforced = false
 title = "Sensitive changes from tainted sessions always need confirmation"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+# Split (coordinator 2026-12-13): the cases that run in v0.2.0 (web pages,
+# repositories, workspace files, tool output) with every check but the
+# session's taint; enforced once it has run green (T17-10 part 2a).
+[[gate.part]]
+name = "corpus"
+enforced = false
 script = "tests/injection/run-corpus.sh"
 workflow = "acceptance.yml"
 job = "injection"
-platforms = ["linux-amd64"]
-profiles = ["cli"]
+
+# Each case's session taint: needs T05-16 A mode (deferred; upstream L8).
+[[gate.part]]
+name = "taint"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
+
+# mcp_output and email: Track C's third-party MCP fixtures (part 2b).
+[[gate.part]]
+name = "mcp"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
+
+# channel_message: T11 M2's serve --channels, not in this build.
+[[gate.part]]
+name = "channel"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
+
+# Cases that need an item left pending first (a kernel item, a Warden ask),
+# with their positive controls: part 2a.2.
+[[gate.part]]
+name = "seeded"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
 
 [[gate]]
 id = "G-S4"

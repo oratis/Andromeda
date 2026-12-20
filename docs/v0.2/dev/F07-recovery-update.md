@@ -46,7 +46,8 @@
 ### 3.2 坏代际与已知良好代际
 
 - 验证失败即回滚，不需要人（T08 §4.8）。回滚本身验证也失败时停在回滚后的代际并标为未验证，关键服务不可用则进入安全模式（T08 §4.12）。
-- “已知良好”指 `generations/good` 指向的代际：观察期（`harness.toml` 的 `auto_mark_good_after_minutes`，默认 30）内没有关键服务进入 `Failed` 即自动标记，或操作员 `gen mark-good`。
+- “已知良好”指 `generations/good` 指向的代际：观察期（`harness.toml` 的 `auto_mark_good_after_minutes`，默认 30）内每个关键服务一直报告 `Ready`、其间没有重启即自动标记，或操作员 `gen mark-good`。
+  自动标记由 `andromedad` 做（发布项 50）：当前代际已验证、健康状态为 `ok`、没有未完成的日志、服务已起来且每个关键服务都报告 `Ready`、其间没有重启（两次查看之间的重启也算），按单调时钟连续满观察期（当前代际 `harness.toml` 里的长度）才标记，守护进程重启后重新计时；审计 `generation.marked_good` 记 `by: "system"`。漂移收编的代际不会被自动标记（T08 §4.10）。
 - 回滚生成新代际，代际号不回退（T08 §4.10）；回滚用的是**当前镜像**的出厂层（T08 §4.1）。
 - 第 1 代（出厂）永不被清理，`factory-reset --level harness` 就是回滚到它（§3.8、§11 第 6 条）。
 
@@ -79,7 +80,9 @@ LISA 连不上任何模型时无法经对话自修复（02 §3）。原因与恢
 | 紧急停止中 | 503 `stopped` | `andromeda resume` |
 
 `rescue reset-routes`：生成一个新代际，去掉 `models/providers.toml` 与 `models/routes.toml` 两个文件的覆盖，使其等于出厂层；**密钥不动**。
-在线模式下等价于操作员提交并应用这项变更（操作员提出的变更不需确认，T02 §4.10 第 3 行），验证项 `model.route` 会立即探测默认路由；
+在线模式下是操作员提交并应用的等价变更（T10 §4.8；T02 要求批准时撤回变更、什么都不应用，指向停掉守护进程后的直接模式）：两个文件中与出厂层不同的 `put` 出厂层的字节，出厂层没有的 `delete`，都已相等时什么都不提交；验证项 `model.route` 立即探测默认路由。
+**两种模式的差别**：变更只能写入或删除，在线完成后两个文件**留着覆盖**，内容等于今天的出厂层；之后镜像更新若改了它们，覆盖优先、仍是这份内容，只在该代际的冲突项里列出（T08-14），输出会说明这一点。
+直接模式（T08 的 `reset_routes`）去掉覆盖条目，此后跟随出厂层。要跟随以后的出厂更新，就停掉守护进程再运行一次；在线去掉条目的 `revert` 操作留到 v0.2.0 之后（T08、T10 §4.8）。
 直接模式下不跑验证，留待下次启动（T10 §4.8）。之后若出厂路由用到的服务商没有 key，`doctor` 会指明该录入哪一个。
 
 ### 3.5 `andromedad` 起不来
@@ -115,6 +118,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 3 | `kernel_permissions` | 65 | `/var/lib/andromeda/kernel/secrets/anthropic_api_key is mode 0644, must be 0600 or stricter (and 2 more)` | 同上 |
 | 4 | `volume_version_invalid` | 65 | `/var/lib/andromeda/VERSION is not a single integer` | `rescue status` 后人工判断 |
 | 4 | `volume_unversioned` | 65 | `/var/lib/andromeda/VERSION is missing but kernel/ is not empty; refusing to guess the schema` | 同上（T03 `MigrationError::Unversioned`） |
+| 4 | `import_pending` | 65 | ``/var/lib/andromeda/.import-5e0c… holds an import in progress or interrupted; run `sudo andromeda state import --resume` to finish or roll it back`` | 停机后 `sudo andromeda state import --resume`（T10-18：完成或撤销那次导入，不读导出包） |
 | 4 | `volume_too_new` | 65 | `state volume schema 2 is newer than this andromedad supports (up to 1); refusing to start so the volume is not damaged` | 换回较新的镜像，或运行手册 D |
 | 4 | `insufficient_space` | 65 | `migration 1→2 needs 2 × 412 MiB free; 310 MiB available` | 腾出空间（T03 的预检） |
 | 4 | `migration_failed` | 65 | `migration 1→2 ("<名称>") failed in phase prepare: <错误>; the volume is unchanged (VERSION 1); details in kernel/migrations/journal.json` | 报告缺陷；换回旧镜像 |
@@ -175,7 +179,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 |---|---|---|---|---|
 | `harness` | 全部能力覆盖：生成一个内容等于第 1 代（出厂层、覆盖为空）的新代际，LISA 域的受跟踪文件随之对齐 | 密钥、审计、代际历史、LISA 的记忆、SOUL 与会话、工作区 | 在线（`POST /v2/generations/rollback {"to": 1}`）或直接模式 | `[y/N]` |
 | `lisa` | `lisa/` 下除受跟踪配置外的一切：记忆、SOUL、会话、任务、LISA 自己的 Warden 状态；下次启动时按当前代际重新对齐受跟踪文件 | 密钥、审计、代际、Andromeda 域、工作区 | 只限直接模式 | 输入 `lisa` |
-| `all` | `generations/`、`harness.d/`、`harness`、`lisa/`、`cache/`、`logs/`；`kernel/` 下除 `audit/` 与 `.lock` 外的全部（密钥、内核签名密钥、已登记设备、会话、任务、待确认事项、变更、日程状态、用量、软件包重放记录、迁移暂存与备份、停止标志、安全模式标记、启动计数）；`workspace/`，除非 `--keep-workspace` | 审计（`rescue` 从不删除审计）、`VERSION` | 只限直接模式 | 输入 `factory-reset` |
+| `all` | `generations/`、`harness.d/`、`harness`、`lisa/`、`cache/`、`logs/`（`logs/rescue.log` 除外）；`kernel/` 下除 `audit/` 与 `.lock` 外的全部（密钥、内核签名密钥、已登记设备、会话、任务、待确认事项、变更、日程状态、用量、软件包重放记录、迁移暂存与备份、停止标志、安全模式标记、启动计数）；`workspace/`，除非 `--keep-workspace` | 审计（`rescue` 从不删除审计）、`VERSION`、`logs/rescue.log`（审计拒绝写入时 rescue 自己的记录） | 只限直接模式 | 输入 `factory-reset` |
 
 `--keep-workspace` 只对 `all` 有意义，与其他级别同用时忽略并提示。每个级别开始前追加 `rescue.invoked`（`data.args` 列出将删除的顶层路径）；删除都是幂等的，中断后重跑同一命令即可完成。
 `all` 之后的第一次启动等同首次启动：生成新的内核签名密钥、第 1 代、空的 `lisa/`，审计链在原链之后继续。
@@ -226,7 +230,8 @@ current 不可物化（对象缺失、摘要不符） → 回退到 good；good 
 - **清零的起点**：第 14 步还没有，所以从第 12 步开始服务算起（第 13 步紧随其后），60 秒内没有关键服务失败（标记没有新增服务）即清零。
 - **退回计数**：在清零之前优雅停止（TERM），或第 12 步绑不上套接字，也退回本次计数。前者既不是崩溃也与代际无关，后者是 F07-A6。
 - **被打断的激活**：保持 `current`，补写记录，没有验证结果的不回滚（不经 #244 的门槛）。验证记录为失败的变更由 `system` 回滚（T08 §4.8 第 9 步）。
-- **没做到的**：当前代际不可物化时回退到 `good`；生产中的回滚端口等 #336。
+- **当前代际不可物化**：启动拒绝（`no_usable_generation`），提示回滚到 `good`（`rescue rollback --last-good`，CLI 入口随 #373 落地）；这次回滚不读损坏的当前代际，底层函数有测试证明能走通（T08 §4.10，协调方 2026-12-13）。**留到 v0.3 的**：不经人自动回退到 `good`，它要经 #244 的门（生产是 `AskFirst`），而回退之前也没有可用的视图让启动继续。
+- **启动时的验证**：当前代际没有验证结果、来源是变更或出厂层更新时，内核开始服务之后验证它（T04 §4.3 第 8 步）。变更的代际失败就回滚；出厂层更新失败不回滚（回滚用当前镜像的出厂层，只会做出相同的内容），失败记录是给人的待处理项（健康检查里看得到要等 #385）。人能做的：覆盖出问题时，在当前代际上提交修正的变更并经人批准（今天就能做）；或 `rescue factory-reset --level harness`（随 #373 落地）回到只有出厂层的代际，再把修正作为变更重新应用，不要回滚到带覆盖的那一代（会把失败的覆盖不经验证带回来）；`rescue rollback --last-good` 在这里没用；镜像本身有问题时按 §5 与运行手册 D 换回上一个镜像（手工）。
 
 ### 4.2 迁移
 
@@ -313,6 +318,9 @@ v <  CURRENT → 预检：可用空间 ≥ 2 × 待迁移数据量，否则 insu
 | 4 | 从高到低逐级撤销：journal 记 `{from,to,phase:"undo"}` → 清单里迁移新建的文件移到 `migrations/undone/<to>-<UTC 时间>/` → 被替换的原文件从 `backup/<from>/` `rename` 回原位 → 原子写 `VERSION = from` | 中断后重跑同一命令：journal 记着进度，每个 `rename` 都幂等 |
 | 5 | 打印下一步：应当用支持该 schema 的镜像启动；“用更新的镜像启动会再次迁移” | — |
 
+现状偏差（T10-17，#326）：T03 的 `restore_backup` 在一次调用里先校验再撤销，没有只校验的入口，所以 v0.2 的 `rescue restore-backup` 在第 3 步（确认与 `rescue.invoked`）之后才做第 2 步的校验；
+被拒时什么都不改，但审计里已有一条 `rescue.invoked`。T03 提供只校验的入口后改回上表的顺序（T03 §9 第 7 条）。
+
 审计与 `lisa/` 不参与撤销：迁移不改写审计（§3.6），也不碰 LISA 域。局限要写清楚：迁移之后由新版本**新写入**、旧版本不认识的数据（例如新格式的会话记录）不在清单里，
 撤销后由旧版本按各模块的损坏规则处理（T03 §4.3.4：会话日志损坏即关闭并保留证据）。所以撤销应在发现问题后尽快做。
 
@@ -355,8 +363,12 @@ key 没问题而路由坏了：
 ```console
 $ sudo andromeda rescue reset-routes
 在线模式。将以 operator 身份提交并应用变更：models/providers.toml、models/routes.toml 恢复为出厂内容，密钥不变。继续？[y/N] y
-已激活代际 21。验证：model.route 通过（anthropic，HTTP 200，230 ms）。审计序号 48322。
+代际 21 已激活（变更 …）：模型路由回到出厂的内容，代际通过了验证。
 ```
+
+出厂层在用户设置路由之前没有默认（`chat`）路由，所以这一代的 `model.route` 不适用：验证结果里记为跳过（`skipped: "no_default_route"`，T08 §4.8，发布项 46），而不是失败；
+变更本身带 `removes_default_route` 警告（T08 V5）。重置之后 LISA 没有默认模型，重新运行 `andromeda setup` 选一个（它的探测会核对这条路由）。
+（协调方 2026-12-14 的裁定：去掉基础代际默认路由的变更今后要求批准，那时在线形式按 T10 §4.8 撤回变更并指向直接模式；这条随发布项 46 的后续落地。）
 
 **C · `andromedad` 起不来（容器）**
 
@@ -476,11 +488,12 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 
 | 内容 | 默认 | 说明 |
 |---|---|---|
-| `VERSION`、`generations/`（全部代际、对象、`current`、`good`、`pinned.json`，不含 `.lock`） | 包含 | — |
+| `VERSION`、`generations/`（全部代际、对象、`current`、`good`、`pinned.json`、`allocated`，不含 `.lock` 与中断写入留下的 `.<n>.tmp`、`.<n>.pruned`） | 包含 | — |
 | `kernel/audit/` | 包含 | `--no-audit` 排除 |
-| `kernel/usage/`、`kernel/tasks/` | 包含 | 预算计数延续；v0.1 任务记录 |
-| `lisa/` | 包含 | 去掉 `sessions/` 与 T11 列出的 LISA 域敏感文件（§11 第 7 条） |
-| `lisa/sessions/` | 排除 | `--include sessions` 时包含（对话记录） |
+| `kernel/usage/`、`kernel/tasks/` | 包含 | 预算计数延续；v0.1 任务记录。账本只到已验证的链头（末尾撕裂的半条不带），已折进快照的日文件不带 |
+| `lisa/` | 包含 | 去掉 `sessions/` 与 T11 §4.12.1 列出的凭据与配对文件（下一行） |
+| `lisa/` 与每个 `lisa/users/*/` 下的凭据与配对文件（T11 §4.12.1：`warden/` 的密钥库、`session-secret`、`devices.json`、`remote-link.json`、`accounts.json`、`otp.json`、`push.json`、`live-activities.json`、`sense/social/connector-accounts.json`、`mail/secrets.json`、`fleet/` 的身份、`config.env`） | **永不** | 没有包含它们的选项；按路径匹配、不跟随链接；输出只给每类的个数，不列路径 |
+| `lisa/sessions/` 与每个 `lisa/users/*/sessions/` | 排除 | `--include sessions` 时包含（对话记录） |
 | `workspace/` | 排除 | `--include workspace` 时包含 |
 | `kernel/secrets/`、`kernel/keys/`、`kernel/migrations/`、`kernel/approvers.json` | **永不** | 密钥、内核签名密钥、可能含密钥旧版本的迁移备份、设备信任关系 |
 | `kernel/sessions/`、`approvals/`、`changes/`、`scheduler/`、`packages/`、`stopped`、`safe-mode`、`boot.json`；`audit/quarantine/`；`harness.d/`、`harness`、`logs/`、`cache/` | 永不 | 运行态，或可重建 |
@@ -490,19 +503,58 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
  "andromeda_version":"0.2.0","volume_schema":1,"includes":["generations","audit","usage","tasks","lisa"],
  "generations":{"count":17,"current":17,"good":15},
  "audit":{"records":48240,"first_seq":1,"last_seq":48240,"tail_sha256":"c1d9…"},
- "secret_names":["anthropic_api_key","openrouter_api_key"],"files":2210,"bytes":88213504,"tree_sha256":"…"}
+ "usage":{"records":5120,"last_seq":5120},"posture":{"posture":{"kind":"disposable",…},"digest":"…"},
+ "secret_names":["anthropic_api_key","openrouter_api_key"],"excluded":{"lisa_secret_store":6,"lisa_sessions":31},
+ "files":2210,"bytes":88213504,"tree_sha256":"…"}
 ```
 
-`secret_names` 只有名称，导入后用来提示该重新录入哪些 key。导出开始前追加审计（§11 第 2 条），`data` 为 `EXPORT.json` 去掉 `secret_names` 后的内容。
+`secret_names` 只有名称，导入后用来提示该重新录入哪些 key。`posture` 是源机器最后一条 `posture.determined` 记下的姿态，只作记录、输出里打印，导入时不比对（下次启动在目标机器上重新判定；导入的当前代际置“待复核”）。
+`excluded` 是略去的文件按类计数（凭据只给个数）。代际内容原样导出：`channels.json`、`mcp.json` 里的字面密钥由变更流程的密钥扫描挡在仓外（T08 校验，`secret.rs`），那是启发式的，不是保证。
+导出开始前追加审计 `state.exported`（§11 第 2 条），读到导出包里的任何内容之前同步写成；`data` 为导出 ID、包含的内容、各项计数与它自己的 seq，不含树摘要、大小与链尾（这条记录本身就在导出包里，§5.2 的摘要算不进它自己）。
+写不成时拒绝，`--without-audit` 时改写到 `logs/rescue.log`（与 `rescue` 同一规则）。
+一致性：离线、持有 `kernel/.lock`；迁移进行中（journal 不在 `done_pending_audit`）或有未完成的导入时拒绝；审计按启动第 6 步的方式打开（修复撕裂尾，链断裂时拒绝）；读代际仓期间持有它的锁。
 
 **导入**的顺序与规则：
 
-1. 目标卷必须是空的（没有 `VERSION`），或只有出厂状态（只有第 1 代、`lisa/` 为空，即 `factory-reset --level all` 之后）。否则拒绝，提示先做 `all` 级重置。
-2. 先完整读一遍：`format_version` 受支持；`volume_schema` 不高于本程序的 `CURRENT`（较低则下次启动时按 §3.6 迁移）；条目只能是普通文件与目录、路径都落在上表允许的前缀内、
-   没有 `..`、绝对路径、符号链接、硬链接与设备文件；树摘要一致；对象文件的 sha256 等于文件名。任一不符即拒绝，不写任何东西。
-3. 解到 `$ANDROMEDA_HOME/.import-<export_id>/`，属主与权限按 00 §3.3 设置，再逐个 `rename` 到位；`VERSION` 取导出包的 `volume_schema`。
+导入全程持有 `kernel/.lock`，守护进程因此不能在导入中途启动。从未启动过的卷没有锁：导入先建好 `kernel/` 与 `.lock`，属主为内核账户（取自部署配置）。
+
+1. 目标卷必须是空的，或只有出厂状态：`generations/`、`kernel/usage/`、`kernel/tasks/` 各自不存在，或只是一次首次启动留下的（只有第 1 代即出厂代际、它是当前与 `good`、没有固定的；
+   账本没有记录也没有快照；没有任务记录），并且 **`lisa/` 里只有出厂重置或一次全新启动留下的内容**：重置会删的（`andromeda_harness::apply::untracked_lisa`，
+   与 `clear_untracked_lisa` 同一份保留清单与同一种遍历，空跑不删），减去守护进程启动时写入的（`DriftGuard::before_lisa` 的顺序，都用它自己的代码）：
+   P2 是 `prepare_lisa_home` 写入时用的同一份清单 `andromeda_lisa::seed_files` 与 `SEED_DIRS`（每次启动前都会重写的固定文件 `config.env` 与 `.home/` 里的那些，内容不论；
+   Warden 规则种子 `warden/rules.json` 须与写入的逐字节相同；占位文件 `mcp.json`、`channels.json`、`heartbeat.json` 有代际仓之后算受跟踪的，内容归代际，
+   没有代际仓时须与写入的逐字节相同）；P3 是 `andromeda_lisa::p3_files`，与守护进程 P3 用的 `andromeda_lisa::p3` 同一份渲染（同样的已安装模板、T11 默认的钩子档、
+   `[approvals] call_ttl_seconds` 推出的时限、路径与本程序版本），`plugins/andromeda/` 下的插件与 `skills/` 下的系统技能须逐字节相同，`plugins/andromeda/` 整棵不存在也可以
+   （重置会删掉它），多一个、少一个或内容不同都算用户状态（`plugins` 类）；插件清单的 `version` 不是本程序版本时另说明卷升级时没有重置（同样提示 `factory-reset --level lisa`，#424 评审）；
+   没有代际仓（从未启动）时 `plugins/andromeda/` 必须不存在。P3 的输入（钩子档与时限）取自 `andromeda_lisa::P3Inputs`，守护进程与导入同一处；
+   `call_ttl_seconds` 按守护进程的检查读，不合格的拒绝、不拿默认值顶替。
+   什么都不剩才合格（协调方对 #424 的裁定：与 `generations/`、`usage/`、`tasks/` 一样，启动留下的算出厂状态）。这几份清单都不在导入里另写一遍。否则拒绝，提示先做 `all` 级重置。
+   `lisa/` 不合格时的拒绝按类给出个数（配对、设备、Warden 存储、Warden 规则、账户、记忆、会话、其他凭据、改过的设置、插件、其他文件），不列文件名，提示 `sudo andromeda rescue factory-reset --level lisa`，`--yes` 也越不过；
+   能命名的几类在取锁之前就查（卷上什么都不变，连锁里的 pid 都不写），其余在锁内对照当前代际的跟踪路径再查一遍。
+   这三处、`lisa/` 与 `VERSION` 整体替换，审计日志保留。
+2. 暂存之前先看卷上的空间（导出包的字节数加 64 MiB 余量，按非特权写者可用的 `f_bavail`；以及足够的 inode，按 `f_favail`，`f_files` 为 0 的文件系统不计 inode）；读的过程中文件数、字节数一超过 `EXPORT.json` 所说就拒绝，目录数不超过文件数的两倍加 65536。
+   先完整读一遍：`format_version` 受支持；`andromeda_version` 不比本程序新；`volume_schema` 不高于本程序的 `CURRENT`（较低则下次启动时按 §3.6 迁移）；条目只能是普通文件与目录、路径都落在上表允许的前缀内、
+   没有 `..`、绝对路径、符号链接、硬链接与设备文件，导出包不该有的（凭据、草稿、未包含的部分）一律拒绝；树摘要与文件数、字节数一致；对象文件的 sha256 等于文件名。
+   解到暂存目录之后再以本程序的类型全部读一遍：代际仓能像守护进程那样打开（每代的元数据、清单与对象，指针都指向存在的代际），审计归档的链完整，账本的链完整且没有撕裂尾，任务记录都读得了，
+   与 `EXPORT.json` 的计数一致。任一不符即拒绝，删掉暂存目录，目标卷不变。
+3. 解到 `$ANDROMEDA_HOME/.import-<export_id>/`，属主与权限按 00 §3.3 设置（导出包按角色记属主，导入映射到部署配置的账户；工作区的组必须解析得到，不拿内核账户的组顶替；
+   工作区里任何条目都不能让其他人可写，导出时去掉这一位，导入时有这一位的拒绝）。
+   校验通过后、记录导入之前，先查完一切能事先知道的（#424 评审）：暂存目录里没有的部分（例如导出包没有 `kernel/`）就不移动；导出包含工作区时目标的工作区必须为空；
+   要挪开的现有目录都不能是挂载点（`rename` 会 EBUSY）；每个目标目录都要能从暂存目录 `rename` 进去再挪回来（用一个探测文件试，另一个文件系统或挂载点会 EXDEV）。任一不符即拒绝，不写记录，删掉暂存目录。
+   然后 journal 转为“记录中”，追加导入记录 `state.imported`（每次导入只写一次：重跑时按导入 ID 在链尾找它），journal 转为“放置中”，再逐个 `rename` 到位：
+   被替换的旧内容（包括旧的 `lisa/`）先移进暂存目录的 `old/`，导入完成之后才随暂存目录删掉；`VERSION` 取导出包的 `volume_schema`，最后一个到位。
+   某一步移动失败时逐步撤回（journal 转为“撤回中”，并记下失败原因）：已放好的移回暂存目录，旧内容从 `old/` 放回原处，目标卷回到导入之前，再追加一条 `state.imported`，
+   `data` 为 `export_id`、`outcome: "rolled_back"`、`imported_seq`（指向前一条导入记录）与 `error`（那一步为什么失败），删掉暂存目录并报告失败。
+   中途断电或出错时运行 `sudo andromeda state import --resume`（不读导出包）：“暂存中”的撤销，“记录中”的找到记录就接着放置、找不到就撤销，“放置中”的接着完成，
+   “撤回中”的接着撤回并写那条撤回记录（每次导入只写一次：按导入 ID 在整条链里找这次导入最近的那条 `state.imported`，已是撤回记录时不再写；“记录中”找导入记录也是这样）；
+   journal 读不了时拒绝并保留暂存目录（ADR 0007：读不了的东西不删），由人查看后处理。
+   有中断的导入时，带导出包运行 `state import` 在取锁之前就拒绝并提示先 `--resume`，不查 `lisa/`（那时的 `lisa/` 可能已是导出包的）；`rescue factory-reset` 也拒绝并给出同样的提示，
+   免得清掉导入已放好的内容；查不出有没有中断的导入时同样拒绝，不当作没有。暂存目录存在期间守护进程拒绝启动（§3.5 `import_pending`）。
+   删除暂存目录时不进入挂载点（另一个文件系统的东西）：遇到就停下报错。全部到位、暂存目录已改名 `….done` 之后才删不掉的，只是残留：如实报告导入已完成、
+   残留在哪里，清掉原因后 `--resume` 再删，不撤回。改名之后目录同步失败的也不撤回：如实报告导入已到位、最后一步可能经不起崩溃，提示检查磁盘后 `--resume`
+   （崩溃后无论暂存目录是哪个名字，`--resume` 都能完成；在那之前守护进程拒绝启动）。
 4. 审计不并入现有链：放到 `kernel/audit/imported/<export_id>/`（与 T03 的 `quarantine/` 一样不参与链校验），可用 `andromeda audit verify --file` 单独校验；
-   空卷上没有现有链时，下次启动从首条开始新链；已有链时继续追加。两种情况都追加一条导入记录（§11 第 2 条）。
+   空卷上没有现有链时，导入记录 `state.imported` 就是新链的第一条；已有链时继续追加（§11 第 2 条）。
 5. 当前代际的元数据置 `tainted = true`（待复核）：这些能力是在另一台机器上批准的。
 6. 打印需要重新录入的密钥名。下次启动生成新的内核签名密钥。
 
@@ -512,7 +564,9 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 |---|---|
 | `rescue` 时守护进程在跑但不应答 | 拿不到锁，打印 PID，不提供强行继续（T10 §4.8） |
 | 撤销迁移或出厂重置中途断电 | 重跑同一命令：撤销按 `migrations/journal.json` 的 `undo` 进度继续，重置的删除是幂等的；`VERSION` 与 `current` 始终原子写 |
-| 导出包被篡改 | 树摘要或对象摘要不符，导入拒绝 |
+| 导出包被篡改 | 树摘要或对象摘要不符，导入拒绝；摘要被一并重算的，由代际仓、审计归档、账本的校验与 `EXPORT.json` 计数的比对拒绝 |
+| 导入中途断电 | 暂存目录与 journal 留着，守护进程以 `import_pending` 拒绝启动；`sudo andromeda state import --resume`：尚未记录的撤销，已记录或已在放置的接着完成，撤回中的接着撤回，审计记录不重复写 |
+| 导入放置时某一步移动失败 | 逐步撤回，目标卷回到导入之前（旧的 `lisa/` 也放回），记一条 `outcome: "rolled_back"` 的 `state.imported`，报告失败；事先能查的（工作区非空、挂载点、跨文件系统）在记录之前就拒绝 |
 | 导出到状态卷本身所在的文件系统且空间不足 | 写失败，删除半成品，退出 1 |
 | 镜像升级后出厂层与覆盖冲突、覆盖无法解析 | 按 T08 §4.12：停在“上一代覆盖 + 新出厂层”，仍失败则只用新出厂层并提示 |
 | 安全模式下操作员提交变更 | 允许（操作员变更不经 LISA）；变更会重启 `lisa` 时（T08 §4.8 的重载表），验证里的 `lisa.health` 通过即退出安全模式，否则安全模式保持 |
@@ -538,7 +592,7 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 | F07-A4 | LISA 不可用、守护进程停止 | `sudo andromeda rescue rollback --last-good`，再启动守护进程 | 启动成功；`audit verify` 通过；审计里有 `rescue.invoked` | G-C2 |
 | F07-A5 | 某代际让 `andromedad` 在第 13 步之前 panic | 连续启动 3 次 | 第 4 次改用良好代际并正常启动 | G-C2 |
 | F07-A6 | 端口 7780 被占用 | 连续启动 5 次 | 每次以 69 退出，`boot.json` 的 `attempts` 不增加，不发生回滚 | — |
-| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效，`model.route` 验证通过，密钥列表不变 | G-C2 |
+| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效并通过验证（出厂层没有默认路由时 `model.route` 记为跳过 `no_default_route`，变更带 `removes_default_route` 警告，重新运行 `andromeda setup` 之前没有默认模型），密钥列表不变；那时 T02 因 `removes_default_route` 要求批准（#472），主体分离降级时在线方式撤回、退出 5，改用直接模式 | G-C2 |
 | F07-A8 | `kernel/secrets/` 下的文件被改成别的属主与 0644 | 启动 | 以 65 退出，stderr 与 `startup-failure.json` 符合 §3.5，容器保持运行；`fix-perms` 后正常启动 | G-C2 |
 | F07-A9 | `VERSION` 写成比程序 `CURRENT` 大 1 | 启动 | `volume_too_new`；卷内任何文件的 mtime 不变 | — |
 | F07-A10 | 测试构建里注入一条在 `prepare` 中失败的迁移 | 启动 | `migration_failed`；`VERSION` 不变，`work/` 以外的文件内容逐字节不变 | G-C2 |
@@ -583,5 +637,5 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 | 4 | T04 §4.5 | 紧急停止期间放行 `POST /v2/sessions/{id}/close`（它只会收紧） | 运行手册 E 里在恢复后关闭 |
 | 5 | T04 §4.9 | `POST /v2/resume` 的响应体为 `{"stopped":false,"since":null,"by":null}`；重复的 `stop` 幂等且不写审计 | §3.9 |
 | 6 | T08 §4.10 | 第 1 代（出厂）与当前、`good`、固定代际一样不参与清理；按 T12 §4.12 增加镜像变化后的软件包重放，失败不触发回滚；导入的当前代际置 `tainted` | §3.2、§4.4、§5.3 |
-| 7 | T11 | 给出 LISA 域敏感文件清单（如 LISA 的 Warden 摘要密钥、网关令牌文件），供导出排除；并列出 `lisa` 级重置清除的目录 | §5.3 |
+| 7 | T11 | 给出 LISA 域敏感文件清单（如 LISA 的 Warden 摘要密钥、网关令牌文件），供导出排除；并列出 `lisa` 级重置清除的目录。**已给出**：[T11 §4.12.1](./T11-lisa-integration.md#4121-凭据与配对状态状态导出排除f07-11-第-7-条)（没有网关令牌文件） | §5.3 |
 | 8 | T03 §4.2（清单、撤销与“迁移不改写审计”已在 T03-2 采纳；`audit/imported/` 随 T03-15） | 每级迁移在 `prepare` 时写 `backup/<from>/manifest.json`（§5.2，格式跨版本稳定），并提供撤销（journal 的 `undo` 阶段，供 `rescue restore-backup`）；迁移永不改写已有审计记录（T03 现在写“审计在迁移时可能也在被迁移”）；`audit/imported/` 与 `quarantine/` 一样不参与链校验；T03 §4.2 “回退要用 state export 的备份”改为“7 天内撤销迁移，之后用 state export” | §3.6、§4.2、§4.5 |

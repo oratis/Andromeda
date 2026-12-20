@@ -620,6 +620,7 @@ fn a_lisa_session_id_maps_to_a_session_and_untracked_surfaces_start_tainted() {
 
     // A Web session starts untainted when Warden has nothing on it.
     let home = warden_home(None);
+    session_log(home.path(), "1764774000-a1b2c3");
     let server = serve(script(vec![allow()]));
     let web = [
         ("TOOL_NAME", "bash"),
@@ -906,6 +907,9 @@ fn sessions_resolve_in_the_documented_order() {
         ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("ANDROMEDA_SESSION", SESSION),
         ("SESSION_ID", "lisa-1"),
+        // The surface does not matter here; one not set would read LISA's
+        // log, which this test has none of (`hook::lisa_cwd`).
+        ("ANDROMEDA_LISA_SURFACE", "cli"),
     ];
     assert_eq!(
         run(&server.path, &["pre", "--session", OTHER], &env)
@@ -981,6 +985,101 @@ fn stale_approvals_are_followed_at_most_twice() {
         .filter(|(line, _)| line.ends_with("/authorize"))
         .count();
     assert_eq!(authorizations, 4);
+}
+
+fn ask_saying(code: &str, message: &str) -> Value {
+    json!({"effect": "ask", "risk": "auto", "reasons": [{"code": code, "message": message}], "approval": APPROVAL, "constraints": null, "audit_seq": 3})
+}
+
+/// The daemon's marker (#309): this approval went stale only because
+/// another approval in the session changed its grants.
+fn grants_changed() -> Value {
+    ask_saying(
+        "approval_stale",
+        andromeda_runtime::sessions::GRANTS_CHANGED,
+    )
+}
+
+fn authorizations(server: &Server) -> usize {
+    server
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _)| line.ends_with("/authorize"))
+        .count()
+}
+
+fn approved(mut script: Script) -> Script {
+    script.approvals = Arc::new(Mutex::new(vec![Some(
+        json!({"approval": {"state": "approved"}}),
+    )]));
+    script
+}
+
+/// #309, F04 §4.1: re-stages that only another approval's grants caused do
+/// not use up the two `approval_stale` re-stages; two session-scope
+/// approvals answered while this call waits leave both for other causes.
+#[test]
+fn grant_restages_do_not_use_up_the_stale_restages() {
+    let server = serve(approved(script(vec![
+        ask("needs_confirmation"),
+        grants_changed(),
+        grants_changed(),
+        ask("approval_stale"),
+        ask("approval_stale"),
+        allow(),
+    ])));
+    let output = run(&server.path, &["pre"], &BASH);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(authorizations(&server), 6);
+}
+
+/// They are bounded on their own: a session that keeps re-issuing its
+/// grants cannot hold the call forever.
+#[test]
+fn grant_restages_are_bounded() {
+    let mut decisions = vec![ask("needs_confirmation")];
+    decisions.extend((0..9).map(|_| grants_changed()));
+    decisions.push(allow());
+    let server = serve(approved(script(decisions)));
+    let output = run(&server.path, &["pre"], &BASH);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("kept changing its grants"),
+        "{}",
+        stderr(&output)
+    );
+    // The first ask, eight grant re-stages followed, the ninth refused.
+    assert_eq!(authorizations(&server), 10);
+}
+
+/// Only the exact marker is exempt: a stale reason that merely resembles
+/// it, or a marker on another code, counts as usual.
+#[test]
+fn only_the_exact_marker_is_exempt() {
+    let near = format!("{}.", andromeda_runtime::sessions::GRANTS_CHANGED);
+    let server = serve(approved(script(vec![
+        ask("needs_confirmation"),
+        ask_saying("approval_stale", &near),
+        ask_saying("approval_stale", &near),
+        ask_saying("approval_stale", &near),
+        allow(),
+    ])));
+    let output = run(&server.path, &["pre"], &BASH);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(authorizations(&server), 4);
+    let server = serve(approved(script(vec![
+        ask("needs_confirmation"),
+        ask_saying(
+            "needs_confirmation",
+            andromeda_runtime::sessions::GRANTS_CHANGED,
+        ),
+        allow(),
+    ])));
+    let output = run(&server.path, &["pre"], &BASH);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(authorizations(&server), 2);
 }
 
 /// Reads one whole HTTP request: the header block, then `Content-Length`
@@ -1129,6 +1228,7 @@ fn a_warden_tainted_web_session_is_tainted_before_authorization() {
     // A new Web session (201, mapped from SESSION_ID): no untracked taint,
     // but Warden's record is imported before the authorization.
     let home = warden_home(Some(&["s9"]));
+    session_log(home.path(), "s9");
     let server = serve(script(vec![allow()]));
     let env = [
         ("TOOL_NAME", "bash"),
@@ -1158,6 +1258,7 @@ fn an_unreliable_warden_record_taints_the_web_session() {
     let directory = warden_home(None);
     std::fs::create_dir(directory.path().join("warden/tainted.json")).unwrap();
     for home in [&missing, &directory] {
+        session_log(home.path(), "s9");
         let server = serve(script(vec![allow()]));
         let env = [
             ("TOOL_NAME", "bash"),
@@ -1298,7 +1399,22 @@ fn expired() -> Value {
 
 /// A Web conversation mapped through `client_ref`, with Warden's record of
 /// it as tainted.
+/// LISA's log of session `id` under `home`, its first line the header
+/// (`hook::lisa_cwd` requires it on the Web surface, #394 review).
+fn session_log(home: &Path, id: &str) {
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    std::fs::write(
+        home.join(format!("sessions/{id}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type": "session", "id": id, "cwd": "/workspace"})
+        ),
+    )
+    .unwrap();
+}
+
 fn mapped_web(home: &Path) -> Vec<(&'static str, String)> {
+    session_log(home, "1764774000-a1b2c3");
     vec![
         ("TOOL_NAME", "bash".into()),
         ("TOOL_INPUT", "{\"command\":\"cargo test\"}".into()),

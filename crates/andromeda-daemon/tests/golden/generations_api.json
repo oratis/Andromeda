@@ -1,0 +1,162 @@
+{
+  "diff": {
+    "files": [
+      {
+        "diff": "new file mode 0644\n--- /dev/null\n+++ b/schedules/beat.toml\n@@ -0,0 +1,5 @@\n+schema = 1\n+name = \"beat\"\n+every = \"1h\"\n+[action]\n+kind = \"lisa_heartbeat\"\n",
+        "domain": "andromeda",
+        "is_text": true,
+        "mode": "0644",
+        "op": "put",
+        "path": "schedules/beat.toml"
+      }
+    ]
+  },
+  "list": {
+    "current": 2,
+    "generations": [
+      {
+        "classification": {
+          "adds_egress": [],
+          "adds_secret_refs": [],
+          "direction": "neutral",
+          "executable": false,
+          "kinds": [
+            "schedule"
+          ],
+          "packages": [],
+          "ring": "ring2"
+        },
+        "created_at": "<time>",
+        "factory_conflicts": [],
+        "generation": 2,
+        "marked_good_at": null,
+        "parent": 1,
+        "proposer": "operator",
+        "session": null,
+        "source": {
+          "change": "<uuid>",
+          "type": "change"
+        },
+        "tainted": false,
+        "title": "a heartbeat",
+        "verify": {
+          "checks": [],
+          "ok": true
+        }
+      },
+      {
+        "classification": null,
+        "created_at": "<time>",
+        "factory_conflicts": [],
+        "generation": 1,
+        "marked_good_at": "<time>",
+        "parent": null,
+        "proposer": "system",
+        "session": null,
+        "source": {
+          "type": "factory"
+        },
+        "tainted": false,
+        "title": "factory layer",
+        "verify": null
+      }
+    ],
+    "good": 1,
+    "pinned": []
+  },
+  "mark_good": {
+    "current": 3,
+    "good": 3,
+    "pinned": []
+  },
+  "pin": {
+    "current": 3,
+    "good": 1,
+    "pinned": [
+      2
+    ]
+  },
+  "rollback": {
+    "generation": 3,
+    "previous": 2,
+    "to": 1,
+    "verify": {
+      "checks": [],
+      "ok": true
+    }
+  },
+  "rollback_unverified": {
+    "code": "verification_unrecovered",
+    "generation": 3,
+    "message": "<message>",
+    "previous": 2,
+    "to": 1,
+    "verify": null
+  },
+  "show": {
+    "entries": [
+      {
+        "domain": "andromeda",
+        "mode": "0644",
+        "op": "put",
+        "path": "schedules/beat.toml",
+        "sha256": "<sha256>",
+        "size": 71
+      }
+    ],
+    "meta": {
+      "classification": {
+        "adds_egress": [],
+        "adds_secret_refs": [],
+        "direction": "neutral",
+        "executable": false,
+        "kinds": [
+          "schedule"
+        ],
+        "packages": [],
+        "ring": "ring2"
+      },
+      "created_at": "<time>",
+      "factory_conflicts": [],
+      "generation": 2,
+      "marked_good_at": null,
+      "parent": 1,
+      "proposer": "operator",
+      "session": null,
+      "source": {
+        "change": "<uuid>",
+        "type": "change"
+      },
+      "tainted": false,
+      "title": "a heartbeat",
+      "verify": {
+        "checks": [],
+        "ok": true
+      }
+    }
+  },
+  "unpin": {
+    "current": 3,
+    "good": 1,
+    "pinned": []
+  },
+  "usage": {
+    "attribution": "unattributed",
+    "budgets": [],
+    "by": "provider",
+    "generated_at": "<time>",
+    "pricing_enabled": false,
+    "rows": [],
+    "totals": {
+      "cost_usd_micros": null,
+      "failed": 0,
+      "requests": 0,
+      "tokens_in": 0,
+      "tokens_out": 0
+    },
+    "window": {
+      "since": "<time>",
+      "until": "<time>"
+    }
+  }
+}

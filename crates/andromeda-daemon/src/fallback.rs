@@ -77,7 +77,7 @@ pub type Gate = Arc<dyn FallbackGate + Send + Sync>;
 /// tainted harness session at any time since the last scan without free
 /// drift). Which sessions ran cannot be told here, so the review flag is
 /// set and only a person clears it.
-const ADOPTED_TAINTED: bool = true;
+const ADOPTED_TAINTED: bool = crate::drift::ADOPTED_TAINTED;
 
 /// Production's gate: the system never makes the change back unasked.
 /// It stays until the daemon can run V5–V12 on it and ask T02 about a
@@ -171,8 +171,20 @@ impl FallbackToGood {
                 self.fallback(earlier).await?
             }
             made => made,
-        }
-        .map_err(|e| format!("{}: {e}", e.code()))?;
+        };
+        let made = match made {
+            // Another activation moved `current` after T08-11 decided about
+            // the one it read: nothing was made, and no decision is made
+            // about the new one, which is not the one that crash-looped.
+            Err(ApplyError::GenerationConflict { base, current }) => {
+                return Ok(Outcome::NotMade(format!(
+                    "current moved from generation {base} to {} while the fallback decided: \
+                     nothing made",
+                    current.map_or_else(|| "none".to_owned(), |g| g.to_string())
+                )));
+            }
+            made => made.map_err(|e| format!("{}: {e}", e.code()))?,
+        };
         Ok(match made {
             Made::RolledBack(applied, to) => {
                 self.made(&applied, to).await;
@@ -256,29 +268,19 @@ impl FallbackToGood {
                 .map_err(|e| format!("adopting LISA's skill text: {e}"))
             })
             .await??;
-        let Some(Adopted { applied, paths }) = adopted else {
+        let Some(adopted) = adopted else {
             return Ok(());
         };
-        let mut event = AuditEvent::new(
-            "drift.adopted",
-            Principal::Kernel,
-            format!(
-                "generation {} takes in LISA's skill text",
-                applied.generation
-            ),
-        );
-        event.generation = Some(applied.generation);
-        event.data = json!({
-            "generation": applied.generation,
-            "previous": applied.previous,
-            "paths": paths,
-            "tainted": ADOPTED_TAINTED,
-        });
+        // The same record as step 8's and the drift scan's (T04-11).
         self.audit
-            .append(event, Durability::Sync, Utc::now())
+            .append(
+                crate::drift::adopted_event(&adopted, ADOPTED_TAINTED),
+                Durability::Sync,
+                Utc::now(),
+            )
             .await
             .map_err(|e| format!("drift.adopted could not be audited: {e}"))?;
-        let change = applied.change;
+        let change = adopted.applied.change;
         self.blocking(move |v| apply::acknowledge(&v.layout, &change).map_err(|e| e.to_string()))
             .await?
     }
