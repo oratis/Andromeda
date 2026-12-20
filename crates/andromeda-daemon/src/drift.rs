@@ -188,7 +188,10 @@ impl std::fmt::Debug for ChangeProposals {
 
 impl ChangeProposals {
     /// Stage the change and wait for what it came to: the change id, or
-    /// why it was not proposed (already logged and audited).
+    /// why it was not proposed (already logged and audited). A refused
+    /// proposal leaves two records: its own `change.refused` (written by
+    /// `stage` before it answers, release item 53) and this scan's
+    /// `drift.reverted` with `proposed: false` (what was put back).
     async fn submit(
         &self,
         base: GenerationId,
