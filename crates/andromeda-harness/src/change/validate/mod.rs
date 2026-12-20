@@ -113,6 +113,19 @@ pub struct ModelsText<'a> {
     pub routes: Option<&'a str>,
 }
 
+/// V5's warning code when a change leaves the generation without the
+/// default (`chat`) route its base has (release item 46). T02's
+/// `ChangeFacts.removes_default_route` is set from a finding with this code,
+/// so the change asks a person (coordinator, 2026-12-14): match on this
+/// constant, never a copy of the string.
+pub const REMOVES_DEFAULT_ROUTE: &str = "removes_default_route";
+
+/// V5's warning code when a change leaves the generation without a default
+/// route and the base's model files do not compile, so whether it removes
+/// one cannot be told. T02 asks about it as if it did (ADR 0007): match on
+/// this constant too.
+pub const DEFAULT_ROUTE_UNKNOWN: &str = "default_route_unknown";
+
 /// What a compiled model configuration declares.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelFacts {
@@ -122,6 +135,11 @@ pub struct ModelFacts {
     pub secrets: Vec<SecretName>,
     /// T05's warnings, `(code, message)`.
     pub warnings: Vec<(String, String)>,
+    /// The routes name a default (`chat`) model. A change whose base has
+    /// one and whose result has none is warned of (`removes_default_route`,
+    /// release item 46): `model.route` does not apply without one, so the
+    /// verification would not notice.
+    pub default_route: bool,
 }
 
 /// T05's model registry (`models/providers.toml`, `models/routes.toml`).
@@ -793,6 +811,35 @@ impl Check<'_, '_, '_> {
                 .map_err(|m| invalid(Andromeda, "models", m))?;
             for (code, message) in facts.warnings {
                 self.warn(&code, Some("models"), message);
+            }
+            // Release item 46: a generation without a default route skips
+            // `model.route`, so removing the base's is said here, where the
+            // approver sees it, and T02 asks about it (`removes_default_route`).
+            // A base that does not compile cannot tell: said too
+            // (`default_route_unknown`), and T02 asks as if it did (ADR 0007:
+            // what cannot be told is never taken as "no").
+            if !facts.default_route {
+                let base = ModelsOwned::of(self.old)?;
+                match self.v.models.compile(base.text()) {
+                    Ok(base) if base.default_route => self.warn(
+                        REMOVES_DEFAULT_ROUTE,
+                        Some("models/routes.toml"),
+                        "the change removes the default (chat) model route the current \
+                         generation has: model.route will not apply to the new generation, \
+                         and LISA will have no default model until a route is set again",
+                    ),
+                    Ok(_) => {}
+                    Err(error) => self.warn(
+                        DEFAULT_ROUTE_UNKNOWN,
+                        Some("models/routes.toml"),
+                        format!(
+                            "the new generation has no default (chat) model route, and the \
+                             current generation's model files do not compile ({error}), so \
+                             whether the change removes one cannot be told: it is asked about \
+                             as if it did"
+                        ),
+                    ),
+                }
             }
         }
         if self.touched(Andromeda, is_policy) {

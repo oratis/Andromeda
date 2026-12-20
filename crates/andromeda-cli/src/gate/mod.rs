@@ -146,7 +146,15 @@ pub(crate) fn run(command: GateCommand, socket: &Path) -> ! {
 fn translate_command(tool: &str, input: &str, cwd: &std::path::Path) -> ! {
     let input: Value = serde_json::from_str(input)
         .unwrap_or_else(|error| finish(2, &format!("--input is not JSON: {error}")));
-    let cwd = hook::physical(cwd).unwrap_or_else(|reason| finish(2, &reason));
+    // As the hook: the directory as given, absolute (the translator resolves
+    // links itself where the kernel will).
+    let cwd = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|error| finish(2, &format!("no working directory: {error}")))
+            .join(cwd)
+    };
     match translate::actions(tool, &input, &cwd) {
         Ok(actions) => {
             println!(
@@ -228,12 +236,13 @@ fn pre(
     let input = env
         .input()
         .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
-    let cwd = env
-        .project_dir
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-        .ok_or_else(|| "no working directory".to_owned())
-        .and_then(|dir| hook::physical(&dir))
+    // The directory LISA runs this call's file tools in, as LISA sets it
+    // (`hook::lisa_cwd`: on the Web the session header's, elsewhere
+    // `CLAUDE_PROJECT_DIR`), not resolved further: LISA resolves a file
+    // tool's path textually against it (`path.resolve`), and the translator
+    // resolves links itself where the kernel or the file system will (T11
+    // §4.6). Unknown on the Web: refused.
+    let cwd = hook::lisa_cwd(env, &hook::lisa_home(), &hook::workspace())
         .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
     let session = session_or_exit(client, flag, env, 2);
     // Only a session mapped from LISA's SESSION_ID may be renewed (T03-8);
