@@ -2445,5 +2445,28 @@ async fn the_refused_path_is_matched_with_its_domain() {
         json!(["andromeda:x\\u{202e}y\\\\z.toml"]),
         "{records:?}"
     );
+    // The marks, zero-width characters and a tag character, which hide
+    // text without reordering it: escaped too (andromeda_core's shared set).
+    let (status, body) = k
+        .submit(
+            k.operator(),
+            &k.body(
+                None,
+                &[put(
+                    "a\u{200e}b\u{200f}c\u{61c}d\u{200b}\u{200c}\u{200d}e\u{feff}f\u{e0041}g.toml",
+                    "x",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    let records = refusals(&k).await;
+    assert_eq!(
+        records[2]["data"]["paths"],
+        json!([
+            "andromeda:a\\u{200e}b\\u{200f}c\\u{61c}d\\u{200b}\\u{200c}\\u{200d}e\\u{feff}f\\u{e0041}g.toml"
+        ]),
+        "{records:?}"
+    );
     k.booted.stop("test").await;
 }

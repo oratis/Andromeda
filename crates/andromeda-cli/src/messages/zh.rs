@@ -103,6 +103,9 @@ fn code(code: Code) -> &'static str {
             "软件包步骤失败，没有生效；消息里写明是哪一步。参见 `andromeda doctor`。"
         }
         Code::SandboxUnavailable => "没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。",
+        Code::ToolHomeUnavailable => {
+            "工具账户的家目录（<workspace>/.home）不可用，执行器的运行都无法开始：`andromeda doctor` 会说明原因与修法。"
+        }
         Code::ApplyUnavailable => "已批准的变更暂时无法生效，变更保持已批准。",
         Code::StorageUnavailable => {
             "状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。"
@@ -1839,6 +1842,40 @@ fn doctor(message: &DoctorMsg) -> String {
             "漂移扫描自 {since} 起就没有更新：超过两个扫描周期（{interval_seconds} 秒）没有完成过扫描；查看 andromedad 的日志"
         ),
         DoctorMsg::DriftChecked { at } => format!("最近一次扫描 {at}"),
+        DoctorMsg::ToolHomeReady => {
+            "工具账户的家目录就绪：是目录，属 agent，同组与其他账户不可写".to_owned()
+        }
+        DoctorMsg::ToolHomeUnusable { reason } => {
+            let refused = "执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable";
+            let home = "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）";
+            let restart = "重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）";
+            match reason.as_str() {
+                "missing" => format!(
+                    "{home}不存在：{refused}。要创建它，{restart}：工作区挂上之后，andromeda-init 会创建它，属 agent，权限 0700（只重启 andromedad 不会）。不运行 andromeda-init 的部署，以工具账户创建：`sudo -u agent mkdir -m 0700 <workspace>/.home`（不用 root，遇到链接会失败而不会跟过去）"
+                ),
+                "not_a_directory" => format!(
+                    "{home}不是目录（是文件或链接）：{refused}。andromeda-init 会因它拒绝启动：删掉或改名那个路径上的文件或链接，再{restart}，andromeda-init 会创建目录"
+                ),
+                _ => format!(
+                    "andromedad 检查不了{home}（权限或读写错误）：{refused}。只重启解决不了：检查工作区卷的权限与挂载（andromedad 的账户要能搜索工作区；错误见它的日志）"
+                ),
+            }
+        }
+        DoctorMsg::ToolHomeWrongOwner => {
+            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的（它只接管空的，有文件的会拒绝）。不要 chown：那样会留下被放进去的文件".to_owned()
+        }
+        DoctorMsg::ToolHomeInsecureMode => {
+            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）同组或其他账户可写，它们可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的，权限 0700。不要 chmod：那样会留下被放进去的文件".to_owned()
+        }
+        DoctorMsg::ToolHomeUnknown { code } => {
+            format!("andromedad 报告工具账户的家目录为 {code}，本 CLI 不认识")
+        }
+        DoctorMsg::ToolHomeExecutorClosed => {
+            "执行器没有打开：执行器的运行都无法开始，工具账户的家目录也没有检查（原因见 andromedad 的日志）".to_owned()
+        }
+        DoctorMsg::ToolHomeNotReported => {
+            "andromedad 没有报告工具账户的家目录（早于发布清单第 57 项，那时家目录缺失会出错）：请更新它".to_owned()
+        }
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,
@@ -2750,6 +2787,53 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::AuditBroken { error } => {
             format!("审计哈希链校验不通过：{error}。什么都没有改动。")
         }
+        RescueMsg::SessionsChecked {
+            sessions,
+            records,
+            broken,
+        } => {
+            if *broken == 0 {
+                format!("会话日志：校验了 {sessions} 个会话、{records} 条记录，完好。")
+            } else {
+                format!("会话日志：校验了 {sessions} 个会话、{records} 条记录；{broken} 个日志损坏：")
+            }
+        }
+        RescueMsg::SessionBroken { session, code } => format!(
+            "  会话 {session}：{}（{}）",
+            super::broken_log_code(*code),
+            session_code_zh(*code)
+        ),
+        RescueMsg::SessionsTorn { sessions } => format!(
+            "{} 个日志以不完整的记录结尾（正在写入，或启动恢复会截掉的残尾；不算损坏，也不校验）：{}",
+            sessions.len(),
+            sessions.join("、")
+        ),
+        RescueMsg::SidecarsMissing { count } => format!(
+            "缺少 {count} 个调用索引文件（仅供参考）：打开的会话在下次启动或查找回退到整条扫描时重写；已关闭的会话不会重写。调用索引出现之前就关闭的会话从来没有这些文件，不计在内。"
+        ),
+        RescueMsg::IndexMismatch {
+            session,
+            block,
+            expected,
+            found,
+        } => {
+            let found = found.map_or_else(
+                || "文件不是整数个 ID 或读不了".to_owned(),
+                |f| format!("实有 {f} 个"),
+            );
+            format!(
+                "会话 {session} 第 {block} 块的调用索引与日志不符（应有 {expected} 个 ID，{found}）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。"
+            )
+        }
+        RescueMsg::SessionsKeyUnreadable { error } => format!(
+            "读不了内核的验证密钥（kernel/keys/signing.key）：{error}。没有校验任何会话日志。"
+        ),
+        RescueMsg::SessionsUnreadable { error } => {
+            format!("列不出会话日志：{error}。没有校验任何会话日志。")
+        }
+        RescueMsg::SessionsNotIntact { broken, sessions } => {
+            format!("{sessions} 个会话日志中有 {broken} 个校验不通过。什么都没有改动。")
+        }
         RescueMsg::NothingToClear {
             target: RescueTarget::Stop,
         } => "没有需要清除的紧急停止。".to_owned(),
@@ -3532,5 +3616,20 @@ fn console_act(message: &ConsoleMsg) -> String {
             format!(" 其他用户仍能向这个终端写入（mesg n 失败：{error}）")
         }
         _ => String::new(),
+    }
+}
+
+pub(super) fn session_code_zh(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "有记录的 prev 不是前一条的哈希",
+        C::SeqGap => "记录缺失、重复或乱序",
+        C::InvalidRecord => "有一行接在链上却不是会话记录",
+        C::UnreadableLine => "有一行不是 JSON，且后面还有记录",
+        C::FoldError => "这些记录拼不成一个会话",
+        C::MissingLog => "有检查点却没有日志",
+        C::SetAside => "之前已作为损坏放到一边（保留为 events.corrupt.jsonl）",
+        C::Unreadable => "日志读不了",
+        C::SignatureInvalid => "有信封或授权不带本内核的签名",
     }
 }
