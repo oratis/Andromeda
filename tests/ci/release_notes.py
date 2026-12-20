@@ -57,6 +57,31 @@ IMAGE_REPOSITORY = "ghcr.io/oratis/andromeda"
 CERTIFICATE_IDENTITY_REGEXP = r"^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v"
 CERTIFICATE_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 
+# Known limitations of this release, each with why and what to do instead
+# (T11 §4.4.3).
+KNOWN_LIMITATIONS = [
+    ("LISA's `web_fetch`, `kb_ingest` and `watch_create` are disabled",
+     "Andromeda's gate refuses them (release item 52): LISA 0.34.0 fetches by resolving the name "
+     "itself and connecting directly, outside the proxy, so a URL by host name never worked. In "
+     "the web chat each call first shows LISA's approval card and is refused once allowed. To "
+     "read a page, run `curl` in the executor (`andromeda_exec` or `bash`; the proxy resolves "
+     "the name) under the usual allowlist and approvals. `web_search` works once an approved "
+     "egress change allows `html.duckduckgo.com` on a posture that is not personal. Without the "
+     "packet filter (no CAP_NET_ADMIN), LISA's subagents (and watchers they draft), task-engine "
+     "runs, connectors, the KB feeds brief and any heartbeat an operator schedules, which have "
+     "no hook, can still fetch a URL with a literal "
+     "IP address directly, outside the proxy (whether LISA's scheduled reflection calls tools is "
+     "not yet checked): give the container CAP_NET_ADMIN before it handles untrusted content. "
+     "Lifted once a LISA with upstream L13 is pinned."),
+    ("LISA's remote HTTP MCP servers and connectors (Notion, Slack, Linear, Drive and the like) "
+     "cannot connect",
+     "They fetch through the same path as `web_fetch` (release item 52), so a server given by host "
+     "name is not reached in any posture. Use `andromeda_exec`. A stdio MCP server also connects, "
+     "but until `andromeda mcp wrap` exists it runs as LISA's own account, outside the executor, "
+     "and can read and write LISA's home: add only one you trust. Lifted with "
+     "upstream L13 or an Andromeda-side HTTP bridge, in v0.2.x."),
+]
+
 # What release.yml cannot build yet, with the task that brings it (T17 §4.8.5).
 PENDING = [
     ("the `gui` image", "T12-9"),
@@ -199,8 +224,10 @@ def render(tag, prerelease, sums, images, sources=None):
         "sha256sum --check --ignore-missing SHA256SUMS", "```",
         "", "Build provenance of a download (SLSA provenance from `actions/attest-build-provenance`):", "",
         "```sh", gh_attestation_command(first_file), "```",
-        "", "## Not in this release yet", "",
+        "", "## Known limitations", "",
     ]
+    out += [f"- {what}: {why}" for what, why in KNOWN_LIMITATIONS]
+    out += ["", "## Not in this release yet", ""]
     out += [f"- {what}: {task}" for what, task in PENDING]
     return "\n".join(out) + "\n"
 
