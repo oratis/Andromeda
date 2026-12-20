@@ -446,7 +446,9 @@ fn made_up(code: &str, message: impl Into<String>) -> ExitError {
 /// (killed, stopped, timed out, out of memory, failed to start, lost by the
 /// helper), or exited without a code. The error is the executor's when it
 /// gave one; otherwise made up: `query_<how it ended>` with the exit
-/// reason's name (`query_killed`, `query_timeout`, `query_oom`, …),
+/// reason's name (`query_killed`, `query_timeout`, `query_oom`, …), its
+/// message naming the signal that ended it when there was one, as [`why`]
+/// does (`(signaled, signal SIGKILL)`, #495 re-review),
 /// `query_lost` for a stream that ended without its last line,
 /// `query_no_exit_code`, or `query_apt`. A query that exited with a code
 /// ran: [`query_failed`] says whether it failed, and otherwise
@@ -454,10 +456,13 @@ fn made_up(code: &str, message: impl Into<String>) -> ExitError {
 /// as present before an apply).
 #[must_use]
 pub fn query_not_run(status: &RunStatus) -> Option<ExitError> {
-    let ended = |how: &str| {
+    let ended = |how: &str, signal: Option<&str>| {
+        let signal = signal.map_or_else(String::new, |s| {
+            format!(", signal {}", one_line(s, 32, false))
+        });
         made_up(
             &format!("query_{how}"),
-            format!("the query ended without an answer ({how})"),
+            format!("the query ended without an answer ({how}{signal})"),
         )
     };
     match status {
@@ -481,15 +486,16 @@ pub fn query_not_run(status: &RunStatus) -> Option<ExitError> {
             "query_no_exit_code",
             "the query exited without an exit code",
         )),
-        RunStatus::Exec { reason, .. } => Some(ended(
+        RunStatus::Exec { reason, signal, .. } => Some(ended(
             serde_json::to_value(reason)
                 .ok()
                 .as_ref()
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("ended"),
+            signal.as_deref(),
         )),
         RunStatus::Apt { .. } => Some(made_up("query_apt", "an apt status for a query")),
-        RunStatus::Lost => Some(ended("lost")),
+        RunStatus::Lost => Some(ended("lost", None)),
     }
 }
 
@@ -497,8 +503,10 @@ pub fn query_not_run(status: &RunStatus) -> Option<ExitError> {
 /// is not the manager's own "not installed" answer, such as dpkg-query's
 /// exit 2 when `/var/lib/dpkg` cannot be read), as distinct from one that
 /// answered ambiguously (dpkg `iU`, which counts as present). The error is
-/// made up: `query_failed`, with the exit code and the first line of the
-/// query's standard error. Counted as present, such a query would let the
+/// made up: `query_failed`, with the exit code and the first non-blank line
+/// of the query's standard error, escaped and capped by [`one_line`] as
+/// [`why`] shows output (#495 re-review: it goes into the change record and
+/// the audit log). Counted as present, such a query would let the
 /// apply install a package its undo then leaves (#495 review).
 #[must_use]
 pub fn query_failed(p: &Package, outcome: &RunOutcome) -> Option<ExitError> {
@@ -512,15 +520,13 @@ pub fn query_failed(p: &Package, outcome: &RunOutcome) -> Option<ExitError> {
         } => code.to_string(),
         _ => "?".to_owned(),
     };
-    let said: String = outcome
+    let first = outcome
         .stderr
         .text
         .lines()
         .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .chars()
-        .take(200)
-        .collect();
+        .unwrap_or("");
+    let said = one_line(first, WHY_CHARS, false);
     Some(made_up(
         "query_failed",
         format!("the query exited {code}: {said}"),

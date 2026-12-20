@@ -1588,6 +1588,21 @@ async fn a_query_that_could_not_run_fails_the_apply_before_any_step() {
                 "the query ended without an answer (killed)",
             )),
         ),
+        // Ended by a signal: the made-up error names it, as `why` does
+        // (#493; #495 re-review).
+        (
+            "signaled",
+            RunOutcome::new(RunStatus::Exec {
+                reason: ExitReason::Signaled,
+                exit_code: None,
+                error: None,
+                signal: Some("SIGKILL".into()),
+            }),
+            Some(made_up(
+                "query_signaled",
+                "the query ended without an answer (signaled, signal SIGKILL)",
+            )),
+        ),
         (
             "timed out",
             RunOutcome::new(RunStatus::Exec {
@@ -1699,9 +1714,11 @@ fn made_up(code: &str, message: &str) -> ExitError {
 /// the apply before any step like one that could not run (`query_not_run`,
 /// error `query_failed` with the exit code and the first line of stderr):
 /// dpkg-query exit 2 (`/var/lib/dpkg` unreadable), pip exit 2, `cargo
-/// install --list` exit 101, and npm's `error` object. Each manager's own
-/// "not installed" (dpkg and pip exit 1 with their message, npm exit 1 with
-/// `{}`) is still an answer: the apply goes ahead.
+/// install --list` exit 101, and npm's `error` object. The stderr line is
+/// escaped and capped as `why` shows output (#495 re-review: it goes into
+/// the change record). Each manager's own "not installed" (dpkg and pip
+/// exit 1 with their message, npm exit 1 with `{}`, cargo exit 0 with a
+/// list that does not name it) is still an answer: the apply goes ahead.
 #[tokio::test]
 async fn a_query_that_ran_and_failed_fails_the_apply_before_any_step() {
     for (what, new, outcome, said) in [
@@ -1737,6 +1754,18 @@ async fn a_query_that_ran_and_failed_fails_the_apply_before_any_step() {
             ),
             "the query exited 1: ",
         ),
+        // The first non-blank line, trimmed, with its controls, bidi
+        // override and backslash escaped (#493's `one_line`).
+        (
+            "dpkg, escaped",
+            "[[apt]]\nname = \"hello\"",
+            exited(
+                2,
+                "",
+                "\n  dpkg-query: \u{1b}[2J\u{202e}gone\\ \nsecond line\n",
+            ),
+            "the query exited 2: dpkg-query: \\u{1b}[2J\\u{202e}gone\\\\",
+        ),
     ] {
         let plan = plan("", new);
         let answer = outcome.clone();
@@ -1762,6 +1791,11 @@ async fn a_query_that_ran_and_failed_fails_the_apply_before_any_step() {
             exited(1, "", "WARNING: Package(s) not found: requests\n"),
         ),
         ("npm", "[[npm]]\nname = \"left-pad\"", exited(1, "{}", "")),
+        (
+            "cargo",
+            "[[cargo]]\nname = \"ripgrep\"",
+            exited(0, "fd-find v10.2.0:\n    fd\n", ""),
+        ),
     ] {
         let plan = plan("", new);
         let answer = outcome.clone();
