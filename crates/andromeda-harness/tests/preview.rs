@@ -431,9 +431,10 @@ fn mode_changes_show_for_binaries_and_factory_steps_are_named() {
     );
 }
 
-/// #222 review, blocker: two large texts with nothing in common. The diff
-/// gives up searching for the shortest edit script after its timeout, so a
-/// preview returns in seconds, not hours.
+/// #222 review: two large texts with nothing in common make a preview
+/// that returns in seconds, cut at `MAX_DIFF_BYTES`. similar 3.x takes a
+/// shortcut for inputs with no line in common, so this no longer reaches
+/// the deadline; `the_diff_gives_up_at_its_deadline` checks that it counts.
 #[test]
 fn a_diff_of_two_large_different_texts_ends_quickly() {
     let (_dir, layout, store) = home();
@@ -475,6 +476,32 @@ fn a_diff_of_two_large_different_texts_ends_quickly() {
     );
     assert!(file.truncated);
     assert!(file.diff.unwrap().contains("-a0000000\n"));
+}
+
+/// #334 review: similar 3.x checks a deadline only with its `std` feature.
+/// Without it `TextDiffConfig::deadline` takes `()`, so this does not
+/// compile, and a diff past its deadline would still search on. Past it,
+/// the diff gives up: the shared middle line is not matched.
+#[test]
+fn the_diff_gives_up_at_its_deadline() {
+    let past = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap();
+    let diff = similar::TextDiff::configure()
+        .deadline(past)
+        .diff_lines("p\nc\nq\n", "r\nc\ns\n")
+        .unified_diff()
+        .to_string();
+    assert!(diff.contains("-c\n") && diff.contains("+c\n"), "{diff}");
+    // With time to search, the shared line is context.
+    let minimal = similar::TextDiff::configure()
+        .diff_lines("p\nc\nq\n", "r\nc\ns\n")
+        .unified_diff()
+        .to_string();
+    assert!(
+        minimal.contains("\n c\n") && !minimal.contains("-c\n"),
+        "{minimal}"
+    );
 }
 
 /// #222 review: a path cannot write lines of its own into the diff an
