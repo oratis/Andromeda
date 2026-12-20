@@ -38,10 +38,11 @@ use andromeda_gateway::registry::{compile_models, models_direction, upstream_hos
 use andromeda_harness::change::{
     ChangeError as ProposeError, ChangeRequest, ChannelUrls, ImagePackageManagers, ModelFacts,
     ModelRegistry, ModelsText, Operation, PathError, PolicyRules, Proposal, SecretValues,
-    ServiceManifests, Submitter, TextFile, Validation, Validators, WireOp, preview, propose,
-    validate,
+    ServiceManifests, Submitter, TextFile, Validation, Validators, WireOp, classify_path, preview,
+    propose, validate,
 };
 use andromeda_harness::change::{DEFAULT_ROUTE_UNKNOWN, REMOVES_DEFAULT_ROUTE};
+use andromeda_harness::store::Domain;
 use andromeda_harness::store::GenerationStore;
 use andromeda_harness::view::Layout;
 use andromeda_harness::{ManifestError, ServiceManifest, ServiceSource, start_order};
@@ -141,7 +142,6 @@ pub fn tool_program_reasons(
 ) -> Result<Vec<Reason>, String> {
     use andromeda_harness::ToolManifest;
     use andromeda_harness::change::Operation;
-    use andromeda_harness::store::Domain;
     use andromeda_harness::tool_exec::{exposed_program, generation_tool};
     let tool_of = |path: &str| -> Option<String> {
         let rest = path.strip_prefix("tools/")?;
@@ -1084,7 +1084,8 @@ pub(crate) async fn stage(
         // A failure of the kernel's own (500) is not a refusal.
         Ok(Err(e)) if e.code() == "internal" => return Staged::Invalid(e),
         Ok(Err(e)) => {
-            return match audit_refusal(s, &asked, submitter, e.code(), named_path(&e)).await {
+            let first = refused_op(&asked, &e);
+            return match audit_refusal(s, &asked, submitter, e.code(), first).await {
                 Ok(()) => Staged::Invalid(e),
                 Err(unavailable) => Staged::Refused(unavailable),
             };
@@ -1107,43 +1108,67 @@ pub(crate) async fn stage(
 /// and every path it names, `<domain>:<path>`, in order. No content.
 struct Asked {
     session: Option<SessionId>,
-    paths: Vec<String>,
+    /// Every operation's domain and path, in the request's order.
+    ops: Vec<(Domain, String)>,
+    /// A refused `rollback_to`'s target: the record's `generation`.
+    rollback_to: Option<andromeda_core::GenerationId>,
 }
 
 impl Asked {
     fn of(request: &ChangeRequest, session: Option<SessionId>) -> Self {
-        let paths = request
+        let ops = request
             .operations
             .iter()
             .flatten()
-            .map(|op| {
-                let (domain, path) = match op {
-                    WireOp::Put { domain, path, .. } | WireOp::Delete { domain, path } => {
-                        (domain, path)
-                    }
-                };
-                let domain = serde_json::to_value(domain)
-                    .ok()
-                    .and_then(|d| d.as_str().map(str::to_owned))
-                    .unwrap_or_default();
-                format!("{domain}:{path}")
+            .map(|op| match op {
+                WireOp::Put { domain, path, .. } | WireOp::Delete { domain, path } => {
+                    (*domain, path.clone())
+                }
             })
             .collect();
-        Self { session, paths }
+        Self {
+            session,
+            ops,
+            rollback_to: request.rollback_to,
+        }
+    }
+
+    /// The paths as listed, `<domain>:<path>`, the one at `first` first.
+    fn paths(&self, first: Option<usize>) -> Vec<String> {
+        let name = |(domain, path): &(Domain, String)| {
+            let domain = serde_json::to_value(domain)
+                .ok()
+                .and_then(|d| d.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("{domain}:{path}")
+        };
+        let mut paths: Vec<String> = self.ops.iter().map(name).collect();
+        if let Some(i) = first.filter(|i| *i < paths.len()) {
+            let named = paths.remove(i);
+            paths.insert(0, named);
+        }
+        paths
     }
 }
 
-/// The path a T08-5 refusal names, to list first.
-fn named_path(e: &ProposeError) -> Option<&str> {
-    match e {
-        ProposeError::Path(
-            PathError::Ring0(path)
-            | PathError::Unmapped(path)
-            | PathError::Untracked(path)
-            | PathError::Denied(path, _),
-        ) => Some(path),
-        _ => None,
-    }
+/// Which operation a T08-5 path refusal is for: the first, in the
+/// request's order, whose domain and path classify to that same refusal
+/// (`propose` classifies them in that order and stops at the first), so a
+/// path that two domains share is never taken for the other's.
+fn refused_op(asked: &Asked, e: &ProposeError) -> Option<usize> {
+    let ProposeError::Path(
+        refusal @ (PathError::Ring0(named)
+        | PathError::Unmapped(named)
+        | PathError::Untracked(named)
+        | PathError::Denied(named, _)),
+    ) = e
+    else {
+        return None;
+    };
+    asked.ops.iter().position(|(domain, path)| {
+        path == named
+            && classify_path(*domain, path).is_err_and(|found| found.code() == refusal.code())
+    })
 }
 
 /// The code [`caller_of`] refused a change request with.
@@ -1183,7 +1208,7 @@ async fn audit_refusal(
     asked: &Asked,
     proposer: Submitter,
     code: &str,
-    named: Option<&str>,
+    first: Option<usize>,
 ) -> Result<(), ChangeError> {
     let tainted = match (proposer, asked.session) {
         (Submitter::Harness, Some(id)) => match s.sessions.get(Principal::Kernel, id, 0).await {
@@ -1193,17 +1218,11 @@ async fn audit_refusal(
             _ => None,
         },
         (Submitter::Harness, None) => None,
-        _ => Some(false),
+        (Submitter::Operator, _) => Some(false),
+        // The kernel's own change counts as tainted (T02 §4.10), as
+        // `KernelJudge` judges it.
+        (Submitter::System, _) => Some(true),
     };
-    let mut paths = asked.paths.clone();
-    if let Some(named) = named
-        && let Some(i) = paths
-            .iter()
-            .position(|p| p.split_once(':').is_some_and(|(_, path)| path == named))
-    {
-        let first = paths.remove(i);
-        paths.insert(0, first);
-    }
     s.service
         .refused(&Refusal {
             proposer,
@@ -1211,7 +1230,8 @@ async fn audit_refusal(
             tainted,
             code: code.to_owned(),
             ring: (code == "ring0_immutable").then_some(andromeda_core::Ring::Ring0),
-            paths,
+            paths: asked.paths(first),
+            rollback_to: asked.rollback_to,
         })
         .await
 }

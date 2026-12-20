@@ -581,7 +581,8 @@ pub struct Refusal {
     /// The harness's own open session it proposed in; `None` for an
     /// operator, the kernel, or a harness that named no session of its own.
     pub session: Option<SessionId>,
-    /// That session's taint; `false` for an operator or the kernel, `None`
+    /// That session's taint; `false` for an operator, `true` for the
+    /// kernel's own proposals (they count as tainted, T02 §4.10), `None`
     /// when it is not known (no session of its own, or it could not be read).
     pub tainted: Option<bool>,
     /// The refusal's code (T08 §4.7, 00 §4.4), as a plain string.
@@ -591,23 +592,46 @@ pub struct Refusal {
     /// Every path the request named, `<domain>:<path>`, the refused one first
     /// when the refusal names it; listed escaped and capped.
     pub paths: Vec<String>,
+    /// A refused `rollback_to`'s target (it names no paths): the record's
+    /// `generation`.
+    pub rollback_to: Option<GenerationId>,
 }
 
-/// A path as a `change.refused` record lists it: control characters
-/// escaped (`\u{1b}`, `\n`), at most [`REFUSED_PATH_CHARS`] characters.
-fn listed_path(path: &str) -> String {
-    let mut out = String::new();
-    for c in path.chars() {
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
+/// One character as a listed path shows it: a backslash doubled; a
+/// control character escaped (`\n`, `\u{1b}`); a character that reorders
+/// or breaks the line a person reads it on (the bidi embeddings, overrides
+/// and isolates U+202A–U+202E and U+2066–U+2069, the line and paragraph
+/// separators U+2028 and U+2029) as `\u{…}`; anything else as itself.
+fn listed_char(c: char) -> String {
+    match c {
+        '\\' => "\\\\".to_owned(),
+        c if c.is_control() => c.escape_default().collect(),
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' => {
+            c.escape_unicode().collect()
         }
+        c => c.to_string(),
     }
-    if out.chars().count() > REFUSED_PATH_CHARS {
-        out = out.chars().take(REFUSED_PATH_CHARS - 1).collect();
-        out.push('…');
+}
+
+/// A path as a `change.refused` record lists it, each character as
+/// [`listed_char`] shows it, at most [`REFUSED_PATH_CHARS`] characters: a
+/// longer one is cut between escapes, never inside one, and ends in `…`.
+fn listed_path(path: &str) -> String {
+    let units: Vec<String> = path.chars().map(listed_char).collect();
+    if units.iter().map(|u| u.chars().count()).sum::<usize>() <= REFUSED_PATH_CHARS {
+        return units.concat();
     }
+    let mut out = String::new();
+    let mut used = 0;
+    for unit in units {
+        let n = unit.chars().count();
+        if used + n > REFUSED_PATH_CHARS - 1 {
+            break;
+        }
+        out.push_str(&unit);
+        used += n;
+    }
+    out.push('…');
     out
 }
 
@@ -634,7 +658,7 @@ fn refused_entry(r: &Refusal) -> AuditEntry {
         session: r.session,
         call: None,
         change: None,
-        generation: None,
+        generation: r.rollback_to,
         summary: format!("change refused: {}", listed_path(&r.code)),
         data: json!({
             "proposer": r.proposer,
@@ -685,8 +709,9 @@ fn proposed_entry(rec: &ChangeRecord, validation: &Validation) -> AuditEntry {
     }
 }
 
-/// The record of a move into a final state. 00 §7 registers four change
-/// kinds, so `superseded` and `rolled_back` are `change.rejected` too, and
+/// The record of a move into a final state. 00 §7 registers four kinds for
+/// a change's life (`change.refused` is for a request that never became
+/// one), so `superseded` and `rolled_back` are `change.rejected` too, and
 /// `data.state` says which. `by` is who asked (a withdrawal, an apply);
 /// otherwise the kernel ended the change.
 fn final_entry(
@@ -1872,5 +1897,49 @@ impl ChangeService {
             crate::approvals::sync_dir(&self.book.dir).map_err(unavailable)?;
         }
         Ok(gone)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #484 review: a listed path shows a backslash doubled, control
+    /// characters escaped, and the bidi controls and line separators that
+    /// would reorder or break what a person reads as `\u{…}`.
+    #[test]
+    fn a_listed_path_escapes_what_could_mislead_a_reader() {
+        for (path, want) in [
+            ("a\\b", "a\\\\b"),
+            ("a\nb", "a\\nb"),
+            ("a\u{1}b", "a\\u{1}b"),
+            ("a\u{7f}b", "a\\u{7f}b"),
+            ("a\u{202a}b", "a\\u{202a}b"),
+            ("a\u{202e}b", "a\\u{202e}b"),
+            ("a\u{2066}b", "a\\u{2066}b"),
+            ("a\u{2069}b", "a\\u{2069}b"),
+            ("a\u{2028}b", "a\\u{2028}b"),
+            ("a\u{2029}b", "a\\u{2029}b"),
+            ("plain/é.toml", "plain/é.toml"),
+        ] {
+            assert_eq!(listed_path(path), want, "{path:?}");
+        }
+    }
+
+    /// The cut falls between escapes: one that would straddle the cap is
+    /// left out whole, one that fits is kept whole, and nothing listed is
+    /// longer than [`REFUSED_PATH_CHARS`].
+    #[test]
+    fn the_cut_never_splits_an_escape() {
+        let a = |n: usize| "a".repeat(n);
+        let straddles = format!("{}\u{1}{}", a(252), "b".repeat(10));
+        assert_eq!(listed_path(&straddles), format!("{}…", a(252)));
+        let fits = format!("{}\u{1}{}", a(250), "b".repeat(10));
+        assert_eq!(listed_path(&fits), format!("{}\\u{{1}}…", a(250)));
+        let exact = a(REFUSED_PATH_CHARS);
+        assert_eq!(listed_path(&exact), exact, "at the cap: not cut");
+        for path in [straddles, fits, a(1000)] {
+            assert!(listed_path(&path).chars().count() <= REFUSED_PATH_CHARS);
+        }
     }
 }

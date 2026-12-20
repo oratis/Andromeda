@@ -466,11 +466,19 @@ harness 必须带一个它自己建的、未关闭的会话（不认识、内核
 **被拒的提议留审计**（发布项 53，协调方 2026-12-20；Track B 的注入语料检查它）：请求体解析成变更请求之后的**每一种**拒绝——提出者的会话不对（400、403）、`admit` 的上限（429 `limit_exceeded`）、
 T08-5/6/12 的拒绝（400、403 `ring0_immutable`、404、409 `generation_conflict`、422 `invalid_change`，含 `path_invalid`、`path_unmapped`）与 `ChangeService::submit` 的 4xx——都在回答之前写一条 `change.refused`（00 §7，同步）；
 写不进去就答 503 `storage_unavailable`，不答那个拒绝。每个被拒请求恰好一条，受已有的请求速率限制。`data` 是 `proposer`、`session`、`tainted`、`code`（拒绝的码，纯字符串）、`paths_count`、`ring`（`ring0_immutable` 时为 `"ring0"`，否则 `null`）
-与 `paths`（请求里的路径 `<域>:<路径>`，被拒的那条已知时排第一，至多 8 条，控制字符转义、每条至多 256 字符；`paths_count` 是真实条数），不含内容，也不含内容的摘要。
-事件的主体是提出者的；`session` 只在 harness 带的确是它自己的打开会话时填（否则那个会话号是请求方给的，不能让它把记录挂到别人的会话上），`tainted` 取自该会话（operator 与内核为 `false`，没有自己的会话或读不出时为 `null`）。
+与 `paths`（请求里的路径 `<域>:<路径>`，至多 8 条，`paths_count` 是真实条数），不含内容，也不含内容的摘要。
+被拒的那条已知时（路径的环、归类拒绝）排第一：按域与路径一起找（同一路径在两个域里时不会认错），即请求顺序里第一个按自己的域归类得到同一拒绝的操作。
+列出的路径里反斜杠写成两个，控制字符转义（`\n`、`\u{1b}`），会改变人读到的顺序或断行的字符（双向文本的嵌入、覆盖与隔离 U+202A–U+202E、U+2066–U+2069，行与段落分隔符 U+2028、U+2029）写成 `\u{…}`；
+每条至多 256 字符，超过时在转义之间截断（不切开一个转义），以 `…` 结尾。被拒的 `rollback_to` 没有路径，它的目标代际写在记录的顶层 `generation`。
+事件的主体是提出者的；`session` 只在 harness 带的确是它自己的打开会话时填（否则那个会话号是请求方给的，不能让它把记录挂到别人的会话上），`tainted` 取自该会话
+（operator 为 `false`；内核自己的提议为 `true`，与 T02 §4.10 和 `KernelJudge` 一样按带污点处理；没有自己的会话或读不出时为 `null`）。
 **没有 `call`**：`POST /v2/changes` 收不到调用号（请求体没有这个字段，也没有请求头；MCP 服务器认领到调用后只用它的会话），所以记录不挂调用，也不编一个。
 **解析不了的请求体不写**（协调方决定）：请求体不是一个变更请求（JSON 不合法、未知字段、缺字段，400 `bad_request`）或超过上限（中间件的 400 `body_too_large`）时没有提议可描述，也不能让它成为廉价地写审计的办法。
-内核自己的失败（500、503）不是拒绝，也不写。漂移扫描的内核提议经同一个 `stage`，被拒时同样写（主体 kernel）。viewer 只看得到 `code`、`ring`、`tainted`、`paths_count`（T03 §4.4.4）。
+内核自己的失败（500、503）不是拒绝，也不写。漂移扫描的内核提议经同一个 `stage`，被拒时同样写（主体 kernel，`proposer` 为 `system`），所以被拒的漂移提议留**两条**记录：它自己的 `change.refused` 与扫描的 `drift.reverted`（`proposed: false`，§4.9）。
+viewer 这个事件的 `data` 只有 `code`、`ring`、`tainted`、`paths_count` 四个键（T03 §4.4.4）；记录顶层的 `session`、主体与其他字段和每条记录一样给 viewer。
+**记录量的上界**（v0.2.0 的已知上界，协调方 2026-12-20 裁定）：限制的是每条记录的大小与请求速率，不是条数。一条记录至多约 8.5 KiB（8 条路径 × 256 字符，最坏每个字符 4 字节 UTF-8，加上 JSON 引号、其余字段与记录本身的字段）；
+请求速率上限是每个 UID 每秒 200 个（突发 400，T04 §4.13），所以一个一直提交被拒提议的调用方最坏约每秒 1.7 MiB 审计，约 10 分钟就能把 1 GiB 的审计保留量（T03 §4.4.2 `retain_max_bytes`）轮转一遍，冲掉更早的记录。
+这一类问题（任何受速率限制、却能写审计的请求）由“审计防洪（v0.2.x）”统一处理。
 暂存内容之前先问 `ChangeService::admit`：待定满 64 个，或结束而未生效的变更（`rejected`、`withdrawn`、`superseded`、`rolled_back`）保留着的内容超过 256 MiB（`MAX_REFUSED_BYTES`），都以 429 `limit_exceeded` 拒绝，什么都不写（§4.14）；operator 不受 256 MiB 那一条限制（harness 填满它不能把人挡在外面），待定上限对谁都一样。
 之后依次 T08-6 `validate`（接缝用内核自己的实现，见 §4.7）、T08-12 `preview`、`ChangeService::submit`，201 返回上面的 `change` 对象：另带 `title`、`rationale`、`proposer`、`session`、`rollback_to`、`tainted`，
 以及 `operations`（与 F04 §5.1 的事项详情相同：`{op, domain, path, mode, sha256, size}`，不带内容，让确认摘要的人看得到它覆盖什么）；`restarts` 是提交时预览给出的，存在记录里。
@@ -505,7 +513,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   比上图多一条 `approved → rejected`：人批准的事项在使用前被取消（会话关闭，F04 §5.2）时，变更随之被拒。
   应用没有改动任何东西就失败的（`drift_pending`、内部错误）退回 `approved`（§4.8 第 3 步）。`generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
 - **审计**（00 §7）：提交时写 `change.proposed`（主体为提出者：harness、operator，内核自己的变更为 kernel；`data` 是摘要、基础代际、操作数、归类与校验发现的代码，不含标题等 harness 的原话），之后每进入一个终态写一条：
-  `applied` 写 `change.applied`，`withdrawn` 写 `change.withdrawn`，`rejected`、`superseded`、`rolled_back` 都写 `change.rejected`（00 §7 只登记了这四个变更事件名，`data.state` 区分是哪一种）。
+  `applied` 写 `change.applied`，`withdrawn` 写 `change.withdrawn`，`rejected`、`superseded`、`rolled_back` 都写 `change.rejected`（00 §7 为变更的生命周期只登记了这四个事件名，`data.state` 区分是哪一种；`change.refused` 是没能成为变更的请求的，见 §4.5）。
   记录的顶层 `change` 为变更 ID；`data` 含新旧状态、摘要、提出者与会话、T02 的 `effect`、所用事项 `approval`、污点与 `result`。撤回与应用的主体是调用方（`Caller`：harness 的会话或 operator），其余终态的主体是 kernel。
   **先写审计再存记录**，审计写不进去就不转换、返回 503（T04 §4.12）。唯一的例外是生效之后（见下面的“生效之后”）。中间状态（`validated`、`awaiting_approval`、`approved`、`applying`）不单独记：询问与批准见确认代理的 `approval.*`，它们对变更类事项也带顶层 `change`。
 - **提交**（`submit`，在 T08-5 `propose`、T08-6 `validate` 与 T08-12 `preview` 之后）：

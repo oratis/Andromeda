@@ -2306,11 +2306,12 @@ async fn the_listed_paths_are_capped_and_escaped() {
     k.booted.stop("test").await;
 }
 
-/// T03 §4.4.4: the viewer sees a `change.refused` record's `code`,
-/// `ring`, `tainted` and `paths_count` and nothing else of its `data`:
-/// never the paths, the session or the proposer; no summary.
+/// T03 §4.4.4: the viewer arm's data keys for `change.refused` are
+/// `code`, `ring`, `tainted` and `paths_count`: never the paths, the
+/// session or the proposer in `data`; no summary. (The record's top-level
+/// fields are the viewer's as for every record.)
 #[tokio::test]
-async fn the_viewer_sees_no_paths_or_session_of_a_refusal() {
+async fn the_viewer_sees_only_the_four_data_keys_of_a_refusal() {
     let k = kernel!();
     let session = k.session().await;
     let op = json!({"op": "put", "domain": "lisa", "path": "config.env", "mode": "0644",
@@ -2335,5 +2336,114 @@ async fn the_viewer_sees_no_paths_or_session_of_a_refusal() {
     );
     assert_eq!(records[0]["summary"], Value::Null);
     assert!(!body.to_string().contains("config.env"), "{body}");
+    k.booted.stop("test").await;
+}
+
+/// #484 review: the refusal classes without a test of their own, each
+/// audited once with its code: a `rollback_to` naming no generation (404,
+/// the target in the record's `generation`, no paths), a proposal with
+/// both `operations` and `rollback_to` (400 from T08-5: a parsed request,
+/// so audited), a harness naming no session and an operator naming one
+/// (400 each, no session recorded).
+#[tokio::test]
+async fn the_other_refusal_classes_are_audited_too() {
+    let k = kernel!();
+    let mut rollback: Value = serde_json::from_str(&k.body(None, &[])).unwrap();
+    rollback.as_object_mut().unwrap().remove("operations");
+    rollback["rollback_to"] = json!(99);
+    let (status, body) = k.submit(k.operator(), &rollback.to_string()).await;
+    assert_eq!(status, 404, "{body}");
+    let mut both: Value = serde_json::from_str(&k.body(None, &[put(SCHEDULE, BEAT)])).unwrap();
+    both["rollback_to"] = json!(k.generation());
+    let (status, body) = k.submit(k.operator(), &both.to_string()).await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = k
+        .submit(k.harness(), &k.body(None, &[put(SCHEDULE, BEAT)]))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = k
+        .submit(
+            k.operator(),
+            &k.body(Some(SessionId::new()), &[put(SCHEDULE, BEAT)]),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    let records = refusals(&k).await;
+    let seen: Vec<(Value, Value, Value, Value)> = records
+        .iter()
+        .map(|r| {
+            (
+                r["data"]["code"].clone(),
+                r["data"]["proposer"].clone(),
+                r["generation"].clone(),
+                r["data"]["paths_count"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (json!("not_found"), json!("operator"), json!(99), json!(0)),
+            // It named a `rollback_to` too: that is its `generation`.
+            (
+                json!("bad_request"),
+                json!("operator"),
+                json!(k.generation()),
+                json!(1)
+            ),
+            (
+                json!("bad_request"),
+                json!("harness"),
+                Value::Null,
+                json!(1)
+            ),
+            (
+                json!("bad_request"),
+                json!("operator"),
+                Value::Null,
+                json!(1)
+            ),
+        ],
+        "{records:?}"
+    );
+    assert!(
+        records.iter().all(|r| r["session"].is_null()),
+        "{records:?}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// #484 review: the refused path is found by its domain and its path. The
+/// same path in both domains, the Andromeda one first and accepted, the
+/// LISA one refused: the LISA one is listed first.
+#[tokio::test]
+async fn the_refused_path_is_matched_with_its_domain() {
+    let k = kernel!();
+    let ops = [
+        put("tools/t/run", "x"),
+        json!({"op": "put", "domain": "lisa", "path": "tools/t/run", "mode": "0644",
+               "content_b64": b64(b"x")}),
+    ];
+    let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+    assert_eq!(status, 422, "{body}");
+    let records = refusals(&k).await;
+    assert_eq!(
+        records[0]["data"]["paths"],
+        json!(["lisa:tools/t/run", "andromeda:tools/t/run"]),
+        "{records:?}"
+    );
+    let (status, body) = k
+        .submit(
+            k.operator(),
+            &k.body(None, &[put("x\u{202e}y\\z.toml", "x")]),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    let records = refusals(&k).await;
+    assert_eq!(
+        records[1]["data"]["paths"],
+        json!(["andromeda:x\\u{202e}y\\\\z.toml"]),
+        "{records:?}"
+    );
     k.booted.stop("test").await;
 }
