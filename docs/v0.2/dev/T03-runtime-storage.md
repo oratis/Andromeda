@@ -424,6 +424,7 @@ pub struct SessionState {
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
+| `change.refused` | `data` 的键只有 `code`、`ring`、`tainted`、`paths_count`（不是上面 `change.*` 那一行的键；`data` 里的 `paths`、`session`、`proposer` 从不给）；记录顶层的 `session` 与主体和每条记录一样照给 |
 | `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）、出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（是否确切）、`rederived`（之后的启动按元数据补写的记录为 `true`）；`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给（T08 发布项 30） |
 | `generation.pinned` | `generation`、`pinned`（只有这两个；不是上面 `generation.*` 那一行的键） |
 | `secret.*` | `name` |
@@ -551,7 +552,7 @@ pub struct SessionState {
 - **父会话关闭先关子会话**：§4.8 的关闭先把父会话记为“正在关闭”（此后它下面不能再建子会话），再按深度从深到浅关闭打开的子孙，每个只在没有打开的子会话时关闭并按实际用量结算，
   最后关闭父会话本身（T03-7，§4.7.2）。
 
-`aggregates.json`（原子替换）折叠到某个 `(seq, hash)` 为止：按 UTC 日的总计、未归属、按来源，以及按小时 × 来源类型 × 服务商 × 模型 × 来源的桶，外加折叠点上仍未结算的预留表；
+`aggregates.json`（原子替换）折叠到某个 `(seq, hash)` 为止：按 UTC 日的总计、未归属、按来源，以及按小时 × 来源类型 × 服务商 × 模型 × 来源的桶（每桶另记其中没有价格的请求数，见下），外加折叠点上仍未结算的预留表；
 快照只由上一份快照与被折叠的记录本身构建，与内存状态无关，所以在后面的文件里才结算的预留重放时照样找得到。会话与授权的合计不进快照（见下）。
 启动时载入快照、删掉快照已覆盖却还没删的文件（折叠在换快照与删文件之间中断），再重放之后的账本。原始账本保留 14 天，日聚合保留 400 天。会话预算所需的“本会话资源用量”在内存里按会话维护，
 会话存续期 ≤ 24 小时（T02 `ceiling.envelope_ttl_seconds`），远小于账本保留期，所以重建总能找到全部记录。
@@ -579,6 +580,9 @@ pub struct SessionState {
   签发、关闭与启动对账的接线随 T03-7。
 - 会话服务的 `model_call`、`exec_started` 包装（在会话锁内判定并经 `reserve_if` 预留）随 T03-7；`maintain` 里定时调用 `compact` 随 T03-8。
 - 与 T05 §4.8.4 的对应：`record_model` 对应 `record`（异步，经写者；`at` 取完成时间）；`totals` 同名；`query` 的按小时桶由 `day().hours` 提供，按会话的部分取会话记录。
+- **没有价格的请求**（发布项 48，T05 §4.11.4）：`Reservation` 末尾加 `unpriced`（`true` 表示这次模型请求记账时没有价格，花费 0 是“不知道”），为假时不写出，所以已有的记录、golden 与卷不变，旧记录读作有价格（00 §8，不需要迁移）。
+  每个按小时桶在 `DayAcc::unpriced` 里按 `requests` 计这些请求（预留与结算的替换同其他维度），只记有的桶；`aggregates.json` 里没有时不写出，旧快照读作全部有价格。`DayTotals::unpriced` 给出各桶的数目。
+  测试 `tests/usage.rs` 的 `unpriced_requests_are_counted_per_hour`（事后记录与预留后结算都计入、有价格的记录行不变、重启重放与折叠后从 `aggregates.json` 读回的数目相同）。
   四类 token 明细与 `outcome` 不进账本，记在 `model.request` 审计事件里（T05 G16）。
 - 测试：预留与结算的替换、三种行的 golden、日/月/来源/未归属窗口与按小时桶、按完成时刻计入、跨午夜结算后折叠再重启、折叠时仍未结算的预留、折叠在删文件前中断、
   折叠参数检查、16 路并发的有上限预留只放行 3 个、写入失败的预留被撤回、午夜 16 路并发只开一个新文件、`recover` 不碰活票据、接近 `u64::MAX` 的合计、崩溃与丢弃票据、跨日文件、篡改；
