@@ -255,6 +255,48 @@ async fn an_approved_change_applies_end_to_end() {
     k.booted.stop("test").await;
 }
 
+/// #453 review: `GET /v2/models/providers` and `/v2/models/routes` name the
+/// generation in force after any activation, not only after one that
+/// reloads the model gateway. A schedule change (no model file, so no
+/// `reload.gateway`) is applied and settled; both views then name its
+/// generation, and a change posted with that number as its
+/// `base_generation`, as `andromeda setup` does, is accepted.
+#[tokio::test]
+async fn the_model_views_name_the_generation_an_activation_settled() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let before = k.generation();
+    let change = k.submit(SCHEDULE, BEAT).await;
+    let (status, answer) = k.apply(&change).await;
+    assert_eq!(status, 200, "{answer}");
+    let made = before + 1;
+    assert_eq!(answer["change"]["result"]["generation"], made);
+    let mut named = Vec::new();
+    for path in ["/v2/models/providers", "/v2/models/routes"] {
+        let (status, view) = call(&k.router, k.operator(), "GET", path, "").await;
+        assert_eq!(status, 200, "{path}: {view}");
+        assert_eq!(view["generation"], made, "{path}: {view}");
+        named.push(view["generation"].clone());
+    }
+    let body = json!({
+        "base_generation": named[1],
+        "title": "routes, as setup writes them",
+        "rationale": "asked for",
+        "operations": [{"op": "put", "domain": "andromeda", "path": SCHEDULE, "mode": "0644",
+                        "content_b64": b64(BEAT.replace("1h", "2h").as_bytes())}],
+    });
+    let (status, answer) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        "/v2/changes",
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "accepted on the views' generation: {answer}");
+    k.booted.stop("test").await;
+}
+
 /// A verification that fails rolls the change back: here the scheduler is
 /// not running, so reloading the schedules fails. The change is
 /// `rolled_back` with `verification_failed`; the previous content is
@@ -571,5 +613,59 @@ async fn an_activation_the_audit_log_refuses_keeps_its_journal() {
             .exists(),
         "the journal stays for the next start"
     );
+    k.booted.stop("test").await;
+}
+
+/// #464 re-review B2 (00 §4.4): an apply that meets another activation's
+/// pending journal (one settling, or one interrupted) answers 409
+/// `recovery_pending`, not 500; nothing moved, and the change stays
+/// `approved`, to apply again once the journal is gone. Through the change
+/// routes and the production applier.
+#[tokio::test]
+async fn an_apply_meeting_a_pending_journal_answers_recovery_pending() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let before = k.generation();
+    let change = k.submit(SCHEDULE, BEAT).await;
+    let journal = andromeda_harness::apply::Journal {
+        change: ChangeId::new(),
+        from: andromeda_core::GenerationId::new(before).unwrap(),
+        to: andromeda_core::GenerationId::new(before + 5).unwrap(),
+        phase: andromeda_harness::apply::Phase::Written,
+        paths: Vec::new(),
+        packages_planned: Vec::new(),
+        packages: None,
+    };
+    let dir = k
+        .booted
+        .paths
+        .changes_dir()
+        .join(journal.change.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(andromeda_harness::apply::JOURNAL),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    let (status, body) = k.apply(&change).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (409, &json!("recovery_pending")),
+        "{body}"
+    );
+    assert_eq!(k.generation(), before, "nothing moved");
+    let id = change["id"].as_str().unwrap();
+    let (_, shown) = call(
+        &k.router,
+        k.operator(),
+        "GET",
+        &format!("/v2/changes/{id}"),
+        "",
+    )
+    .await;
+    assert_eq!(shown["change"]["state"], "approved", "{shown}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (status, body) = k.apply(&change).await;
+    assert_eq!(status, 200, "applied once the journal is gone: {body}");
     k.booted.stop("test").await;
 }

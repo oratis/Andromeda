@@ -267,6 +267,8 @@ fn viewer_keys(kind: &str) -> &'static [&'static str] {
         // the code, a Ring 0 path's ring, the taint and how many paths;
         // never the paths or the session.
         ("change.refused", _) => &["code", "ring", "tainted", "paths_count"],
+        // A person pinning or unpinning (T08 §4.11): which, and which way.
+        ("generation.pinned", _) => &["generation", "pinned"],
         (_, "session") => &["origin", "mode", "reason"],
         (_, "exec") => &["exit_code", "duration_ms", "profile"],
         (_, "approval" | "change" | "generation") => {

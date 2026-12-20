@@ -506,6 +506,16 @@ impl Applier for ApplierSlot {
         let applier = self.current();
         Box::pin(async move { applier.apply(change, now).await })
     }
+
+    fn roll_back(
+        &self,
+        to: andromeda_core::GenerationId,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> PortFuture<'_, Result<Activated, ApplyFailure>> {
+        let applier = self.current();
+        Box::pin(async move { applier.roll_back(to, by, now).await })
+    }
 }
 
 // ---- T08-6's checks, the kernel's ----
