@@ -406,26 +406,38 @@ pub enum ExecError {
 pub const TOOL_HOME_INSECURE_MODE: &str = "insecure_mode";
 
 /// What an operator does about each [`ExecError::ToolHomeUnavailable`]
-/// reason (coordinator, release item 57): never chown, which would keep
-/// what another account may have planted; retrying alone fixes none of
-/// them.
+/// reason (coordinator, release item 57; the wording of `andromeda doctor`'s
+/// `tool_home`, #494): "restart" means the container (or, in a VM,
+/// `andromeda-prepare.service` or the machine), where andromeda-init runs;
+/// restarting andromedad alone does nothing. Another owner's or a
+/// group/other-writable home is moved aside, never chown-ed or chmod-ed,
+/// which would keep what another account may have planted.
 fn tool_home_message(reason: &str) -> String {
+    const RESTART: &str = "restart the container (in a VM, `systemctl restart \
+                           andromeda-prepare.service`, or reboot)";
+    const ALONE: &str = "restarting andromedad alone does not";
     let what = match reason {
-        "missing" => {
-            "is missing: restart, and andromeda-init makes it once the workspace is mounted"
-        }
-        "not_a_directory" => {
-            "is not a directory: remove or rename what is at that path, then restart"
-        }
-        "wrong_owner" => {
-            "belongs to another account: inspect it, move it aside or remove it, then restart (andromeda-init makes a fresh one)"
-        }
-        TOOL_HOME_INSECURE_MODE => {
-            "is writable by its group or others: inspect it, move it aside or remove it, then restart (andromeda-init makes a fresh one)"
-        }
-        "unreadable" => {
-            "cannot be read: check the permissions and mounts of the workspace volume (a restart alone does not fix it)"
-        }
+        "missing" => format!(
+            "is missing: {RESTART}, and andromeda-init makes it, owned by agent, mode 0700, once \
+             the workspace is mounted; {ALONE}. Where nothing runs andromeda-init, create it as \
+             the tool account: `sudo -u agent mkdir -m 0700 <workspace>/.home`"
+        ),
+        "not_a_directory" => format!(
+            "is not a directory: remove or rename what is at that path, then {RESTART}; {ALONE}"
+        ),
+        "wrong_owner" => format!(
+            "belongs to another account: inspect it, move it aside or remove it, then {RESTART}: \
+             andromeda-init makes a fresh one ({ALONE}). Do not chown it: that would keep any \
+             files planted inside"
+        ),
+        TOOL_HOME_INSECURE_MODE => format!(
+            "is writable by its group or others: inspect it, move it aside or remove it, then \
+             {RESTART}: andromeda-init makes a fresh one, mode 0700 ({ALONE}). Do not chmod it: \
+             that would keep any files planted inside"
+        ),
+        "unreadable" => "cannot be read: check the permissions and mounts of the workspace \
+                         volume (a restart alone does not fix it)"
+            .to_owned(),
         other => return format!("the tool account's home is unusable ({other})"),
     };
     format!("the tool account's home {what}")
@@ -436,8 +448,13 @@ fn tool_home_message(reason: &str) -> String {
 /// not writable by its group or others. The reason otherwise: `missing`,
 /// `not_a_directory` (a link counts), `wrong_owner`, `insecure_mode` (group
 /// or other write: another principal could plant rc files there),
-/// `unreadable`. Read with `lstat`: the kernel account cannot open the
-/// tool account's 0700 home, and the check is cooperative (§4.12.2).
+/// `unreadable`. Read with `lstat`, which needs only search permission on
+/// the workspace (as an `O_PATH|O_NOFOLLOW` open of the 0700 home would:
+/// the kernel account can do either). The check is cooperative
+/// (§4.12.2): the tool account, which owns the workspace, can swap the
+/// home for a link after it and before the launcher's `chdir`, a known
+/// gap; the launcher opening it from the parent's descriptor and checking
+/// that descriptor is recorded for v0.2.x (T06 §4.12.2 step 7).
 ///
 /// # Errors
 /// The reason it cannot.

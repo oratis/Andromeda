@@ -4188,10 +4188,7 @@ async fn a_run_refuses_a_tool_home_open_to_others() {
     );
     let message = refused.to_string();
     assert!(message.contains("move it aside"), "{message}");
-    assert!(
-        !message.contains("chmod") && !message.contains("chown"),
-        "{message}"
-    );
+    assert!(message.contains("Do not chmod it"), "{message}");
     assert!(w.backend.spawned.lock().unwrap().is_empty());
     set_mode(&home, 0o700);
     w.service
@@ -4205,37 +4202,65 @@ async fn a_run_refuses_a_tool_home_open_to_others() {
 }
 
 /// Each `tool_home_unavailable` reason says what to do (coordinator,
-/// release item 57), and none says chown or chmod: those would keep what
-/// another account may have planted.
+/// release item 57, in `andromeda doctor`'s words, #494): "restart" is the
+/// container's (or the VM's andromeda-prepare.service), never andromedad's
+/// alone; a missing home has the no-init fallback as the tool account;
+/// another owner's or an open one is moved aside, and the message says not
+/// to chown or chmod it (the other reasons mention neither).
 #[test]
 fn every_tool_home_reason_says_what_to_do() {
-    for (reason, remedy) in [
+    const RESTART: &str =
+        "restart the container (in a VM, `systemctl restart andromeda-prepare.service`, or reboot)";
+    const ALONE: &str = "restarting andromedad alone does not";
+    for (reason, says, never) in [
         (
             "missing",
-            "restart, and andromeda-init makes it once the workspace is mounted",
+            vec![
+                RESTART,
+                ALONE,
+                "andromeda-init makes it, owned by agent, mode 0700",
+                "`sudo -u agent mkdir -m 0700 <workspace>/.home`",
+            ],
+            None,
         ),
         (
             "not_a_directory",
-            "remove or rename what is at that path, then restart",
+            vec!["remove or rename what is at that path", RESTART, ALONE],
+            None,
         ),
         (
             "wrong_owner",
-            "inspect it, move it aside or remove it, then restart (andromeda-init makes a fresh one)",
+            vec!["move it aside or remove it", RESTART, ALONE],
+            Some("Do not chown it"),
         ),
         (
             andromeda_executor::TOOL_HOME_INSECURE_MODE,
-            "inspect it, move it aside or remove it, then restart (andromeda-init makes a fresh one)",
+            vec!["move it aside or remove it", RESTART, ALONE],
+            Some("Do not chmod it"),
         ),
         (
             "unreadable",
-            "check the permissions and mounts of the workspace volume (a restart alone does not fix it)",
+            vec![
+                "check the permissions and mounts of the workspace volume (a restart alone does not fix it)",
+            ],
+            None,
         ),
     ] {
         let message = ExecError::ToolHomeUnavailable { reason }.to_string();
         assert!(message.starts_with("the tool account's home "), "{message}");
-        assert!(message.contains(remedy), "{reason}: {message}");
+        for part in says {
+            assert!(message.contains(part), "{reason}: {part:?} in {message}");
+        }
+        // chown or chmod only in the warning: never as the remedy.
+        let rest = match never {
+            Some(warning) => {
+                assert!(message.contains(warning), "{reason}: {message}");
+                message.replace(warning, "")
+            }
+            None => message.clone(),
+        };
         assert!(
-            !message.contains("chown") && !message.contains("chmod"),
+            !rest.contains("chown") && !rest.contains("chmod"),
             "{reason}: {message}"
         );
     }
@@ -4271,7 +4296,7 @@ async fn a_run_refuses_a_tool_home_of_another_owner() {
     // What to do, and never chown (release item 57).
     let message = refused.to_string();
     assert!(message.contains("move it aside"), "{message}");
-    assert!(!message.contains("chown"), "{message}");
+    assert!(message.contains("Do not chown it"), "{message}");
     assert!(w.backend.spawned.lock().unwrap().is_empty());
     w.service.set_tool_uid_for_tests(Some(me));
     w.service

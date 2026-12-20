@@ -562,9 +562,18 @@ fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
     };
     let path = real.join(".home");
     let (uid, gid) = owners.tool;
-    let move_aside = || {
+    // How to start again, in `andromeda doctor`'s and the executor's words
+    // (#494, #495 re-review): andromeda-init runs at the container's start
+    // (in a VM, andromeda-prepare.service), never at andromedad's.
+    const RESTART: &str = "restart the container (in a VM, `systemctl restart \
+                           andromeda-prepare.service`, or reboot)";
+    const ALONE: &str = "restarting andromedad alone does not";
+    // Moved aside, never chown-ed or chmod-ed (`never`): either would keep
+    // what another account may have planted (coordinator, release item 57).
+    let move_aside = |never: &str| {
         format!(
-            "inspect {0}, move it aside (or remove it), then start again: andromeda-init makes a fresh one",
+            "inspect {0}, move it aside (or remove it), then {RESTART}: andromeda-init makes a \
+             fresh one ({ALONE}). Do not {never} it: that would keep any files planted inside",
             path.display()
         )
     };
@@ -583,7 +592,7 @@ fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
                     path.display()
                 ),
                 format!(
-                    "remove or rename what is at {} (a file or a link), then start again",
+                    "remove or rename what is at {} (a file or a link), then {RESTART}; {ALONE}",
                     path.display()
                 ),
             ));
@@ -603,7 +612,7 @@ fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
                     st.st_mode & 0o7777,
                     andromeda_executor::TOOL_HOME_INSECURE_MODE,
                 ),
-                move_aside(),
+                move_aside("chmod"),
             ));
         }
         return Ok(());
@@ -618,7 +627,7 @@ fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
             // Not chown: that would turn the checks green and keep what
             // another account may have planted (coordinator, release item
             // 57). A fresh one is made at the next start.
-            move_aside(),
+            move_aside("chown"),
         ));
     }
     own_fd(&fd, &path, uid, gid, 0o700)?;
@@ -631,7 +640,7 @@ fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
                 "the tool account's home {} changed while it was taken over",
                 path.display()
             ),
-            move_aside(),
+            move_aside("chown or chmod"),
         ));
     }
     done.adopted.push(path);

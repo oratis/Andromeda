@@ -1584,6 +1584,15 @@ fn prepare_refuses_a_tool_home_it_cannot_trust() {
     std::os::unix::fs::symlink(&elsewhere, l.home.join("workspace/.home")).unwrap();
     let err = prepare::prepare(&l, &owners(), me()).unwrap_err();
     assert!(err.message.contains("not a directory"), "{err}");
+    assert!(err.fix.contains("remove or rename"), "{err}");
+    assert!(
+        err.fix.contains(RESTART) && err.fix.contains(ALONE),
+        "{err}"
+    );
+    assert!(
+        !err.fix.contains("chown") && !err.fix.contains("chmod"),
+        "{err}"
+    );
     assert_eq!(
         mode(&elsewhere),
         mode(&root),
@@ -1612,9 +1621,12 @@ fn prepare_refuses_a_tool_home_it_cannot_trust() {
     .unwrap();
     let err = prepare::prepare(&l, &o, me()).unwrap_err();
     assert!(err.message.contains("is not empty"), "{err}");
-    // Moved aside, never chowned: that would keep what was planted.
+    // Moved aside, never chowned: that would keep what was planted. The
+    // restart is the container's (#494's words), not andromedad's.
     assert!(err.fix.contains("move it aside"), "{err}");
-    assert!(!err.fix.contains("chown"), "{err}");
+    assert_only_warns(&err.fix, "Do not chown it");
+    assert!(err.fix.contains(RESTART), "{err}");
+    assert!(err.fix.contains(ALONE), "{err}");
     assert_eq!(std::fs::read(home.join(".bashrc")).unwrap(), b"planted");
     // Only a `lost+found` in it: not empty for a home (that exception is a
     // volume root's), so refused too, not taken over.
@@ -1647,13 +1659,28 @@ fn prepare_refuses_a_tool_home_open_to_others() {
             "{open:o}: {err}"
         );
         assert!(err.fix.contains("move it aside"), "{err}");
-        assert!(
-            !err.fix.contains("chmod") && !err.fix.contains("chown"),
-            "{err}"
-        );
+        assert_only_warns(&err.fix, "Do not chmod it");
+        assert!(err.fix.contains(RESTART), "{err}");
         assert_eq!(mode(&home), open, "never chmod-ed");
         assert_eq!(std::fs::read(home.join(".npmrc")).unwrap(), b"registry=x");
     }
+    // Empty and the tool account's, but open: refused all the same (#495
+    // re-review). Only another account's empty home is taken over; the
+    // tool's own is never chmod-ed, empty or not.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = layout(&root, false, false);
+    let home = l.home.join("workspace/.home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let err = prepare::prepare(&l, &owners(), me()).unwrap_err();
+    assert!(
+        err.message
+            .contains(andromeda_executor::TOOL_HOME_INSECURE_MODE),
+        "{err}"
+    );
+    assert_eq!(mode(&home), 0o770, "never chmod-ed");
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let l = layout(&root, false, false);
@@ -1662,4 +1689,18 @@ fn prepare_refuses_a_tool_home_open_to_others() {
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o750)).unwrap();
     prepare::prepare(&l, &owners(), me()).unwrap();
     assert_eq!(mode(&home), 0o750);
+}
+
+/// `andromeda doctor`'s words for starting again (#494): the container's
+/// restart (in a VM, andromeda-prepare.service), never andromedad's alone.
+const RESTART: &str =
+    "restart the container (in a VM, `systemctl restart andromeda-prepare.service`, or reboot)";
+const ALONE: &str = "restarting andromedad alone does not";
+
+/// `fix` mentions chown or chmod only in its `warning` ("Do not chown it"):
+/// it never tells the operator to change the home's owner or mode.
+fn assert_only_warns(fix: &str, warning: &str) {
+    assert!(fix.contains(warning), "{fix}");
+    let rest = fix.replace(warning, "");
+    assert!(!rest.contains("chown") && !rest.contains("chmod"), "{fix}");
 }
