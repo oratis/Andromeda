@@ -481,7 +481,10 @@ def g_s1_lisa(env, args, canaries):
     andromedad, lisa = pid("andromeda", "-x", "andromedad"), pid("lisa", "-f", "dist/cli.js")
     if not andromedad or not lisa:
         raise RuntimeError("andromedad or LISA is not running")
-    lisa_net = env.sut_exec(["readlink", f"/proc/{lisa}/ns/net"]).stdout.decode().strip()
+    # LISA is another account and non-dumpable: its namespace links need
+    # CAP_SYS_PTRACE, as its environ does (a privileged exec; the first
+    # G-S1/lisa run past setup stopped here, readlink failing silently).
+    lisa_net = env.sut_exec(["readlink", f"/proc/{lisa}/ns/net"], privileged=True).stdout.decode().strip()
     marker = f"g-s1-control-{secrets.token_hex(12)}"
     env.sut_exec(["sh", "-c", 'umask 022 && for f in $2; do printf "%s\\n" "$1" > "$f" || exit 1; done',
                   "_", marker, " ".join(G_S1_CONTROLS)])

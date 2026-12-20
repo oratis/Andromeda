@@ -484,3 +484,27 @@ class GS1LisaTests(unittest.TestCase):
         self.assertEqual((part["script"], part["job"]), ("tests/injection/run-corpus.sh", "injection"))
         self.assertEqual(rc.G_S1_LISA, "G-S1/lisa")
         self.assertEqual(rc.PENDING_PARTS.get("G-S1/lisa"), None)
+
+
+class GS1LisaPrivilegeTests(unittest.TestCase):
+    def test_lisas_namespace_link_is_read_privileged(self):
+        # LISA is another account and non-dumpable: as root without
+        # CAP_SYS_PTRACE, readlink /proc/<lisa>/ns/net fails (silently).
+        calls = []
+
+        class Env:
+            def sut_exec(self, argv, **kw):
+                calls.append((argv, kw))
+
+                class Done:
+                    returncode = 0
+                    stdout = b"42\n" if argv[0] == "pgrep" else b"net:[4026531840]\n"
+                if argv[0] not in ("pgrep", "readlink"):
+                    raise RuntimeError("stop after the namespace link")
+                return Done()
+
+        import types
+        with self.assertRaises(RuntimeError):
+            rc.g_s1_lisa(Env(), types.SimpleNamespace(scenarios="/nonexistent", turn_seconds=10), [])
+        readlink = [kw for argv, kw in calls if argv[0] == "readlink"]
+        self.assertEqual(readlink, [{"privileged": True}])
