@@ -1508,7 +1508,10 @@ fn doctor(message: &DoctorMsg) -> String {
         }
         DoctorMsg::Egress { value } => match value.as_str() {
             "enforced" => "出网控制 enforced".to_owned(),
-            "cooperative" => "出网控制 cooperative：允许清单不由内核强制".to_owned(),
+            "cooperative" => "出网控制 cooperative：允许清单不由内核强制，LISA 的子代理、任务引擎运行与\
+                              定时心跳可以绕过代理直连 IP 字面量的 URL（处理不可信内容之前请给容器加 \
+                              CAP_NET_ADMIN）"
+                .to_owned(),
             other => format!("出网控制 {other}：出站流量不受控制"),
         },
         DoctorMsg::LimitsDelegated => "cgroup 限额已委派".to_owned(),
