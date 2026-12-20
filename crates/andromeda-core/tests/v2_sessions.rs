@@ -1,5 +1,6 @@
 use andromeda_core::{
-    Action, Budget, CallRequest, Decision, Effect, Envelope, InvalidCall, RiskLevel, SessionOrigin,
+    Action, Budget, CallRequest, Decision, Effect, Envelope, ExecConstraints, ExecLimits,
+    InvalidCall, RiskLevel, SessionOrigin,
 };
 use serde_json::{Value, json};
 
@@ -302,4 +303,16 @@ fn request_and_decision_require_named_json_objects() {
     let mut env = envelope(json!({"origin":"interactive"}));
     env["signature"] = json!(["kernel", "0".repeat(128)]);
     assert!(serde_json::from_value::<Envelope>(env).is_err());
+}
+
+/// The third nested field read through `encoding::object` (#356 review):
+/// `ExecConstraints.limits` refuses the array form of `ExecLimits`, which
+/// `ExecLimits` on its own takes, so the refusal is the field's.
+#[test]
+fn exec_constraints_limits_refuse_the_array_form() {
+    assert!(serde_json::from_value::<ExecConstraints>(constraints()).is_ok());
+    let mut c = constraints();
+    c["limits"] = json!([5, 1, null, null, 1024]);
+    assert!(serde_json::from_value::<ExecLimits>(c["limits"].clone()).is_ok());
+    assert!(serde_json::from_value::<ExecConstraints>(c).is_err());
 }
