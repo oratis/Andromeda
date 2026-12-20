@@ -204,7 +204,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
    隐藏或重排文字的字符（`andromeda_core::text::is_invisible`）：双向文本的嵌入、覆盖与隔离 U+202A–202E、U+2066–2069，双向标记 U+200E、U+200F、U+061C；
    零宽与不可见的格式字符 U+200B–200D、U+2060–2064、U+FEFF、U+00AD、U+180E、U+034F、U+17B4/17B5；行与段落分隔符 U+2028/2029；
    变体选择符 U+FE00–FE0F 与 U+E0100–E01EF；Unicode 标签字符 U+E0000–E007F；韩文填充符 U+115F、U+1160、U+3164、U+FFA0。
-   andromedad 列出被拒变更的路径（T08，发布清单第 53 项）、审批摘要里的转义（`approvals.rs`）与 harness 写软件包查询的失败说明（第 57 项）用同一个集合。
+   用同一个集合的还有：`doctor --probe` 的 JSON；andromedad 列出被拒变更的路径（T08，发布清单第 53 项）、审批摘要（`approvals.rs`）与停止原因（T04）；MCP 服务器的审批摘要（T09）；执行器审计里的命令行（T06）；harness 差异头部的路径与软件包查询的失败说明（第 57 项）。
    失败输出统一在 `Output::fail` 里转义，`task --connect` 转述的 taskd 消息与 `hardware` 的错误也经过这里。
 8. 密钥值只从 TTY（关闭回显）或 stdin 读入，永远不出现在参数、环境变量与输出里。
 
@@ -497,8 +497,8 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
     - 预算读不到为警告，`--strict` 下退出 8，`--budgets` 离开 `--footprint` 是用法错误；守护进程出错时 `footprint` 为 `null`。
   - 以 root 运行的采样路径没有 CLI 层面的测试（测试不以 root 运行）：采样本身是 `andromeda-env` 的 `footprint::sample`，有它自己的测试，CI 的足迹门也用它。
 - **`--probe`**（T10-6 的后续）：只做这一件事，不跑检查（与 `--strict` 互斥，退出 2）。读 `GET /v2/posture`，把其中的 `report`（T07 的 `EnvReport`）整份按收到的顺序打到 stdout，退出 0：
-  `--json` 原样输出它的字节（规则 2）；人读形式把同一段字节按两格缩进重排（不改键序），字符串里终端会执行的字符（DEL、C1 如 U+009B 即 CSI、零宽与双向控制符、U+2028/2029）
-  写成 `\uXXXX`，仍是同一份合法 JSON（报告里有宿主路径与名称）。测试 `every_daemon_string_is_sanitized` 的 `--probe` 一段、单元测试 `the_raw_report_is_indented_in_order_and_escaped`。
+  `--json` 原样输出它的字节（规则 2）；人读形式把同一段字节按两格缩进重排（不改键序），字符串里终端会执行的字符（控制字符，如 DEL 与 U+009B 即 CSI 的 C1，以及 `andromeda_core::text::is_invisible` 的隐藏或重排文字的字符；未分配的 U+2065 照旧转义）
+  写成 `\uXXXX`，U+FFFF 以上的（如标签字符）写成 UTF-16 代理对，仍是同一份合法 JSON（报告里有宿主路径与名称）。测试 `every_daemon_string_is_sanitized` 的 `--probe` 一段、单元测试 `the_raw_report_is_indented_in_order_and_escaped` 与 `the_raw_report_escapes_every_hidden_character_as_valid_json`。
   拿不到时不当作空报告：`report` 只给 operator、host（挂载的根路径里可能有宿主用户名），别的主体退出 4（`forbidden`）并说出自己是谁（主体取自 `GET /v2/whoami`；`whoami` 本身失败时就是那个失败：连不上 3，其余按规则 3，不当作无权）；
   operator、host 却没有 `report`（第 7 步采集之前姿态待定）退出 1；守护进程不提供这个端点（404）退出 7（`not_found`，按 §4.4 的表）；连不上退出 3，不在本地自己探测：
   报告要带特权助手的沙箱事实与部署姿态，只有守护进程有。**`GET /v2/posture` 随启动第 7 步（T07-9/T07-10，#313）接入**；在那之前守护进程回 404，`--probe` 退出 7。

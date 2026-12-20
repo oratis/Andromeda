@@ -1417,7 +1417,7 @@ impl ExecService {
 
 ### 4.15 审计事件
 
-`exec.started`（`principal` = 请求方主体；`summary` = 按 T10 §4.4 `sanitize` 规则转义、截断到 200 字符的命令行）：
+`exec.started`（`principal` = 请求方主体；`summary` = 控制字符与隐藏或重排文字的字符（`andromeda_core::text::is_invisible`，T10 §4.4 的集合）转义、截断到 200 字符的命令行）：
 
 ```json
 {"exec":"3f0c9a1e-…","session":"7979a783-…","call":"c1d0b3f4-…","origin":"authorized",

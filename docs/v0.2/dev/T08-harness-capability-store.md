@@ -1047,7 +1047,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 - **`preview(store, layout, proposal)`**：以基础代际的生效内容为“旧”。先核对 `proposal.digest` 与按操作重算的摘要一致，展示的就是审批绑定的内容；`mode` 不是八进制时报 `invalid_change`，不回落到 0644；对象内容与摘要不符（被改过）时报错（#222 review）。
 - **文本与二进制**：不含 NUL 且是合法 UTF-8 的才算文本，给统一差异。新建文件的旧端写作 `/dev/null`，删除文件的新端写作 `/dev/null`。权限位像 git 那样写在差异前：变化时 `old mode` / `new mode` 两行，新建文件 `new file mode`，删除文件 `deleted file mode`；没有内容变化的操作也给出头部，仍然看得到。二进制给新内容的大小与摘要；权限位另有 `mode`、`old_mode` 两个字段，二进制只改权限位时也看得出来（#222 review）。
-- **路径**：头部里的路径含控制字符、引号或反斜杠时像 git 那样加引号转义，路径里的换行写不出自己的差异行（伪造 hunk）（#222 review）。
+- **路径**：头部里的路径含控制字符、隐藏或重排文字的字符（`andromeda_core::text::is_invisible`）、引号或反斜杠时像 git 那样加引号转义，前两类写成 UTF-8 字节的八进制（同 git 的 `core.quotePath`），路径里的换行写不出自己的差异行（伪造 hunk，#222 review），双向覆盖或零宽字符也让它读不成另一个路径。
 - **耗时**：每个文件的差异最多搜索 500 毫秒（`DIFF_TIMEOUT`），超时后 `similar` 给出更粗但仍然正确的差异。两个 2 MiB、毫无共同之处的文本否则要算上几个小时，而能读差异的主体都能触发（#222 review）。
 - **截断**：单文件差异超过 64 KiB 时在行边界截断，标注 `truncated: true` 并在末尾写明。
 - **`effects`**：

@@ -1189,7 +1189,7 @@ impl ApprovalBroker {
 **现状（T04-8）**：[`stop.rs`](../../../crates/andromeda-daemon/src/stop.rs) 的 `EmergencyStop`（`Booted.emergency`）与两个端点。
 
 - **请求体**：`stop-all` 为空或 `{"reason": "<≤256 字符>"}`（按收到的字符计）；`resume` 为空或 `{}`。其余字段与过长的原因为 400。
-  原因写入 `kernel/stopped` 与审计 `stop_all` 之前，控制字符与双向文字控制符一律转义（`\n`、`\u{1b}`、`\u{202e}`），在终端或日志查看器里显示时移不了光标、改不了颜色、颠倒不了后文。
+  原因写入 `kernel/stopped` 与审计 `stop_all` 之前，控制字符与隐藏或重排文字的字符（与 CLI 共用的 `andromeda_core::text::is_invisible`：双向控制与标记、零宽字符、分隔符、变体选择符、标签字符等）一律转义（`\n`、`\u{1b}`、`\u{202e}`、`\u{200b}`），在终端或日志查看器里显示时移不了光标、改不了颜色、藏不了也颠倒不了后文。
   上限原为 500，Track C 的 CLI 要求 256（CLI 收到 400 时去掉原因重发）。
 - **`kernel/stopped`**：0600，`{since, by, reason?}`，整体写入（临时文件、fsync、rename、目录 fsync）。启动时读它设内存标志；读不出的文件（手写或 `rescue` 留下）
   照样算停止，`since`、`by` 显示为 `null`。`GET /v2/health` 的 `stopped` 带上 `since` 与 `by`。

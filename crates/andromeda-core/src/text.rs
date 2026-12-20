@@ -1,8 +1,9 @@
 //! Characters that hide or reorder the text a person reads (T10 §4.4 rule
-//! 7, F04 §6.2), shared by the CLI's `output::sanitize`, andromedad's
-//! refused-change paths (release item 53) and approval summaries, and the
-//! harness's package-check failure detail (release item 57). Some older
-//! escapes elsewhere still keep narrower lists of their own. Each caller
+//! 7, F04 §6.2), shared by the CLI's `output::sanitize` and doctor's
+//! `--probe` JSON, andromedad's refused-change paths (release item 53),
+//! approval summaries and stop reasons, the MCP server's approval
+//! summaries, the executor's audit command line, and the harness's diff
+//! headers and package-check failure detail (release item 57). Each caller
 //! escapes these in its own format; controls are left to the callers,
 //! which treat newline and tab differently.
 
