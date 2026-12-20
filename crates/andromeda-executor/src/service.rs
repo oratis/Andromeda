@@ -394,11 +394,16 @@ pub enum ExecError {
     Internal(String),
     /// The tool account's home, where this run's `HOME` (and a package
     /// query's working directory) would be, is unusable (T06 §4.12.2 step 7,
-    /// release item 57): `missing`, `not_a_directory`, `wrong_owner` or
-    /// `unreadable`.
+    /// release item 57): `missing`, `not_a_directory`, `wrong_owner`,
+    /// `insecure_mode` or `unreadable`.
     #[error("{}", tool_home_message(reason))]
     ToolHomeUnavailable { reason: &'static str },
 }
+
+/// The [`tool_home_check`] reason for a tool home its group or others may
+/// write to (release item 57), defined once: init's refusal, the run's
+/// `details.reason`, health's `executor.tool_home` and the tests all use it.
+pub const TOOL_HOME_INSECURE_MODE: &str = "insecure_mode";
 
 /// What an operator does about each [`ExecError::ToolHomeUnavailable`]
 /// reason (coordinator, release item 57): never chown, which would keep
@@ -415,6 +420,9 @@ fn tool_home_message(reason: &str) -> String {
         "wrong_owner" => {
             "belongs to another account: inspect it, move it aside or remove it, then restart (andromeda-init makes a fresh one)"
         }
+        TOOL_HOME_INSECURE_MODE => {
+            "is writable by its group or others: inspect it, move it aside or remove it, then restart (andromeda-init makes a fresh one)"
+        }
         "unreadable" => {
             "cannot be read: check the permissions and mounts of the workspace volume (a restart alone does not fix it)"
         }
@@ -424,9 +432,12 @@ fn tool_home_message(reason: &str) -> String {
 }
 
 /// Whether `home` can be the tool account's home for a run (T06 §4.12.2
-/// step 7): a directory, not a link, owned by `uid` when one is given. The
-/// reason otherwise: `missing`, `not_a_directory` (a link counts),
-/// `wrong_owner`, `unreadable`.
+/// step 7): a directory, not a link, owned by `uid` when one is given, and
+/// not writable by its group or others. The reason otherwise: `missing`,
+/// `not_a_directory` (a link counts), `wrong_owner`, `insecure_mode` (group
+/// or other write: another principal could plant rc files there),
+/// `unreadable`. Read with `lstat`: the kernel account cannot open the
+/// tool account's 0700 home, and the check is cooperative (§4.12.2).
 ///
 /// # Errors
 /// The reason it cannot.
@@ -437,6 +448,7 @@ pub fn tool_home_check(home: &std::path::Path, uid: Option<u32>) -> Result<(), &
         Err(_) => Err("unreadable"),
         Ok(m) if !m.is_dir() => Err("not_a_directory"),
         Ok(m) if uid.is_some_and(|u| u != m.uid()) => Err("wrong_owner"),
+        Ok(m) if m.mode() & 0o022 != 0 => Err(TOOL_HOME_INSECURE_MODE),
         Ok(_) => Ok(()),
     }
 }
@@ -629,7 +641,7 @@ struct Inner {
     audit: Arc<dyn AuditSink>,
     config: ExecConfig,
     /// The uid the tool account's home must belong to ([`ExecConfig::tool_uid`]
-    /// at open; [`ExecService::set_tool_uid`]).
+    /// at open; [`ExecService::set_tool_uid_for_tests`]).
     tool_uid: std::sync::RwLock<Option<u32>>,
     /// The tool runs' HOME parent, held open (release item 44), or why it
     /// is unusable.
@@ -1681,11 +1693,13 @@ impl ExecService {
         killed
     }
 
-    /// The uid the tool account's home must belong to from now on (release
-    /// item 57), in place of [`ExecConfig::tool_uid`]. For a kernel whose
-    /// tool account is not the owner it can create directories as: an
-    /// unprivileged test, where only root could hand the home over.
-    pub fn set_tool_uid(&self, uid: Option<u32>) {
+    /// Tests only: the uid the tool account's home must belong to from now
+    /// on (release item 57), in place of [`ExecConfig::tool_uid`]. For a
+    /// kernel whose tool account is not the owner it can create directories
+    /// as: an unprivileged test, where only root could hand the home over.
+    /// Production sets `tool_uid` once, at open, to the tool account's uid.
+    #[doc(hidden)]
+    pub fn set_tool_uid_for_tests(&self, uid: Option<u32>) {
         *self
             .inner
             .tool_uid

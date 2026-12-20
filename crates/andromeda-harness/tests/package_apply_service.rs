@@ -481,6 +481,9 @@ async fn world(present: &[&str]) -> World {
         NEXT.fetch_add(1, Ordering::SeqCst)
     ));
     let _ = std::fs::remove_dir_all(&root);
+    // The default `.home` stands in for andromeda-init's step 3, which
+    // production now always has; the missing-home case is
+    // a_missing_tool_home_fails_the_apply_before_any_step.
     std::fs::create_dir_all(root.join("ws/.home")).unwrap();
     std::fs::create_dir_all(root.join("home/kernel/exec")).unwrap();
     let root = std::fs::canonicalize(root).unwrap();

@@ -541,58 +541,116 @@ fn workspace(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
 /// workspace is group-writable, so another principal could plant a link
 /// there); `None` from [`real_workspace`] (a VM whose workspace is not on
 /// the state volume yet) creates nothing, and andromedad then refuses the
-/// runs that need it (`tool_home_unavailable`, T06). An existing one owned
-/// by the tool account is left as it is; one owned by someone else is taken
-/// over only when empty, like a volume root, and otherwise stops the start
-/// (its files would become the tool account's, or stay someone else's in
-/// the tool account's home); anything but a directory stops the start.
+/// runs that need it (`tool_home_unavailable`, T06).
+///
+/// An existing one is judged on one descriptor opened without following a
+/// link: anything but a directory stops the start. The tool account's own
+/// is left as it is unless its group or others may write to it
+/// ([`andromeda_executor::TOOL_HOME_INSECURE_MODE`]:
+/// another principal could plant rc files there), which stops the start and
+/// is never chmod-ed. Someone else's is taken over only when empty (no
+/// `lost+found` exception: a home is never a volume root), with fchown and
+/// fchmod 0700 on that same descriptor, checked again after; otherwise it
+/// stops the start (its files would become the tool account's, or stay
+/// someone else's in the tool account's home). The remedy is never chown or
+/// chmod: inspect, move aside, and a fresh one is made (coordinator).
 fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<(), PrepareError> {
+    use rustix::fs::{Mode, fstat, open};
+    use rustix::io::Errno;
     let Some(real) = real_workspace(layout)? else {
         return Ok(());
     };
     let path = real.join(".home");
     let (uid, gid) = owners.tool;
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+    let move_aside = || {
+        format!(
+            "inspect {0}, move it aside (or remove it), then start again: andromeda-init makes a fresh one",
+            path.display()
+        )
+    };
+    let fd = match open(&path, dir_flags(), Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
             create(&path, uid, gid, 0o700)?;
             done.created.push(path);
-            Ok(())
+            return Ok(());
         }
-        Err(e) => Err(io_fail(&path, "inspect", &e)),
-        Ok(m) if !m.is_dir() => Err(fail(
+        // A link (`O_NOFOLLOW`) or a file (`O_DIRECTORY`).
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            return Err(fail(
+                format!(
+                    "the tool account's home {} exists but is not a directory",
+                    path.display()
+                ),
+                format!(
+                    "remove or rename what is at {} (a file or a link), then start again",
+                    path.display()
+                ),
+            ));
+        }
+        Err(e) => return Err(io_fail(&path, "open", &e.into())),
+    };
+    let st = fstat(&fd).map_err(|e| io_fail(&path, "inspect", &e.into()))?;
+    if st.st_uid == uid {
+        if u32::from(st.st_mode) & 0o022 != 0 {
+            return Err(fail(
+                format!(
+                    "the tool account's home {} is writable by its group or others (mode {:o}): {}",
+                    path.display(),
+                    u32::from(st.st_mode) & 0o7777,
+                    andromeda_executor::TOOL_HOME_INSECURE_MODE,
+                ),
+                move_aside(),
+            ));
+        }
+        return Ok(());
+    }
+    let owner = st.st_uid;
+    if !dir_fd_is_empty(&fd, &path)? {
+        return Err(fail(
             format!(
-                "the tool account's home {} exists but is not a directory",
+                "the tool account's home {} belongs to uid {owner}, not {uid}, and is not empty",
+                path.display(),
+            ),
+            // Not chown: that would turn the checks green and keep what
+            // another account may have planted (coordinator, release item
+            // 57). A fresh one is made at the next start.
+            move_aside(),
+        ));
+    }
+    own_fd(&fd, &path, uid, gid, 0o700)?;
+    // Checked again on the same descriptor: still empty, and now the tool
+    // account's with mode 0700 (only it and root can write there now).
+    let after = fstat(&fd).map_err(|e| io_fail(&path, "inspect", &e.into()))?;
+    if after.st_uid != uid
+        || u32::from(after.st_mode) & 0o777 != 0o700
+        || !dir_fd_is_empty(&fd, &path)?
+    {
+        return Err(fail(
+            format!(
+                "the tool account's home {} changed while it was taken over",
                 path.display()
             ),
-            format!(
-                "remove or rename what is at {} (a file or a link), then start again",
-                path.display()
-            ),
-        )),
-        Ok(m) if m.uid() == uid => Ok(()),
-        Ok(m) => {
-            if is_empty(&path)? {
-                own(&path, uid, gid, 0o700)?;
-                done.adopted.push(path);
-                Ok(())
-            } else {
-                Err(fail(
-                    format!(
-                        "the tool account's home {} belongs to uid {}, not {uid}, and is not empty",
-                        path.display(),
-                        m.uid()
-                    ),
-                    // Not chown: that would turn the checks green and keep
-                    // what another account may have planted (coordinator,
-                    // release item 57). A fresh one is made at the next start.
-                    format!(
-                        "inspect {0}, move it aside (or remove it), then start again: andromeda-init makes a fresh one",
-                        path.display()
-                    ),
-                ))
-            }
+            move_aside(),
+        ));
+    }
+    done.adopted.push(path);
+    Ok(())
+}
+
+/// Whether the directory open at `fd` has no entries, read through that
+/// descriptor (never by path): `.` and `..` aside, anything at all, a
+/// `lost+found` included, makes it not empty.
+fn dir_fd_is_empty(fd: &rustix::fd::OwnedFd, path: &Path) -> Result<bool, PrepareError> {
+    let dir = rustix::fs::Dir::read_from(fd).map_err(|e| io_fail(path, "list", &e.into()))?;
+    for entry in dir {
+        let entry = entry.map_err(|e| io_fail(path, "list", &e.into()))?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            return Ok(false);
         }
     }
+    Ok(true)
 }
 
 /// The workspace's real directory (T12 §4.5): `/workspace` when it is a

@@ -1616,4 +1616,50 @@ fn prepare_refuses_a_tool_home_it_cannot_trust() {
     assert!(err.fix.contains("move it aside"), "{err}");
     assert!(!err.fix.contains("chown"), "{err}");
     assert_eq!(std::fs::read(home.join(".bashrc")).unwrap(), b"planted");
+    // Only a `lost+found` in it: not empty for a home (that exception is a
+    // volume root's), so refused too, not taken over.
+    std::fs::remove_file(home.join(".bashrc")).unwrap();
+    std::fs::create_dir(home.join("lost+found")).unwrap();
+    let err = prepare::prepare(&l, &o, me()).unwrap_err();
+    assert!(err.message.contains("is not empty"), "{err}");
+    assert!(home.join("lost+found").is_dir());
+}
+
+/// Release item 57 (#495 review): the tool account's own home, but
+/// writable by its group or others (as a setgid workspace and umask 002
+/// could make it), stops the start with `insecure_mode` and the move-aside
+/// remedy; it is never chmod-ed, and what is in it is not touched. Only
+/// group or other *write* counts: 0750 passes.
+#[test]
+fn prepare_refuses_a_tool_home_open_to_others() {
+    for open in [0o770, 0o707, 0o2775] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let l = layout(&root, false, false);
+        let home = l.home.join("workspace/.home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".npmrc"), b"registry=x").unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(open)).unwrap();
+        let err = prepare::prepare(&l, &owners(), me()).unwrap_err();
+        assert!(
+            err.message
+                .contains(andromeda_executor::TOOL_HOME_INSECURE_MODE),
+            "{open:o}: {err}"
+        );
+        assert!(err.fix.contains("move it aside"), "{err}");
+        assert!(
+            !err.fix.contains("chmod") && !err.fix.contains("chown"),
+            "{err}"
+        );
+        assert_eq!(mode(&home), open, "never chmod-ed");
+        assert_eq!(std::fs::read(home.join(".npmrc")).unwrap(), b"registry=x");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = layout(&root, false, false);
+    let home = l.home.join("workspace/.home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o750)).unwrap();
+    prepare::prepare(&l, &owners(), me()).unwrap();
+    assert_eq!(mode(&home), 0o750);
 }

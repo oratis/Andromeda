@@ -554,7 +554,7 @@ async fn a_new_personal_mount_ends_running_executions() {
     let exec = Arc::clone(booted.executor.as_ref().unwrap());
     // The fixture's tool home is the test user's: only root could hand it
     // to the fake tool account (release item 57's owner check).
-    exec.set_tool_uid(Some(f.me));
+    exec.set_tool_uid_for_tests(Some(f.me));
     exec.replace_backend(Arc::new(Holding::default()));
     let root = tempfile::tempdir_in("/var/tmp").unwrap();
     let table = root.path().join("proc/self/mountinfo");
@@ -699,7 +699,7 @@ async fn the_emergency_stop_records_executions_stopped() {
     let exec = Arc::clone(kernel.executor.as_ref().unwrap());
     // The fixture's tool home is the test user's: only root could hand it
     // to the fake tool account (release item 57's owner check).
-    exec.set_tool_uid(Some(f.me));
+    exec.set_tool_uid_for_tests(Some(f.me));
     let holding = Arc::new(Holding::default());
     exec.replace_backend(Arc::clone(&holding) as _);
     kernel.lisa_preflight = Arc::new(Installed);
@@ -1256,8 +1256,9 @@ async fn the_kernels_run_home_parent_is_its_own_and_swept_at_the_next_start() {
 /// Release item 57: the health body says why runs that need the tool
 /// account's home would be refused (`executor.tool_home`, T06 §4.12.2 step 7): the
 /// fixture's home belongs to the test user, not the fixture's tool account,
-/// so `wrong_owner`; once it is gone, `missing`. `null` needs the tool
-/// account's own home (the boot test in the image checks that).
+/// so `wrong_owner`; once it is gone, `missing`. `null` (the home in
+/// place) needs a home the fixture's tool account owns, which an
+/// unprivileged test cannot make: no test checks it yet.
 #[tokio::test]
 async fn the_tool_accounts_home_is_named_in_health() {
     let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
