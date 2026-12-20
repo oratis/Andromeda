@@ -23,6 +23,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{COMMIT, Context, VERSION};
+use crate::client::http::with_query;
 use crate::client::{API_VERSION, Client, ClientError, Method};
 use crate::failure::{CliError, exit, local_message};
 use crate::messages::{BasisSignal, DoctorMsg, Membership, Msg};
@@ -706,6 +707,20 @@ fn drift(drift: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
     let Some(escalated) = drift["escalated"].as_bool() else {
         return check("drift", Status::Skip, DoctorMsg::NotReported);
     };
+    // Protected content changed and could not be put back: a person must
+    // act, like `current_verified: false` (coordinator 2026-12-20,
+    // extending #372). Unknown or none unreverted: a warning.
+    if escalated && drift["unreverted"].as_u64().is_some_and(|n| n > 0) {
+        return check(
+            "drift",
+            Status::Fail,
+            DoctorMsg::DriftUnreverted {
+                since: seconds(&drift["since"]),
+                count: drift["unreverted"].as_u64().unwrap_or_default(),
+                recorded: Vec::new(),
+            },
+        );
+    }
     if escalated {
         return check(
             "drift",
@@ -743,6 +758,50 @@ fn drift(drift: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
         )
     } else {
         check("drift", Status::Pass, DoctorMsg::DriftChecked { at })
+    }
+}
+
+/// The failed `drift` names what failed (coordinator 2026-12-20, #395):
+/// health only counts it, the audit keeps each failure, so the
+/// `drift.reverted` records with `failed` since the escalation started are
+/// read (a path, or the code of a scan that could not run), newest first.
+/// No readable `since`, or an audit not served or not visible: the count
+/// alone.
+fn name_unreverted(checks: &mut [Check], client: &Client, output: Output, since: &Value) {
+    let Some(DoctorMsg::DriftUnreverted { recorded, .. }) = checks
+        .iter_mut()
+        .find(|c| c.name == "drift")
+        .map(|c| &mut c.message)
+    else {
+        return;
+    };
+    let Some(since) = since
+        .as_str()
+        .filter(|since| chrono::DateTime::parse_from_rfc3339(since).is_ok())
+    else {
+        return;
+    };
+    let path = with_query(
+        "/v2/audit",
+        &[
+            ("kind", Some("drift.reverted")),
+            ("since", Some(since)),
+            ("limit", Some("200")),
+        ],
+    );
+    let Answer::Body(body) = ask(client, output, &path) else {
+        return;
+    };
+    for record in body["records"].as_array().into_iter().flatten() {
+        let data = &record["data"];
+        if data.get("failed").is_none_or(Value::is_null) {
+            continue;
+        }
+        if let Some(name) = text(&data["path"]).or_else(|| text(&data["code"]))
+            && !recorded.contains(&name)
+        {
+            recorded.push(name);
+        }
     }
 }
 
@@ -1321,6 +1380,7 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
     checks.extend(from_health(&health));
+    name_unreverted(&mut checks, &client, output, &health["drift"]["since"]);
     checks.push(drift_adoption(&health, chrono::Utc::now()));
     checks.extend(local_checks());
     let mut bodies = Map::new();
@@ -1931,21 +1991,39 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         let drift_of = |drift: Value| super::drift(&drift, now);
-        let escalated = drift_of(
+        // Escalated with protected content not put back: a failure
+        // (coordinator 2026-12-20); its recorded paths are filled in by
+        // `name_unreverted` from the audit.
+        let unreverted = drift_of(
             json!({"escalated": true, "since": "2026-12-13T09:00:00.123456789Z",
             "unreverted": 2, "truncated": 1, "checked_at": "2026-12-13T10:01:50Z",
             "interval_seconds": 30}),
+        );
+        assert_eq!(unreverted.status, Status::Fail);
+        assert_eq!(
+            unreverted.message,
+            DoctorMsg::DriftUnreverted {
+                since: Some("2026-12-13T09:00:00Z".to_owned()),
+                count: 2,
+                recorded: Vec::new(),
+            }
+        );
+        // Nothing unreverted (only a scan cut short), or not said: a warning.
+        let escalated = drift_of(
+            json!({"escalated": true, "since": "2026-12-13T09:00:00Z", "unreverted": 0,
+            "truncated": 1}),
         );
         assert_eq!(escalated.status, Status::Warn);
         assert_eq!(
             escalated.message,
             DoctorMsg::DriftEscalated {
                 since: Some("2026-12-13T09:00:00Z".to_owned()),
-                unreverted: Some(2),
+                unreverted: Some(0),
                 truncated: Some(1),
             }
         );
         let bare = drift_of(json!({"escalated": true}));
+        assert_eq!(bare.status, Status::Warn);
         assert_eq!(
             bare.message,
             DoctorMsg::DriftEscalated {

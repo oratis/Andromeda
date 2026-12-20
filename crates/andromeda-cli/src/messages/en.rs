@@ -1884,6 +1884,37 @@ fn doctor(message: &DoctorMsg) -> String {
              §4.1 (`rescue factory-reset --level harness` and reapply the fix, or go back to the \
              previous image)"
         ),
+        DoctorMsg::DriftUnreverted {
+            since,
+            count,
+            recorded,
+        } => {
+            let shown = match recorded.len() {
+                0 => String::new(),
+                n if n <= 5 => format!("; failures recorded since then: {}", recorded.join(", ")),
+                n => format!(
+                    "; failures recorded since then: {} and {} more",
+                    recorded[..5].join(", "),
+                    n - 5
+                ),
+            };
+            format!(
+                "drift handling escalated{}: {count} protected place(s) could not be put back or \
+                 checked{shown}. A person must act. `andromeda audit query --kind \
+                 drift.reverted{}` lists them (the records with `failed`, and why). Put them back \
+                 by hand (a tree the kernel cannot walk: `sudo andromeda rescue fix-perms`) and \
+                 the next drift scan clears this, or adopt the change through `andromeda change \
+                 propose --from <DIR> --title <TEXT>` and its approval",
+                since
+                    .as_deref()
+                    .map(|since| format!(" since {since}"))
+                    .unwrap_or_default(),
+                since
+                    .as_deref()
+                    .map(|since| format!(" --since {since}"))
+                    .unwrap_or_default()
+            )
+        }
         DoctorMsg::DriftEscalated {
             since,
             unreverted,

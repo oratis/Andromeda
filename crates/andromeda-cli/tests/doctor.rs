@@ -465,6 +465,70 @@ fn a_generation_that_failed_verification_fails() {
     assert_eq!(status_of(&checks(&report), "generation"), "fail");
 }
 
+/// Escalated drift with protected content not put back fails
+/// (coordinator 2026-12-20, #395): doctor exits 8, names the failures the
+/// audit recorded since the escalation (paths, or a scan's code), gives
+/// the command that lists them and both ways out; `--json` says fail.
+/// With nothing unreverted it warns and exits 0.
+#[test]
+fn drift_that_could_not_be_put_back_fails() {
+    let mut routes = complete();
+    routes[0].2["drift"] = json!({"escalated": true, "since": "2026-12-20T09:00:00Z",
+        "unreverted": 2, "truncated": 0, "checked_at": chrono::Utc::now().to_rfc3339(),
+        "interval_seconds": 30, "adoption_held": null, "adoption_held_since": null});
+    routes.push((
+        "/v2/audit",
+        StatusCode::OK,
+        json!({"records": [
+            {"seq": 9, "kind": "drift.reverted", "data": {"path": "mcp.json", "failed": "EACCES", "code": "io"}},
+            {"seq": 8, "kind": "drift.reverted", "data": {"path": "skills/x/SKILL.md", "restored": true}},
+            {"seq": 7, "kind": "drift.reverted", "data": {"failed": "missing", "code": "system_skills_missing"}},
+            {"seq": 6, "kind": "drift.reverted", "data": {"path": "mcp.json", "failed": "EACCES", "code": "io"}},
+        ], "next": {}}),
+    ));
+    let server = serve(routes.clone());
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("✘ drift "))
+        .unwrap_or_else(|| panic!("no failed drift in {stdout}"));
+    assert!(line.contains("2 protected place(s)"), "{line}");
+    assert!(
+        line.contains("failures recorded since then: mcp.json, system_skills_missing."),
+        "{line}"
+    );
+    assert!(!line.contains("SKILL.md"), "only failures: {line}");
+    assert!(
+        line.contains("andromeda audit query --kind drift.reverted --since 2026-12-20T09:00:00Z"),
+        "{line}"
+    );
+    assert!(line.contains("rescue fix-perms"), "{line}");
+    assert!(line.contains("andromeda change propose --from"), "{line}");
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "drift"), "fail");
+
+    routes[0].2["drift"]["unreverted"] = json!(0);
+    routes[0].2["drift"]["truncated"] = json!(3);
+    let server = serve(routes);
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a warning: {}",
+        text(&output.stdout)
+    );
+    assert!(
+        text(&output.stdout).contains("! drift "),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
 /// #245 review: a 401 from /v2/health is the caller's identity, explained
 /// as for any command (T10 §4.3); the daemon did answer. The JSON keeps
 /// every key, null.

@@ -469,11 +469,16 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   变更或回滚的代际 `andromeda gen rollback --last-good` 或批准修正；出厂层更新失败时回滚没用，在当前代际上批准修正，或按 F07 §4.1
   （`rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）。`null` 与没报告都不附注（#381 评审）：第 1 代、漂移收编与回滚产生的代际从不验证，
   启动时还在验证由 `drift.adoption` 的 `verify_pending` 报出。单元测试 `an_unverified_generation_needs_a_person`，`tests/doctor.rs` 的 `a_generation_that_failed_verification_fails`。
-- **`drift`**（T08 §4.9，#372 的 `drift` 对象）：`escalated` → `warn`，列出开始时间（解析后按秒）、没能还原或检查不了的处数与上一次扫描停下的处数
-  （没报告的个数写“未知”），还原失败的路径见 `drift.reverted`，原因见 `andromedad` 的日志。没有升级时：`checked_at` 为 `null`（启动以来还没完成过扫描）、
+- **`drift`**（T08 §4.9，#372 的 `drift` 对象）：`escalated` 且 `unreverted` > 0 → `fail`（协调方 2026-12-20：受保护的内容改了又还原不了，需要人）。
+  说明列出审计里自升级开始记录到的失败（`GET /v2/audit?kind=drift.reverted&since=<开始时间>` 里带 `failed` 的路径或扫描的错误码，最新在前、去重，
+  多于 5 个只列 5 个和余数；开始时间读不出、审计没提供或不可见时只给个数），给出 `andromeda audit query --kind drift.reverted --since <开始时间>`
+  与两条出路：手工改回去（内核走不了的目录用 `sudo andromeda rescue fix-perms`），下一次扫描即解除；或经 `andromeda change propose --from <DIR> --title <TEXT>`
+  收编并经批准。`escalated` 而 `unreverted` 为 0 或没报告 → `warn`，列出开始时间（解析后按秒）、没能还原或检查不了的处数与上一次扫描停下的处数
+  （没报告的个数写“未知”），原因见 `andromedad` 的日志。没有升级时：`checked_at` 为 `null`（启动以来还没完成过扫描）、
   没报告或读不出 → `warn`；没报告 `interval_seconds` → `warn`（判断不了最近一次扫描是否够新，不当作通过，ADR 0007）；比 2 × `interval_seconds` 更旧 → `warn`；
   否则 `pass` 并给出时间。没有 `drift` 对象或 `escalated` 不是布尔 → `skip`。单元测试 `drift_is_escalated_unverified_stale_or_checked`；
-  `tests/doctor.rs` 的 `every_daemon_string_is_sanitized` 覆盖守护进程给的 `drift.since`。
+  `tests/doctor.rs` 的 `drift_that_could_not_be_put_back_fails`（退出 8、点名、两条出路、`--json` 为 `fail`；没有还原不了的则 `warn`、退出 0），
+  `every_daemon_string_is_sanitized` 覆盖守护进程给的 `drift.since`。
 - **`drift.adoption`**（发布项 37，T04 §4.6 的“收编的闸门”）：读 `GET /v2/health` 的 `drift.adoption_held`（扣住的码或 `null`）与 `adoption_held_since`。
   `null` → `pass`；`verify_pending`（启动时正在验证生效的代际）在 10 分钟内 → `pass` 并给出开始时间，超过 10 分钟或开始时间读不出 → `warn`：
   这是 T04 §4.6 的“一直扣住的情形”（等验证的那一代上面已有漂移代际，验证不会自己到来），说明出路：停掉 `andromedad`，

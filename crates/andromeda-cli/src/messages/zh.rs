@@ -1626,6 +1626,28 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::GenerationUnverified { current } => format!(
             "代际 {current}（或它所基于的某个失败代际）没通过验证：需要人处理。`andromeda gen show {current}` 显示它的来源与没通过的检查项。变更或回滚产生的代际：`andromeda gen rollback --last-good`，或批准一个修好它的变更。出厂层（镜像）更新失败时回滚没用：在当前代际上批准修正，或按 F07 §4.1 处理（`rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）"
         ),
+        DoctorMsg::DriftUnreverted {
+            since,
+            count,
+            recorded,
+        } => {
+            let shown = match recorded.len() {
+                0 => String::new(),
+                n if n <= 5 => format!("；此后记录到的失败：{}", recorded.join("、")),
+                n => format!("；此后记录到的失败：{} 等 {n} 处", recorded[..5].join("、")),
+            };
+            format!(
+                "漂移处理已升级{}：{count} 处受保护的内容没能还原或检查不了{shown}。需要人处理：`andromeda audit query --kind drift.reverted{}` 列出它们（带 `failed` 的记录与原因）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准",
+                since
+                    .as_deref()
+                    .map(|since| format!("（自 {since} 起）"))
+                    .unwrap_or_default(),
+                since
+                    .as_deref()
+                    .map(|since| format!(" --since {since}"))
+                    .unwrap_or_default()
+            )
+        }
         DoctorMsg::DriftEscalated {
             since,
             unreverted,

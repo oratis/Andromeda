@@ -46,7 +46,7 @@
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |
 | `disk` | `health.disk` | 剩余 ≥ 2 GiB | < 2 GiB | < 256 MiB |
-| `drift` | `health.drift`（T08 §4.9） | 最近一次扫描在两个扫描周期之内 | `escalated`（列出开始时间、没能还原或检查不了的处数、上一次扫描停下的处数，个数没报告时写“未知”；还原失败的路径见 `drift.reverted`，原因见 `andromedad` 的日志）；`checked_at` 为 `null`（启动以来还没完成过扫描），或没报告、读不出；没报告 `interval_seconds`（判断不了是否够新，不当作通过，ADR 0007）；或比 2 × `interval_seconds` 更旧 | — |
+| `drift` | `health.drift`（T08 §4.9） | 最近一次扫描在两个扫描周期之内 | `escalated` 但没有还原不了的（`unreverted` 为 0 或没报告，例如只是扫描停下；列出开始时间与处数，个数没报告时写“未知”）；`checked_at` 为 `null`（启动以来还没完成过扫描），或没报告、读不出；没报告 `interval_seconds`（判断不了是否够新，不当作通过，ADR 0007）；或比 2 × `interval_seconds` 更旧 | `escalated` 且 `unreverted` > 0：受保护的内容改了又还原不了，需要人，与 `current_verified` 为 `false` 同类（协调方 2026-12-20，把 #372 对空值与过期扫描的裁决延伸到升级）。说明列出审计里此后记录到的失败（`drift.reverted` 带 `failed` 的路径或扫描的错误码，多于 5 个时只列 5 个和余数；读不到审计时只给个数）、查看它们的命令 `andromeda audit query --kind drift.reverted --since <开始时间>`，以及两条出路：手工改回去（内核走不了的目录用 `sudo andromeda rescue fix-perms`），下一次扫描即解除；或经 `andromeda change propose --from <DIR> --title <TEXT>` 把改动作为变更收编、经批准 |
 | `drift.adoption` | `health.drift.adoption_held`、`adoption_held_since`（T04 §4.6，发布项 37） | 没有扣住，或 `verify_pending` 不到 10 分钟 | `verify_pending` 超过 10 分钟（一直扣住，指向 rescue 回滚）、`current_unverified`、不认识的码 | — |
 | `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读 | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2） |
 | `approval_no_new_privs` | 本地读 `/proc/self/status` 的 `NoNewPrivs` | 为 0 | 为 1 或没有这一行：从这个 shell 做出的每个批准决定都会被拒（F04 §6.2.2 第 4(a) 条），说明常见原因（`--security-opt no-new-privileges` 的容器、带 `NoNewPrivileges=` 的 systemd 单元）并请换一个 shell | — |

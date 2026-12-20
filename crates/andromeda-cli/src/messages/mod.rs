@@ -2512,8 +2512,16 @@ pub(crate) enum DoctorMsg {
     GenerationUnverified {
         current: u64,
     },
-    /// `health.drift.escalated` (T08 §4.9); a count is `None` when
-    /// andromedad does not report it.
+    /// `health.drift.escalated` with `unreverted > 0`: protected content
+    /// that could not be put back (a fail); `recorded`, the failures the
+    /// audit holds since then (paths, or a scan's code), newest first.
+    DriftUnreverted {
+        since: Option<String>,
+        count: u64,
+        recorded: Vec<String>,
+    },
+    /// `health.drift.escalated` with nothing unreverted, or not said (T08
+    /// §4.9); a count is `None` when andromedad does not report it.
     DriftEscalated {
         since: Option<String>,
         unreverted: Option<u64>,
@@ -5888,6 +5896,7 @@ mod tests {
             DoctorMsg::ProvidersNoKey => "ProvidersNoKey",
             DoctorMsg::Generation { .. } => "Generation",
             DoctorMsg::GenerationUnverified { .. } => "GenerationUnverified",
+            DoctorMsg::DriftUnreverted { .. } => "DriftUnreverted",
             DoctorMsg::DriftEscalated { .. } => "DriftEscalated",
             DoctorMsg::DriftNotVerified => "DriftNotVerified",
             DoctorMsg::DriftUnreadable => "DriftUnreadable",
@@ -5961,6 +5970,7 @@ mod tests {
         "DriftPeriodUnknown",
         "DriftStale",
         "DriftUnreadable",
+        "DriftUnreverted",
         "Egress",
         "Generation",
         "GenerationUnverified",
@@ -6332,9 +6342,24 @@ mod tests {
                 tainted: false,
             },
             DoctorMsg::GenerationUnverified { current: 18 },
+            DoctorMsg::DriftUnreverted {
+                since: Some("2026-12-13T10:00:00Z".into()),
+                count: 2,
+                recorded: names(&["mcp.json", "plugins/x/.mcp.json"]),
+            },
+            DoctorMsg::DriftUnreverted {
+                since: Some("2026-12-13T10:00:00Z".into()),
+                count: 7,
+                recorded: names(&["a", "b", "c", "d", "e", "f", "g"]),
+            },
+            DoctorMsg::DriftUnreverted {
+                since: None,
+                count: 1,
+                recorded: Vec::new(),
+            },
             DoctorMsg::DriftEscalated {
                 since: Some("2026-12-13T10:00:00Z".into()),
-                unreverted: Some(2),
+                unreverted: Some(0),
                 truncated: Some(1),
             },
             DoctorMsg::DriftEscalated {
