@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use andromeda_core::encoding::{canonical_json, hex};
 use andromeda_core::{
-    Action, CallId, EnvPolicy, ExecLimits, IsolationAttestation, NetworkNeed, Posture, PostureKind,
-    Principal, SessionId,
+    Action, CallId, EnvPolicy, ExecLimits, GenerationId, IsolationAttestation, NetworkNeed,
+    Posture, PostureKind, Principal, SessionId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,253 @@ pub struct ExecConfig {
     /// The egress proxy's credentials and where it listens; `None` while
     /// no proxy runs (no proxy variables are injected then).
     pub egress: Option<EgressConfig>,
+    /// Whether a program is a generation tool's entry, for that tool's own
+    /// runs (T06 §4.9.3, T02-15); `None`: no execution is one.
+    pub tools: Option<Arc<dyn ToolLookup>>,
+    /// Where a tool's own run gets its private, empty `HOME` (`/tmp`): a
+    /// directory the kernel creates for the run, read-only to the tool, and
+    /// removes when the run ends (coordinator 2026-12-13, #402).
+    pub tool_run_homes: PathBuf,
+}
+
+/// A generation tool's entry, as its execution needs it (T06 §4.9.3;
+/// T02-15 grants the program, not the network): the file to run, the hosts
+/// its manifest declares, and the arguments it is run with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExec {
+    /// `requires.network`, in the egress allowlist's string form.
+    pub hosts: Vec<String>,
+    /// The same entry inside its generation's sealed view: what runs, so
+    /// the hosts and the file come from the same generation whatever the
+    /// `harness` link names by then.
+    pub sealed_program: PathBuf,
+    /// The manifest's `entry.argv` as written (`argv[0]` first).
+    pub argv: Vec<String>,
+    /// The working directory a tool's own run uses (the workspace, as T09's
+    /// `tool_call` runs it).
+    pub cwd: PathBuf,
+}
+
+/// Looks a program up among a generation's exposed command tools (the one
+/// the execution was authorized in). `andromedad` implements it over T08's `tool_by_program`; the
+/// program is the one the authorized action names, never a host from the
+/// call.
+pub trait ToolLookup: Send + Sync {
+    /// `Ok(None)`: not a tool's entry.
+    ///
+    /// # Errors
+    /// The manifest cannot be read: the run is refused (fail closed:
+    /// neither the link path nor a credential).
+    fn tool(&self, program: &Path, generation: GenerationId) -> Result<Option<ToolExec>, String>;
+}
+
+impl std::fmt::Debug for dyn ToolLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolLookup")
+    }
+}
+
+/// A tool's own run (T09 §4.6, #392): its `argv[1..]`, then the input as
+/// one last argument; the minimal environment and the workspace as its
+/// working directory, as `tool_call` runs it (#402 review: otherwise any
+/// call could borrow the tool's hosts through `PYTHONPATH` or
+/// `NODE_OPTIONS`). Nothing else counts as the tool's run.
+fn tool_run(tool: &ToolExec, given: &[String], env: &EnvPolicy, cwd: &Path) -> bool {
+    let manifest = &tool.argv;
+    !manifest.is_empty()
+        && given.len() == manifest.len()
+        && given[..manifest.len() - 1] == manifest[1..]
+        && matches!(env, EnvPolicy::Minimal)
+        && cwd == tool.cwd
+}
+
+/// Interpreter variables a tool's own run never gets (coordinator
+/// 2026-12-13, #402): ways for same-account code to run inside it.
+pub const TOOL_RUN_UNSET: [&str; 9] = [
+    "PYTHONPATH",
+    "NODE_PATH",
+    "NODE_OPTIONS",
+    "PERL5LIB",
+    "RUBYLIB",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "BASH_ENV",
+    "ENV",
+];
+
+/// The name of a tool run's private `HOME` under `ExecConfig::tool_run_homes`.
+const RUN_HOME_PREFIX: &str = "andromeda-tool-home-";
+
+/// The parent of the tool runs' HOMEs, held open from the service's
+/// start (release item 44, #465 review): every HOME is made, opened, set
+/// and removed relative to this handle, never by a path looked up again.
+/// If root's tmpfiles removed the (usually empty) parent and another
+/// account made one under the same name, a lookup by path would land in
+/// that account's directory, where a symlink at the next HOME's name could
+/// point the kernel's `fchmod` at any file of the kernel's.
+struct HomesDir {
+    path: PathBuf,
+    fd: std::os::fd::OwnedFd,
+}
+
+/// Whether nobody but root and this process's account (`uid`) can rename
+/// or replace what is in `dir`: a root-owned directory that is sticky
+/// (`/tmp`) or closed to its group and others, or one of `uid`'s closed to
+/// them (a private `TMPDIR`). The tool runs' HOME parent sits in the
+/// system's temporary directory (T06 §4.12.11, #465 re-review): elsewhere
+/// another account could swap the paths handed to a tool, or the parent
+/// itself before it is opened.
+///
+/// # Errors
+/// What fails, for the operator.
+pub fn holds_entries_safely(dir: &Path, uid: u32) -> Result<(), String> {
+    use rustix::fs::{FileType, Mode};
+    let st = rustix::fs::stat(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mode = Mode::from_raw_mode(st.st_mode);
+    let closed = !mode.intersects(Mode::WGRP | Mode::WOTH);
+    let safe = FileType::from_raw_mode(st.st_mode) == FileType::Directory
+        && ((st.st_uid == 0 && (closed || mode.contains(Mode::SVTX)))
+            || (st.st_uid == uid && closed));
+    if safe {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} lets other accounts replace its entries (uid {}, mode {:o}): it must be root's and sticky, or closed to its group and others",
+            dir.display(),
+            st.st_uid,
+            st.st_mode & 0o7777
+        ))
+    }
+}
+
+impl HomesDir {
+    /// Opens `path` without following a symlink and checks it is a
+    /// directory of the kernel's account (`uid`) that neither its group
+    /// nor others can write, in a directory whose entries only root and
+    /// `uid` can replace ([`holds_entries_safely`]). A shared `flock` asks
+    /// tmpfiles to leave it.
+    fn open(path: &Path, uid: u32) -> std::io::Result<Self> {
+        use rustix::fs::{FileType, FlockOperation, Mode, OFlags};
+        if let Some(container) = path.parent() {
+            holds_entries_safely(container, uid)
+                .map_err(|why| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))?;
+        }
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let st = rustix::fs::fstat(&fd)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+            || st.st_uid != uid
+            || Mode::from_raw_mode(st.st_mode).intersects(Mode::WGRP | Mode::WOTH)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is not a directory of uid {uid} closed to its group and others (uid {}, mode {:o})",
+                    path.display(),
+                    st.st_uid,
+                    st.st_mode & 0o7777
+                ),
+            ));
+        }
+        // Advisory: systemd-tmpfiles skips a directory locked this way.
+        let _ = rustix::fs::flock(&fd, FlockOperation::NonBlockingLockShared);
+        Ok(Self {
+            path: path.to_owned(),
+            fd,
+        })
+    }
+
+    /// The path still names the directory held open: the HOME is handed to
+    /// the tool by path.
+    fn still_linked(&self) -> std::io::Result<()> {
+        use rustix::fs::{AtFlags, CWD};
+        let named = rustix::fs::statat(CWD, &self.path, AtFlags::SYMLINK_NOFOLLOW)?;
+        let held = rustix::fs::fstat(&self.fd)?;
+        if (named.st_dev, named.st_ino, named.st_uid) == (held.st_dev, held.st_ino, held.st_uid) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "{} is no longer the directory opened at the start",
+                self.path.display()
+            )))
+        }
+    }
+}
+
+/// A tool run's private `HOME`: created empty and read-only to the tool
+/// (mode 0555, the kernel's), so nothing planted in the shared tool home
+/// (a user site, `~/.local/bin`) is read; removed when the job ends or is
+/// dropped, and any a killed kernel left behind when the service opens.
+struct RunHome {
+    path: PathBuf,
+    name: String,
+    parent: Arc<HomesDir>,
+}
+
+impl RunHome {
+    fn create(parent: &Arc<HomesDir>, id: ExecId) -> std::io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        parent.still_linked()?;
+        let name = format!("{RUN_HOME_PREFIX}{id}");
+        // `mkdirat` fails if the name exists (a symlink included), so
+        // nothing someone else made first is used. The mode is set after:
+        // `mkdir`'s goes through the umask (andromedad's is 0077, which
+        // would leave the tool unable to enter its HOME, #402 review).
+        rustix::fs::mkdirat(&parent.fd, name.as_str(), Mode::RWXU)?;
+        let home = Self {
+            path: parent.path.join(&name),
+            name,
+            parent: Arc::clone(parent),
+        };
+        // Through a handle on the directory just made, opened relative to
+        // the parent without following a symlink (`fchmod`, release item
+        // 44: no step looks the name up again).
+        let fd = rustix::fs::openat(
+            &parent.fd,
+            home.name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o555))?;
+        Ok(home)
+    }
+}
+
+/// Remove the empty private homes a killed kernel left behind (their
+/// owner is the kernel's account, `uid`; nothing else under the directory
+/// is touched), relative to the held parent.
+fn sweep_run_homes(dir: &HomesDir, uid: u32) {
+    use rustix::fs::{AtFlags, FileType};
+    // Listed through the held handle too.
+    let Ok(entries) = rustix::fs::Dir::read_from(&dir.fd) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_bytes().starts_with(RUN_HOME_PREFIX.as_bytes()) {
+            continue;
+        }
+        let ours = rustix::fs::statat(&dir.fd, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| {
+            FileType::from_raw_mode(st.st_mode) == FileType::Directory && st.st_uid == uid
+        });
+        if ours {
+            // Only an empty directory goes (`rmdir`).
+            let _ = rustix::fs::unlinkat(&dir.fd, name, AtFlags::REMOVEDIR);
+        }
+    }
+}
+
+impl Drop for RunHome {
+    fn drop(&mut self) {
+        let _ = rustix::fs::unlinkat(
+            &self.parent.fd,
+            self.name.as_str(),
+            rustix::fs::AtFlags::REMOVEDIR,
+        );
+    }
 }
 
 /// Where executions with `allowlist` or `full` get their proxy credential.
@@ -97,8 +344,14 @@ pub enum ExecOrigin {
     /// An operator's own command: no T02 decision, but profile, `[exec].max`
     /// and the ceiling still apply.
     Operator,
-    /// The trust kernel itself (T08 selftests and package installs).
+    /// The trust kernel itself (package installs, T08).
     Kernel,
+    /// The trust kernel running a generation tool's own program, its
+    /// selftest (T09, T04-11): as [`ExecOrigin::Kernel`], with a tool run's
+    /// environment, so a tool that needs more than it gets fails at its
+    /// Tool change, not later (coordinator 2026-12-13, #402): a private,
+    /// empty, read-only HOME, no user site, none of [`TOOL_RUN_UNSET`].
+    KernelTool,
 }
 
 /// A refusal before any process exists (T06 §4.12.2). Codes follow 00 §4.4.
@@ -130,6 +383,9 @@ pub enum ExecError {
     /// (T06 §4.4.3).
     #[error("the root apt channel is not available")]
     PackageManagerUnavailable,
+    /// The kernel could not set up what the run needs (a tool run's HOME).
+    #[error("{0}")]
+    Internal(String),
 }
 
 impl ExecError {
@@ -149,6 +405,7 @@ impl ExecError {
                 422
             }
             Self::Concurrency => 429,
+            Self::Internal(_) => 500,
         }
     }
 
@@ -176,6 +433,7 @@ impl ExecError {
             Self::Storage(_) => ("storage_unavailable", vec![]),
             Self::NotFound => ("not_found", vec![]),
             Self::PackageManagerUnavailable => ("package_manager_unavailable", vec![]),
+            Self::Internal(_) => ("internal_error", vec![]),
         };
         ErrorBody {
             error: code.to_owned(),
@@ -286,6 +544,12 @@ struct Running {
     exited: bool,
     killed: bool,
     stopped: bool,
+    /// Killed because a personal mount appeared that its sandbox was not
+    /// decided against (T06 §4.14, [`ExecService::posture_changed`]).
+    posture_changed: bool,
+    /// The posture's personal mounts its sandbox was decided against: the
+    /// ones it hides, or was granted (empty for an apt run).
+    mounts: Vec<PathBuf>,
     /// A run of the root apt channel (`ExecService::apt`).
     apt: bool,
     /// The execution has a terminal (operator, `tty: true`).
@@ -307,6 +571,9 @@ struct Inner {
     calls: Arc<dyn CallStore>,
     audit: Arc<dyn AuditSink>,
     config: ExecConfig,
+    /// The tool runs' HOME parent, held open (release item 44), or why it
+    /// is unusable.
+    run_homes: Result<Arc<HomesDir>, String>,
     running: Mutex<HashMap<ExecId, Running>>,
     inflight: Mutex<Vec<InflightEntry>>,
     /// The running LISA's `started` and the request it answered.
@@ -343,6 +610,9 @@ struct Job {
     allow_hosts: Option<usize>,
     /// The terminal's first size, for an execution with one (T06-18).
     tty: Option<PtySize>,
+    /// A tool's own run's private `HOME`, removed with the job.
+    #[expect(dead_code, reason = "held for its Drop: the HOME goes with the job")]
+    run_home: Option<RunHome>,
 }
 
 /// A proxy credential issued by `prepare`; revoked on drop, so a request
@@ -424,6 +694,21 @@ fn canonical(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 impl ExecService {
+    /// Why the tool runs' HOME parent is unusable, when it is: the runs
+    /// that need a private HOME are refused (release item 44). The caller
+    /// says so at its start.
+    #[must_use]
+    pub fn tool_run_homes_unusable(&self) -> Option<&str> {
+        self.inner.run_homes.as_ref().err().map(String::as_str)
+    }
+
+    /// Where `allowlist` and `full` executions get their proxy credential
+    /// (`None`: no proxy, no proxy variables).
+    #[must_use]
+    pub fn egress(&self) -> Option<&EgressConfig> {
+        self.inner.config.egress.as_ref()
+    }
+
     /// Build the service and settle executions left in the in-flight table
     /// by a previous instance (`exec.finished` with `orphaned`).
     ///
@@ -458,6 +743,16 @@ impl ExecService {
             aside
         });
         sweep_spills(&config.spill_dir, config.spill_retention);
+        // Unusable, the tool runs that need a private HOME are refused
+        // with why; nothing else is.
+        // The parent is this process's own: andromedad, as the kernel's
+        // account, made it (in tests, the test's account).
+        let run_homes = HomesDir::open(&config.tool_run_homes, rustix::process::geteuid().as_raw())
+            .map(Arc::new)
+            .map_err(|e| e.to_string());
+        if let Ok(dir) = &run_homes {
+            sweep_run_homes(dir, config.kernel_uid);
+        }
         let service = Self {
             inner: Arc::new(Inner {
                 backend: std::sync::RwLock::new(backend),
@@ -467,6 +762,7 @@ impl ExecService {
                 calls,
                 audit,
                 config,
+                run_homes,
                 running: Mutex::new(HashMap::new()),
                 inflight: Mutex::new(Vec::new()),
                 harness_started: Mutex::new(None),
@@ -565,6 +861,11 @@ impl ExecService {
         let (signal_tx, signal_rx) = mpsc::channel(8);
         let id = job.id;
         if let Some(entry) = lock(&self.inner.running).get_mut(&id) {
+            // Killed by a posture change before it had a channel: the kill
+            // waits in it for the process (the driver forwards it).
+            if entry.posture_changed {
+                let _ = signal_tx.try_send(Control::Signal(Signal::Kill, SignalTarget::Group));
+            }
             entry.control = Some(signal_tx);
         }
         tokio::spawn(drive(Arc::clone(&self.inner), job, tx, signal_rx));
@@ -645,7 +946,9 @@ impl ExecService {
             ExecOrigin::Authorized { session, call } => {
                 named.0.is_none_or(|s| s == *session) && named.1.is_none_or(|c| c == *call)
             }
-            ExecOrigin::Operator | ExecOrigin::Kernel => named == (None, None),
+            ExecOrigin::Operator | ExecOrigin::Kernel | ExecOrigin::KernelTool => {
+                named == (None, None)
+            }
         };
         if !consistent {
             return Err(ExecError::BadRequest(
@@ -663,112 +966,116 @@ impl ExecService {
                 (Principal::Harness, Some(*session), Some(*call))
             }
             ExecOrigin::Operator => (Principal::Operator, None, None),
-            ExecOrigin::Kernel => (Principal::Kernel, None, None),
+            ExecOrigin::Kernel | ExecOrigin::KernelTool => (Principal::Kernel, None, None),
         };
         let Action::Execute { .. } = &request.action else {
             return Err(ExecError::BadRequest("action must be execute".into()));
         };
 
         // Authorization (§4.12.3) or operator limits (§4.12.2 step 5).
-        let (action, profile_name, limits, network, write_roots, granted, hosts) = match origin {
-            ExecOrigin::Authorized { session, call } => {
-                if request.profile.is_some() {
-                    return Err(ExecError::BadRequest(
-                        "harness executions cannot name a profile".into(),
-                    ));
-                }
-                let stored = match inner.calls.authorized_execute(*session, *call).await? {
-                    CallLookup::Found(stored) => stored,
-                    CallLookup::NotFound => {
-                        return Err(ExecError::NotAuthorized {
-                            why: "call_not_found",
+        let (action, profile_name, limits, network, write_roots, granted, hosts, generation) =
+            match origin {
+                ExecOrigin::Authorized { session, call } => {
+                    if request.profile.is_some() {
+                        return Err(ExecError::BadRequest(
+                            "harness executions cannot name a profile".into(),
+                        ));
+                    }
+                    let stored = match inner.calls.authorized_execute(*session, *call).await? {
+                        CallLookup::Found(stored) => stored,
+                        CallLookup::NotFound => {
+                            return Err(ExecError::NotAuthorized {
+                                why: "call_not_found",
+                            });
+                        }
+                        CallLookup::NotAllowed => {
+                            return Err(ExecError::NotAuthorized {
+                                why: "call_not_allowed",
+                            });
+                        }
+                        CallLookup::NoExecute => {
+                            return Err(ExecError::NotAuthorized { why: "no_execute" });
+                        }
+                    };
+                    let digest = |a: &Action| {
+                        action_digest(a).map_err(|e| ExecError::BadRequest(e.to_string()))
+                    };
+                    if digest(&request.action)? != digest(&stored.action)? {
+                        return Err(ExecError::ActionMismatch);
+                    }
+                    if inner.ctx.now() - stored.decided_at > inner.config.authorization_ttl {
+                        return Err(ExecError::AuthorizationStale {
+                            why: "authorization_stale",
                         });
                     }
-                    CallLookup::NotAllowed => {
-                        return Err(ExecError::NotAuthorized {
-                            why: "call_not_allowed",
+                    if !stored.envelope_valid
+                        || stored.generation != inner.ctx.generation()
+                        || stored.posture_digest != posture_digest
+                    {
+                        return Err(ExecError::AuthorizationStale {
+                            why: "envelope_stale",
                         });
                     }
-                    CallLookup::NoExecute => {
-                        return Err(ExecError::NotAuthorized { why: "no_execute" });
+                    if stored.consumed_by.is_some() {
+                        return Err(ExecError::AlreadyExecuted);
                     }
-                };
-                let digest =
-                    |a: &Action| action_digest(a).map_err(|e| ExecError::BadRequest(e.to_string()));
-                if digest(&request.action)? != digest(&stored.action)? {
-                    return Err(ExecError::ActionMismatch);
+                    let c = &stored.constraints;
+                    let profile = ProfileName::new(c.profile.clone()).map_err(|_| {
+                        ExecError::SandboxUnavailable {
+                            profile: c.profile.clone(),
+                        }
+                    })?;
+                    (
+                        stored.action.clone(),
+                        profile,
+                        c.limits.clone(),
+                        c.network,
+                        c.write_roots.clone(),
+                        stored.granted_personal.clone(),
+                        Some(stored.egress_hosts.clone()),
+                        Some(stored.generation),
+                    )
                 }
-                if inner.ctx.now() - stored.decided_at > inner.config.authorization_ttl {
-                    return Err(ExecError::AuthorizationStale {
-                        why: "authorization_stale",
-                    });
+                ExecOrigin::Operator | ExecOrigin::Kernel | ExecOrigin::KernelTool => {
+                    let Action::Execute {
+                        limits,
+                        network,
+                        write_roots,
+                        ..
+                    } = &request.action
+                    else {
+                        unreachable!("checked above");
+                    };
+                    let cap = |p: &PolicyLimits, q: &PolicyLimits| PolicyLimits {
+                        wall_seconds: p.wall_seconds.min(q.wall_seconds),
+                        memory_bytes: p.memory_bytes.min(q.memory_bytes),
+                        max_processes: p.max_processes.min(q.max_processes),
+                        output_bytes: p.output_bytes.min(q.output_bytes),
+                    };
+                    let max = cap(&rules.max, &rules.ceiling);
+                    let limits = ExecLimits {
+                        wall_seconds: limits.wall_seconds.min(max.wall_seconds),
+                        cpu_seconds: limits.cpu_seconds.map(|s| s.min(max.wall_seconds)),
+                        memory_bytes: Some(min_opt(limits.memory_bytes, max.memory_bytes)),
+                        max_processes: Some(min_opt(limits.max_processes, max.max_processes)),
+                        output_bytes: limits.output_bytes.min(max.output_bytes),
+                    };
+                    let profile = request
+                        .profile
+                        .clone()
+                        .unwrap_or_else(|| rules.default_profile.clone());
+                    (
+                        request.action.clone(),
+                        profile,
+                        limits,
+                        network.narrower(rules.max_network),
+                        write_roots.clone(),
+                        Vec::new(),
+                        None,
+                        None,
+                    )
                 }
-                if !stored.envelope_valid
-                    || stored.generation != inner.ctx.generation()
-                    || stored.posture_digest != posture_digest
-                {
-                    return Err(ExecError::AuthorizationStale {
-                        why: "envelope_stale",
-                    });
-                }
-                if stored.consumed_by.is_some() {
-                    return Err(ExecError::AlreadyExecuted);
-                }
-                let c = &stored.constraints;
-                let profile = ProfileName::new(c.profile.clone()).map_err(|_| {
-                    ExecError::SandboxUnavailable {
-                        profile: c.profile.clone(),
-                    }
-                })?;
-                (
-                    stored.action.clone(),
-                    profile,
-                    c.limits.clone(),
-                    c.network,
-                    c.write_roots.clone(),
-                    stored.granted_personal.clone(),
-                    Some(stored.egress_hosts.clone()),
-                )
-            }
-            ExecOrigin::Operator | ExecOrigin::Kernel => {
-                let Action::Execute {
-                    limits,
-                    network,
-                    write_roots,
-                    ..
-                } = &request.action
-                else {
-                    unreachable!("checked above");
-                };
-                let cap = |p: &PolicyLimits, q: &PolicyLimits| PolicyLimits {
-                    wall_seconds: p.wall_seconds.min(q.wall_seconds),
-                    memory_bytes: p.memory_bytes.min(q.memory_bytes),
-                    max_processes: p.max_processes.min(q.max_processes),
-                    output_bytes: p.output_bytes.min(q.output_bytes),
-                };
-                let max = cap(&rules.max, &rules.ceiling);
-                let limits = ExecLimits {
-                    wall_seconds: limits.wall_seconds.min(max.wall_seconds),
-                    cpu_seconds: limits.cpu_seconds.map(|s| s.min(max.wall_seconds)),
-                    memory_bytes: Some(min_opt(limits.memory_bytes, max.memory_bytes)),
-                    max_processes: Some(min_opt(limits.max_processes, max.max_processes)),
-                    output_bytes: limits.output_bytes.min(max.output_bytes),
-                };
-                let profile = request
-                    .profile
-                    .clone()
-                    .unwrap_or_else(|| rules.default_profile.clone());
-                (
-                    request.action.clone(),
-                    profile,
-                    limits,
-                    network.narrower(rules.max_network),
-                    write_roots.clone(),
-                    Vec::new(),
-                    None,
-                )
-            }
-        };
+            };
         let Action::Execute {
             program,
             args,
@@ -781,6 +1088,52 @@ impl ExecService {
                 "the authorized action is not execute".into(),
             ));
         };
+
+        // A generation tool's entry (T06 §4.9.3, T02-15, #402 review): any
+        // authorized run of it runs the sealed copy in the generation it
+        // was authorized in, never the link path, so a generation switch
+        // cannot swap the program under the authorization. Only the tool's
+        // own run (its arguments, the minimal environment, the workspace)
+        // gets the hosts its manifest declares, for `allowlist`, and a
+        // private empty HOME without the interpreter variables. A manifest
+        // that cannot be read refuses the run (fail closed): never the link
+        // path, never a credential.
+        let mut hosts = hosts;
+        let mut run_program = program.clone();
+        // A tool's selftest, run by the kernel, gets the same environment.
+        let mut own_run = matches!(origin, ExecOrigin::KernelTool);
+        if let (ExecOrigin::Authorized { .. }, Some(tools), Some(generation)) =
+            (origin, &inner.config.tools, generation)
+        {
+            match tools.tool(Path::new(program), generation) {
+                Ok(Some(tool)) => {
+                    let Ok(sealed) = tool.sealed_program.clone().into_os_string().into_string()
+                    else {
+                        return Err(ExecError::NotAuthorized {
+                            why: "tool_unreadable",
+                        });
+                    };
+                    own_run = tool_run(&tool, args, env, cwd);
+                    if own_run
+                        && network == NetworkNeed::Allowlist
+                        && let Some(hosts) = hosts.as_mut()
+                    {
+                        for host in tool.hosts {
+                            if !hosts.contains(&host) {
+                                hosts.push(host);
+                            }
+                        }
+                    }
+                    run_program = sealed;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    return Err(ExecError::NotAuthorized {
+                        why: "tool_unreadable",
+                    });
+                }
+            }
+        }
 
         // Sandbox and profile (§4.12.2 step 2).
         let unavailable = || ExecError::SandboxUnavailable {
@@ -801,6 +1154,17 @@ impl ExecService {
                 "network exceeds profile {profile_name}"
             )));
         }
+        // Q3 (the user's decision, 2026-12-13, release item 36): `full`
+        // keeps every port, and Landlock can only allow listed ones, so
+        // only the packet filter keeps LISA's owner port closed to the run.
+        // Refused rather than run with it reachable (T06 §4.9.2).
+        if network == NetworkNeed::Full && !caps.egress_filter.in_effect() {
+            return Err(ExecError::PostureViolation(
+                "network full needs the egress packet filter (NET_ADMIN): without it \
+                 LISA's owner port would be open to the run"
+                    .into(),
+            ));
+        }
 
         // Concurrency (§4.12.2 step 4): checked and reserved under one
         // lock, so requests arriving together cannot both take the last slot.
@@ -818,6 +1182,22 @@ impl ExecService {
             {
                 return Err(ExecError::Concurrency);
             }
+            // A personal mount that appeared since the posture was read
+            // (T06 §4.14): the posture service puts a new posture in the
+            // context before it announces the change, so an execution
+            // registered from here on is either refused now or found by
+            // `posture_changed` under this lock.
+            if inner
+                .ctx
+                .posture()
+                .personal_mounts
+                .iter()
+                .any(|m| !posture.personal_mounts.contains(m))
+            {
+                return Err(ExecError::PostureViolation(
+                    "a personal mount appeared while the request was checked".into(),
+                ));
+            }
             running.insert(
                 id,
                 Running {
@@ -827,6 +1207,8 @@ impl ExecService {
                     exited: false,
                     killed: false,
                     stopped: false,
+                    posture_changed: false,
+                    mounts: posture.personal_mounts.clone(),
                     apt: false,
                     tty: tty.is_some(),
                     input_turn: Arc::default(),
@@ -906,14 +1288,30 @@ impl ExecService {
             _ => None,
         };
 
-        // Environment (§4.12.2 step 7).
+        // Environment (§4.12.2 step 7). A tool's own run: its private HOME,
+        // no user site, none of the interpreter variables.
+        let run_home = if own_run {
+            let parent = inner.run_homes.as_ref().map_err(|why| {
+                ExecError::Internal(format!(
+                    "the tool run's home: the parent is unusable: {why}"
+                ))
+            })?;
+            Some(
+                RunHome::create(parent, id)
+                    .map_err(|e| ExecError::Internal(format!("the tool run's home: {e}")))?,
+            )
+        } else {
+            None
+        };
         let exec_text = id.to_string();
-        let env_vars = envbuild::build(
+        let mut env_vars = envbuild::build(
             env,
             network,
             &EnvContext {
                 account: &inner.config.tool_account,
-                home: &inner.config.tool_home,
+                home: run_home
+                    .as_ref()
+                    .map_or(&inner.config.tool_home, |h| &h.path),
                 exec_id: &exec_text,
                 control_socket: &inner.config.control_socket,
                 profile_env: &profile.env_set,
@@ -921,13 +1319,19 @@ impl ExecService {
             },
         )
         .map_err(|e| ExecError::BadRequest(e.to_string()))?;
+        if own_run {
+            for name in TOOL_RUN_UNSET {
+                env_vars.remove(name);
+            }
+            env_vars.insert("PYTHONNOUSERSITE".into(), "1".into());
+        }
 
         let request = SpawnRequest {
             spawn_id: id,
             kind: SpawnKind::Exec,
             account: Account::Tool,
             profile: profile_name.clone(),
-            program: program.clone(),
+            program: run_program.clone(),
             args: args.clone(),
             env: env_vars,
             cwd,
@@ -974,6 +1378,7 @@ impl ExecService {
             proxy,
             allow_hosts,
             tty,
+            run_home,
             id,
             principal,
             session,
@@ -1173,6 +1578,37 @@ impl ExecService {
             .await
     }
 
+    /// A new posture with personal mounts (T06 §4.14): every running
+    /// execution whose sandbox was decided against a posture without one of
+    /// `mounts` is killed (its process group; the helper ends what is left
+    /// when it exits) and ends `posture_changed`. Not `kill_all{tool}`: that
+    /// would end the generation's tool services as well, which the
+    /// supervisor restarts on its own terms (`restart_on_new_mounts`). An
+    /// execution whose sandbox already covers every mount (a re-evaluation
+    /// that lists every mount as new) and the apt channel (root, the
+    /// kernel's package step) go on. Returns how many were killed.
+    pub async fn posture_changed(&self, mounts: &[PathBuf]) -> usize {
+        let controls: Vec<Option<mpsc::Sender<Control>>> = {
+            let mut running = lock(&self.inner.running);
+            running
+                .values_mut()
+                .filter(|r| !r.exited && !r.apt && !r.posture_changed)
+                .filter(|r| mounts.iter().any(|m| !r.mounts.contains(m)))
+                .map(|r| {
+                    r.posture_changed = true;
+                    r.control.clone()
+                })
+                .collect()
+        };
+        let killed = controls.len();
+        for control in controls.into_iter().flatten() {
+            let _ = control
+                .send(Control::Signal(Signal::Kill, SignalTarget::Group))
+                .await;
+        }
+        killed
+    }
+
     /// Use another backend from now on: T04 calls this after reconnecting
     /// to a restarted helper. Running executions keep their connections.
     pub fn replace_backend(&self, backend: Arc<dyn SandboxBackend>) {
@@ -1301,7 +1737,9 @@ fn network_enforcement(
     match need {
         _ if pf => NetworkEnforcement::Kernel,
         NetworkNeed::None if inet == Some(InetRule::DenyAll) => NetworkEnforcement::Kernel,
-        NetworkNeed::GatewayOnly if landlock_net => NetworkEnforcement::Partial,
+        NetworkNeed::GatewayOnly | NetworkNeed::Allowlist if landlock_net => {
+            NetworkEnforcement::Partial
+        }
         NetworkNeed::GatewayOnly | NetworkNeed::Allowlist => NetworkEnforcement::Cooperative,
         NetworkNeed::None | NetworkNeed::Full => NetworkEnforcement::None,
     }
@@ -1349,12 +1787,14 @@ impl Outbox {
 
 /// The exit reason of a process that exited on its own terms.
 fn exit_reason(inner: &Inner, id: ExecId, flow: &Flow, exit: &crate::proto::Exit) -> ExitReason {
-    let (killed, stopped) = lock(&inner.running)
+    let (killed, stopped, posture_changed) = lock(&inner.running)
         .get(&id)
-        .map(|r| (r.killed, r.stopped))
+        .map(|r| (r.killed, r.stopped, r.posture_changed))
         .unwrap_or_default();
     if stopped {
         ExitReason::Stopped
+    } else if posture_changed {
+        ExitReason::PostureChanged
     } else if flow.timed_out || exit.backstop {
         ExitReason::Timeout
     } else if flow.hangup != Hangup::No {
@@ -1991,6 +2431,223 @@ mod tests {
     use super::*;
     use crate::proto::{AppliedLandlock, AppliedRlimits, AppliedSeccomp, HelperMessage, SpawnId};
 
+    /// A tool run's HOME is 0555 under andromedad's umask (0077), and the
+    /// tool account can enter it (#402 review). The umask is the process's,
+    /// so the check runs in a child process the shell gives umask 0077
+    /// (`run_home_under_umask_0077`).
+    #[test]
+    fn a_run_home_is_0555_whatever_the_umask() {
+        let dir = std::env::temp_dir().join(format!("andromeda-umask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 0077 && [ \"$(umask)\" = 0077 ] && exec \"$0\" \"$@\"",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "service::tests::run_home_under_umask_0077",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("ANDROMEDA_RUN_HOME_DIR", &dir)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && out.contains("1 passed"), "{out}");
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "run by a_run_home_is_0555_whatever_the_umask, in a child process"]
+    fn run_home_under_umask_0077() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = PathBuf::from(std::env::var_os("ANDROMEDA_RUN_HOME_DIR").unwrap());
+        // Under this umask a plain mkdir gets no bits for group or others.
+        let plain = dir.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(
+            std::fs::metadata(&plain).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        std::fs::remove_dir(&plain).unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        let parent = Arc::new(HomesDir::open(&dir, uid).unwrap());
+        let home = RunHome::create(&parent, ExecId::new()).unwrap();
+        let meta = std::fs::metadata(&home.path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o555);
+        assert_eq!(meta.uid(), uid);
+        let path = home.path.clone();
+        drop(home);
+        assert!(!path.exists(), "removed with the job");
+        // A directory someone made first under the name is never used.
+        let id = ExecId::new();
+        let first = dir.join(format!("{RUN_HOME_PREFIX}{id}"));
+        std::fs::create_dir(&first).unwrap();
+        assert!(RunHome::create(&parent, id).is_err());
+        std::fs::remove_dir(&first).unwrap();
+    }
+
+    /// A killed kernel's leftover homes go when the service opens; nothing
+    /// else under the directory does, nor another account's.
+    #[test]
+    fn leftover_run_homes_are_swept() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = std::env::temp_dir().join(format!("andromeda-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        let parent = Arc::new(HomesDir::open(&dir, uid).unwrap());
+        let left = RunHome::create(&parent, ExecId::new()).unwrap();
+        let path = left.path.clone();
+        std::mem::forget(left);
+        let other = dir.join("andromeda-something-else");
+        std::fs::create_dir_all(&other).unwrap();
+        let full = dir.join(format!("{RUN_HOME_PREFIX}not-empty"));
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("x"), "").unwrap();
+        sweep_run_homes(&parent, uid + 1);
+        assert!(path.exists(), "not this kernel's");
+        sweep_run_homes(&parent, uid);
+        assert!(!path.exists());
+        assert!(other.exists() && full.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #465 review: a parent that is not the kernel's own, closed to its
+    /// group and others, is refused at open (a symlink to one included).
+    #[test]
+    fn a_run_home_parent_must_be_the_kernels_and_closed() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir =
+            std::env::temp_dir().join(format!("andromeda-homes-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)).unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        assert!(HomesDir::open(&dir, uid).is_ok());
+        assert!(HomesDir::open(&dir, uid + 1).is_err(), "another account's");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(HomesDir::open(&dir, uid).is_err(), "writable by others");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o771)).unwrap();
+        assert!(HomesDir::open(&dir, uid).is_err(), "writable by its group");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)).unwrap();
+        let link = dir.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(
+            HomesDir::open(&link, uid).is_err(),
+            "a symlink is not followed"
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// #465 re-review: the HOME parent's directory must let nobody but root
+    /// and the kernel's account replace its entries: root's and sticky
+    /// (`/tmp`) or closed, or the account's own and closed. A directory
+    /// others can write without the sticky bit is refused, and so is the
+    /// HOME parent in it.
+    #[test]
+    fn the_home_parents_directory_must_hold_entries_safely() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let base = std::env::temp_dir().join(format!("andromeda-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut uid = std::fs::metadata(&base).unwrap().uid();
+        // Under root (the root-only test jobs) a closed directory of root's
+        // is safe by design: the account in question is another, `nobody`.
+        let as_root = uid == 0;
+        if as_root {
+            uid = 65534;
+            std::os::unix::fs::chown(&base, Some(uid), Some(uid)).unwrap();
+        }
+        assert!(
+            holds_entries_safely(&base, uid).is_ok(),
+            "the account's own, closed"
+        );
+        assert!(
+            holds_entries_safely(Path::new("/"), uid).is_ok(),
+            "root's, closed"
+        );
+        if std::fs::metadata("/tmp").is_ok_and(|m| m.uid() == 0 && m.mode() & 0o1000 != 0) {
+            assert!(
+                holds_entries_safely(Path::new("/tmp"), uid).is_ok(),
+                "root's and sticky"
+            );
+        }
+        assert!(
+            holds_entries_safely(&base, uid + 1).is_err(),
+            "another account's"
+        );
+        let homes = base.join("homes");
+        std::fs::create_dir(&homes).unwrap();
+        if as_root {
+            std::os::unix::fs::chown(&homes, Some(uid), Some(uid)).unwrap();
+        }
+        std::fs::set_permissions(&homes, std::fs::Permissions::from_mode(0o711)).unwrap();
+        assert!(HomesDir::open(&homes, uid).is_ok());
+        for mode in [0o777, 0o770, 0o1777] {
+            // Writable by others: only root's sticky directory protects
+            // entries from them (a sticky one of the account's does not
+            // keep root's tmpfiles semantics, so it is refused too).
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).unwrap();
+            let why = holds_entries_safely(&base, uid).expect_err("refused");
+            assert!(
+                why.contains("lets other accounts replace its entries"),
+                "{why}"
+            );
+            let err = HomesDir::open(&homes, uid).err().expect("refused");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{mode:o}: {err}"
+            );
+        }
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// #465 review, the blocker: the parent removed and another directory
+    /// made under its name, with a symlink at the next HOME's name pointing
+    /// at a file of the kernel's. The run is refused, and the file's mode
+    /// is untouched; nothing is made in the replacement.
+    #[test]
+    fn a_replaced_run_home_parent_is_refused_and_nothing_is_chmodded() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let base =
+            std::env::temp_dir().join(format!("andromeda-homes-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.join("homes");
+        std::fs::create_dir(&dir).unwrap();
+        let secret = base.join("secret");
+        std::fs::write(&secret, "token").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        let parent = Arc::new(HomesDir::open(&dir, uid).unwrap());
+        // tmpfiles removes it; someone makes one under the same name.
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let id = ExecId::new();
+        std::os::unix::fs::symlink(&secret, dir.join(format!("{RUN_HOME_PREFIX}{id}"))).unwrap();
+        let err = RunHome::create(&parent, id).err().expect("refused");
+        assert!(err.to_string().contains("no longer the directory"), "{err}");
+        assert_eq!(std::fs::metadata(&secret).unwrap().mode() & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "only the planted link"
+        );
+        // Even where the path still names the held directory, a symlink
+        // at the HOME's name is not followed: mkdirat fails on it.
+        let parent = Arc::new(HomesDir::open(&dir, uid).unwrap());
+        let err = RunHome::create(&parent, id).err().expect("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(std::fs::metadata(&secret).unwrap().mode() & 0o7777, 0o600);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     fn caps(installed: bool, verified: bool) -> HelperCapabilities {
         let text = include_str!("../tests/golden/hello_ok.json");
         let HelperMessage::HelloOk(ok) = HelperMessage::decode(text).unwrap() else {
@@ -2098,6 +2755,16 @@ mod tests {
                 &verified
             ),
             E::Partial
+        );
+        // Q3: `allowlist` under Landlock's port rule is kernel-enforced in
+        // part (TCP to 7780 only); without the rule it stays cooperative.
+        assert_eq!(
+            network_enforcement(N::Allowlist, &applied(Some(InetRule::Allow), true), &none),
+            E::Partial
+        );
+        assert_eq!(
+            network_enforcement(N::Allowlist, &applied(Some(InetRule::Allow), false), &none),
+            E::Cooperative
         );
         let mut partial = applied(Some(InetRule::DenyDgramRaw), true);
         partial.landlock.status = LandlockStatus::PartiallyEnforced;

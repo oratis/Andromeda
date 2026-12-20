@@ -100,7 +100,7 @@ images/linux/
 仓库根加 `.dockerignore`，排除 `target/`、`output/`、`images/out/`、`.git/`、`docs/`。
 
 **现状（T12-2）**：[`.dockerignore`](../../../.dockerignore) 写成白名单，只放进 Containerfile 读取的路径（工作区清单与 `rust-toolchain.toml`、`crates/`、
-`integrations/lisa/`、`tests/mock-upstream/`、`tests/tools/`、`tests/footprint/budgets.toml`、`images/linux/`、`LICENSE`），再排除任何层级的 `target/`、`node_modules/`。
+`integrations/lisa/`、`tests/mock-upstream/`、`tests/tools/`、`tests/injection/`、`tests/footprint/budgets.toml`、`images/linux/`、`LICENSE`），再排除任何层级的 `target/`、`node_modules/`。
 上面列出的目录因此都不进上下文，本地的 `.claude/` 工作树也不会。BuildKit 优先读 Containerfile 旁边的 `Containerfile.dockerignore`，
 T12-1 留下的那份（内容为 `**`，当时 `measure-lisa` 不读上下文）会让根目录的文件失效，已删除。
 
@@ -153,6 +153,7 @@ COPY crates ./crates
 COPY integrations/lisa ./integrations/lisa          # workspace 成员（andromeda-lisa），且 CLI include_str! 其中的文件
 COPY tests/mock-upstream ./tests/mock-upstream   # workspace 成员必须存在才能解析（T17）
 COPY tests/tools ./tests/tools
+COPY tests/injection ./tests/injection         # 同上（T17-10）
 # 基础镜像只带 rust-toolchain.toml 指定的那个工具链；先断言二者一致，再用 RUSTUP_TOOLCHAIN 固定它，
 # 免得 rustup 为文件里列的 clippy、rustfmt 组件联网下载。andromeda-init 在 workspace 里有这个二进制时才构建（T04-7）。
 RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/registry \
@@ -176,21 +177,13 @@ RUN --mount=type=bind,source=images/linux/scripts/fetch-node.sh,target=/tmp/fetc
     sh /tmp/fetch-node.sh "${NODE_VERSION}" "${TARGETARCH}" \
       "${NODE_SHA256_AMD64}" "${NODE_SHA256_ARM64}" /opt/node   # 内含 node --version 校验
 
-FROM node AS lisa-build                     # T11 §4.2.1 的构建阶段；G-E1 检查的内容由 T11-2 提供
-ARG LISA_REPO LISA_TAG LISA_COMMIT
-RUN git clone --depth 1 --branch "${LISA_TAG}" "${LISA_REPO}" /src/lisa \
- && test "$(git -C /src/lisa rev-parse HEAD)" = "${LISA_COMMIT}" \
- && cd /src/lisa && export PATH=/opt/node/bin:$PATH \
- && npm ci --no-audit --no-fund && npm run build \
- && git -C /src/lisa diff --exit-code       # 构建不得改动受跟踪的源码（G-E1）
-
-FROM node AS lisa                           # 运行阶段：只装生产依赖，不执行安装脚本
-COPY --from=lisa-build /src/lisa/package.json /src/lisa/package-lock.json /opt/lisa/
-RUN cd /opt/lisa && PATH=/opt/node/bin:$PATH \
-      npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
-COPY --from=lisa-build /src/lisa/dist /opt/lisa/dist
-COPY --from=lisa-build /src/lisa/contracts /opt/lisa/contracts
-COPY --from=lisa-build /src/lisa/src/web/assets /opt/lisa/src/web/assets   # dist/web/assets 是指向这里的符号链接
+FROM node AS lisa                           # T11 §4.2.1：装 npm 发布包，不从源码构建
+WORKDIR /opt/lisa
+COPY integrations/lisa/runtime/package.json integrations/lisa/runtime/package-lock.json ./
+COPY images/linux/lisa-prune.txt /tmp/lisa-prune.txt
+RUN npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund --cache /tmp/npm-cache \
+ && …按 lisa-prune.txt 删除… \
+ && …从 npm 的内容寻址缓存按锁文件的 integrity 取出发布 tarball，放到 /pristine/lisa.tgz…   # 留在本阶段，供 verify-lisa.py
 
 FROM debian-base AS os-cli
 RUN --mount=type=bind,source=images/linux/packages/cli.txt,target=/tmp/cli.txt \
@@ -218,10 +211,10 @@ RUN groupadd --system --gid "${UID_ANDROMEDA}" andromeda \
 # 两个挂载点在镜像里是空目录：镜像不向状态卷写任何东西（00 §3.3）
 ARG LISA_VERSION                            # 在 apt 层之后声明，LISA 升级不连带 apt 层失效
 COPY --from=node /opt/node /usr/lib/andromeda/node
-COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
+COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa
 COPY --chmod=0755 images/linux/config/lisa.sh /usr/bin/lisa
-RUN test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
- && ln -s "${LISA_VERSION}" /usr/lib/andromeda/lisa/current \
+RUN test "$(/usr/lib/andromeda/node/bin/node -p 'require("/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json").version')" = "$LISA_VERSION" \
+ && python3 /tmp/verify-lisa.py /usr/lib/andromeda/lisa …/package-lock.json /tmp/pristine/lisa.tgz /tmp/lisa-prune.txt \   # G-E1
  && ln -s /usr/lib/andromeda/node/bin/node /usr/bin/node \
  && ln -s /usr/lib/andromeda/node/bin/npm  /usr/bin/npm \
  && ln -s /usr/lib/andromeda/node/bin/npx  /usr/bin/npx
@@ -291,11 +284,18 @@ FROM debian-base AS measure-base
 FROM measure-base AS measure-lisa
 USER lisa
 ENV HOME=/var/lib/lisa LISA_HOME=/var/lib/lisa NODE_ENV=production
-ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/current/dist/cli.js"]
+ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js"]
 CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   # 与 T11 §4.2.2 的参数一致
 ```
 
-**现状（T12-2）**：[`Containerfile`](../../../images/linux/Containerfile) 已有 `debian-base`、`rust-builder`、`node`、`lisa-build`、`lisa`、
+**现状（T11-2 之后，协调方 2026-12-13 指派给 Track B）**：镜像改为安装 [`integrations/lisa/runtime/`](../../../integrations/lisa/runtime/package.json)：`lisa` 阶段对它 `npm ci --omit=dev --omit=optional --ignore-scripts`，装到 `/usr/lib/andromeda/lisa`，LISA 在 `node_modules/@oratis/lisa`，正是 `launch.rs` 的 `lisa_package` 读的位置（此前的 `lisa/<版本>` 布局让启动第 13 步的预检 P1 读不到 `package.json`，`lisa` 从未启动，#391 的 footprint 因此缺 `harness` 组）。
+不再从源码构建，`lisa-build` 阶段与它的 `git` 依赖去掉；`LISA_REPO`、`LISA_COMMIT` 只作记录。
+- **裁剪**：[`lisa-prune.txt`](../../../images/linux/lisa-prune.txt) 删除 `packaging/`（macOS 专用的 Swift 源码，`dist/` 不加载）和 Web 房间的六首背景音乐（约 20 MiB，`manifest.json` 与 `CREDITS.md` 保留）。`dist/sandbox/macos.js` 被 `sandbox.js` 等静态导入，不能删。删除后 Web 界面是否正常由 T11-1 确认。
+- **校验**（G-E1，`os-cli` 层）：[`verify-lisa.py`](../../../images/linux/scripts/verify-lisa.py) 核对三件事：装出的包正好是锁文件里非开发、非可选的各项（路径与版本，不多不少）；发布 tarball 的 sha512 等于锁文件对 `@oratis/lisa` 的 integrity（从 npm 的内容寻址缓存取出，不再下载）；LISA 包与 tarball 逐文件一致，只少裁剪清单所列，清单每一行都必须匹配到东西。锁文件用仓库里的那份（bind 挂载），不读装进镜像的副本。之后加载一次 LISA（`dist/cli.js --version` 必须等于 `LISA_VERSION`），裁剪删坏了 LISA 时构建失败。
+- **回归检查**（`tests/ci/test_linux_image.py` 的 `LisaInstallTests`）：从 `launch.rs` 的 `lisa_package` 读出路径，断言 Containerfile、`/usr/bin/lisa` 与启动测试都用 `/usr/lib/andromeda/` 加这个路径，哪里都不再有 `lisa/current`；`lisa` 阶段只有 `npm ci`，带 `--omit=dev --omit=optional --ignore-scripts`，不用 `git`。
+- 本地按镜像的命令装过一遍（2026-12-13，Node 26 / npm 11，只下载锁文件固定的 tarball）：锁文件没被改写，`verify-lisa.py` 通过，裁剪后 `dist/cli.js --version` 输出 `0.34.0`，LISA 包从约 86 MiB 降到 66 MiB。
+
+**现状（T12-2）**：[`Containerfile`](../../../images/linux/Containerfile) 已有 `debian-base`、`rust-builder`、`node`、`lisa`（#413 起不再有 `lisa-build`）、
 `measure-base`、`measure-lisa`、`os-cli`、`payload-cli`、`cli`。与上面草图的出入：
 
 - 不写 `# syntax=` 指令：它会让 BuildKit 拉取一个未按 digest 固定的前端镜像；所用的 `RUN --mount`、`COPY --chmod` 内置前端都支持。
@@ -312,7 +312,7 @@ CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   #
 
 ```sh
 #!/bin/sh
-exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.js "$@"
+exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js "$@"
 ```
 
 ### 4.3 `cli` 软件包清单
@@ -354,8 +354,9 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | `/usr/lib/andromeda/providers/builtin.toml` | 0644 | T05 |
 | `/usr/lib/andromeda/defaults/harness/**` | 目录 0755，文件 0644，可执行内容 0755 | T08-1；含 T02 的五个出厂策略文件 |
 | `/usr/lib/andromeda/defaults/lisa-plugin/**` | 同上 | `integrations/lisa/plugin/`（T11 §4.1） |
+| `/usr/lib/andromeda/defaults/lisa-plugin/system-skills/andromeda-*/**` | 同上 | `integrations/lisa/skills/`（T11 §4.4.5）。二进制按同一份文件把它们写进 `LISA_HOME`（P3），漂移扫描（T08-13）只把这里有的 `skills/andromeda-*` 算作出厂内容；少了它，扫描会删掉 P3 刚写的系统技能。只收 `andromeda-*` 目录，别的名字中止暂存 |
 | `/usr/lib/andromeda/lisa-shim/bin/{bwrap,git,gh,npm,npx,pnpm,yarn}` | 0755 | 按 T11 §4.8.1 生成：`#!/bin/sh` + `exec /usr/bin/andromeda lisa-shim <名> -- "$@"` |
-| `/usr/lib/andromeda/node/`、`/usr/lib/andromeda/lisa/<版本>/`、`lisa/current` | 目录 0755，文件保持上游模式 | §4.2 |
+| `/usr/lib/andromeda/node/`、`/usr/lib/andromeda/lisa/`（`runtime/` 的 `npm ci` 结果，LISA 在 `node_modules/@oratis/lisa`） | 目录 0755，文件保持上游模式 | §4.2 |
 | `/usr/lib/andromeda/image.json` | 0644 | §4.6 |
 | `/usr/lib/andromeda/footprint/budgets.toml` | 0644 | `tests/footprint/budgets.toml` 原样复制（F06 §3.10） |
 | `/etc/andromeda/andromedad.toml` | 0644 | `config/andromedad.<profile>.toml`；T04 要求属主 root 且组与其他用户不可写 |
@@ -363,7 +364,7 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | `/etc/fonts/conf.d/60-andromeda-cjk.conf`（仅 `gui`） | 0644 | T13 |
 | `/usr/share/doc/andromeda/LICENSE`、`third-party/**` | 0644 | §4.13 |
 | `/etc/ld.so.preload`（空） | 0644 | `os-cli` 阶段建账户的那一层。ld.so 为每个程序读它；apt 通道的只读锚点只绑定已存在的路径（T06 §4.4.3，T06-18），所以镜像自带一个空的，从第一次运行起就被绑定。2026-12-06 对同一基础镜像加 `cli.txt` 的包核对过：锚点（`/etc/apt`、`/etc/pam.d`、`/usr/sbin/policy-rc.d`）里没有符号链接，也没有硬链接 |
-| 各 shell 的补全文件 | 0644 | `andromeda completions bash|zsh|fish`（T10-19 之后） |
+| 各 shell 的补全文件 | 0644 | `andromeda completions bash|zsh|fish`（T10-19）：`/usr/share/bash-completion/completions/andromeda`、`/usr/share/zsh/vendor-completions/_andromeda`、`/usr/share/fish/vendor_completions.d/andromeda.fish`（Debian 的目录），由 `stage-andromeda.sh` 生成 |
 
 `/usr/lib/andromeda/**` 整体属于 Ring 0（T08 §4.2），Node 与 LISA 的升级只能换镜像，与 03 §2.5 一致。
 内置 Node 的全局配置 `/usr/lib/andromeda/node/etc/npmrc`（来自 `config/npmrc`）把全局前缀设为 `${HOME}/.npm-global`，
@@ -442,7 +443,7 @@ docker exec -it andromeda andromeda setup
 
 Kubernetes 的要点：`terminationGracePeriodSeconds: 45`；`runAsUser: 0`（`andromeda-init` 必须是 root）；
 **不要设 `fsGroup`**（它会递归改写状态卷的属主，破坏 `kernel/` 的 0700）；`readOnlyRootFilesystem: false`（§4.12 的 apt 包在启动时装进根文件系统）；
-`allowPrivilegeEscalation: false` 可以用（no_new_privs 不妨碍 root 向下降权，与 T06 是否冲突待核实）；存活探针 `exec: ["/usr/bin/andromeda", "--quiet", "whoami"]`；镜像按 digest 引用。
+`allowPrivilegeEscalation: false` 可以用（no_new_privs 不妨碍 root 向下降权，与 T06 是否冲突待核实），但设了它时 `kubectl exec` 进来的进程也带 `no_new_privs`，从那里来的批准一律被来源检查拒绝（F04 §6.2.2 第 4 条 (a)）；存活探针 `exec: ["/usr/bin/andromeda", "--quiet", "whoami"]`；镜像按 digest 引用。
 
 ### 4.7 多架构构建
 
@@ -942,7 +943,7 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 | 情况 | 行为 |
 |---|---|
 | Node 校验和不符 | `fetch-node.sh` 失败，构建中止，打印期望值与实际值 |
-| LISA 的 tag 与 commit 不符、构建改动了源码、运行阶段锁文件 integrity 不符 | `lisa-build` 或 `lisa` 阶段失败（G-E1） |
+| 某个 tarball 的 integrity 与 `runtime/package-lock.json` 不符；装出的树与锁文件不一致；LISA 包与发布 tarball 除 `lisa-prune.txt` 所列外有任何不同；裁剪清单有一行什么也没匹配到 | `lisa` 阶段（`npm ci`）或 `os-cli` 层（`verify-lisa.py`）失败（G-E1） |
 | 固定的 Debian digest 被上游删除 | 构建中止于 `FROM`；`check-pin-freshness.sh` 应在此之前报 UNRESOLVABLE。恢复同 supply-chain.md：等刷新 PR，或手工换成脚本打印的引用 |
 | 快照服务不可用或限流 | `apt-get update` 重试三次后失败。不自动退回滚动源，避免同一提交产出不同内容（§9 问题 4） |
 | `andromedad --check` 在构建时失败 | 构建中止：部署配置写错了 |
@@ -1039,7 +1040,7 @@ v0.2.0 的 `andromedad` 本身也默认不开它（协调方决定，2026-12-06�
 | 测试 | 内容 |
 |---|---|
 | `test-layer-budget.sh static` | §4.8 |
-| G-E1 | `lisa-build` 阶段内执行（检查内容由 T11-2 维护） |
+| G-E1 | `lisa` 阶段的 `npm ci`（逐个 tarball 按锁文件的 sha512 校验）与 `os-cli` 层的 [`verify-lisa.py`](../../../images/linux/scripts/verify-lisa.py)（树等于锁文件；发布 tarball 是锁定的那个；LISA 包与它逐文件一致，只少 [`lisa-prune.txt`](../../../images/linux/lisa-prune.txt) 所列）；测试 `tests/ci/test_verify_lisa.py` |
 | `andromedad --check` | 在构建中执行 |
 | 单元文件测试 | `crates/andromeda-daemon/tests/unit_file.rs`（§4.10） |
 | shellcheck | `images/linux/**/*.sh`、`vm/rootfs/usr/libexec/andromeda/*`、生成器脚本 |
@@ -1058,7 +1059,7 @@ v0.2.0 的 `andromedad` 本身也默认不开它（协调方决定，2026-12-06�
 | 5 | 两卷场景：`$ANDROMEDA_HOME/workspace` 是指向 `/workspace` 的符号链接；另跑一次单卷场景：`/workspace` 是符号链接 |
 | 6 | G-F1：`dpkg-query -W -f '${Package}\n'` 与 `tests/images/display-packages.deny` 无交集 |
 | 7 | 无状态：同一镜像、全新的卷再起一个容器，首次初始化成功；助手的启动自检结束后，`docker diff` 的改动只落在 `/run`、`/tmp` 与两个卷 |
-| 8 | setuid 白名单；镜像内密钥特征扫描为空；`/usr/lib/andromeda/lisa/current/package.json` 的版本等于 lock |
+| 8 | setuid 白名单；镜像内密钥特征扫描为空；`/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json` 的版本等于 lock |
 | 9 | `docker restart` 后当前代际不变；`andromeda audit verify`（M2 起）通过 |
 | 10 | `docker stop` 在 45 秒内结束，退出码 0，审计里有 `daemon.stopping`。第 5 步已由 T04-7 落地，所以要求 0。`DAEMON` 等待期间 `andromedad` 从没运行，`andromeda-init` 以 128 + TERM 即 143 退出（T04 §4.11），那时要求 143、把退出码 0 记为 pending（`STOP_EXIT`） |
 | 11 | （M2）`packages.toml` 含一个 `[[apt]]` 包：重启容器后已安装；换成 `BUILD_ID` 不同的镜像、挂同一组卷再启动后仍已安装 |
@@ -1075,7 +1076,7 @@ v0.2.0 的 `andromedad` 本身也默认不开它（协调方决定，2026-12-06�
 | [`test-display-packages.sh`](../../../tests/images/test-display-packages.sh) + [`display-packages.deny`](../../../tests/images/display-packages.deny) | 第 6 项、G-F1 | 读镜像的 `/var/lib/dpkg/status`（`docker cp`），范围与 `dpkg-query -W` 相同（除 not-installed 以外的全部包）；拒绝表的每行是包名或 shell 通配，并带理由 |
 | [`test-setuid.sh`](../../../tests/images/test-setuid.sh) + [`setuid.allow`](../../../tests/images/setuid.allow) | 第 8 项 | 见 §4.15 |
 | [`test-secrets.sh`](../../../tests/images/test-secrets.sh) + [`secrets.allow`](../../../tests/images/secrets.allow) | 第 8 项 | 见 §4.15 |
-| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK`、`INIT`（init 第 1–4 步：特权助手的 socket 出现）与 `DOCTOR`；第 2 项里除 init 外允许的 root 常驻进程是特权助手及其 apt 工作进程（T06 §4.4.3，且必须是助手的子进程、程序是 `andromeda-sandbox` 或 `/proc/self/exe`、参数以 `apt-worker` 开头），两者的能力集从 `/proc/<pid>/status` 断言；`DAEMON` 另从 `andromedad` 的 `/proc/<pid>/status` 与 `/proc/<pid>/limits` 断言它没有任何能力（`CapInh`、`CapPrm`、`CapEff`、`CapAmb` 为 0）、`NoNewPrivs` 为 1、附加组恰为内核账户的组（`id -G` 去掉主组）、core 为 0、nofile 为 65536（#278 评审）；第 4 项另查 `/var/lib/andromeda-sandbox` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败。脚本里的 `WAITING_*` 列出镜像还做不到的启动步骤及落地它的任务：现在没有条目。`GENERATION`（`andromedad` 第 8 步激活当前代际、把 `$ANDROMEDA_HOME/harness` 指向它的视图）随 T04-4 第三部分（#274）清空，`harness` 链接成为硬检查；等待期间它报为待定 `STATE_LAYOUT_HARNESS`，而且不得存在、出现即失败，这一绊线改在恢复了该条目的脚本副本上测（`run_with_waiting`）。`DAEMON`（init 第 5 步）随 T04-7 后续（#278，init 经 T06-15 的启动器启动 `andromedad`）清空，第 5 步的各项已是硬检查，`DOCTOR` 也随之走在线分支。现状（T10-6）：`DOCTOR` 已是硬检查：`andromedad` 未启动时要求 `doctor` 走离线分支（退出 3、JSON 报告里 `daemon` 失败并带 `offline`，socket 不存在、`andromedad --check` 以 0 退出、没有 `startup_failure`）；启动后要求退出 0 或 8，`daemon`、`api_version`、`identity` 通过，除 `providers`（新容器还没有 key）外没有失败项，`skip` 只允许脚本里 `PENDING_SKIPS` 列出、并写明落地任务的检查（`posture` T07-10，`sandbox` 与 `services` T04-6，`providers` T05-13，`generation`、`approvals`、`disk` T04-3），每项经 `pending_item` 报为 `DOCTOR_<名称>` 待定，所以还有这样的检查时整次运行是 `…_PARTIAL`，不会是 `…_OK`；`operator_tty`（`docker exec` 下没有终端）是允许的 skip，不是待定步骤；列着的检查不再 skip 时测试失败，条目不会比步骤活得更久。依赖这些步骤的检查输出 `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过，最后一行是 `…_PARTIAL` 而不是 `…_OK`；`images.yml` 为每一项发一条 `::warning`，并在 step summary 里列出（退出 77 时只有整次运行的那一条 notice）。落地某一步的 PR 清掉对应条目，这些检查随之变成硬检查。条目不会比步骤活得更久，也不会掩盖别的失败（#242 review）：`DAEMON` 列着时，每次启动（含 restart）init 记录的第 5 步结果都必须是它为该任务给出的拒绝（#214 的 `StartFailed("andromedad", "… needs T06-15 …")`；`Started` 或别的 `StartFailed` 立即失败），首次启动后与 `docker stop` 之前都不能有 `andromedad` 进程或 `andromedad.sock`。`DAEMON` 列着时 `G-A3/container-start` 不能是 enforced（`tests/ci/test_images.py`，见 T17 §4.8.2）；它清空后这一部分已改为 enforced，等待机制改在恢复了 `WAITING_DAEMON` 的脚本副本上测（`run_waiting`） |
+| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK`、`INIT`（init 第 1–4 步：特权助手的 socket 出现）与 `DOCTOR`；第 2 项里除 init 外允许的 root 常驻进程是特权助手及其 apt 工作进程（T06 §4.4.3，且必须是助手的子进程、程序是 `andromeda-sandbox` 或 `/proc/self/exe`、参数以 `apt-worker` 开头），两者的能力集从 `/proc/<pid>/status` 断言；`DAEMON` 另从 `andromedad` 的 `/proc/<pid>/status` 与 `/proc/<pid>/limits` 断言它没有任何能力（`CapInh`、`CapPrm`、`CapEff`、`CapAmb` 为 0）、`NoNewPrivs` 为 1、附加组恰为内核账户的组（`id -G` 去掉主组）、core 为 0、nofile 为 65536（#278 评审）；第 4 项另查 `/var/lib/andromeda-sandbox` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败。脚本里的 `WAITING_*` 列出镜像还做不到的启动步骤及落地它的任务：现在没有条目。`GENERATION`（`andromedad` 第 8 步激活当前代际、把 `$ANDROMEDA_HOME/harness` 指向它的视图）随 T04-4 第三部分（#274）清空，`harness` 链接成为硬检查；等待期间它报为待定 `STATE_LAYOUT_HARNESS`，而且不得存在、出现即失败，这一绊线改在恢复了该条目的脚本副本上测（`run_with_waiting`）。`DAEMON`（init 第 5 步）随 T04-7 后续（#278，init 经 T06-15 的启动器启动 `andromedad`）清空，第 5 步的各项已是硬检查，`DOCTOR` 也随之走在线分支。现状（T10-6）：`DOCTOR` 已是硬检查：`andromedad` 未启动时要求 `doctor` 走离线分支（退出 3、JSON 报告里 `daemon` 失败并带 `offline`，socket 不存在、`andromedad --check` 以 0 退出、没有 `startup_failure`）；启动后要求退出 0 或 8，`daemon`、`api_version`、`identity` 通过，`providers` 必须失败（`GET /v2/models/providers` 已挂上，#453；新容器还没有 key，doctor 报 `ProvidersNoKey`），此外没有失败项，`skip` 只允许脚本里 `PENDING_SKIPS` 列出、并写明落地任务的检查（`posture` T07-10，`sandbox` 与 `services` T04-6，`approvals`、`disk` T04-3；`providers` 随 T05-13（#453）成为硬检查；`generation` 随 T04-16 的 health `generation` 对象成为硬检查），每项经 `pending_item` 报为 `DOCTOR_<名称>` 待定，所以还有这样的检查时整次运行是 `…_PARTIAL`，不会是 `…_OK`；`operator_tty`（`docker exec` 下没有终端）是允许的 skip，不是待定步骤；列着的检查不再 skip 时测试失败，条目不会比步骤活得更久。依赖这些步骤的检查输出 `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过，最后一行是 `…_PARTIAL` 而不是 `…_OK`；`images.yml` 为每一项发一条 `::warning`，并在 step summary 里列出（退出 77 时只有整次运行的那一条 notice）。落地某一步的 PR 清掉对应条目，这些检查随之变成硬检查。条目不会比步骤活得更久，也不会掩盖别的失败（#242 review）：`DAEMON` 列着时，每次启动（含 restart）init 记录的第 5 步结果都必须是它为该任务给出的拒绝（#214 的 `StartFailed("andromedad", "… needs T06-15 …")`；`Started` 或别的 `StartFailed` 立即失败），首次启动后与 `docker stop` 之前都不能有 `andromedad` 进程或 `andromedad.sock`。`DAEMON` 列着时 `G-A3/container-start` 不能是 enforced（`tests/ci/test_images.py`，见 T17 §4.8.2）；它清空后这一部分已改为 enforced，等待机制改在恢复了 `WAITING_DAEMON` 的脚本副本上测（`run_waiting`） |
 | [`test-sbom.sh`](../../../tests/images/test-sbom.sh) | §4.13（T12-6） | 参数是镜像与它的 SPDX JSON SBOM；检查 SBOM 的内容与镜像里的许可说明，见 §4.13 的现状 |
 
 与上表的出入：
@@ -1138,7 +1139,7 @@ ANDROMEDA_VM_E2E_OK
 
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
-| T12-1 | `measure-lisa` 目标：`debian-base`、`node`、`lisa-build`、`lisa` 与最小 `os-cli`；`read-lock.py`；供 T17 足迹脚本使用 | T11 的 `lisa.lock.toml` | M0 | 2 人日 |
+| T12-1 | `measure-lisa` 目标：`debian-base`、`node`、`lisa`（#413 前还有 `lisa-build`）与最小 `os-cli`；`read-lock.py`；供 T17 足迹脚本使用 | T11 的 `lisa.lock.toml` | M0 | 2 人日 |
 | T12-2 | `images/linux` 骨架、`build.sh`、`.dockerignore`；`rust-builder`、`payload-cli`、`cli` 目标；`apt-sources.sh`、`fetch-node.sh` | T04-1、T06 的二进制、T18 | M1 | 3 人日 |
 | T12-3 | `cli.txt`、账户、目录、只读文件布局、垫片、`stage-andromeda.sh`、`image.json`、标签、入口、健康检查 | T12-2、T11 | M1 | 2.5 人日 |
 | T12-4 | 多架构：原生 runner 构建、按 digest 推送、合并清单；缓存配置 | T12-2、T17-5 | M1 | 2 人日 |
@@ -1164,7 +1165,6 @@ ANDROMEDA_VM_E2E_OK
 |---|---|---|
 | `/usr/bin/andromeda-init` | T04-7 | 没有该文件；不放占位程序 |
 | `andromeda lisa-shim` 子命令 | T11-9 | 七个垫片已装，调用时以用法错误退出（失败即拒绝，不会落到真实程序） |
-| `andromeda completions`（bash、zsh、fish） | T10-19 | 没有补全文件 |
 
 不在本批范围、也未装入的：`gui` 与 VM 目标（T12-9 起）。T12-6 装入了 `/usr/share/doc/andromeda/third-party/**`，并补上了 SBOM 的内容断言（§4.13 的现状）。
 T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，启动测试一直以 77（pending）退出。

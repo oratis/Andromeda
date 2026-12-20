@@ -153,6 +153,7 @@ async fn raw(
                 uid,
                 gid: uid,
                 pid: None,
+                pid_start: None,
             },
         ))));
     let response = router.clone().oneshot(request).await.unwrap();
@@ -162,12 +163,22 @@ async fn raw(
     (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-/// T04 §4.12 row 1: without the helper (boot step 7) there is no executor.
+/// T04 §4.12 row 1: without the helper the executor service (opened after
+/// boot step 7, helper or not, T06-10) has no sandbox; and with no service
+/// at all (one that could not open), both routes answer the same.
 #[tokio::test]
 async fn without_an_executor_both_answer_sandbox_unavailable() {
     let f = fixture!();
-    let kernel = f.boot().await.unwrap();
-    assert!(kernel.exec.is_none());
+    let mut kernel = f.boot().await.unwrap();
+    assert!(kernel.exec.is_some(), "opened after step 7, helper or not");
+    let router = kernel.control_router();
+    let (status, body) = call(&router, f.me + 3, "POST", "/v2/exec", &operator_body()).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("sandbox_unavailable")),
+        "{body}"
+    );
+    kernel.exec = None;
     let router = kernel.control_router();
     let (status, body) = call(&router, f.me + 3, "POST", "/v2/exec", &operator_body()).await;
     assert_eq!(
@@ -302,7 +313,9 @@ async fn refusals_keep_the_services_codes() {
             "sandbox_unavailable" => assert_eq!(body["details"]["profile"], "workspace"),
             _ => assert!(body.get("details").is_none()),
         }
-        drop(kernel);
+        // Stopped, not dropped: the next boot of this volume must not find
+        // the audit writer of this one still holding it.
+        kernel.stop("test").await;
     }
 }
 
@@ -419,6 +432,7 @@ async fn nobody_else_runs_anything_and_a_vanished_client_is_noticed() {
                     uid: f.me + 3,
                     gid: f.me + 3,
                     pid: None,
+                    pid_start: None,
                 },
             ))));
         let response = router.clone().oneshot(request).await.unwrap();

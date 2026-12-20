@@ -8,9 +8,10 @@
 //!   through: rules and parameters go to the policy engine, parameters
 //!   (the budgets, F05 §3.6), providers and routes to the gateway, services
 //!   to the supervisor (T04 §4.6: start, stop, restart), schedules to the
-//!   scheduler, interface panels to T13. Tools restart `lisa` (its MCP
-//!   client ignores `tools/list_changed`, T11 F7, until L10) besides the
-//!   notification; hooks and LISA's configuration restart `lisa`; channels
+//!   scheduler, interface panels to T13. Tools restart `lisa`, which is
+//!   their reload (its MCP server reads the tools at start; LISA's client
+//!   ignores `tools/list_changed`, T11 F7, until L10, so none is sent);
+//!   hooks and LISA's configuration restart `lisa`; channels
 //!   restart only the channel services. T08-8's flags add what its LISA
 //!   paths need. Skills reload in LISA itself.
 //! - **Step 9** ([`checks`]) runs only the checks the change touches, in
@@ -80,8 +81,10 @@ pub struct ReloadPlan {
     pub services: ServiceActions,
     /// `Schedule`.
     pub schedules: bool,
-    /// `Tool`: the MCP server sends `notifications/tools/list_changed` (T09);
-    /// LISA only sees it after its restart (below) until L10.
+    /// `Tool`: the restart of `lisa` (below) is the reload: the MCP server
+    /// is LISA's child and reads the generation's tools when it starts
+    /// (T09 §4.6); no `tools/list_changed` is sent, LISA ignores it until
+    /// L10.
     pub tools: bool,
     /// `UiPanel` (T13).
     pub ui_panels: bool,
@@ -232,6 +235,9 @@ pub struct Outcome {
     /// `None` when it passed; why it did not otherwise.
     pub failure: Option<String>,
     pub ms: u64,
+    /// The check does not apply to this generation, and why
+    /// ([`VerifyCheck::skipped`]): not run, and passed.
+    pub skipped: Option<String>,
 }
 
 /// What `meta.json` records: every outcome, and whether all passed. The
@@ -246,6 +252,7 @@ pub fn verify_result(outcomes: &[Outcome]) -> VerifyResult {
                 name: o.name.clone(),
                 ok: o.failure.is_none(),
                 ms: o.ms,
+                skipped: o.skipped.clone(),
             })
             .collect(),
     }

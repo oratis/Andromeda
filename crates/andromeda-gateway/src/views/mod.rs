@@ -140,8 +140,16 @@ pub struct UsageRowView {
     pub cache_read_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
     pub estimated_requests: Option<u64>,
-    /// `null` when pricing is off.
+    /// [`Cost`]: `null` when pricing is off, or when every request was
+    /// booked without a price.
     pub cost_usd_micros: Option<u64>,
+    /// Requests booked without a price; `null` when the ledger does not
+    /// record it.
+    pub unpriced_requests: Option<u64>,
+    /// The cost does not cover every request: some were booked without a
+    /// price (a number is then a lower bound, `null` covers none), or the
+    /// ledger does not record which (§4.11.4).
+    pub partial: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -151,6 +159,28 @@ pub struct TotalsView {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub cost_usd_micros: Option<u64>,
+    pub unpriced_requests: Option<u64>,
+    pub partial: bool,
+}
+
+/// What a row's or the totals' cost says (§4.11.4, ADR 0007): no number
+/// when the price table is off or nothing was priced; `partial` whenever
+/// any request was unpriced, or the ledger cannot say (the ruling: never
+/// shown as the whole).
+struct Cost {
+    cost_usd_micros: Option<u64>,
+    partial: bool,
+}
+
+impl Cost {
+    fn of(priced: bool, requests: u64, cost: u64, unpriced: Option<u64>) -> Self {
+        let all_unpriced = unpriced.is_some_and(|n| n > 0 && n >= requests);
+        Self {
+            cost_usd_micros: (priced && !all_unpriced).then_some(cost),
+            // Not recorded counts as some: the cost may leave them out.
+            partial: unpriced != Some(0),
+        }
+    }
 }
 
 fn value(view: &impl Serialize) -> Value {
@@ -326,7 +356,10 @@ fn total(mut values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
 /// 400 `bad_request` for an unknown, repeated or unreadable parameter or
 /// an empty window; 403 `forbidden` for a session question by anyone but
 /// the operator and the host (an allowlist: every other principal, the
-/// tool and the kernel included, #212 review); 500 `internal_error`
+/// tool and the kernel included, #212 review); 400 `bad_request` with
+/// `details.reason: "per_session_usage_not_recorded"` for the operator's
+/// or the host's when the ledger does not record sessions
+/// ([`UsageLedger::records_sessions`]); 500 `internal_error`
 /// (`ledger_totals`) when the ledger answers fewer totals than asked; 503
 /// `storage_unavailable` when the ledger cannot be read.
 pub fn usage(
@@ -344,6 +377,14 @@ pub fn usage(
             code: "forbidden",
             message: "usage by session is for the operator and the host".to_owned(),
             details: None,
+        });
+    }
+    if sessions && !metering.records_sessions() {
+        return Err(ApiError {
+            status: 400,
+            code: "bad_request",
+            message: "per-session usage is not recorded in this version".to_owned(),
+            details: Some(json!({"reason": "per_session_usage_not_recorded"})),
         });
     }
     let hour = Duration::hours(1);
@@ -377,31 +418,8 @@ pub fn usage(
         details: Some(json!({"reason": "ledger_totals"})),
     })?;
     let priced = models.providers().pricing().enabled;
-    let cost = |cost: u64| priced.then_some(cost);
-    let mut totals = UsageRow {
-        failed: total(rows.iter().map(|row| row.failed)),
-        ..UsageRow::default()
-    };
-    let rows: Vec<UsageRowView> = rows
-        .iter()
-        .map(|row| {
-            totals.requests = totals.requests.saturating_add(row.requests);
-            totals.tokens_in = totals.tokens_in.saturating_add(row.tokens_in);
-            totals.tokens_out = totals.tokens_out.saturating_add(row.tokens_out);
-            totals.cost_usd_micros = totals.cost_usd_micros.saturating_add(row.cost_usd_micros);
-            UsageRowView {
-                key: row.key.clone(),
-                requests: row.requests,
-                failed: row.failed,
-                tokens_in: row.tokens_in,
-                tokens_out: row.tokens_out,
-                cache_read_tokens: row.cache_read_tokens,
-                cache_write_tokens: row.cache_write_tokens,
-                estimated_requests: row.estimated_requests,
-                cost_usd_micros: cost(row.cost_usd_micros),
-            }
-        })
-        .collect();
+    let totals = totals_view(priced, &rows);
+    let rows: Vec<UsageRowView> = rows.iter().map(|row| row_view(priced, row)).collect();
     Ok(value(&UsageView {
         generated_at: time(now),
         window: WindowView {
@@ -419,14 +437,53 @@ pub fn usage(
         pricing_enabled: priced,
         budgets,
         rows,
-        totals: TotalsView {
-            requests: totals.requests,
-            failed: totals.failed,
-            tokens_in: totals.tokens_in,
-            tokens_out: totals.tokens_out,
-            cost_usd_micros: cost(totals.cost_usd_micros),
-        },
+        totals,
     }))
+}
+
+/// One row of `GET /v2/usage`, with its cost as [`Cost`] says.
+fn row_view(priced: bool, row: &UsageRow) -> UsageRowView {
+    let cost = Cost::of(
+        priced,
+        row.requests,
+        row.cost_usd_micros,
+        row.unpriced_requests,
+    );
+    UsageRowView {
+        key: row.key.clone(),
+        requests: row.requests,
+        failed: row.failed,
+        tokens_in: row.tokens_in,
+        tokens_out: row.tokens_out,
+        cache_read_tokens: row.cache_read_tokens,
+        cache_write_tokens: row.cache_write_tokens,
+        estimated_requests: row.estimated_requests,
+        cost_usd_micros: cost.cost_usd_micros,
+        unpriced_requests: row.unpriced_requests,
+        partial: cost.partial,
+    }
+}
+
+/// The rows' totals: what one row does not record, the total does not know
+/// either (`null`, never a partial sum shown as the whole).
+fn totals_view(priced: bool, rows: &[UsageRow]) -> TotalsView {
+    let sum = |field: fn(&UsageRow) -> u64| {
+        rows.iter()
+            .fold(0u64, |sum, row| sum.saturating_add(field(row)))
+    };
+    let requests = sum(|row| row.requests);
+    let cost_usd_micros = sum(|row| row.cost_usd_micros);
+    let unpriced_requests = total(rows.iter().map(|row| row.unpriced_requests));
+    let cost = Cost::of(priced, requests, cost_usd_micros, unpriced_requests);
+    TotalsView {
+        requests,
+        failed: total(rows.iter().map(|row| row.failed)),
+        tokens_in: sum(|row| row.tokens_in),
+        tokens_out: sum(|row| row.tokens_out),
+        cost_usd_micros: cost.cost_usd_micros,
+        unpriced_requests,
+        partial: cost.partial,
+    }
 }
 
 /// The parameters of a usage question.

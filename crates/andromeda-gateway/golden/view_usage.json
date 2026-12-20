@@ -35,9 +35,11 @@
       "key": {
         "provider": "anthropic"
       },
+      "partial": false,
       "requests": 198,
       "tokens_in": 1800000,
-      "tokens_out": 92000
+      "tokens_out": 92000,
+      "unpriced_requests": 0
     },
     {
       "cache_read_tokens": null,
@@ -48,17 +50,21 @@
       "key": {
         "provider": "openai"
       },
+      "partial": true,
       "requests": 14,
       "tokens_in": 0,
-      "tokens_out": 0
+      "tokens_out": 0,
+      "unpriced_requests": 14
     }
   ],
   "totals": {
     "cost_usd_micros": null,
     "failed": null,
+    "partial": true,
     "requests": 212,
     "tokens_in": 1800000,
-    "tokens_out": 92000
+    "tokens_out": 92000,
+    "unpriced_requests": 14
   },
   "window": {
     "since": "2026-12-03T00:00:00Z",

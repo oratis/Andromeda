@@ -361,6 +361,8 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(
             names, ["audit.jsonl", "docker.log", "doctor.json", "logs/gateway.log", "mock-requests.json", "mock.log"]
         )
+        # The whole audit log: `andromeda audit export -` (#460 review).
+        self.assertIn(["exec", "c1", "/usr/bin/andromeda", "audit", "export", "-"], self.calls())
         self.assertEqual(json.loads((out_dir / "mock-requests.json").read_text())["path"], "/_mock/requests")
         for path in out_dir.rglob("*"):
             if path.is_file():
@@ -475,10 +477,12 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(build["context"], ["andromeda-mock-ca.crt"])
         self.assertNotEqual(self.lib(f'andromeda_test_image img "{self.tmp / "none"}" t').returncode, 0)
 
-    def test_lisa_turn_refuses_until_defined(self):
-        out = bash(". tests/lib/lisa.sh; lisa_turn x hello")
+    def test_lisa_turn_is_defined(self):
+        # tests/ci/test_lisa_turn.py drives it against a fake LISA.
+        self.assertEqual(bash(". tests/lib/lisa.sh; lisa_turn_ready").returncode, 0)
+        out = bash(". tests/lib/lisa.sh; lisa_turn x")
         self.assertEqual(out.returncode, 2)
-        self.assertIn("not defined yet", out.stderr)
+        self.assertIn("usage", out.stderr)
 
 
 class ContainerfileTestImage(unittest.TestCase):

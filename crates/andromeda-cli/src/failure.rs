@@ -188,6 +188,12 @@ const POLICY_CODES: [&str; 6] = [
     "authorization_stale",
 ];
 
+/// Whether a code means "refused by policy or needs approval first" (exit
+/// 5), as for an HTTP failure carrying it.
+pub(crate) fn is_policy_code(code: &str) -> bool {
+    POLICY_CODES.contains(&code)
+}
+
 fn daemon_message(error: &ClientError) -> Option<String> {
     match error {
         ClientError::Http(failure) => failure.message.as_deref().map(sanitize),
@@ -227,6 +233,10 @@ fn explain(error: &ClientError, client: &Client) -> Option<Msg> {
         (503, Some("stopped")) => Msg::Stopped {
             since: detail("since"),
             by: detail("by"),
+        },
+        (503, Some("apply_unavailable")) => Msg::ApplyUnavailable {
+            reason,
+            part: detail("part"),
         },
         (403, Some("forbidden") | None) if reason.is_some() => Msg::Refused {
             reason: reason.unwrap_or_default(),
@@ -381,10 +391,14 @@ mod tests {
             (403, "ring0_immutable", 5),
             (403, "exec_not_authorized", 5),
             (404, "not_found", 7),
+            (404, "generation_unknown", 7),
             (409, "already_exists", 6),
             (409, "revision_conflict", 6),
             (409, "generation_conflict", 6),
             (409, "approval_digest_mismatch", 6),
+            (409, "nothing_to_roll_back", 6),
+            (409, "drift_pending", 6),
+            (409, "recovery_pending", 6),
             (422, "invalid_task", 1),
             (422, "invalid_change", 1),
             (422, "approval_required", 5),
@@ -393,10 +407,12 @@ mod tests {
             (422, "posture_violation", 5),
             (422, "action_mismatch", 5),
             (422, "authorization_stale", 5),
+            (422, "package_failed", 1),
             (429, "budget_exhausted", 9),
             (429, "limit_exceeded", 9),
             (503, "stopped", 9),
             (503, "sandbox_unavailable", 1),
+            (503, "apply_unavailable", 1),
             (503, "storage_unavailable", 1),
             (500, "internal_error", 1),
         ] {
@@ -466,6 +482,98 @@ mod tests {
             !text.contains("usermod") && text.contains("60 seconds"),
             "{text}"
         );
+    }
+
+    /// 00 §4.4 `apply_unavailable` (T08): explained by `details.reason`;
+    /// exit 1 like the other 5xx; an unknown reason is shown escaped.
+    #[test]
+    fn apply_unavailable_is_explained_by_its_reason() {
+        let unavailable = |reason: Option<&str>| {
+            ClientError::Http(Box::new(HttpFailure {
+                target: "/x".into(),
+                request: "POST /v2/changes/c/apply".into(),
+                status: 503,
+                code: Some("apply_unavailable".into()),
+                message: Some("cannot apply now".into()),
+                details: reason.map(|reason| json!({"reason": reason})),
+            }))
+        };
+        let client = Client::unix("/nonexistent/andromedad.sock");
+        let explain =
+            |reason| CliError::from_client(&unavailable(reason), &client, Output::default());
+        let not_wired = explain(Some("not_wired"));
+        assert_eq!(not_wired.exit, 1);
+        assert!(
+            not_wired.message.contains("cannot apply changes yet"),
+            "{}",
+            not_wired.message
+        );
+        assert!(
+            !not_wired.message.contains("shortly"),
+            "{}",
+            not_wired.message
+        );
+        let not_ready = explain(Some("components_not_ready"));
+        assert!(
+            not_ready.message.contains("Apply it again shortly"),
+            "{}",
+            not_ready.message
+        );
+        let odd = explain(Some("odd\u{1b}[2J"));
+        assert!(
+            odd.message.contains("(reason: odd\\x1b[2J)"),
+            "{}",
+            odd.message
+        );
+        let none = explain(None);
+        assert!(none.message.contains("stays approved"), "{}", none.message);
+        // `details.part` is named when given, escaped like the reason.
+        let with_part = ClientError::Http(Box::new(HttpFailure {
+            target: "/x".into(),
+            request: "POST /v2/changes/c/apply".into(),
+            status: 503,
+            code: Some("apply_unavailable".into()),
+            message: Some("cannot apply now".into()),
+            details: Some(json!({"reason": "not_wired", "part": "packages\u{7}"})),
+        }));
+        // `not_wired` with a part: only that part cannot apply yet, never
+        // "this build cannot apply changes" (coordinator, 2026-12-13).
+        let shown = CliError::from_client(&with_part, &client, Output::default());
+        assert!(
+            shown.message.contains(
+                "This build cannot yet apply changes to packages\\x07; the change stays approved."
+            ),
+            "{}",
+            shown.message
+        );
+        assert!(
+            !shown.message.contains("cannot apply changes yet"),
+            "{}",
+            shown.message
+        );
+        // Another reason with a part: its own text, then the part.
+        let not_ready_part = ClientError::Http(Box::new(HttpFailure {
+            target: "/x".into(),
+            request: "POST /v2/changes/c/apply".into(),
+            status: 503,
+            code: Some("apply_unavailable".into()),
+            message: Some("cannot apply now".into()),
+            details: Some(json!({"reason": "components_not_ready", "part": "packages"})),
+        }));
+        let shown = CliError::from_client(&not_ready_part, &client, Output::default());
+        assert!(
+            shown.message.contains("Apply it again shortly"),
+            "{}",
+            shown.message
+        );
+        assert!(
+            shown
+                .message
+                .contains("The part that cannot take effect: packages."),
+            "{}",
+            shown.message
+        );
+        assert!(!none.message.contains("part"), "{}", none.message);
     }
 
     /// F04 §4.2 step 4, §6.2.2: the daemon's reason replaces the generic

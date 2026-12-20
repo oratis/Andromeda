@@ -286,10 +286,10 @@ fn step5_personal_mounts_need_a_grant_a_person_issued() {
 fn step6_grant_and_session_budgets_count_this_call_too() {
     let mut f = fixture();
     let mut limited = grant(50, json!({"type":"files","root":"/data","access":"read"}));
-    limited.budget = Some(andromeda_core::Budget {
+    limited.budget = Some(Box::new(andromeda_core::Budget {
         uses: Some(2),
         ..Default::default()
-    });
+    }));
     f.env.grants.insert(0, limited.clone());
     f.env.grants.retain(|g| !matches!(&g.resource, andromeda_core::Resource::Files { root, .. } if root.as_os_str() == "/"));
     f.grant_usage.insert(
@@ -936,6 +936,75 @@ fn harness_changes_follow_the_three_ring_table() {
     assert_eq!(v.newly_confirmed, vec![]);
 }
 
+/// Release item 46 (coordinator's ruling): a change whose stored facts say
+/// it removes the base generation's default (`chat`) model route asks under
+/// `auto` in a disposable posture (row 8, `removes_default_route`), and so
+/// does one of which V5 could not tell (ADR 0007: never taken as "no");
+/// the same change keeping the route is allowed (row 6 for a Ring 1
+/// neutral change, as `models/routes.toml` is; row 9 for Ring 2). The
+/// table alone says the same for an operator's change without full
+/// separation, and row 3 still allows the operator's own under it.
+#[test]
+fn removing_the_default_route_asks() {
+    use andromeda_policy::{ChangeRule, RouteRemoval, change_rows};
+    let h = Principal::Harness;
+    for class in [
+        class("ring1", "neutral", "policy_rule", false, &[], &[], &[]),
+        class("ring2", "neutral", "memory", false, &[], &[], &[]),
+    ] {
+        for (removal, effect) in [
+            (RouteRemoval::No, Effect::Allow),
+            (RouteRemoval::Yes, Effect::Ask),
+            (RouteRemoval::Unknown, Effect::Ask),
+        ] {
+            let mut f = change_fixture(&class, h, false, "full");
+            let stored = f.change.expect("the stored change");
+            f.change = Some(andromeda_policy::ChangeFacts {
+                removes_default_route: removal,
+                ..stored
+            });
+            let v = f.one(change_action(&class));
+            assert_eq!(v.effect, effect, "{class} {removal:?}: {v:?}");
+            assert_eq!(
+                codes(&v).contains(&"removes_default_route"),
+                removal != RouteRemoval::No,
+                "{class} {removal:?}: {v:?}"
+            );
+        }
+    }
+    let ring1: andromeda_core::ChangeClassification = serde_json::from_value(class(
+        "ring1",
+        "neutral",
+        "model_route",
+        false,
+        &[],
+        &[],
+        &[],
+    ))
+    .unwrap();
+    let degraded = andromeda_core::PrincipalSeparation::Degraded;
+    let full = andromeda_core::PrincipalSeparation::Full;
+    let always = ChangeRule::Confirm(andromeda_core::ConfirmationPolicy::Always);
+    for removal in [RouteRemoval::Yes, RouteRemoval::Unknown] {
+        let r = change_rows(&ring1, removal, Principal::Operator, degraded, false);
+        assert_eq!(r.rule, always, "{removal:?}");
+        assert_eq!(r.reasons[0].0.as_str(), "removes_default_route");
+        let r = change_rows(&ring1, removal, Principal::Operator, full, false);
+        assert_eq!(r.rule, ChangeRule::Allow, "row 3: {removal:?}");
+    }
+    let r = change_rows(
+        &ring1,
+        RouteRemoval::No,
+        Principal::Operator,
+        degraded,
+        false,
+    );
+    assert_eq!(
+        r.rule,
+        ChangeRule::Confirm(andromeda_core::ConfirmationPolicy::Never)
+    );
+}
+
 /// Review (#248), G-S3: row 6 (Ring 1 tighten or neutral) allows only a
 /// change without row 7–8 content. A tightening Ring 1 change (a drift
 /// interval) that also adds a tool with executable content, egress, a
@@ -1235,7 +1304,7 @@ fn change_rows_are_the_ring_table_on_their_own() {
     use andromeda_core::{
         ChangeClassification, ConfirmationPolicy, Principal, PrincipalSeparation,
     };
-    use andromeda_policy::{ChangeRule, ReasonCode, change_rows};
+    use andromeda_policy::{ChangeRule, ReasonCode, RouteRemoval, change_rows};
     let c = |v: Value| -> ChangeClassification { serde_json::from_value(v).unwrap() };
     let codes =
         |r: &andromeda_policy::ChangeRows| r.reasons.iter().map(|(c, _)| *c).collect::<Vec<_>>();
@@ -1272,7 +1341,7 @@ fn change_rows_are_the_ring_table_on_their_own() {
         for principal in [Principal::Operator, Principal::Harness, Principal::Kernel] {
             for separation in [full, degraded] {
                 for tainted in [false, true] {
-                    let r = change_rows(&ring0, principal, separation, tainted);
+                    let r = change_rows(&ring0, RouteRemoval::No, principal, separation, tainted);
                     assert_eq!(
                         (r.rule, codes(&r)),
                         (ChangeRule::Deny, vec![ReasonCode::Ring0Immutable]),
@@ -1283,32 +1352,38 @@ fn change_rows_are_the_ring_table_on_their_own() {
         }
     }
     // Row 3.
-    let r = change_rows(&exec, Principal::Operator, full, true);
+    let r = change_rows(&exec, RouteRemoval::No, Principal::Operator, full, true);
     assert_eq!(
         (r.rule, codes(&r)),
         (ChangeRule::Allow, vec![ReasonCode::OperatorProposed])
     );
     // Not row 3 without full separation: the operator could be anyone.
-    let r = change_rows(&exec, Principal::Operator, degraded, false);
+    let r = change_rows(
+        &exec,
+        RouteRemoval::No,
+        Principal::Operator,
+        degraded,
+        false,
+    );
     assert_eq!(r.rule, always);
     assert_eq!(codes(&r), vec![ReasonCode::ExecutableContent]);
     // Rows 4 and 7 tainted; rows 6 and 9.
-    let r = change_rows(&ring1, Principal::Harness, full, true);
+    let r = change_rows(&ring1, RouteRemoval::No, Principal::Harness, full, true);
     assert_eq!(
         (r.rule, codes(&r)),
         (always, vec![ReasonCode::TaintedSession])
     );
-    let r = change_rows(&exec, Principal::Harness, full, true);
+    let r = change_rows(&exec, RouteRemoval::No, Principal::Harness, full, true);
     assert_eq!(
         codes(&r),
         vec![ReasonCode::ExecutableContent, ReasonCode::TaintedSession]
     );
     assert_eq!(
-        change_rows(&ring1, Principal::Harness, full, false).rule,
+        change_rows(&ring1, RouteRemoval::No, Principal::Harness, full, false).rule,
         never
     );
     assert_eq!(
-        change_rows(&plain, Principal::Harness, full, true).rule,
+        change_rows(&plain, RouteRemoval::No, Principal::Harness, full, true).rule,
         never
     );
 }

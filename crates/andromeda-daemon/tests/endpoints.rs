@@ -305,6 +305,7 @@ async fn send(
             uid,
             gid: uid,
             pid: None,
+            pid_start: None,
         }))));
     let response = f.router.clone().oneshot(request).await.unwrap();
     let status = response.status();
@@ -527,6 +528,7 @@ async fn bodies_over_the_limit_never_reach_the_handler() {
             uid: HARNESS,
             gid: HARNESS,
             pid: None,
+            pid_start: None,
         }))));
     let response = f.router.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -644,6 +646,8 @@ fn buckets_refill_at_their_rate_and_cap_at_their_burst() {
         principal,
         uid: Some(uid),
         listener: ListenerKind::Control,
+        pid: None,
+        pid_start: None,
     };
     let tool = caller(Principal::Tool, TOOL);
     let t0 = Instant::now();
@@ -673,13 +677,10 @@ fn buckets_refill_at_their_rate_and_cap_at_their_burst() {
 #[tokio::test]
 async fn a_viewer_row_without_a_redactor_answers_403() {
     let f = fixture_on(ListenerKind::Viewer, RateLimiter::default(), (1024, 4096));
-    // `/v2/services` admits viewer in 00 §4.3 but has no redactor yet.
-    let services = ENDPOINTS
-        .iter()
-        .find(|e| e.path() == "/v2/services")
-        .unwrap();
-    assert!(services.allows(Principal::Viewer) && !services.viewer_redacted());
-    let (status, _, body) = send(&f, None, Method::GET, "/v2/services", Body::empty()).await;
+    // `/v2/events` admits viewer in 00 §4.3 but has no redactor yet.
+    let events = ENDPOINTS.iter().find(|e| e.path() == "/v2/events").unwrap();
+    assert!(events.allows(Principal::Viewer) && !events.viewer_redacted());
+    let (status, _, body) = send(&f, None, Method::GET, "/v2/events", Body::empty()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(
         body["message"],
@@ -999,6 +1000,7 @@ async fn send_json(
             uid,
             gid: uid,
             pid: None,
+            pid_start: None,
         }))));
     let response = f.router.clone().oneshot(request).await.unwrap();
     let status = response.status();

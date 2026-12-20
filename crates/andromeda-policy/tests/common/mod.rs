@@ -9,7 +9,7 @@ use andromeda_core::{
 };
 use andromeda_policy::{
     ApprovalFacts, BrokerFacts, ChangeFacts, ConfirmKey, ConfirmOrigin, EvalContext,
-    IsolationFacts, PathVars, RuleSet, RuleSource, Verdict, evaluate,
+    IsolationFacts, PathVars, RouteRemoval, RuleSet, RuleSource, Verdict, evaluate,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -31,6 +31,11 @@ pub fn rules_with(extra: &str) -> RuleSet {
         lisa_home: "/vol/lisa".into(),
         aliases: vec![("/vol/workspace".into(), "/workspace".into())],
     };
+    factory_rules_with(extra, &vars)
+}
+
+/// The built-in and factory rule files, plus extra generation text, under `vars`.
+pub fn factory_rules_with(extra: &str, vars: &PathVars) -> RuleSet {
     let mut sources = vec![
         RuleSource {
             name: "10",
@@ -65,7 +70,7 @@ pub fn rules_with(extra: &str) -> RuleSet {
             text: include_str!("../../builtin/builtin.toml"),
         },
         &sources,
-        &vars,
+        vars,
     )
     .unwrap()
 }
@@ -150,6 +155,9 @@ pub fn stored_change(
         content_digest: Box::leak(digest.to_owned().into_boxed_str()),
         base_generation: base,
         classification: Box::leak(Box::new(classification)),
+        // A test change that keeps the default route; the cases that do
+        // not set it themselves.
+        removes_default_route: RouteRemoval::No,
     }
 }
 

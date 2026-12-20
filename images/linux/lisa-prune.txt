@@ -1,0 +1,18 @@
+# images/linux/lisa-prune.txt: what the image removes from the @oratis/lisa
+# package after `npm ci` (T11 §4.2.1, T12 §4.2). One path per line, relative
+# to the package directory (node_modules/@oratis/lisa); a trailing / names a
+# whole directory. Every line must match something in the release tarball,
+# and verify-lisa.py proves the rest is the tarball, file by file (G-E1).
+#
+# macOS-only sources (Swift helpers for EventKit and Vision); nothing in
+# dist/ loads them.
+packaging/
+# The web room's background music (about 20 MB of the 75 MB tarball);
+# manifest.json and CREDITS.md stay. Whether the web UI is fine without it
+# is T11-1's check.
+dist/web/assets/room/music/busted-jazz.mp3
+dist/web/assets/room/music/canon-in-d.mp3
+dist/web/assets/room/music/chopin-nocturne-op32.mp3
+dist/web/assets/room/music/local-forecast-elevator.mp3
+dist/web/assets/room/music/meditation-impromptu-03.mp3
+dist/web/assets/room/music/morning-coffee.mp3

@@ -222,8 +222,8 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 “主体”一栏是**允许调用的主体**；未列出的主体一律 403 `forbidden`。请求与响应体的定义在所属模块文档里。
 
 **`viewer` 的例外（v0.2.0，协调方决定，2026-12-06）**：一行列了 `viewer` 还不够，只有处理函数为 `viewer` 脱敏、并已登记脱敏器的行才对它提供服务，其余行对 `viewer` 一律 403 `forbidden`（T04 §4.5）。
-v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名单）、`/v2/approvals` 与 `/v2/approvals/{id}`（F04 §5.4）；
-下表其余列了 `viewer` 的行（变更、代际、harness、模型、用量、服务、事件）在登记脱敏器之前对它都是 403。§2.3 的 viewer 一栏同样以此为准。
+v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名单）、`/v2/approvals` 与 `/v2/approvals/{id}`（F04 §5.4）、`/v2/services`（每个服务只有名称、是否关键与状态，#266）；
+下表其余列了 `viewer` 的行（变更、代际、harness、模型、用量、事件）在登记脱敏器之前对它都是 403。§2.3 的 viewer 一栏同样以此为准。
 
 | 方法 | 路径 | 主体 | 作用 | 模块 |
 |---|---|---|---|---|
@@ -296,10 +296,14 @@ v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名
 | 403 | `exec_not_authorized` | `/v2/exec` 引用的调用没有放行判定（T06） |
 | 403 | `host_managed` | 该平台的密钥由宿主应用管理，guest 内不能录入或删除（F01、T05） |
 | 404 | `not_found` | 资源不存在 |
+| 404 | `generation_unknown` | 点名的代际不存在或已被清理（`POST /v2/generations/rollback` 的目标，`POST /v2/generations/{n}/pin`、`/unpin`、`/mark-good` 的 `n`，T08 §4.10–§4.11）；客户端据此与没有这条路由的 404 区分 |
 | 409 | `already_exists` | 资源已存在 |
 | 409 | `revision_conflict` | v0.1 任务的乐观并发冲突；也用于待确认事项已不在待定状态 |
 | 409 | `generation_conflict` | 变更基于的代际已不是当前代际 |
 | 409 | `approval_digest_mismatch` | 批准时回传的摘要与待确认事项不符 |
+| 409 | `nothing_to_roll_back` | 回滚的目标就是当前代际，或覆盖与当前代际相同（`POST /v2/generations/rollback`，T08 §4.10） |
+| 409 | `drift_pending` | 有尚未收编或还原的管线外修改，生效与回滚都先等它处理（`POST /v2/changes/{id}/apply`、`POST /v2/generations/rollback`，T08 §4.8、T08-13） |
+| 409 | `recovery_pending` | 另一次生效的日志还在：它正在结算，或上一次生效中断了。稍后再试；一直如此时由下次启动恢复（同上两个端点，T08 §4.8 第 8 步） |
 | 422 | `invalid_task` | 沿用 v0.1 |
 | 422 | `invalid_change` | 变更未通过校验 |
 | 422 | `approval_required` | 该操作需要先获批准 |
@@ -308,10 +312,12 @@ v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名
 | 422 | `posture_violation` | 当前姿态不允许该操作 |
 | 422 | `action_mismatch` | 实际要执行的动作与已放行的动作不一致（T06） |
 | 422 | `authorization_stale` | 放行判定已超过执行时限（T06） |
+| 422 | `package_failed` | 软件包步骤失败，没有生效（`POST /v2/changes/{id}/apply`、`POST /v2/generations/rollback`，T08-10） |
 | 429 | `budget_exhausted` | 预算用尽 |
 | 429 | `limit_exceeded` | 数量上限（会话数、待定事项数等），与预算无关（T03） |
 | 503 | `stopped` | 处于紧急停止状态 |
 | 503 | `sandbox_unavailable` | 没有可用的沙箱后端且不允许降级 |
+| 503 | `apply_unavailable` | 已批准的变更暂时无法生效：生效组件未接线或内核部件未就绪；变更保持 `approved`，可稍后重试（T08）。`details.reason` 为 `not_wired` 或 `components_not_ready`；`details.part` 可选：只有某一类变更无法生效时给出（如 `packages`） |
 | 503 | `storage_unavailable` | 状态卷不可写（例如磁盘满），拒绝一切会产生审计的操作（T03、T04 §4.12） |
 | 500 | `internal_error` | 内部错误 |
 
@@ -375,13 +381,16 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `daemon.started`、`daemon.stopping` | 守护进程启动、停止 | T04 |
 | `posture.determined` | 启动时或姿态变化时 | T07 |
 | `session.created`、`session.closed`、`session.tainted`、`session.resigned` | 会话生命周期；`resigned` 为姿态或代际变化后重签信封 | T03 |
+| `session.index_rebuilt` | 会话的调用索引附属文件与内核持有的哈希不符，已从验过的日志重建，会话照常服务（`data`：`session`、`count`（启动以来该会话第几次）、`reason`、`blocks`）；架构变更，协调方 2026-12-13 批准 | T03 |
 | `call.authorized` | 每次授权判定（放行、拒绝、需确认都记） | T02 / T03 |
 | `call.outcome` | 调用结果上报 | T03 |
 | `exec.started`、`exec.finished`、`exec.rejected` | 执行器启动、结束一个进程，或拒绝一次执行请求 | T06 |
 | `approval.requested`、`approval.decided`、`approval.expired`、`approval.cancelled` | 待确认事项 | T04 / F04 |
 | `approver.added`、`approver.revoked` | 审批设备登记与吊销（M5） | F04 |
 | `change.proposed`、`change.rejected`、`change.applied`、`change.withdrawn` | 变更管线 | T08 |
+| `change.refused` | 一个已解析的变更请求在成为变更之前被拒（`POST /v2/changes` 的所有拒绝：环 0、路径、校验、基础代际已过时、待定上限、提出者的会话不对）：在回答拒绝之前同步写入，写不进去就答 503 `storage_unavailable`，每个被拒请求恰好一条；主体与 `session` 是提出者的（harness 只在会话确是它自己的打开会话时）；`data = {"proposer", "session", "tainted", "code", "paths_count", "ring", "paths"}`，`code` 为拒绝的码（纯字符串），`ring` 只在 `ring0_immutable` 时为 `"ring0"`、否则 `null`，`tainted` 取自 harness 自己的会话（operator 为 `false`，内核自己的提议为 `true`），`paths` 至多 8 条（`<域>:<路径>`，反斜杠、控制字符、双向文本控制与行分隔符转义，每条至多 256 字符、不切开转义），`paths_count` 为请求里的真实条数，被拒的 `rollback_to` 的目标写在顶层 `generation`；不含内容与内容摘要。解析不了的请求体（400、`body_too_large`）不写（T08 §4.5）；架构变更，协调方 2026-12-20 批准 | T08 |
 | `generation.activated`、`generation.rolled_back`、`generation.marked_good`、`generation.pruned` | 代际 | T08 |
+| `generation.pinned` | 人经 `POST /v2/generations/{n}/pin` 或 `/unpin` 固定、取消固定一个代际：以调用者的主体在指针改变之前同步写入，写不进去就不改（503 `storage_unavailable`），`data = {"generation", "pinned"}`（`pinned` 为 `true` 固定、`false` 取消固定）；架构变更，协调方 2026-12-14 批准 | T08 |
 | `drift.adopted`、`drift.reverted` | 管线之外的修改被收编或被还原 | T08 |
 | `secret.set`、`secret.deleted`、`secret.loaded` | 密钥变更或宿主注入（只记名称） | T05 |
 | `audit.exported`、`audit.pruned` | 审计导出、按保留策略清理 | T03 |
@@ -391,6 +400,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `model.request` | 每次模型请求的元数据（服务商、模型、用量、状态），**不含内容** | T05 |
 | `budget.exceeded` | 预算拦截 | T05 |
 | `service.started`、`service.exited`、`service.restarted` | 被监督进程 | T04 |
+| `service.restart_requested` | 人经 `POST /v2/services/{name}/restart` 请求重启：以调用者的主体同步写入，`data = {"service"}`；真正的重启仍由监督器记 `service.restarted` | T04 |
 | `stop_all`、`resume` | 紧急停止与恢复 | T04 |
 | `rescue.invoked` | 使用了救援入口 | T10 |
 | `volume.migrated` | 状态卷 schema 迁移 | T03 |

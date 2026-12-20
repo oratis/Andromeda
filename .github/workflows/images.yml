@@ -18,6 +18,7 @@ on:
       - shell/**
       - tests/mock-upstream/**
       - tests/tools/**
+      - tests/injection/**
       - tests/footprint/budgets.toml
       - tests/footprint/image_size.py
       - tests/images/**
@@ -37,6 +38,7 @@ on:
       - shell/**
       - tests/mock-upstream/**
       - tests/tools/**
+      - tests/injection/**
       - tests/footprint/budgets.toml
       - tests/footprint/image_size.py
       - tests/images/**
@@ -95,10 +97,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      # Both build steps run build.sh on images/linux/Containerfile, whose
-      # lisa-build stage is the G-E1 check (T11-2): the LISA tag names the
-      # locked commit, and the checkout has no change (git diff --exit-code).
-      # A mismatch fails the build, and with it this job.
+      # Both build steps run build.sh on images/linux/Containerfile, where
+      # the G-E1 check runs (T11 §4.2.1): npm ci installs LISA's npm release
+      # from integrations/lisa/runtime/'s lockfile (sha512 per tarball), and
+      # verify-lisa.py proves the tree is the lock's and the package is the
+      # release tarball less lisa-prune.txt. A mismatch fails the build, and
+      # with it this job.
       - name: Build and load (pull request, schedule, dispatch)
         if: env.PUSH_IMAGE != 'true'
         run: |
@@ -207,7 +211,7 @@ jobs:
           pattern: digest-*
           path: out/merge-digests
           merge-multiple: true
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: out/sources/files
           key: debian-sources-${{ hashFiles('out/dpkg/*.status') }}
@@ -235,6 +239,11 @@ jobs:
         if: env.PUSH_SOURCES == 'true'
         working-directory: out/sources
         run: |
+          # ghcr may not serve a digest for a few seconds after the push
+          # that returned it (eventual consistency: main's Images run
+          # 50608008580 failed "not found" 3 s after its push). Four tries
+          # with backoff, then a last one whose failure fails the step.
+          retry() { local n; for n in 1 2 3 4; do "$@" && return 0; sleep $((2 ** n)); done; "$@"; }
           # The manifest names exactly the digests merge tags (#267 review).
           expect=()
           for file in ../merge-digests/*; do
@@ -248,8 +257,8 @@ jobs:
             --annotation-file "$RUNNER_TEMP/annotations.json" --format go-template='{{.digest}}' \
             sources.tar:application/vnd.oratis.andromeda.sources.layer.v1.tar \
             manifest.json:application/vnd.oratis.andromeda.sources.manifest.v1+json)
-          oras manifest fetch --descriptor "$REPOSITORY@$digest"
-          oras tag "$REPOSITORY@$digest" edge-sources
+          retry oras manifest fetch --descriptor "$REPOSITORY@$digest"
+          retry oras tag "$REPOSITORY@$digest" edge-sources
           echo "$REPOSITORY:$tag@$digest" >> "$GITHUB_STEP_SUMMARY"
 
   merge:
