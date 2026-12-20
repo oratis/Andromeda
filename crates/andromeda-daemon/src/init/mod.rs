@@ -175,8 +175,9 @@ fn prepare_step(
                 eprintln!("andromeda-init: created {}", p.display());
             }
             for p in &done.adopted {
+                // A volume root or the tool account's home: both only when empty.
                 eprintln!(
-                    "andromeda-init: took over the empty volume root {}",
+                    "andromeda-init: took over the empty directory {}",
                     p.display()
                 );
             }

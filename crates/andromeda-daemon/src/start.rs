@@ -381,7 +381,9 @@ impl ServiceRequests for KernelRequests {
             request.env = launch::environment(&self.paths, &env.set, &unset, &env.web_token)
                 .map_err(|e| RequestError::Refused(e.to_string()))?;
             request.network = NetworkNeed::GatewayOnly;
-            // LISA's own proxied traffic (`web_fetch`): a `harness-*`
+            // LISA's own proxied traffic (`web_search` and the rest of the
+            // global fetch; its `web_fetch` resolves and pins addresses
+            // itself, bypassing the proxy: T11 §4.4.3): a `harness-*`
             // credential for this spawn alone, the previous one revoked
             // first. Model calls stay on this host: NO_PROXY keeps the
             // loopback off the proxy for a client that honours it; one that

@@ -58,6 +58,13 @@ pub(crate) enum ApprovalsCommand {
     Approve(ApproveArgs),
     /// Deny one item.
     Deny(DenyArgs),
+    /// Withdraw one pending item without deciding it (operator): whatever
+    /// waited for it is refused, and nothing is granted, so no code is asked.
+    Cancel {
+        /// The item's ID, or at least its first 8 characters.
+        #[arg(value_name = "ID")]
+        id: String,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -149,6 +156,7 @@ pub(crate) fn run(context: &Context, command: &ApprovalsCommand) -> Result<(), C
         ApprovalsCommand::Show { id } => show(context, id),
         ApprovalsCommand::Approve(args) => approve(context, args),
         ApprovalsCommand::Deny(args) => deny(context, args),
+        ApprovalsCommand::Cancel { id } => cancel(context, id),
     }
 }
 
@@ -1180,6 +1188,42 @@ fn deny(context: &Context, args: &DenyArgs) -> Result<(), CliError> {
         &id,
         &json!({"decision": "deny", "digest": digest, "surface": "cli", "note": args.reason}),
     )
+}
+
+/// `andromeda approvals cancel <ID>` (T10 §4.6.3; coordinator,
+/// 2026-12-14): `POST /v2/approvals/{id}/cancel` with `{}`. Not a decision:
+/// the item is shown (on stderr) and withdrawn without a confirmation code,
+/// since it grants nothing; whatever waited for it (a hook, a change) is
+/// refused, and andromedad audits `approval.cancelled`. The whole ID or a
+/// unique prefix of at least 8 characters, terminal or not: no digest binds
+/// a cancel. An item no longer pending is refused here and by andromedad.
+fn cancel(context: &Context, id: &str) -> Result<(), CliError> {
+    let output = context.output;
+    let client = context.client();
+    let id = resolve(context, &client, id)?;
+    let item = fetch(context, &client, &id)?;
+    if item["state"] != "pending" {
+        return Err(failed(
+            output,
+            exit::CONFLICT,
+            ApprovalsMsg::NotPending {
+                state: sanitize_line(item["state"].as_str().unwrap_or("?")),
+            },
+        ));
+    }
+    if !output.json {
+        present(output, &item);
+    }
+    let path = format!("{}/cancel", item_path(&id));
+    let answer = client
+        .send_raw(Method::Post, &path, Some(&json!({})))
+        .map_err(|error| decision_failed(output, &client, &error))?;
+    if output.json {
+        return Output::raw(&answer);
+    }
+    output.line(&Msg::Approvals(ApprovalsMsg::Withdrawn {
+        id: sanitize_line(&id.chars().take(8).collect::<String>()),
+    }))
 }
 
 #[cfg(test)]

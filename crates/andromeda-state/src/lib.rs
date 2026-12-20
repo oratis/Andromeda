@@ -376,6 +376,11 @@ pub enum StateError {
     /// device, a file of an unknown owner, a hard link.
     #[error("{0}")]
     Refused(String),
+    /// The import is in place, but a last step did not finish (syncing the
+    /// home directory, removing the renamed staging): not a refusal, and
+    /// `state import --resume` finishes it.
+    #[error("{0}")]
+    Unfinished(String),
     /// The target's `lisa/` is not what `rescue factory-reset --level lisa`
     /// leaves: what it holds, by class and count. `--yes` does not
     /// override it.
@@ -418,7 +423,8 @@ impl StateError {
             Self::Lock(LockError::Io { .. })
             | Self::Io { .. }
             | Self::Audit(_)
-            | Self::Refused(_) => Kind::Runtime,
+            | Self::Refused(_)
+            | Self::Unfinished(_) => Kind::Runtime,
         }
     }
 

@@ -427,7 +427,8 @@ cache_write_usd_micros_per_mtok = 1250000
 
 **现状（T05-14，[`reload.rs`](../../../crates/andromeda-gateway/src/reload.rs)）**：`reload(gateway, metering, deploy, running_digest, models, budgets) -> ReloadOutcome { lisa_env, lisa_env_changed }` 代替 §4.1 的 `Gateway::reload` 方法，因为监听器与 `Metering` 是两个对象。
 - 内核接线（T04-11 的 `reload.gateway` 与 `model.route`，[`andromeda-daemon/src/gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayPorts`）：激活时编译新代际的 `models/` 与 `[budget]` 后调用 `reload`，`running_digest` 是 `LisaTokens` 记下的上一次给 LISA 启动的环境摘要；
-  LISA 与每次运行的环境按网关当前的注册表（`Gateway::models()`）构造。`model.route` 用 `Prober` 以 `Principal::Kernel` 探测缺省路由（测试 `reload_gateway_installs_the_next_generations_models`、`model_route_probes_the_default_route`）。
+  LISA 与每次运行的环境按网关当前的注册表（`Gateway::models()`）构造。`model.route` 用 `Prober` 以 `Principal::Kernel` 探测缺省路由（测试 `reload_gateway_installs_the_next_generations_models`、`model_route_probes_the_default_route`）；
+  没有缺省路由时内核的端口报 `no_default_route`，检查不跑而记为跳过（发布项 46，测试 `a_generation_without_a_default_route_verifies_with_model_route_skipped`；此前 #383 让它失败）。
 - 新请求立即用上新的注册表、路由与预算，在途请求在它开始时的代际上完成（端到端测试 `a_reload_applies_to_new_requests_only`）。
 - `lisa_env_changed` 按 `LisaModelEnv` 的摘要比较，T04 只在它为真时重启 `lisa`。
 - 探测缓存不用清：缓存键里有结果所用的那一代注册表（条目持有它的 `Arc`），新代际查不到旧代际的结果，跨重载仍在运行的探测写入的也只是旧代际的键（#213 评审后，去掉了 `Prober::forget()`）；
@@ -491,8 +492,9 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 
 `@<provider>/<model>` 是网关的**模型别名**：`@` 不命中 LISA 任何内置前缀，于是落到 `LISA_BASE_URL` 兜底；网关在 `/compat/_auto`
 上按第一个 `/` 拆出服务商与上游模型名，并改写请求体的 `model` 字段（§4.6.4）。这就是 [02 §6.4](../02-target-architecture.md) L3 的退路，
-也让 xAI、Moonshot、DeepSeek 这些写死地址的预设**不需要等 L3**。LISA 对含 `@` 的模型名在计价、能力判断等处的表现待 T11 核实
-（预期：未知模型按 LISA 的兜底费率估算，不影响功能）。L3 落地后本约定继续有效，不必迁移。
+也让 xAI、Moonshot、DeepSeek 这些写死地址的预设**不需要等 L3**。LISA 对含 `@` 的模型名的表现已由 T11-11 的 `models.mjs` 核实：
+按兜底费率估算（价格表里没有行），经 `LISA_BASE_URL` 以 `LISA_API_KEY` 发到 `/compat/_auto`，请求体里的名字原样不变，`LISA_MODEL_SMALL` 设成别名时照样采用。
+同一检查还锁定：LISA 发送 Gemini 名字之前把它转成小写（`normalizeModelId`），而网关按大小写比较模型名，所以路由里的 `gemini-*` 名字应写小写（校验或比较时按小写处理，T05-5 的后续）。L3 落地后本约定继续有效，不必迁移。
 
 #### 4.5.4 注入 LISA 的模型相关环境（T11 启动规格的一部分）
 
@@ -500,7 +502,7 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 
 | 变量 | 值 | 依据 |
 |---|---|---|
-| `ANTHROPIC_BASE_URL` | `http://127.0.0.1:7780/anthropic` | SDK 在其后拼 `/v1/messages`（待核实，由契约测试锁定） |
+| `ANTHROPIC_BASE_URL` | `http://127.0.0.1:7780/anthropic` | SDK 在其后拼 `/v1/messages`（T11-11 的 `models.mjs` 对固定的 LISA 核实并锁定） |
 | `ANTHROPIC_API_KEY` | 网关令牌 | 以 `X-Api-Key` 发出（LISA 现状） |
 | `OPENAI_BASE_URL` | `http://127.0.0.1:7780/openai` | 供直接读它的代码路径（如 `codex.ts`）；SDK 在其后拼 `/chat/completions` |
 | `OPENAI_API_KEY` | 网关令牌 | `Authorization: Bearer` |
@@ -512,7 +514,7 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 | `LISA_MODEL_SMALL` | small 档的 `lisa_model`；没有 small 路由时等于 `LISA_MODEL` | **必须显式设置**，否则 LISA 自动选小模型，会被白名单拒绝 |
 | `LISA_MODEL_FALLBACK` | `[fallback].strong` 各项的 `lisa_model`，逗号分隔 | 没有时不设 |
 | `NO_PROXY` | `127.0.0.1,localhost,::1` | 总是设置：网关的回环基址必须直连，不经代理 |
-| `HTTPS_PROXY`、`HTTP_PROXY` | T06 签发给 LISA 的 harness-* 出网凭据（`http://harness-<id>:<口令>@127.0.0.1:7780`） | **只在签发了这个凭据时设置**（T11 §9 第 13 条，协调方 2026-12-13，选项 a）：LISA 的 `web_fetch` 等经 T06 的出网代理，按信封与姿态放行。由 andromedad 在派生 `lisa` 时加入（`KernelRequests`，每次派生一个凭据），不在网关的 `set` 里、不进摘要；也不在 `unset` 里（`config.env` 由 andromedad 生成，不含它们） |
+| `HTTPS_PROXY`、`HTTP_PROXY` | T06 签发给 LISA 的 harness-* 出网凭据（`http://harness-<id>:<口令>@127.0.0.1:7780`） | **只在签发了这个凭据时设置**（T11 §9 第 13 条，协调方 2026-12-13，选项 a）：LISA 的 `web_search` 等走全局 fetch 的流量经 T06 的出网代理，按信封与姿态放行（`web_fetch` 自己解析并钉住地址连接，不经代理，v0.2.0 里 gate 拒绝它，已知限制，T11 §4.4.3）。由 andromedad 在派生 `lisa` 时加入（`KernelRequests`，每次派生一个凭据），不在网关的 `set` 里、不进摘要；也不在 `unset` 里（`config.env` 由 andromedad 生成，不含它们） |
 
 **为什么代理变量不会把令牌带出去**（选项 a 的依据）：令牌只发往回环基址 `127.0.0.1:7780`，`NO_PROXY` 让守规矩的客户端直连。固定版本的 LISA（016c44cf）不理会 `NO_PROXY`：它的全局 `ProxyAgent` 把模型请求以绝对 URI 形式（`POST http://127.0.0.1:7780/anthropic/v1/messages`，带 `Proxy-Authorization`）发给代理口。7780 的监听器把发往它自己源（`http://<监听地址>:<端口>`）的绝对 URI 请求还原成普通的网关请求，丢掉 `Proxy-Authorization`、照常校验网关令牌，从不转发（#403，协调方 2026-12-13 的第 1 种办法）；对其他回环目的地的 `CONNECT` 与绝对 URI 一律 403（`deny_host` 与禁止的地址段，T06 §4.9）。令牌因此到不了本机之外。`ALL_PROXY` 仍不设：它还会被 SOCKS 等别的协议采用，不在这次决定之内。
 
@@ -584,7 +586,20 @@ origin-form（`/…`）才进入本节的路径方案。为了不让 `andromeda-
   直接以十六进制写进会清零的缓冲区。与上面的 JSON 相比，每条记录多两个可选字段：`uid`（见上）与 `budget`（令牌预算，随令牌写进文件；用量只在内存里。T04-4 起 `andromedad` 每次启动都作废全部 LISA 与心跳令牌，
   所以它实际只在一次运行之内有效）。`heartbeat` 令牌必须带 TTL；TTL 大到无法表示时签发返回错误而不是 panic。启动时读回文件会去掉已过期记录并重写；文件不可解析或哈希不合法时
   按空表处理（`TokensLoad::Corrupt`，由 T04 告警），并立即以空表重写。吊销先在内存里生效再写盘：写盘失败时返回错误、内存里仍已吊销；文件里的旧记录在重启后会被读回，
-  所以 T04 收到错误要重试，仍失败则写日志与审计，并且不得认为吊销已持久。T04-4 的启动在接受连接之前作废全部令牌，于是没写进盘的吊销也活不过重启。`verify` 读内存快照，签发、吊销写盘时不阻塞它；哈希在载入时解码一次。
+  所以 T04 收到错误要重试，仍失败则写日志与审计（启动 LISA 前的那一次除外，见下），并且不得认为吊销已持久。T04-4 的启动在接受连接之前作废全部令牌，于是没写进盘的吊销也活不过重启。`verify` 读内存快照，签发、吊销写盘时不阻塞它；哈希在载入时解码一次。
+- **吊销没写进盘的记录 `token.revoke_failed`**（[`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `revoke_persisted`）：三次尝试（间隔 0、100、500 ms）都没写进盘时，
+  写一次日志，并经网关的审计管道记一条，主体 `kernel`，`data`：
+  - `what`：哪一次吊销。`start` 是第 10 步启动时作废全部 LISA 与心跳令牌（`revoke_at_start`）；`lisa` 是 LISA 的令牌（LISA 结束时、停止到来时刚签发的那个、计划关机时）；
+    `heartbeat` 是一次日程运行的令牌（运行结束时、停止到来时刚签发的那个）；`all` 是紧急停止作废全部令牌（包括停止期间启动时的再次作废）；
+  - `id`：只吊销一个令牌时，它的记录 id（`gateway_tokens.json` 的 `id`）；按标签或全部吊销时没有这个字段；
+  - `error`：最后一次尝试的错误，截到 256 字节，截断时加一个“…”（`clip`，所以至多约 259 字节）。
+
+  这条记录与网关的其他审计走同一条管道：它写不进去时，网关同样从此关闭（503 `storage_unavailable`，§4.10）。
+  **例外**：启动 LISA 之前作废它上一个令牌（`for_next_start` 的 `revoke_label`）写不进去时，不重试、不记这条：这次启动被拒绝
+  （`LisaEnvError`），按启动失败处理（T04 §4.3 第 10 步）。
+
+  含义：吊销在内存里已经生效，下一次启动的 `revoke_at_start` 会再作废每个 LISA 与心跳令牌。记录只排进审计管道、不等待写完，所以吊销不会卡在审计日志上；
+  管道在第 10 步作废令牌之前启动，启动时那次失败也会立即写入。没写进审计日志的（`andromedad` 在写完之前崩溃）只剩日志。
   `IssuedToken` 没有 `Serialize`、`Display`（编译期断言），`Debug` 遮蔽，明文只经 `value()` 交给派生请求，随 drop 清零；调用方复制出去的副本（如派生请求的环境）不在此列。
 
 各 SDK 把令牌放在哪里、网关从哪里取：
@@ -908,6 +923,9 @@ pub enum LookupError { Refused(String), Unavailable(String) }
 预检：对本请求适用的每个作用域取 `used`（账本内存快照）+ 在途请求数（网关内存计数，只加 `requests`），
 `Budget::exhausted_by` 非空即拒绝，`details = {"scope":"day","key":"2026-12-03","dimension":"tokens_out","limit":…,"used":…,"resets_at":"2026-12-04T00:00:00Z"}`。
 设有 `cost_usd_micros` 上限、模型没有价格行且 `unpriced = "deny"` → 同样 429，`details.reason = "unpriced_model"`。
+`unpriced` 两种取值的含义（发布项 48，只在这里说）：`deny`（缺省）时网关作用域（日、月、未归属日、来源日）的金额上限对没有价格的模型失败即关闭，价格表关着时这些作用域里的一切调用都被拒绝；
+会话自己的金额预算（模式 A，T05-16 接上之后由 T02 计入）不在此列：没有价格的请求在那里按 0 计入，挡不住它的花费（#480 审查，已报协调方）；`allow` 时放行，**这个模型的花费不受金额维度约束**，只受 token 与请求数约束，
+它的请求按 0 记花费，并计入用量里的 `unpriced_requests`（§4.11.4），显示为“花费未知”而不是 $0。从 `deny` 改为 `allow` 是放宽（§4.4.4 的方向表），T02 照放宽处理。
 
 token 与金额是事后计量（T02 §4.11）。代价是可能超支，界限：**并发在途请求数 × 单次请求的最大输出**，加上估算误差。
 `requests` 维度因计入在途数而是精确的。被拦截的请求、在 G14 之前失败的请求不记账；发出后失败的请求记 `requests = 1` 与已知 token。
@@ -1062,7 +1080,7 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 
 ### 4.10 审计
 
-所有记录 `principal = harness`（探测为调用方主体），A 模式下 `session` 填会话号。**不记录任何请求或响应内容、提示词、工具参数、密钥或令牌。**
+网关自己的记录 `principal = harness`（探测为调用方主体），A 模式下 `session` 填会话号；`andromedad` 经同一条管道记的 `token.revoke_failed`（§4.6.2）主体是 `kernel`。**不记录任何请求或响应内容、提示词、工具参数、密钥或令牌。**
 
 `model.request`（每个通过 G4 的请求一条；未通过 G4 的按 60 秒聚合成一条，`outcome = "unauthenticated"`、带 `count`）：
 
@@ -1085,7 +1103,7 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 **现状（T05-10 审计，[`audit.rs`](../../../crates/andromeda-gateway/src/audit.rs)）**：
 - **接口**：`andromedad` 用 T03 的 `AuditLog::append` 实现 `GatewayAudit::record(AuditEntry { kind, principal, summary, data })`，交给网关一个 `AuditPipe`。
   `Gateway`（`GatewayParts.audit`）与 `Metering` 共用这个 `AuditPipe`。
-- **不阻塞**：`AuditPipe::send` 不阻塞、不 spawn，用量旁路可以在响应体的 `Drop` 里调用它。写入任务在 `serve` 或第一个计量请求时启动，每条记录各开一个任务写。
+- **不阻塞**：`AuditPipe::send` 不阻塞、不 spawn，用量旁路可以在响应体的 `Drop` 里调用它。写入任务在第 10 步建网关之前就启动（`AuditPipe::start`，先于启动时的作废，所以一次没写进盘的启动作废也能立即记下；之后 `serve` 与第一个计量请求再调用也只启动一次），每条记录各开一个任务写。
 - **写入失败**：写入出错或超过 10 秒（`WRITE_TIMEOUT`）后，`Metering` 从此回 503 `storage_unavailable`（`reason = "audit_unavailable"`，T04 §4.12 的 503），直到 `andromedad` 重启；第一条错误文本由 `AuditPipe::failure()` 给 `doctor`。
 - **必有审计**：`GatewayParts.audit` 是必填的 `Arc<AuditPipe>`，与 `Metering` 共用同一个，类型上就不能漏接。
 - **关闭时排空**：计划中的关闭由 `andromedad` 调 `AuditPipe::drain(上限)`，它先写出当前分钟的未认证聚合，再等排队的记录写完；崩溃时丢失排队与正在写的记录（以及不足一分钟的计数）。
@@ -1159,8 +1177,10 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 `models_sample` 至多 50 项，只在 operator、host 调用时返回。每个服务商 5 秒内的重复探测返回缓存结果。结果写入该密钥元数据的 `last_probe`；写入时核对元数据的 `updated_at` 与探测开始时读到的相同（`record_probe` 的 `expected_updated_at`），
 探测期间 key 被替换则丢弃结果。
 T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(model))`，要求 `ok && model_listed != Some(false)`。
+没有 `chat` 路由的代际（出厂状态在设置路由之前就是这样）上它**不适用**，不是失败：不探测，验证结果里记为 `skipped: "no_default_route"`（发布项 46，T08 §4.8；`ModelGateway::routes_a_default_model`）。
+变更去掉基础代际已有的默认路由时，校验给警告 `removes_default_route`（T08 V5，接缝的 `ModelFacts::default_route`）；有默认路由而探测不成功仍然失败。
 
-**现状（T05-12，[`probe/`](../../../crates/andromeda-gateway/src/probe/mod.rs)）**：`Prober::handle(models, body, caller, now)` 实现本端点；`andromedad` 还没有路由它（按角色 harness、operator、host 的路由随网关接入，Track A），`handle` 本身不检查角色。
+**现状（T05-12，[`probe/`](../../../crates/andromeda-gateway/src/probe/mod.rs)）**：`Prober::handle(models, body, caller, now)` 实现本端点，`handle` 本身不检查角色；`andromedad` 按端点表（harness、operator、host，紧急停止时 503）路由它，与 `model.route` 共用一个 `Prober`（T04 §4.3 第 10 步的“模型端点”）。
 `Prober::probe(models, provider, model, caller, now)` 供进程内调用（T08 的 `model.route` 验证项以 `Principal::Kernel` 调用），判定用 `ProbeResult::route_ok()`。与上文的出入与补充（#210 评审后）：
 
 - **经 `Metering` 走普通请求的路径**：探测是一个由网关自己构造的请求，经 `Metering::probe` 发出，走同样的 TLS、地址过滤与上游许可，并照常写 `model.request` 审计（`token_label: "probe"`）。
@@ -1168,9 +1188,11 @@ T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(
   - **审计主体是调用方**：`model.request` 的主体取探测的调用方（operator、host、harness 或进程内的 kernel），不再一律写 harness。
   - **G11（路由准入）只对 operator、host 与 kernel 跳过**：`keys add`（operator）与 T08 的验证项探测的正是还没有路由的模型；harness 发起的探测与它的请求一样经过路由准入（不在路由与 `allow` 里的模型回 403 `model_not_routed`，什么都不发）。
     #210 复审后写成白名单（`meter::probe_admits_as_route`）：tool、viewer 等其他调用者同样要过路由准入；5 秒缓存的键用同一个判断，跳过准入的结果不会给要过准入的调用者。
+    `models` 探测的列表请求本身不带模型，所以对要过路由准入的调用者，列表请求带上被探测的模型（`prepared.model`），G11 照对 `chat` 探测那样判定：不在路由里的回 403 `model_not_routed`，什么都不发，记在调用者名下，结果里没有 `model_listed`，也不写 key 的 `last_probe`。
+    在这之前列表探测绕过了 G11，harness 问任何模型名都会得到 `model_listed`（协调方转来的 a7 发现，测试 `a_harness_list_probe_is_route_admitted_by_its_model`；去掉列表请求里的模型或让 harness 共用一份列表缓存时它失败）。
   - 它的标签是新增的 `TokenLabel::Probe`。`TokenStore::issue` 拒绝签发这个标签的令牌（对抗测试 `no_token_is_issued_as_a_probe`），所以没有客户端能把自己的请求冒充成探测。
 - **时限 15 秒**涵盖整个探测，包括在 G13 排队。
-- **缓存**：键是（编译出的注册表、服务商、模型、key 的 `updated_at`、是否经过路由准入）：换 key 或换代际都是新的探测。`models` 探测的键里不含模型：一次列表供所有模型判定 `model_listed`。
+- **缓存**：键是（编译出的注册表、服务商、模型、key 的 `updated_at`、是否经过路由准入）：换 key 或换代际都是新的探测。`models` 探测的键里不含模型：一次列表供所有模型判定 `model_listed`；只对跳过路由准入的调用者如此，要过准入的调用者按模型分开缓存，为一个模型取到的列表不会回答另一个模型。
   过期条目在插入时清掉，至多 64 条，满了淘汰最旧的；模型名至多 256 字节（否则 400）。没有 single-flight：同时到达的两个相同探测各发一次。
 - **列表不全时不下结论**：Anthropic 与 OpenAI 族的 `has_more: true`、Gemini 的非空 `nextPageToken`、读不全的正文（超过 4 MiB 或中途断开）、不是列表的正文，`model_listed` 都为 `null`，`models_sample` 为 `null`；
   `ok` 仍按服务商的状态。所以模型不在第一页时不会被判成“未列出”，T08 的路由检查不会因此误判。
@@ -1198,20 +1220,36 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
    {"scope":"session","key":"7979a783-3202-4c37-81e0-5504bb5f6049","limit":{"requests":5000,"tokens_in":100000000,"tokens_out":5000000},
     "used":{"requests":41,"tokens_in":402000,"tokens_out":18000,"cost_usd_micros":0},"exhausted":null,"resets_at":null}],
  "rows":[{"key":{"provider":"anthropic"},"requests":198,"failed":0,"tokens_in":1800000,"tokens_out":92000,
-          "cache_read_tokens":1500000,"cache_write_tokens":40000,"estimated_requests":0,"cost_usd_micros":null}],
- "totals":{"requests":212,"failed":14,"tokens_in":1840000,"tokens_out":96000,"cost_usd_micros":null}}
+          "cache_read_tokens":1500000,"cache_write_tokens":40000,"estimated_requests":0,"cost_usd_micros":null,
+          "unpriced_requests":198,"partial":true}],
+ "totals":{"requests":212,"failed":14,"tokens_in":1840000,"tokens_out":96000,"cost_usd_micros":null,
+           "unpriced_requests":212,"partial":true}}
 ```
 
-`limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
+`limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`。
+
+**花费与未定价的请求**（发布项 48，ADR 0007）：没有价格的请求（没有 `[[price]]` 行，或价格表关着）记账时花费为 0，那是“不知道”，不是“没花钱”，所以行与 `totals` 各带：
+- `unpriced_requests`：其中没有价格的请求数（全部有价格时为 0；账本不记录这一项时为 `null`）；
+- `cost_usd_micros`：价格表关着，或所有请求都没有价格时为 `null`，否则是有价格的那些请求的花费之和；
+- `partial`：花费没有覆盖全部请求时为 `true`，即 `unpriced_requests > 0`（`cost_usd_micros` 是数字时它只是下限，为 `null` 时一个也没覆盖），或账本不记录 `unpriced_requests`（无法确认）；只在 `unpriced_requests` 为 0 时为 `false`。
+`budgets[].used` 不变。`unpriced = "allow"` 的含义见 §4.8.3。
 
 **现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
-**`andromedad` 还没有路由它们**（按角色路由并给出代际号随网关接入，Track A）；`/v2/usage` 需要 `Metering`，#203 合入之后才可以接（#201 的约定）。与上文的出入与补充（#212 评审后）：
+`andromedad` 路由了前两个（T04 §4.3 第 10 步的“模型端点”：注册表、路由与 `Finding` 是网关最后装上的，代际号是内核上下文的生效代际，每次激活结算都前进；`degraded` 恒为 `null`，`viewer` 因没有脱敏器得到 403）。
+`andromedad` 也路由了 `/v2/usage`（发布项 41，T04 §4.3 第 10 步）：响应体就是 `views::usage` 的，`viewer` 因没有脱敏器得到 403；**v0.2.0 不记录按会话的用量历史**：内核的账本适配器（`KernelLedger`）只有按服务商、模型的小时桶，没有会话。
+operator、host 按会话问（`by=session` 或 `session=`）答 400 `bad_request`，`details.reason` 为 `per_session_usage_not_recorded`（不是 503：账本没坏，只是没记；ADR 0007，协调方 2026-12-14）；harness 照旧先得到 403。
+由账本自己说：`UsageLedger::records_sessions`（没有默认，每个账本都要说明，#471 复审），`KernelLedger` 为 `false`，`views::usage` 据此直接回答、不去问账本。
+在账本里记下按会话的用量是 v0.2.x 的工作项。
+与上文的出入与补充（#212 评审后）：
 
 - **`/v2/models/providers`**：`last_probe` 取自密钥元数据（T05-12 写入），只在记录里的 `provider` 就是本服务商时显示（注册表不要求 secret 名唯一，别的服务商的探测不算）；不需要 key 的服务商 `secret_present` 为 `null`；`degraded` 由 `andromedad` 传入。
 - **`/v2/models/routes`**：
   - `warnings` 用代际编译时的 `Finding`；其中的 `secret_missing` 按此刻存着的 key 重新算，因为编译之后录入或删除了 key，旧结论就不对了。
   - `lisa_env` 是 `LisaModelEnv::model_vars()`，只有模型名类变量。
 - **`/v2/usage`**：
+  - 未定价的请求（发布项 48）：网关在 `ModelUsageRecord::unpriced` 里告诉账本（`exchange.priced` 为假时），内核的 `KernelLedger` 把它写进 T03 账本记录的 `unpriced`，T03 按小时桶计数（`DayTotals::unpriced`），
+    `usage_rows` 给出每行的 `unpriced_requests`；`views::usage` 按上面的规则给出 `cost_usd_micros` 与 `partial`。测试：`views::tests` 的 `the_usage_view_reports_rows_totals_and_budgets`（全部有价、全部无价、合计为下限、账本不记录）、
+    `meter::tests` 的 `unpriced_models_are_refused_under_a_cost_budget`（有价的记录不带、`allow` 的带）、守护进程 `tests/gateway.rs` 的 `the_generations_budgets_and_t03s_ledger_meter_the_gateway`（两次中一次未定价）。
   - 行由 `Metering::usage_rows`（即 `UsageLedger::query`，§4.8.4，T03 的按小时桶，`andromedad` 的适配器负责）给出；`Metering` 只暴露读这一面。`UsageRow` 的 `failed`、`estimated_requests` 与缓存 token 是 `Option`：账本不记的为 `null`，不写成 0（T03 的小时桶只存 `Usage`）。合计（`totals.failed`）只要有一行为 `null` 就为 `null`（ADR 0007，#212 复审后）：只加有值的行，读起来会像是全部请求里的失败数；没有行时为 0。
   - `budgets` 来自 `Metering::budget_report`：日、月、未归属日，以及部署配置里每个来源的日预算，只列有上限的作用域；`used` 含在途请求，列出 `Usage` 的全部维度（`exhausted` 指的维度一定在其中）。来源日预算的在途数只算网关认得出的 `heartbeat`。
     先锁在途计数再读账本总数（与 `precheck` 相同），刚结算的请求不会两边都漏掉；账本给的总数少于所问时 500 `internal_error`，`details.reason = "ledger_totals"`（#201 的失败即关闭，不说成“没用过”）。
@@ -1385,7 +1423,7 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | T05-13 | `/v2/models/providers`、`/v2/models/routes`、`/v2/usage` | T05-10 | M1 | 1.5 人日 |
 | T05-14 | 代际重载、`lisa_env` 摘要、`models_direction` | T05-5、T08-9 | M2 | 2 人日 |
 | T05-15 | 模拟上游、契约测试（G-D1）、金丝雀（G-D2）、新增服务商（G-D3）、对抗与基准、体积实测 | T05-1 至 T05-13、T11 启动规格 | M1 | 5 人日 |
-| T05-16 | A 模式：`X-Andromeda-Session`、`SessionLookup`、`evaluate_model_call` 接入（从 T05-10 移来）、`require_session` | T05-10、T02-6、T11 的 L8 | M2 | 1.5 人日 |
+| T05-16 | A 模式：`X-Andromeda-Session`、`SessionLookup`、`evaluate_model_call` 接入（从 T05-10 移来）、`require_session`。现状：网关一侧已有（#216）；**守护进程一侧的适配器不在 v0.2.0**，上游 L8 落地后跟进（协调方 2026-12-13），在那之前 A 模式保持关闭（§4.7） | T05-10、T02-6、T11 的 L8 | M2 | 1.5 人日 |
 | T05-17 | `host` 后端。现状：方案 A 下属 v0.3（macOS 应用），不在 v0.2.0 | T04-14、T14 | M3 | 2 人日 |
 | T05-18 | `android_keystore` 后端。现状：方案 A 下属 v0.4（Android），不在 v0.2.0 | T16 | M4 | 2 人日 |
 

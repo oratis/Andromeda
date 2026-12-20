@@ -33,10 +33,10 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
 | 来源 | 触发 | 原因码（T02 §4.8） | `kind` | 有效期默认 |
 |---|---|---|---|---|
 | 一次工具调用 | `/authorize` 判定为 `ask`（T02 §4.7 第 10 步） | `grant_required`、`needs_confirmation`、`mode_ask_mutating`、`tainted_session`、`egress_not_enforced` | `call` | 600 秒 |
-| 一次变更 | `POST /v2/changes` 判定为 `ask`（T02 §4.10） | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package`、`tainted_session` | `change` | 86 400 秒 |
+| 一次变更 | `POST /v2/changes` 判定为 `ask`（T02 §4.10） | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package`、`removes_default_route`、`tainted_session`；另有审批详情 `tool_program_exposed`（harness 会话将能执行的确切程序路径，T02 §4.5），不决定效果 | `change` | 86 400 秒 |
 
 **永远不会出现**：模型请求（T02 §4.11 预先放行或直接拒绝）；`human_only` 操作（购买、凭据，永远拒绝并交还给人）；触及 Ring 0 的变更（直接拒绝）；
-操作员自己提出的变更（T02 §4.10 第 3 行）。批准只能把 `ask` 变成 `allow`，不能把 `deny` 变成 `allow`（T02 §4.7 的属性测试 P6）。
+操作员自己提出的变更（T02 §4.10 第 3 行）；LISA 自己的出网（harness 的 `NetworkRequest`，如 `web_search`）到它的 `harness-*` 列表之外的主机（v0.2.0，发布项 56，T02 §4.11 第 9b 步：直接拒绝为 `no_grant`，批准了 LISA 也连不上；列表内的主机会问的仍然问），所以 v0.2.0 不为 LISA 自己到列表外主机的流量提供批准；执行能到的主机来自代际 `[[egress]]`、operator 的授权、代际工具运行时清单里 `requires.network` 声明的主机（T06 §4.12 的代际工具运行），以及列表内主机的询问按会话批准后加入的授权。执行的判定不变，但个人姿态上它们能到的主机少了：出厂个人模板的 `[[egress]]` 授权要按会话确认，能确认它们的只有现在被拒的 `NetworkRequest`，所以个人姿态上执行只到得了无需确认的授权的主机（v0.2.0 的后果，v0.2.x 的按主机执行询问取代它）。批准只能把 `ask` 变成 `allow`，不能把 `deny` 变成 `allow`（T02 §4.7 的属性测试 P6）。
 
 ### 3.2 界面
 
@@ -57,7 +57,7 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
 3. **读到末尾才能批准**：详情没有滚动到末尾时批准键无效（T10 §4.7）；变更的每个文件都要翻过。
 4. **不可信文本一律转义**：控制字符、ESC、双向控制符、零宽字符显示为可见转义（T10 §4.4 第 7 条）。
 5. **摘要可见、回传完整**：界面显示摘要前 16 位与后 4 位；决定请求回传完整摘要。CLI 与 console 在发出决定前**本地重算摘要**
-   （调用：对 `subject` 按 §5.3 的规则；变更：对 `details` 中的基础代际、操作清单与归类），与 `digest` 不符即报内部错误、不发送决定。
+   （调用：对 `subject` 按 §5.3 的规则；变更：对 `details` 中的基础代际、提出者、操作清单与归类，即 §5.3 的变更摘要），与 `digest` 不符即报内部错误、不发送决定。
 6. 显示剩余时间，以及本会话最近一小时内被询问、被拒绝的次数（`details.ask_stats`）。
 
 ### 3.3 批准范围
@@ -551,7 +551,7 @@ FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制�
 | F04-A14 | 调用事项有效期 600 秒 | 无人处理 | 600 秒后 `expired`，`gate pre` 退出 2，审计 `approval.expired` | — |
 | F04-A15 | console 列表里有 3 个事项 | 查看全部按键与帮助屏；对接口发一个含多个 ID 的请求 | 不存在批量批准；接口请求被拒（400） | — |
 | F04-A16 | 操作员刚拒绝某调用 | 同一会话 5 分钟内以新 `call` 提出同样的动作 | 不产生新事项，直接 `deny`，原因 `approval_denied`，`data.repeat_of` 指向旧事项 | — |
-| F04-A17 | 无污点会话里一次 `grant_required` 的出网 | 以 `session` 范围批准 | 本次放行；同一主机的下一次请求不再询问；污点会话里 `scopes` 只有 `once` | — |
+| F04-A17 | 无污点会话里一次 `grant_required` 的出网：主机在 LISA 的 `harness-*` 列表里、信封却没有覆盖它（模板不含 `@egress`；列表外的主机是 `no_grant`、不问，T02 §4.11 第 9b 步） | 以 `session` 范围批准 | 本次放行；同一主机的下一次请求不再询问；污点会话里 `scopes` 只有 `once` | — |
 | F04-A18 | 已登记设备 alice-phone（M5） | 分别提交：有效签名；改一位的签名；已撤销设备的签名；用于另一事项的旧签名 | 只有第一个生效；其余 403 或 409，状态不变 | — |
 | F04-A19 | 通道会话产生一个事项 | 用户在 IM 里回复“批准” | 事项仍 `pending`；LISA 回复“请在 console 或宿主应用里处理” | — |
 | F04-A20 | LISA 插件钩子 `timeout_ms` 被故意设为 2 秒 | 触发一个需要确认的调用 | `gate pre` 收到 SIGTERM 后以 2 退出，工具调用被阻断 | — |
