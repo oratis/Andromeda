@@ -30,6 +30,17 @@ class TimeoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing timeout"):
             check(self.root)
 
+    def test_a_job_calling_a_reusable_workflow(self):
+        # It has no timeout (GitHub refuses one); one that has one is an
+        # error, and the job is left out of the result.
+        self.workflow.write_text("jobs:\n  rust:\n    timeout-minutes: 10\n"
+                                 "  acceptance:\n    uses: ./.github/workflows/acceptance.yml\n")
+        check(self.root)
+        self.workflow.write_text("jobs:\n  rust:\n    timeout-minutes: 10\n"
+                                 "  acceptance:\n    uses: ./.github/workflows/acceptance.yml\n    timeout-minutes: 5\n")
+        with self.assertRaisesRegex(ValueError, "cannot have timeout-minutes"):
+            check(self.root)
+
     def test_cap(self):
         self.workflow.write_text("jobs:\n  rust:\n    timeout-minutes: 91\n")
         with self.assertRaisesRegex(ValueError, "range"):

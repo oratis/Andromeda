@@ -83,6 +83,9 @@ fn code(code: Code) -> &'static str {
              the guest."
         }
         Code::NotFound => "No such object: check the id.",
+        Code::GenerationUnknown => {
+            "No such generation: it never existed, or was pruned. Nothing was changed."
+        }
         Code::AlreadyExists => "It already exists.",
         Code::RevisionConflict => {
             "It changed meanwhile (or is no longer pending): fetch it again and retry."
@@ -94,6 +97,18 @@ fn code(code: Code) -> &'static str {
         Code::ApprovalDigestMismatch => {
             "The item changed or was replaced since you looked at it: open it again and \
              confirm what it says now."
+        }
+        Code::NothingToRollBack => {
+            "Nothing to roll back: that generation is current, or has the same content."
+        }
+        Code::DriftPending => {
+            "Files were changed outside the change pipeline and are not adopted yet: \
+             andromedad adopts or reverts them first. Try again once the drift scan has run or \
+             the start's verification is done; see `andromeda doctor`."
+        }
+        Code::RecoveryPending => {
+            "Another activation is settling, or an earlier one was interrupted: try again \
+             shortly. If it persists, andromedad recovers it when it next starts."
         }
         Code::InvalidTask => "The task is not valid.",
         Code::InvalidChange => "The change did not pass validation.",
@@ -118,6 +133,10 @@ fn code(code: Code) -> &'static str {
         Code::LimitExceeded => {
             "A count limit was reached (sessions, pending items and the like): finish or \
              close some first."
+        }
+        Code::PackageFailed => {
+            "The package step failed, so nothing took effect; the message says which step. See \
+             `andromeda doctor`."
         }
         Code::SandboxUnavailable => {
             "No sandbox backend is available and degrading is not allowed: see `andromeda \
@@ -2025,6 +2044,26 @@ fn doctor(message: &DoctorMsg) -> String {
                                        audited can run"
             .to_owned(),
         DoctorMsg::Disk { free_bytes } => format!("{} free", super::bytes(*free_bytes)),
+        DoctorMsg::AdoptionNotHeld => "skill-text drift is not held from adoption".to_owned(),
+        DoctorMsg::AdoptionVerifying { since } => format!(
+            "drift adoption is held while the start verifies the generation in force (since \
+             {since})"
+        ),
+        DoctorMsg::AdoptionStuck { since } => format!(
+            "drift adoption has been held since {}, waiting for a start verification that will \
+             not come on its own (a drift generation sits on the one awaiting it): stop \
+             andromedad, then run sudo andromeda rescue rollback --to <G>, G being the \
+             generation of the latest drift.reverted record with held \"adoption\" (andromeda \
+             audit query --kind drift.reverted), or --last-good",
+            since.as_deref().unwrap_or("an unknown time")
+        ),
+        DoctorMsg::AdoptionFailedInForce => "drift adoption is held: a generation whose \
+                                             verification failed is in force (roll it back or \
+                                             approve a fix)"
+            .to_owned(),
+        DoctorMsg::AdoptionUnknown { code } => {
+            format!("drift adoption is held for a reason this CLI does not know: {code}")
+        }
         DoctorMsg::CliPath { path } => path.clone(),
         DoctorMsg::CliPathOther { path, expected } => {
             format!("{path}, not {expected}: check it is the installed version")
