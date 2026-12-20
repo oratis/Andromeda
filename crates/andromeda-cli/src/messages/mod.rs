@@ -2517,12 +2517,16 @@ pub(crate) enum DoctorMsg {
         current: u64,
     },
     /// `health.drift.escalated` with `unreverted > 0`: protected content
-    /// that could not be put back (a fail); `recorded`, the failures the
-    /// audit holds since then (paths, or a scan's code), newest first.
+    /// that could not be put back (a fail); `from`, where the audit lookup
+    /// and the command start; `recorded`, the most recent failures the audit
+    /// holds from there (paths, or a scan's code), newest first; `more`, when
+    /// that answer was cut short.
     DriftUnreverted {
         since: Option<String>,
+        from: Option<String>,
         count: u64,
         recorded: Vec<String>,
+        more: bool,
     },
     /// `health.drift.escalated` with nothing unreverted, or not said (T08
     /// §4.9); a count is `None` when andromedad does not report it.
@@ -6351,18 +6355,24 @@ mod tests {
             DoctorMsg::GenerationUnreported { current: 18 },
             DoctorMsg::DriftUnreverted {
                 since: Some("2026-12-13T10:00:00Z".into()),
+                from: Some("2026-12-13T09:59:30Z".into()),
                 count: 2,
                 recorded: names(&["mcp.json", "plugins/x/.mcp.json"]),
+                more: false,
             },
             DoctorMsg::DriftUnreverted {
                 since: Some("2026-12-13T10:00:00Z".into()),
+                from: Some("2026-12-13T09:59:30Z".into()),
                 count: 7,
                 recorded: names(&["a", "b", "c", "d", "e", "f", "g"]),
+                more: true,
             },
             DoctorMsg::DriftUnreverted {
                 since: None,
+                from: None,
                 count: 1,
                 recorded: Vec::new(),
+                more: false,
             },
             DoctorMsg::DriftEscalated {
                 since: Some("2026-12-13T10:00:00Z".into()),

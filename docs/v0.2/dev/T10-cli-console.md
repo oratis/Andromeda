@@ -435,7 +435,7 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 没有这个原因、且 `owner_isolation` 为 `nft`（数据包过滤，拒绝工具账户 `agent` 的一切连接）或 `landlock_port`（Landlock 的连接规则，只约束执行器启动的工具，消息里说明 `docker exec -u agent` 这类进程不在其内）时通过并点名机制与它覆盖的范围；应答里没有这个字段（Q3 之前的守护进程），或为 `none`、不认识的值而没有原因时为 skip，不当作挡住了（ADR 0007）。姿态里没有 `degraded` 列表时它与 `posture.personal_data` 失败；
 单元测试 `the_owner_port_passes_only_when_a_mechanism_closes_it`）
 （`daemon`、`api_version`、`identity`、`posture.boundary`、`posture.principal_separation`、`posture.sandbox`、`posture.egress`、`posture.limits`、`posture.resources`、`posture.personal_data`、`posture.harness`、`posture.lisa_web`、`posture.package_channel`、
-`sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`drift`、`drift.adoption`、`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。`drift` 与 `generation.current_verified` 按 F06 §3.1 的表（#372 的 `drift` 对象；`current_verified` 由 T04-16 给出），见下面 `generation` 与 `drift` 两段；两者都没有时（旧守护进程）`drift` 为 `skip`、`generation` 照旧。与上文不同或补充之处（含 #245 评审后）：
+`sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`drift`、`drift.adoption`、`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。`drift` 与 `generation.current_verified` 按 F06 §3.1 的表（#372 的 `drift` 对象；`current_verified` 由 T04-16 给出），见下面 `generation` 与 `drift` 两段；两者都没有时（旧守护进程）`drift` 为 `skip`、`generation` 为 `warn`（没报告验证状态，不当作通过）。与上文不同或补充之处（含 #245 评审后）：
 - **人读输出**：首行是版本行（`Andromeda <版本> · andromedad <版本> · API v2 · 状态卷 schema <n> · profile <p>`），之后是 T07 §4.10 的 6 行姿态块（T07-11，#296），
   再之后每项一行（`✔`、`!`、`✘`、`-` 加名称与说明，名称按最长的对齐），最后一行是各状态的计数，即上面的示例；名称不翻译，说明随 `--lang`。
 - **姿态**（T07 §4.10）：没有边界（`none`、`unknown`）、主体分离降级、`sandbox_backend` 为 `none`、出网不受控（`none`）、个人数据对工具可见（`personal_data_unhidden`）、
@@ -474,8 +474,9 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   单元测试 `an_unverified_generation_needs_a_person`、`a_generation_whose_verification_is_not_reported_warns`、
   `a_generation_whose_verification_has_the_wrong_type_warns`，`tests/doctor.rs` 的 `a_generation_that_failed_verification_fails`。
 - **`drift`**（T08 §4.9，#372 的 `drift` 对象）：`escalated` 且 `unreverted` > 0 → `fail`（协调方 2026-12-20：受保护的内容改了又还原不了，需要人）。
-  说明列出审计里自升级开始记录到的失败（`GET /v2/audit?kind=drift.reverted&since=<开始时间>` 里带 `failed` 的路径或扫描的错误码，最新在前、去重，
-  多于 5 个只列 5 个和余数；开始时间读不出、审计没提供或不可见时只给个数），给出 `andromeda audit query --kind drift.reverted --since <开始时间>`
+  说明列出审计里最近记录到的失败（`GET /v2/audit?kind=drift.reverted&since=<起点>&limit=200` 里带 `failed` 的路径或扫描的错误码，最新在前、去重，
+  多于 5 个只列 5 个和余数；起点是开始时间截到秒再往前一个扫描周期，因为升级的那一轮先写记录、后设开始时间；应答被截断时注明审计里可能还有更多；
+  开始时间读不出、审计没提供或不可见时只给个数；记录的是错误码时说明那是没能运行的扫描），给出 `andromeda audit query --kind drift.reverted --since <起点>`
   与两条出路：手工改回去（内核走不了的目录用 `sudo andromeda rescue fix-perms`），下一次扫描即解除；或经 `andromeda change propose --from <DIR> --title <TEXT>`
   收编并经批准。`escalated` 而 `unreverted` 为 0 或没报告 → `warn`，列出开始时间（解析后按秒）、没能还原或检查不了的处数与上一次扫描停下的处数
   （没报告的个数写“未知”），原因见 `andromedad` 的日志。没有升级时：`checked_at` 为 `null`（启动以来还没完成过扫描）、

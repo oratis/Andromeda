@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use andromeda_core::paths::{Executable, InstallLayout, Paths, install_layout};
+use chrono::Timelike as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -726,13 +727,33 @@ fn drift(drift: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
     // act, like `current_verified: false` (coordinator 2026-12-20,
     // extending #372). Unknown or none unreverted: a warning.
     if escalated && drift["unreverted"].as_u64().is_some_and(|n| n > 0) {
+        // The round that escalated audits its failures just before `since`
+        // is set (#381 re-review S1), so the lookup, and the command the
+        // message gives, start one scan period earlier, to the second.
+        let back = drift["interval_seconds"]
+            .as_u64()
+            .and_then(|seconds| i64::try_from(seconds).ok())
+            .unwrap_or(0);
+        let from = drift["since"]
+            .as_str()
+            .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
+            .map(|since| {
+                let since = since.with_timezone(&chrono::Utc);
+                let since = since.with_nanosecond(0).unwrap_or(since);
+                since
+                    .checked_sub_signed(chrono::Duration::seconds(back))
+                    .unwrap_or(since)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            });
         return check(
             "drift",
             Status::Fail,
             DoctorMsg::DriftUnreverted {
                 since: seconds(&drift["since"]),
+                from,
                 count: drift["unreverted"].as_u64().unwrap_or_default(),
                 recorded: Vec::new(),
+                more: false,
             },
         );
     }
@@ -777,22 +798,23 @@ fn drift(drift: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
 }
 
 /// The failed `drift` names what failed (coordinator 2026-12-20, #395):
-/// health only counts it, the audit keeps each failure, so the
-/// `drift.reverted` records with `failed` since the escalation started are
-/// read (a path, or the code of a scan that could not run), newest first.
-/// No readable `since`, or an audit not served or not visible: the count
-/// alone.
-fn name_unreverted(checks: &mut [Check], client: &Client, output: Output, since: &Value) {
-    let Some(DoctorMsg::DriftUnreverted { recorded, .. }) = checks
+/// health only counts it, the audit keeps each failure, so the most recent
+/// `drift.reverted` records with `failed` from the lookup's start are read
+/// (a path, or the code of a scan that could not run), newest first; when
+/// the answer is cut short (a page full, a `next` cursor, the scan limit),
+/// the message says the audit may hold more. No readable start, or an
+/// audit not served or not visible: the count alone.
+fn name_unreverted(checks: &mut [Check], client: &Client, output: Output) {
+    const LIMIT: usize = 200;
+    let Some(DoctorMsg::DriftUnreverted {
+        from: Some(from),
+        recorded,
+        more,
+        ..
+    }) = checks
         .iter_mut()
         .find(|c| c.name == "drift")
         .map(|c| &mut c.message)
-    else {
-        return;
-    };
-    let Some(since) = since
-        .as_str()
-        .filter(|since| chrono::DateTime::parse_from_rfc3339(since).is_ok())
     else {
         return;
     };
@@ -800,14 +822,18 @@ fn name_unreverted(checks: &mut [Check], client: &Client, output: Output, since:
         "/v2/audit",
         &[
             ("kind", Some("drift.reverted")),
-            ("since", Some(since)),
-            ("limit", Some("200")),
+            ("since", Some(from.as_str())),
+            ("limit", Some(&LIMIT.to_string())),
         ],
     );
     let Answer::Body(body) = ask(client, output, &path) else {
         return;
     };
-    for record in body["records"].as_array().into_iter().flatten() {
+    let records = body["records"].as_array().map_or(&[][..], Vec::as_slice);
+    *more = records.len() >= LIMIT
+        || body["next"]["before_seq"].is_u64()
+        || body["scanned_limit_hit"] == true;
+    for record in records {
         let data = &record["data"];
         if data.get("failed").is_none_or(Value::is_null) {
             continue;
@@ -1395,7 +1421,7 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
     checks.extend(from_health(&health));
-    name_unreverted(&mut checks, &client, output, &health["drift"]["since"]);
+    name_unreverted(&mut checks, &client, output);
     checks.push(drift_adoption(&health, chrono::Utc::now()));
     checks.extend(local_checks());
     let mut bodies = Map::new();
@@ -2021,8 +2047,11 @@ mod tests {
             unreverted.message,
             DoctorMsg::DriftUnreverted {
                 since: Some("2026-12-13T09:00:00Z".to_owned()),
+                // One scan period before the start, to the second.
+                from: Some("2026-12-13T08:59:30Z".to_owned()),
                 count: 2,
                 recorded: Vec::new(),
+                more: false,
             }
         );
         // Nothing unreverted (only a scan cut short), or not said: a warning.

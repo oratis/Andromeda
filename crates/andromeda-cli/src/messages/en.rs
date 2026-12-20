@@ -1891,32 +1891,40 @@ fn doctor(message: &DoctorMsg) -> String {
         ),
         DoctorMsg::DriftUnreverted {
             since,
+            from,
             count,
             recorded,
+            more,
         } => {
-            let shown = match recorded.len() {
+            let mut shown = match recorded.len() {
                 0 => String::new(),
-                n if n <= 5 => format!("; failures recorded since then: {}", recorded.join(", ")),
+                n if n <= 5 => format!(
+                    "; the most recent recorded failures: {}",
+                    recorded.join(", ")
+                ),
                 n => format!(
-                    "; failures recorded since then: {} and {} more",
+                    "; the most recent recorded failures: {} and {} more",
                     recorded[..5].join(", "),
                     n - 5
                 ),
             };
+            if *more && !recorded.is_empty() {
+                shown.push_str(" (the audit may hold more)");
+            }
             format!(
                 "drift handling escalated{}: {count} protected place(s) could not be put back or \
                  checked{shown}. A person must act. `andromeda audit query --kind \
-                 drift.reverted{}` lists them (the records with `failed`, and why). Put them back \
-                 by hand (a tree the kernel cannot walk: `sudo andromeda rescue fix-perms`) and \
-                 the next drift scan clears this, or adopt the change through `andromeda change \
-                 propose --from <DIR> --title <TEXT>` and its approval",
+                 drift.reverted{}` lists them (the records with `failed`, and why; a code rather \
+                 than a path is a scan that could not run, and andromedad's log says what it \
+                 needs). Put them back by hand (a tree the kernel cannot walk: `sudo andromeda \
+                 rescue fix-perms`) and the next drift scan clears this, or adopt the change \
+                 through `andromeda change propose --from <DIR> --title <TEXT>` and its approval",
                 since
                     .as_deref()
                     .map(|since| format!(" since {since}"))
                     .unwrap_or_default(),
-                since
-                    .as_deref()
-                    .map(|since| format!(" --since {since}"))
+                from.as_deref()
+                    .map(|from| format!(" --since {from}"))
                     .unwrap_or_default()
             )
         }

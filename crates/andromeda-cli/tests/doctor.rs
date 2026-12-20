@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::http::{StatusCode, header};
@@ -35,6 +36,30 @@ fn serve(routes: Vec<(&'static str, StatusCode, Value)>) -> Server {
     for (path, status, body) in routes {
         app = app.route(path, get(move || async move { v2(status, &body) }));
     }
+    listen(app)
+}
+
+/// [`serve`], also recording each request's path and query string.
+fn serve_recording(
+    routes: Vec<(&'static str, StatusCode, Value)>,
+) -> (Server, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut app = Router::new();
+    for (path, status, body) in routes {
+        let seen = Arc::clone(&seen);
+        app = app.route(
+            path,
+            get(move |uri: axum::http::Uri| async move {
+                seen.lock().unwrap().push(uri.to_string());
+                v2(status, &body)
+            }),
+        );
+    }
+    (listen(app), seen)
+}
+
+/// Serves `app` on a fresh socket, 404 for anything it does not route.
+fn listen(app: Router) -> Server {
     let app = app.fallback(|| async {
         v2(
             StatusCode::NOT_FOUND,
@@ -486,7 +511,7 @@ fn drift_that_could_not_be_put_back_fails() {
             {"seq": 6, "kind": "drift.reverted", "data": {"path": "mcp.json", "failed": "EACCES", "code": "io"}},
         ], "next": {}}),
     ));
-    let server = serve(routes.clone());
+    let (server, seen) = serve_recording(routes.clone());
     let path = bin();
     let output = doctor(&server.path, path.path(), &["doctor"]);
     assert_eq!(output.status.code(), Some(8));
@@ -497,14 +522,34 @@ fn drift_that_could_not_be_put_back_fails() {
         .unwrap_or_else(|| panic!("no failed drift in {stdout}"));
     assert!(line.contains("2 protected place(s)"), "{line}");
     assert!(
-        line.contains("failures recorded since then: mcp.json, system_skills_missing."),
+        line.contains("the most recent recorded failures: mcp.json, system_skills_missing."),
         "{line}"
     );
     assert!(!line.contains("SKILL.md"), "only failures: {line}");
+    assert!(!line.contains("may hold more"), "{line}");
+    // One scan period (30 s) before the start, to the second: the round
+    // that escalated audits its failures just before `since` is set.
     assert!(
-        line.contains("andromeda audit query --kind drift.reverted --since 2026-12-20T09:00:00Z"),
+        line.contains("andromeda audit query --kind drift.reverted --since 2026-12-20T08:59:30Z"),
         "{line}"
     );
+    let asked = seen.lock().unwrap().clone();
+    let audit: Vec<&String> = asked
+        .iter()
+        .filter(|uri| uri.starts_with("/v2/audit?"))
+        .collect();
+    assert_eq!(audit.len(), 1, "{asked:?}");
+    for part in [
+        "kind=drift.reverted",
+        "since=2026-12-20T08%3A59%3A30Z",
+        "limit=200",
+    ] {
+        assert!(
+            audit[0].split(['?', '&']).any(|p| p == part),
+            "{part} in {}",
+            audit[0]
+        );
+    }
     assert!(line.contains("rescue fix-perms"), "{line}");
     assert!(line.contains("andromeda change propose --from"), "{line}");
     let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
@@ -527,6 +572,64 @@ fn drift_that_could_not_be_put_back_fails() {
         "{}",
         text(&output.stdout)
     );
+}
+
+/// The audit's strings are daemon text too: sanitized (#381 re-review S4).
+/// A cut-short answer says the audit may hold more; one that cannot be
+/// read (403, 404) leaves the count alone, still a failure.
+#[test]
+fn drift_failure_names_are_sanitized_and_fall_back_to_the_count() {
+    let mut routes = complete();
+    routes[0].2["drift"] = json!({"escalated": true, "since": "2026-12-20T09:00:00Z",
+        "unreverted": 2, "truncated": 0, "checked_at": chrono::Utc::now().to_rfc3339(),
+        "interval_seconds": 30, "adoption_held": null, "adoption_held_since": null});
+    let path = bin();
+    let line_of = |stdout: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with("✘ drift "))
+            .unwrap_or_else(|| panic!("no failed drift in {stdout}"))
+            .to_owned()
+    };
+
+    let mut hostile = routes.clone();
+    hostile.push((
+        "/v2/audit",
+        StatusCode::OK,
+        json!({"records": [
+            {"seq": 2, "kind": "drift.reverted", "data": {"path": "x\u{1b}[2Jy", "failed": "e"}},
+            {"seq": 1, "kind": "drift.reverted", "data": {"failed": "e", "code": "c\u{202e}d"}},
+        ], "next": {"before_seq": 1}}),
+    ));
+    let server = serve(hostile);
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    assert!(
+        !stdout.contains('\u{1b}') && !stdout.contains('\u{202e}'),
+        "{stdout:?}"
+    );
+    let line = line_of(&stdout);
+    assert!(line.contains("x\\x1b[2Jy"), "{line}");
+    assert!(line.contains("(the audit may hold more)"), "{line}");
+
+    for status in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
+        let mut unreadable = routes.clone();
+        unreadable.push((
+            "/v2/audit",
+            status,
+            json!({"error": "forbidden", "message": "not for this principal"}),
+        ));
+        let server = serve(unreadable);
+        let output = doctor(&server.path, path.path(), &["doctor"]);
+        assert_eq!(output.status.code(), Some(8), "{status}");
+        let line = line_of(&text(&output.stdout));
+        assert!(
+            line.contains("2 protected place(s) could not be put back or checked."),
+            "{line}"
+        );
+        assert!(!line.contains("recorded failures"), "{line}");
+    }
 }
 
 /// #245 review: a 401 from /v2/health is the caller's identity, explained

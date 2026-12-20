@@ -1631,23 +1631,27 @@ fn doctor(message: &DoctorMsg) -> String {
         }
         DoctorMsg::DriftUnreverted {
             since,
+            from,
             count,
             recorded,
+            more,
         } => {
-            let shown = match recorded.len() {
+            let mut shown = match recorded.len() {
                 0 => String::new(),
-                n if n <= 5 => format!("；此后记录到的失败：{}", recorded.join("、")),
-                n => format!("；此后记录到的失败：{} 等 {n} 处", recorded[..5].join("、")),
+                n if n <= 5 => format!("；最近记录到的失败：{}", recorded.join("、")),
+                n => format!("；最近记录到的失败：{} 等 {n} 处", recorded[..5].join("、")),
             };
+            if *more && !recorded.is_empty() {
+                shown.push_str("（审计里可能还有更多）");
+            }
             format!(
-                "漂移处理已升级{}：{count} 处受保护的内容没能还原或检查不了{shown}。需要人处理：`andromeda audit query --kind drift.reverted{}` 列出它们（带 `failed` 的记录与原因）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准",
+                "漂移处理已升级{}：{count} 处受保护的内容没能还原或检查不了{shown}。需要人处理：`andromeda audit query --kind drift.reverted{}` 列出它们（带 `failed` 的记录与原因；记录的是错误码而不是路径时，是一次没能运行的扫描，需要什么见 andromedad 的日志）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准",
                 since
                     .as_deref()
                     .map(|since| format!("（自 {since} 起）"))
                     .unwrap_or_default(),
-                since
-                    .as_deref()
-                    .map(|since| format!(" --since {since}"))
+                from.as_deref()
+                    .map(|from| format!(" --since {from}"))
                     .unwrap_or_default()
             )
         }
