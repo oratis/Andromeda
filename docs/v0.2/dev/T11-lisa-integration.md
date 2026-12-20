@@ -319,14 +319,73 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 
 | 档位 | 正则 | 用途 |
 |---|---|---|
-| `minimal`（M1 缺省） | `^(bash\|task\|mcp\|run_checks\|redeploy\|dispatch_agent\|run_on_plan\|compare_agents\|signal_agent\|scheduled_dispatch\|github\|github_link\|pr_status\|repo_digest\|review_diff\|npm_info\|mcp__.+)$` | 只挂 LISA Web 对话里本来就要逐次批准的工具（F8），不新增点击 |
+| `minimal`（M1 缺省） | `^(bash\|web_fetch\|kb_ingest\|watch_create\|task\|mcp\|run_checks\|redeploy\|dispatch_agent\|run_on_plan\|compare_agents\|signal_agent\|scheduled_dispatch\|github\|github_link\|pr_status\|repo_digest\|review_diff\|npm_info\|mcp__.+)$` | 只挂 LISA Web 对话里本来就要逐次批准的工具（F8），不新增点击；`web_fetch`、`kb_ingest`、`watch_create` 挂上只为拒绝它们（发布清单第 52 项，§4.4.3）；代价是 Web 对话里每次调用先弹 LISA 的批准（F8），允许后才被拒绝 |
 | `full` | `.*` | L1 落地后（宿主钩子不再触发对话保护）或只用 CLI 的部署 |
 
-#### 4.4.3 为什么 M1 不挂写文件与 `web_fetch`
+#### 4.4.3 为什么 M1 不挂写文件；`web_fetch` 挂上只为拒绝
 
-挂上它们会让 Web 对话里每次写文件、每次抓网页都弹 LISA 界面的批准（F8）。M1 的代价与兜底：
-写文件由 LISA 沙箱（进程内）与 DAC 约束（§4.9），不逐次审计；`web_fetch` 的出网由 T06 对 `lisa` 的出网控制强制，
-污点从 Warden 的 `tainted.json` 导入（§4.10）。白名单外的 `web_fetch` 在 M1 直接连接失败，没有“询问”流程。
+挂上写文件会让 Web 对话里每次写文件都弹 LISA 界面的批准（F8）。M1 的代价与兜底：写文件由 LISA 沙箱（进程内）与 DAC 约束（§4.9），
+不逐次审计，污点从 Warden 的 `tainted.json` 导入（§4.10）。`web_fetch` 原本也因此不挂；v0.2.0 起它与同一条抓取路径上的工具
+挂上只为拒绝（下面的已知限制）。代价：Web 对话里挂了钩子的工具都先弹 LISA 界面的批准（F8；`hostHookTools`，批准在钩子之前），
+所以每次调用都先要人点一次；允许后 gate 拒绝并提示改用 `curl`，拒绝批准时模型只看到 LISA 的拒绝，看不到这句提示（`andromeda_exec` 描述末尾的提示仍在）。
+
+**已知限制（v0.2.0，发布清单第 52 项，协调方 2026-12-20）：gate 拒绝 LISA 自己的抓取工具**：`web_fetch`、`kb_ingest`（`src/kb/ingest/index.ts:83`）
+与 `watch_create`（建的 web/RSS watcher 在后台抓取，`src/tasks/watchers.ts:95`；邮件一类的 watcher 也一并没有了）。
+两种钩子档位都挂上它们（§4.4.2），gate 不论 URL 一律本地拒绝，代码 `deny_rule: lisa_unproxied_fetch`，理由写明等上游 L13
+（`gate/translate.rs` 的 `unproxied_fetch_tools_are_refused_whatever_the_url`；`tests/gate.rs` 的
+`unproxied_fetch_tools_are_refused_before_the_kernel_is_asked`）。不丢功能：按名字的 URL 本来就抓不了（见下）。
+本地拒绝与 `lisa_unconfined_spawn` 一样不进审计（§4.6 的“M1 拒绝的实现”：内核以 `deny_rule` 拒绝并审计要等 T02 的 `[[deny_tool]]`，§12 第 11 条）。
+- **为什么要拒绝**：LISA 0.34.0 的 `fetchFollowingSafeRedirects`（`src/tools/web_fetch.ts:243-288`）每一跳先自己解析域名
+  （SSRF 防护，`resolvePublicAddresses`，`:205-213`，在 `:255` 调用），再用钉住解析地址的 undici `Agent` 连接（`fetchPinned`，`:440-460`），
+  盖过 `src/proxy-bootstrap.ts:73` 装的全局 `ProxyAgent`，所以从不经 T05 §4.5.4 给的 `HTTPS_PROXY`（§12 第 13 条）。
+  没有配置项或环境变量能改变这一点，也没有能单独关掉一个工具的设置：本地 edition 无条件注册不带选项的 `createWebFetchTool()`
+  （`src/tools/web_fetch.ts:72`、`src/tools/registry.ts:89`），`LISA_DISABLED_TOOLS` 属 L2，未落地（§5 的 L2 一行），Warden 没有 deny。
+  - **按名字的 URL 在所有档位都失败**。没有包过滤时，LISA 的 seccomp 档位不给 UDP（`gateway_only` 的 `deny_dgram_raw`，T06 §4.9.2），
+    解析以 `EAI_AGAIN` 失败。有包过滤时，DNS 规则只针对 tool 账户（T06 §4.9.4 的“harness 不变”），回环上的解析器对 LISA 照常可用，
+    名字可能解析得出来；但 LISA 的账户只能往回环发包（`spawner/pf.rs`，自检对 harness 身份的 `egress` 检查按效果确认），随后的直连被拒。
+  - **IP 字面量的 URL 不一样**：它不解析（`:210-212`），LISA 自己的 `isBlockedIp` 只拒回环、私有等地址，然后直连。
+    有包过滤时这条直连被拒。没有包过滤时，LISA 自己的出网只是 partial / cooperative（T06 §4.9.2）：有 Landlock（ABI ≥ 4）时只限端口 7780、
+    地址不限，只有 seccomp 时任何 TCP 端口都行；这条直连绕过 harness 代理、它的实时名单与 `deny_host`。重定向也由它自己跟随，
+    所以 gate 只看第一个 URL 按出网规则放行没有用：允许的主机可以把它重定向到 `http://<任意 IP>:7780/`。这是拒绝而不是按出网规则判定的原因。
+- **没有包过滤时仍有的残余**：钩子只在 CLI 与 Web 对话的轮次里触发（F3），下面这些路径上模型选的 URL 仍可能不经钩子被抓取，
+  IP 字面量的那种照上面直连（有包过滤时一样被拒）：
+  - `task` 子代理：Warden 询问一次后放行（映射用例 `task`），`explore` 类型拿到含 `web_fetch` 的只读工具集，其他类型拿到全部工具
+    （`src/tools/task.ts:74`），子代理里的调用不触发钩子；
+  - desire 心跳：`autonomousSubset` 保留 `web_fetch`（`src/tools/registry.ts:176-200`），定时的 desire review 最多抓两次，
+    对话里种下的 desire 之后由它去抓；`kb_ingest` 在这里只限 feeds.json 的名单。它只在运维人员经变更加了 `lisa_heartbeat` 定时项时运行
+    （`andromeda-daemon` 的 `scheduler.rs`），出厂没有这样的定时项。idle 的 dream 不运行：Andromeda 以 `--no-idle` 启动 LISA
+    （`integrations/lisa/src/launch.rs`；`src/web/server.ts:1860` 只在 `idleMinutes` 大于 0 时起它）；
+  - 任务引擎的运行：`task_create`、`task_update` 不挂钩子，任务运行时的调用不触发钩子；
+  - 子代理里的 `watch_create`：子代理不触发钩子，它起草的 watcher 经人启用后在后台抓取，同样不经代理；
+  - KB 订阅源的每日简报（`feeds.json`）：后台抓取，不是工具调用（#489 复审对发布包的阅读）；
+  - 连接器：GitHub、Google、飞书、workspace、Notion、Slack、Linear、Drive，以及远程 HTTP MCP，按 #489 评审与复审对发布包的阅读，
+    直接用同一套钉住地址的传输与解析；所以 v0.2.0 里 manifest 配置的 HTTP MCP 服务器按名字同样连不上；
+  - gate 的失败放行一例：被 SIGKILL 或 OOM 杀死时 LISA 记为 0，即放行（§4.8.3）；
+  - 定时反思（`serve --web` 在 `policy.reflection = "scheduled"` 时的定时器，`src/web/server.ts:1987` 起）**尚未核对**：
+    它若调用工具，那些调用同样不经钩子。核对它要读 LISA 的 `src/reflect.ts` 与 `src/runtime-policy.ts`，等用户同意（协调方 2026-12-20）；
+    没有它会去抓取的证据之前不加 `--no-reflect`。
+  不拒绝 `task`、`task_create`、`task_update`：丢掉子代理与任务的代价太大，而这些残余只在没有包过滤时存在（协调方 2026-12-20）。
+  `task` 的询问文字是 LISA（Warden）的，不是 Andromeda 生成的，所以没有在那里加说明。处理不可信内容的部署应给容器 `CAP_NET_ADMIN`
+  （有包过滤）；`doctor` 的 `posture.egress` 在 cooperative 时就这样说。
+- **远程 HTTP MCP 也是 v0.2.0 的已知限制**（协调方 2026-12-20）：LISA 的 HTTP MCP 客户端与连接器（Notion、Slack、Linear、Drive 等）走同一条
+  钉住地址的抓取路径，按名字给出的服务器在任何档位都连不上。没有 F 文档的验收条件或本文的承诺要求它在 v0.2.0 可用：Andromeda 只把
+  `entry.type = "command"` 的工具暴露给 LISA（`andromeda-harness` 的 `tool_call.rs`、`tool_exec.rs`），T08 的 `mcp_http` 工具只做清单校验；
+  `mcp.json` 里的服务器只能经批准的变更加入，T11-15 的 `mcp wrap` 还没有。替代：首选 `andromeda_exec`；stdio 的 MCP 服务器也连得上，但没有 `mcp wrap` 时它以 `lisa` 身份、在执行器之外运行，能读写 LISA_HOME，只该加可信的服务器。
+  `doctor` 暂不就此告警：`GET /v2/harness` 只给服务器的名字，不给传输与地址（v0.2.x）。之后：L13 的开关同样覆盖 LISA 的 MCP 客户端传输，
+  或由 Andromeda 提供 HTTP 桥（与 T11-15 的 `mcp wrap` 一起，协调方记录的 v0.2.x 项）。
+- **替代**：在执行器里用 `curl`（经 `andromeda_exec` 或 `bash`；走 exec-* 代理，域名由代理解析），照常按白名单与审批。
+  `web_search` 默认 `egress: "ambient"`（`src/tools/web_search.ts:75-79`），走全局代理，但只在代理放行 `html.duckduckgo.com` 时可用。
+  它不在出厂的 `[[egress]]` 里（也不加进去），而 LISA 自己的流量只能到 manifest 的主机、非 personal 姿态下（且模板不对 `@egress` 询问时）
+  代际的 `[[egress]]`，以及审批授权（`harness_egress_hosts`；`minimal` 档的钩子不挂 `web_search`，不会因它产生授权）。
+  所以运维人员经一次批准过的出网变更放行这个主机（姿态不是 personal）之后它才可用。没有一次经 harness 代理成功的运行记录。
+- **不做的事**：不为此给 LISA 档开放名字解析（不开 UDP、DNS，不加解析桩，不改 seccomp 或 Landlock）。
+- **告诉模型**：拒绝的理由本身就告诉模型改用 `curl`；`initialize` 的 `instructions` 到不了模型（LISA 的 MCP 客户端只取工具，T09 §3），
+  所以另在 `andromeda_exec` 描述的末尾提一句（LISA 加上 `[mcp:andromeda]` 前缀原样转给模型，T09 §3；描述见 T09 §4.5.3），不写版本号；
+  不改 LISA 的提示词。发布说明的“Known limitations”同样写明。
+- **之后（v0.2.x，协调方记录）**：L2（`LISA_DISABLED_TOOLS`）落地后在全局关掉 `web_fetch`，子代理与自主运行也一并覆盖，直到 L13；
+  上游 L13（底稿，**未发布**，[addenda.md](../../../integrations/lisa/upstream/addenda.md)）落地后改为按出网规则判定；
+  L13 的开关只在 Andromeda 签发 harness-* 凭据时设置（与 `HTTPS_PROXY` 一起，T05 §4.5.4），它断言代理在解析后检查地址；
+  先补验收用例再解除此限制：允许的主机经 harness 代理成功；`deny_host` 目标被拒；解析到私有或元数据地址的名字被拒。
 
 #### 4.4.4 `.mcp.json`
 
@@ -516,10 +575,10 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 | `grep` | `Inspect{path: target}` | read | — | — | 垫片直接以 `lisa` 运行（§4.8） |
 | `write`、`edit` | `WriteFile{path}` | write | — | — | |
 | `apply_patch` | 每个 patch：`create`/`update` → `WriteFile`，`delete` → `DeleteFile`；超过 16 个 → 由 T02 拒绝 | write；含 delete 为 delete | — | — | |
-| `web_fetch` | `NetworkRequest{host, port}`（URL 显式端口，否则 null） | read（出网） | `web` | — | |
+| `web_fetch` | v0.2.0：拒绝（`deny_rule: lisa_unproxied_fetch`）；L13 之后 `NetworkRequest{host, port}`（URL 显式端口，否则按 scheme 填默认端口：http 80、https 443，与出网代理和策略用同一个 `andromeda_core::default_port`，#492） | read（出网） | `web` | ✔ | 发布清单第 52 项，§4.4.3 |
 | `web_search` | `NetworkRequest{host:"html.duckduckgo.com", port:443}`（`src/tools/web_search.ts:25`） | read（固定出网） | `web` | — | |
-| `kb_ingest` | `NetworkRequest{host}` | self（出网） | `web` | — | |
-| `takoapi` | `discover` → `NetworkRequest{host:"takoapi.com",port:443}`；其余 → 同上 | read / network | `unknown` | — | 未设 `TAKO_KEY`，实际不可用 |
+| `kb_ingest` | v0.2.0：拒绝（`deny_rule: lisa_unproxied_fetch`）；L13 之后 `NetworkRequest{host, port}`（端口同 `web_fetch`） | self（出网） | `web` | ✔ | 发布清单第 52 项，§4.4.3 |
+| `takoapi` | `discover` 与 `call` → `NetworkRequest{host:"takoapi.com",port:443}`（`call` 经 `https://takoapi.com` 按 scheme 得到 443） | read / network | `unknown` | — | 未设 `TAKO_KEY`，实际不可用 |
 | `task` | `Reason` | exec | `unknown`（reference `subagent`） | ✔ | 同时为子代理兜底会话做准备（§4.7） |
 | `github` | `ExternalCall{service:"github", operation: Warden 的六个只读动作（`issue_list`、`issue_view`、`pr_view`、`run_list`、`run_view`、`release_list`）? "read" : "publish"}`，未知动作也是 `publish` | read / publish | `repository` | ✔ | M1 拒绝（原生 spawn `gh`，F11） |
 | `pr_status`、`review_diff`、`repo_digest`、`github_link`、`npm_info` | `Execute{program: git/gh/npm, …}`（按工具源码中的固定 argv 重建） | read | `pr_status`、`review_diff{pr}` 为 `repository`；`npm_info` 为 `web` | ✔ | M1 拒绝（F11） |
@@ -530,13 +589,15 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 | `memory`、`skill_manage` | 读动作 → `Reason`；其余 → `Reason` | read / self | — | — | 写 LISA_HOME，由 DAC 与 §4.12 约束 |
 | `soul_patch`、`soul_journal`、`soul_feel`、`soul_object`、`desire_progress_log`、`desire_revise`、`desire_close`、`set_mood`、`room_decorate`、`kb_add`、`kb_write`、`task_cancel`、`speak` | `Reason` | self | — | — | |
 | `memory_search`、`soul_read`、`soul_history`、`soul_diff`、`kb_search`、`kb_read`、`kb_list`、`kb_links`、`task_list`、`list_agents`、`advise_now`、`provenance` | `Reason` | read | — | — | 无路径的读类工具 |
-| `social_compose`、`task_create`、`task_update`、`watch_create` | `Reason` | draft | — | — | |
+| `social_compose`、`task_create`、`task_update` | `Reason` | draft | — | — | |
+| `watch_create` | v0.2.0：拒绝（`deny_rule: lisa_unproxied_fetch`）；L13 之后 `Reason` | draft | — | ✔ | 后台抓取不经代理也不经钩子，发布清单第 52 项，§4.4.3 |
 | `transcribe` | `ReadFile{audio_path}`（LISA 还会把文件上传给 OpenAI Whisper，翻译里没有这一项；不注册，所以今天没有影响） | read | `file` | — | 未注册 |
 | `mcp__andromeda__*` | 见 T09 §4.5 | write（未知工具） | — | ✔ | |
 | `mcp__<其他>__<t>` | `ExternalCall{service:"mcp.<server>", operation: Warden 对该工具的类别}` | 由名称推断（`classify.ts:842-891`） | `third_party_mcp` | ✔ | |
 | 未知工具 | `ExternalCall{service:"lisa.<工具名>", operation: Warden 对该名称的类别}` | 由名称推断，推断不出为 write | `unknown` | 视档位 | 升级检查（§6）要求每个内置工具在本表有行 |
 
 M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12），内核以 `deny_rule` 拒绝并审计；T02 落地前 gate 本地拒绝，文案同 DENIED，代码 `deny_rule: lisa_unconfined_spawn`。
+`m1 = "unproxied"` 的三个抓取工具（发布清单第 52 项，§4.4.3）同样本地拒绝，代码 `deny_rule: lisa_unproxied_fetch`；`[[deny_tool]]` 落地后同样移到内核。
 `tool-map.toml` 是本表的机器可读版本；gate 的翻译函数与一致性测试（§8）都从它生成用例。
 
 现状（T11-7，[`tool-map.toml`](../../../integrations/lisa/tool-map.toml)、[`gate/translate.rs`](../../../crates/andromeda-cli/src/gate/translate.rs)）：每行给 `names`、`translate`（翻译器种类）、
@@ -1109,7 +1170,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 10 | T08 §4.8 | 重载表按本文结论改：`Tool`（经 MCP 暴露）需重启 `lisa`（客户端不处理 `list_changed`，F7）；`Channel` 只重启对应通道服务；`Schedule`（`heartbeat.json`）不重启；`Hook`、`LisaConfig` 重启 `lisa` |
 | 11 | T02 | `builtin.toml` 增加 `[[deny_tool]]`（Ring 0，Ring 1 可追加），出厂含 `lisa_unconfined_spawn`；增加 harness 对 `${lisa_home}` 受保护文件的只拒写规则；§4.13 的 `read` 类可映射到 `Reason`；`policy-mapping.toml` 的 `bash` 用例改为 `input = {command = "cargo test"}`、新增 `context.cwd`、`limits` 中未请求的维度为 null、`network` 为 `allowlist`。**后两项已随 T02-12（#344）做好**：见 [`tests/policy-mapping.toml`](../../../tests/policy-mapping.toml) 与 T02 §4.13 现状（`read` 可映射到 `Reason`、`Execute`、`NetworkRequest`）；`[[deny_tool]]` 与受保护文件的拒写未做 |
 | 12 | T05 §4.7 | A 模式另接受 `X-Lisa-Session`（加 `X-Lisa-Parent-Session`、`X-Lisa-Purpose`），按会话 `client_ref` 解析：多会话的 `serve --web` 不知道 Andromeda 的 `SessionId`，只能发 LISA 自己的对话 ID；`X-Andromeda-Session` 的直接形式留给单会话进程（L8 接口 a） |
-| 13 | T05 §4.5.4 与 T06 | ~~**冲突**：T05 要求 LISA 环境不含任何代理变量，而 T06 若对 `lisa` 只能做协作式出网控制，就需要代理变量让 `web_fetch` 走代理~~ **已决定**（协调方 2026-12-13，选项 a）：LISA 的环境可以带 `HTTPS_PROXY`、`HTTP_PROXY`（T06 的 harness-* 凭据，`127.0.0.1:7780`），`NO_PROXY=127.0.0.1,localhost,::1` 必须同在，`ALL_PROXY` 与小写形式仍不设；只有签发了 harness-* 凭据时才设，见 T05 §4.5.4 |
+| 13 | T05 §4.5.4 与 T06 | ~~**冲突**：T05 要求 LISA 环境不含任何代理变量，而 T06 若对 `lisa` 只能做协作式出网控制，就需要代理变量让 `web_fetch` 走代理~~ **已决定**（协调方 2026-12-13，选项 a）：LISA 的环境可以带 `HTTPS_PROXY`、`HTTP_PROXY`（T06 的 harness-* 凭据，`127.0.0.1:7780`），`NO_PROXY=127.0.0.1,localhost,::1` 必须同在，`ALL_PROXY` 与小写形式仍不设；只有签发了 harness-* 凭据时才设，见 T05 §4.5.4。注（2026-12-20，发布清单第 52 项）：LISA 0.34.0 只有 `web_search` 等走全局 fetch 的调用用到这些变量；`web_fetch`、`kb_ingest` 与 web/RSS watcher 自己解析并钉住地址连接，不经代理，v0.2.0 里 gate 拒绝它们，见 §4.4.3 |
 | 14 | T05 | 网关令牌按 `sock_diag` 取得的对端 UID 绑定主体（LISA 的 `read /proc/self/environ` 可把令牌读进模型上下文，§4.9）；保留密钥名 `lisa_web_token`；§4.5.3 的待核实项已核：`@` 别名在本地 edition 不影响功能，只影响 LISA 自己的费用估算（F25） |
 | 15 | T01 §4.7 | `SessionOrigin::Task` 允许外部引用（如 `{task: Option<TaskId>, external: Option<String>}`），用于 LISA 任务与日程提示 |
 | 16 | 02 §6.4 | 上游改动编号定为：L8 模型请求带会话归属（T05 提出）、L9 钩子覆盖与失败即拒绝（含不用登录 shell）、L10 插件技能与 MCP 热更新；L1、L4 的验收条件并入 T13 的 LD1–LD3 |

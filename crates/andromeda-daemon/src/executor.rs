@@ -547,6 +547,7 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         control_socket: parts.config.control_socket(paths),
         tool_account: parts.config.accounts.tool.clone(),
         tool_home: tool_home(paths),
+        tool_uid: Some(parts.accounts.tool),
         kernel_uid: parts.accounts.kernel,
         egress: parts.egress,
         tools: Some(Arc::new(KernelTools::new(paths.clone()))),
