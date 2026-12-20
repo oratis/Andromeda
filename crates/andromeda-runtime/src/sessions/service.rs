@@ -4764,6 +4764,7 @@ impl SessionService {
                     provider: Some(provider.clone()),
                     model: Some(model.to_owned()),
                     usage: reserve,
+                    unpriced: false,
                 },
                 now,
             )
@@ -4854,6 +4855,7 @@ impl SessionService {
                 provider: None,
                 model: None,
                 usage: reserve,
+                unpriced: false,
             },
             now,
         )

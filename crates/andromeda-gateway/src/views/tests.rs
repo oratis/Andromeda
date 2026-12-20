@@ -215,12 +215,15 @@ impl GatewayAudit for NoAudit {
 }
 
 /// A ledger with fixed rows and a day's total.
+#[allow(clippy::struct_excessive_bools)] // one flag per independent fault or gap
 #[derive(Default)]
 struct Rows {
     asked: Mutex<Vec<UsageQuery>>,
     broken: bool,
     /// Answer one total fewer than asked.
     short: bool,
+    /// Rows from a ledger that does not record unpriced requests.
+    no_unpriced: bool,
     /// Record no sessions ([`UsageLedger::records_sessions`]).
     no_sessions: bool,
 }
@@ -260,12 +263,15 @@ impl UsageLedger for Rows {
                 tokens_in: 1_800_000,
                 tokens_out: 92_000,
                 cost_usd_micros: 5,
+                unpriced_requests: (!self.no_unpriced).then_some(0),
                 ..UsageRow::default()
             },
+            // Every request booked without a price.
             UsageRow {
                 key: [("provider".to_owned(), "openai".to_owned())].into(),
                 requests: 14,
                 failed: Some(14),
+                unpriced_requests: (!self.no_unpriced).then_some(14),
                 ..UsageRow::default()
             },
         ])
@@ -315,7 +321,7 @@ fn the_usage_view_reports_rows_totals_and_budgets() {
     assert_eq!(
         view["totals"],
         json!({"requests": 212, "failed": null, "tokens_in": 1_800_000, "tokens_out": 92_000,
-               "cost_usd_micros": null})
+               "cost_usd_micros": null, "unpriced_requests": 14, "partial": true})
     );
     let day = &view["budgets"][0];
     assert_eq!(day["scope"], "day");
@@ -361,7 +367,31 @@ fn the_usage_view_reports_rows_totals_and_budgets() {
     .0;
     let view = usage(&metering, &priced, None, Principal::Operator, now()).unwrap();
     assert_eq!(view["rows"][0]["cost_usd_micros"], 5);
+    assert_eq!(view["rows"][0]["partial"], false, "every request priced");
+    // Every request unpriced: no cost known, never $0 (ADR 0007).
+    assert_eq!(view["rows"][1]["cost_usd_micros"], Value::Null);
+    assert_eq!(view["rows"][1]["unpriced_requests"], 14);
+    assert_eq!(
+        view["rows"][1]["partial"], true,
+        "the cost covers none of them"
+    );
+    // The total leaves 14 requests out: a lower bound, said so.
     assert_eq!(view["totals"]["cost_usd_micros"], 5);
+    assert_eq!(view["totals"]["unpriced_requests"], 14);
+    assert_eq!(view["totals"]["partial"], true);
+
+    // A ledger that does not record it: unknown, so the cost is not
+    // confirmed complete.
+    let unknown = self::metering(Arc::new(Rows {
+        no_unpriced: true,
+        ..Rows::default()
+    }));
+    let view = usage(&unknown, &priced, None, Principal::Operator, now()).unwrap();
+    assert_eq!(view["rows"][0]["unpriced_requests"], Value::Null);
+    assert_eq!(view["rows"][0]["cost_usd_micros"], 5);
+    assert_eq!(view["rows"][0]["partial"], true);
+    assert_eq!(view["totals"]["unpriced_requests"], Value::Null);
+    assert_eq!(view["totals"]["partial"], true);
 }
 
 /// §4.11.4: bad parameters are 400; sessions are for the operator and
