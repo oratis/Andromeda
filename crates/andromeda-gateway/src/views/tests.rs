@@ -215,6 +215,7 @@ impl GatewayAudit for NoAudit {
 }
 
 /// A ledger with fixed rows and a day's total.
+#[allow(clippy::struct_excessive_bools)] // one flag per independent fault or gap
 #[derive(Default)]
 struct Rows {
     asked: Mutex<Vec<UsageQuery>>,
