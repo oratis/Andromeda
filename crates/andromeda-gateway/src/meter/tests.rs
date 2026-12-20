@@ -802,6 +802,14 @@ async fn unpriced_models_are_refused_under_a_cost_budget() {
             .status,
         200
     );
+    // The ledger is told which requests had no price (§4.11.4's
+    // `unpriced_requests`): the priced one is not, the allowed one is, and
+    // its cost 0 is no cost known.
+    let records = rig.ledger.records();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert!(!records[0].unpriced, "priced");
+    assert!(records[1].unpriced, "unpriced = \"allow\"");
+    assert_eq!(records[1].usage.cost_usd_micros, 0);
 }
 
 /// G11 without a session: the routes' whitelist (routes ∪ fallback ∪

@@ -103,7 +103,8 @@ tokens_out = 1000000
 
 规则：每个段都 `deny_unknown_fields`；只接受上表“可用维度”列出的键，写了 `uses`、`wall_seconds` 等键是校验错误
 （机器级的执行与出网合计 v0.2 不做）；省略的维度不限；值为 0 表示该维度完全禁止（例如 `requests = 0` 即停用全部模型调用）；
-设了 `cost_usd_micros` 而价格表未启用时，T08 校验给出警告 `cost_budget_without_pricing`，该维度不执行。
+设了 `cost_usd_micros` 而价格表未启用时，T08 校验给出警告 `cost_budget_without_pricing`：金额无从计算，所以该作用域里的调用一律被拒绝（`unpriced_model`）；
+设了 `[pricing] unpriced = "allow"` 时才放行，那时金额维度不约束它们，只有 token 与请求数约束（T05 §4.8.3）。
 
 会话预算在策略文件里，示例与完整默认表见 T02 §4.5：
 
@@ -303,7 +304,7 @@ LISA                    网关（T05）                         账本（T03） 
 | 服务商没返回用量 | `usage` 的“估算”列非零 | 按保守估计记账（偏多） |
 | 账本写入失败（磁盘满） | LISA 收到 500 `internal_error` | 网关拒绝新请求，宁可不可用也不漏计（T05 §4.8.4） |
 | `[budget]` 写错（未知键、负数、不可用的维度） | 变更被拒：`manifest_invalid`，指出哪一行 | T08 V5 |
-| 设了金额上限但价格表未启用 | 变更给出警告 `cost_budget_without_pricing` | 金额维度不执行 |
+| 设了金额上限但价格表未启用 | 变更给出警告 `cost_budget_without_pricing` | 该作用域里的调用一律被拒绝（`unpriced_model`）；`unpriced = "allow"` 时放行且金额维度不约束 |
 | 某个值为 0 | 该维度的请求全部被拒，消息里写明上限为 0 | 正常行为，可用作临时停用模型调用 |
 | 预算用尽期间想做救援 | 不受影响 | 控制接口、`rescue`、`doctor` 都不经网关 |
 | 紧急停止 | 网关返回 `stopped` 而不是 `budget_exhausted` | 停止优先（T05 G3 在 G12 之前） |

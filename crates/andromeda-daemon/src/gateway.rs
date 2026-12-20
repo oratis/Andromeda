@@ -301,6 +301,7 @@ impl UsageLedger for KernelLedger {
             provider: Some(record.provider),
             model: record.model,
             usage: record.usage,
+            unpriced: record.unpriced,
         };
         let at = record.at;
         Box::pin(async move {
@@ -356,7 +357,9 @@ fn usage_rows(store: &UsageStore, query: &UsageQuery) -> Result<Vec<UsageRow>, L
         )));
     }
     while day <= last {
-        for (key, used) in store.day(day).hours {
+        let totals = store.day(day);
+        for (key, used) in totals.hours {
+            let unpriced = totals.unpriced.get(&key).copied().unwrap_or(0);
             let Some(start) = day.and_hms_opt(u32::from(key.hour), 0, 0) else {
                 continue;
             };
@@ -378,8 +381,11 @@ fn usage_rows(store: &UsageStore, query: &UsageQuery) -> Result<Vec<UsageRow>, L
             };
             let row = rows.entry(group.clone()).or_insert_with(|| UsageRow {
                 key: group,
+                // T03's hourly buckets count it.
+                unpriced_requests: Some(0),
                 ..UsageRow::default()
             });
+            row.unpriced_requests = row.unpriced_requests.map(|n| n.saturating_add(unpriced));
             row.requests = row.requests.saturating_add(used.requests);
             row.tokens_in = row.tokens_in.saturating_add(used.tokens_in);
             row.tokens_out = row.tokens_out.saturating_add(used.tokens_out);

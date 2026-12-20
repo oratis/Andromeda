@@ -1747,6 +1747,7 @@ impl Ledger {
             provider: Some("local".parse().unwrap()),
             model: Some("small".into()),
             usage: bound.clone(),
+            unpriced: false,
         };
         let ticket = self
             .w

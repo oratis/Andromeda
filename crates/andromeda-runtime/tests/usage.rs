@@ -65,6 +65,7 @@ fn model_reservation(session: SessionId, tokens_out: u64) -> Reservation {
             tokens_out,
             ..Usage::default()
         },
+        unpriced: false,
     }
 }
 
@@ -251,6 +252,74 @@ async fn usage_counts_in_the_hour_it_completes() {
 /// Review blocker: compaction must not lose a reservation that is settled
 /// in a later file. Reserve at 23:59 on day D, settle at 00:01 on D+1,
 /// compact on D+15, restart.
+/// T05 §4.11.4's `unpriced_requests`: a model request booked without a
+/// price is counted per hourly bucket by its requests, whether recorded
+/// after the fact or reserved and settled (the settlement replaces the
+/// reservation, as for every dimension). Only an unpriced record says so
+/// on its line; the count is the same after a restart (replayed) and after
+/// compaction (from `aggregates.json`).
+#[tokio::test]
+async fn unpriced_requests_are_counted_per_hour() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let session = SessionId::default();
+    let unpriced = |tokens_out| Reservation {
+        unpriced: true,
+        ..model_reservation(session, tokens_out)
+    };
+    store.record(unpriced(7), day(0)).await.unwrap();
+    store
+        .record(model_reservation(session, 8), day(0))
+        .await
+        .unwrap();
+    let ticket = store.reserve(unpriced(100), day(0)).await.unwrap();
+    ticket
+        .settle(usage(1, 900, 30), SettledBy::Gateway, day(0))
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let counted = |store: &UsageStore| {
+        let totals = store.day(day(0).date_naive());
+        let requests: u64 = totals.hours.values().map(|u| u.requests).sum();
+        let unpriced: Vec<u64> = totals.unpriced.values().copied().collect();
+        (requests, unpriced)
+    };
+    assert_eq!(counted(&store), (3, vec![2]), "two of the bucket's three");
+    writer.shutdown().unwrap();
+    let records: Vec<Value> = lines(dir.path(), "2026-12-04.jsonl")
+        .into_iter()
+        .filter(|line| line["rec"]["type"] == "record")
+        .collect();
+    assert_eq!(records[0]["rec"]["charge"]["unpriced"], true);
+    assert!(
+        records[1]["rec"]["charge"].get("unpriced").is_none(),
+        "a priced record's line is as before: {}",
+        records[1]
+    );
+
+    let s = start(dir.path(), day(0));
+    assert_eq!(counted(&s.store), (3, vec![2]), "replayed");
+    s.writer.shutdown().unwrap();
+    // A later day's record, so day 0's file is no longer the current one
+    // and compaction folds it.
+    let s = start(dir.path(), day(1));
+    s.store
+        .record(model_reservation(session, 1), day(1))
+        .await
+        .unwrap();
+    s.writer.flush().await.unwrap();
+    s.writer.shutdown().unwrap();
+    let s = start(dir.path(), day(15));
+    assert_eq!(s.store.compact(day(15), 14, 400).unwrap().len(), 1);
+    s.writer.flush().await.unwrap();
+    s.writer.shutdown().unwrap();
+    let aggregates = std::fs::read_to_string(dir.path().join("aggregates.json")).unwrap();
+    assert!(aggregates.contains("\"unpriced\""), "{aggregates}");
+    let s = start(dir.path(), day(15));
+    assert_eq!(counted(&s.store), (3, vec![2]), "from aggregates.json");
+    s.writer.shutdown().unwrap();
+}
+
 #[tokio::test]
 async fn compaction_keeps_reservations_settled_in_a_later_file() {
     let dir = tempfile::tempdir().unwrap();

@@ -202,6 +202,7 @@ async fn record_then_lose_power(k: &Kernel, root: SessionId, expect: &mut Expect
         provider: Some("local".parse().unwrap()),
         model: Some("small".into()),
         usage: model_usage(1, 700),
+        unpriced: false,
     };
     k.usage.record(charge, now()).await.unwrap();
     expect.completed(root, model_usage(1, 700));

@@ -105,6 +105,13 @@ pub struct Reservation {
     pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub usage: Usage,
+    /// A model request booked without a price (no price row, or the price
+    /// table off): its `cost_usd_micros` is 0 because no cost is known, not
+    /// because it cost nothing. Counted per hourly bucket as
+    /// `unpriced_requests` (T05 §4.11.4); absent when false, so earlier
+    /// records read as priced (00 §8).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpriced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +296,48 @@ struct DayAcc {
     by_origin: BTreeMap<String, Acc>,
     #[serde(with = "buckets")]
     hours: BTreeMap<BucketKey, Acc>,
+    /// The requests of each bucket booked without a price
+    /// ([`Reservation::unpriced`]); only buckets that have some, and absent
+    /// when none has, so an earlier `aggregates.json` reads as all priced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "counts")]
+    unpriced: BTreeMap<BucketKey, u128>,
+}
+
+mod counts {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::BucketKey;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Count {
+        key: BucketKey,
+        requests: u128,
+    }
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<BucketKey, u128>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        map.iter()
+            .map(|(key, requests)| Count {
+                key: key.clone(),
+                requests: *requests,
+            })
+            .collect::<Vec<_>>()
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<BucketKey, u128>, D::Error> {
+        Ok(Vec::<Count>::deserialize(d)?
+            .into_iter()
+            .map(|c| (c.key, c.requests))
+            .collect())
+    }
 }
 
 /// One day's totals.
@@ -302,6 +351,9 @@ pub struct DayTotals {
     pub by_origin: BTreeMap<String, Usage>,
     pub by_source: BTreeMap<Source, Usage>,
     pub hours: BTreeMap<BucketKey, Usage>,
+    /// Of each hourly bucket, the requests booked without a price (only
+    /// buckets that have some; T05 §4.11.4's `unpriced_requests`).
+    pub unpriced: BTreeMap<BucketKey, u64>,
 }
 
 impl DayAcc {
@@ -331,6 +383,11 @@ impl DayAcc {
                 .hours
                 .iter()
                 .map(|(k, a)| (k.clone(), a.usage()))
+                .collect(),
+            unpriced: self
+                .unpriced
+                .iter()
+                .map(|(k, n)| (k.clone(), sat(*n)))
                 .collect(),
         }
     }
@@ -425,6 +482,18 @@ impl Totals {
             model: what.model.clone(),
             origin: what.origin.clone(),
         };
+        if what.unpriced {
+            let count = day.unpriced.entry(key.clone()).or_default();
+            let requests = u128::from(usage.requests);
+            *count = if add {
+                count.saturating_add(requests)
+            } else {
+                count.saturating_sub(requests)
+            };
+            if *count == 0 {
+                day.unpriced.remove(&key);
+            }
+        }
         let bucket = day.hours.entry(key.clone()).or_default();
         adjust(bucket, usage, add);
         if bucket.is_zero() {
