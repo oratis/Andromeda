@@ -644,6 +644,7 @@ async fn an_apply_and_its_undo_run_through_the_exec_service() {
                     reason: ExitReason::Exited,
                     exit_code: Some(0),
                     error: None,
+                    signal: _,
                 } | RunStatus::Apt {
                     outcome: AptOutcome::Succeeded,
                     error: None,

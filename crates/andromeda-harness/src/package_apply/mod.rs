@@ -33,6 +33,7 @@ mod argv;
 mod exec;
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
@@ -271,6 +272,9 @@ pub enum RunStatus {
     Exec {
         reason: ExitReason,
         exit_code: Option<i32>,
+        /// The signal that ended it (`SIGKILL`, …), when one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<String>,
         error: Option<ExitError>,
     },
     /// The stream ended without its last line.
@@ -405,6 +409,7 @@ pub fn classify(status: &RunStatus) -> Result<(), RunFailure> {
             reason,
             exit_code,
             error,
+            signal: _,
         } => match reason {
             ExitReason::Exited if *exit_code == Some(0) && error.is_none() => Ok(()),
             // `OutputLimit` ends only a terminal's session, and package
@@ -460,6 +465,7 @@ pub fn query_not_run(status: &RunStatus) -> Option<ExitError> {
             reason: ExitReason::Exited,
             exit_code: Some(_),
             error: None,
+            signal: _,
         } => None,
         RunStatus::NotStarted { error }
         | RunStatus::Exec {
@@ -833,24 +839,188 @@ impl PackagePlan {
         self.replaced.iter().any(|r| r.key() == p.key())
     }
 
-    /// Whether `p` is installed, from a query that ran; `Err` with the
-    /// executor's error when the query could not run ([`query_not_run`]).
+    /// One run of `p`'s query (both readers below share it).
+    async fn query<R: PackageRunner>(&self, p: &Package, runner: &R) -> RunOutcome {
+        runner
+            .exec(&ExecJob {
+                argv: argv::query(p, &self.home),
+                purpose: Purpose::Query,
+            })
+            .await
+    }
+
+    /// Whether `p` is installed, from a query that ran and answered;
+    /// `Err` with why when the query could not run ([`query_not_run`]) or
+    /// ran and failed ([`query_failed`]). For the apply.
     async fn probe<R: PackageRunner>(
         &self,
         p: &Package,
         runner: &R,
     ) -> Result<Presence, ExitError> {
-        let outcome = runner
-            .exec(&ExecJob {
-                argv: argv::query(p, &self.home),
-                purpose: Purpose::Query,
-            })
-            .await;
+        let outcome = self.query(p, runner).await;
         match query_not_run(&outcome.status).or_else(|| query_failed(p, &outcome)) {
             Some(error) => Err(error),
             None => Ok(argv::presence(p, &outcome)),
         }
     }
+
+    /// Whether `p` is installed, with [`why`] the query could not tell when
+    /// it could not (release item 57). For `packages.present`, which fails
+    /// on anything but present.
+    async fn probe_why<R: PackageRunner>(
+        &self,
+        p: &Package,
+        runner: &R,
+    ) -> (Presence, Option<String>) {
+        let outcome = self.query(p, runner).await;
+        let presence = argv::presence(p, &outcome);
+        let why = (presence == Presence::Unknown).then(|| why(&outcome));
+        (presence, why)
+    }
+}
+
+/// The most characters, as shown, [`why`] keeps of each output and of an
+/// error message.
+const WHY_CHARS: usize = 160;
+
+/// One character as [`why`] shows it, as item 53's refused paths do
+/// (`andromeda-daemon`'s `changes.rs`, `listed_char`), and a little more:
+/// a backslash doubled; a control character escaped (`\n`, `\u{1b}`,
+/// `\u{9b}`); a bidi embedding, override or isolate, a line or paragraph
+/// separator, and also (#493 re-review) the bidi marks U+200E, U+200F and
+/// U+061C and the zero-width U+200B–U+200D and U+FEFF, as `\u{…}`: the
+/// raw `/v2/changes` body and the audit log carry this text unescaped by
+/// any terminal-side filter.
+fn shown_char(c: char) -> String {
+    match c {
+        '\\' => "\\\\".to_owned(),
+        c if c.is_control() => c.escape_default().collect(),
+        '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{061c}'
+        | '\u{feff}' => c.escape_unicode().collect(),
+        c => c.to_string(),
+    }
+}
+
+/// `text` on one line: its lines trimmed and joined with " / ", each
+/// character as [`shown_char`] shows it. The cap counts what is shown, so
+/// it holds after the joining and the escaping, and a cut falls between
+/// escapes, never inside one or inside a character.
+fn one_line(text: &str, cap: usize, keep_end: bool) -> String {
+    let joined = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let units: Vec<String> = joined.chars().map(shown_char).collect();
+    if units.iter().map(|u| u.chars().count()).sum::<usize>() <= cap {
+        return units.concat();
+    }
+    let mut kept = Vec::new();
+    let mut used = 1; // the "…"
+    let ordered: Box<dyn Iterator<Item = &String>> = if keep_end {
+        Box::new(units.iter().rev())
+    } else {
+        Box::new(units.iter())
+    };
+    for unit in ordered {
+        let n = unit.chars().count();
+        if used + n > cap {
+            break;
+        }
+        used += n;
+        kept.push(unit.as_str());
+    }
+    if keep_end {
+        kept.reverse();
+        format!("…{}", kept.concat())
+    } else {
+        format!("{}…", kept.concat())
+    }
+}
+
+/// An executor error as `code (step: message)`: the step (`chdir`,
+/// `landlock`, …) and message are what tells one failed spawn from another
+/// (release item 57's `spawn_failed`). The message is shown by
+/// [`one_line`], its start kept.
+fn failed(error: &ExitError) -> String {
+    let message = one_line(&error.message, WHY_CHARS, false);
+    match (error.step.as_deref(), message.is_empty()) {
+        (Some(step), false) => format!("{} ({step}: {message})", error.code),
+        (Some(step), true) => format!("{} ({step})", error.code),
+        (None, false) => format!("{} ({message})", error.code),
+        (None, true) => error.code.clone(),
+    }
+}
+
+/// How a query that could not tell ended, on one line (release item 57):
+/// the executor's refusal, or the exit reason, code, signal and error;
+/// then the end of stderr and of stdout, each escaped and capped (#493
+/// review); which output was cut short (a cut answer is itself unknown
+/// for npm and cargo); and the `exec.finished` record that has the rest.
+fn why(outcome: &RunOutcome) -> String {
+    let name = |value: serde_json::Value| value.as_str().map(str::to_owned).unwrap_or_default();
+    let ended = |code: Option<i32>, signal: Option<&str>, error: &Option<ExitError>| {
+        let mut said = String::new();
+        if let Some(code) = code {
+            let _ = write!(said, ", exit {code}");
+        }
+        if let Some(signal) = signal {
+            let _ = write!(said, ", signal {}", one_line(signal, 32, false));
+        }
+        if let Some(error) = error {
+            let _ = write!(said, ", error {}", failed(error));
+        }
+        said
+    };
+    let mut line = match &outcome.status {
+        RunStatus::NotStarted { error } => format!("not started: {}", failed(error)),
+        RunStatus::Exec {
+            reason,
+            exit_code,
+            signal,
+            error,
+        } => format!(
+            "{}{}",
+            name(serde_json::to_value(reason).unwrap_or_default()),
+            ended(*exit_code, signal.as_deref(), error)
+        ),
+        RunStatus::Apt {
+            outcome: apt,
+            exit_code,
+            error,
+        } => format!(
+            "apt {}{}",
+            name(serde_json::to_value(apt).unwrap_or_default()),
+            ended(*exit_code, None, error)
+        ),
+        RunStatus::Lost => "the run ended without its last line".to_owned(),
+    };
+    for (label, tail) in [("stderr", &outcome.stderr), ("stdout", &outcome.stdout)] {
+        let shown = one_line(&tail.text, WHY_CHARS, true);
+        if !shown.is_empty() {
+            let _ = write!(line, "; {label}: {shown}");
+        }
+    }
+    let cut: Vec<&str> = [
+        ("stdout", outcome.stdout.truncated),
+        ("stderr", outcome.stderr.truncated),
+    ]
+    .into_iter()
+    .filter_map(|(label, cut)| cut.then_some(label))
+    .collect();
+    if !cut.is_empty() {
+        let _ = write!(line, "; {} cut short", cut.join(" and "));
+    }
+    if let Some(seq) = outcome.audit_seq {
+        let _ = write!(line, "; exec.finished #{seq}");
+    }
+    line
 }
 
 /// What a package was before the apply.
@@ -859,6 +1029,10 @@ impl PackagePlan {
 pub struct Found {
     pub package: Package,
     pub presence: Presence,
+    /// When `packages.present`'s query could not tell: how it ended and the
+    /// end of its output, one line (release item 57).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// One step and how it ended.
@@ -1045,6 +1219,9 @@ pub async fn apply_recorded<R: PackageRunner>(
         report.found.push(Found {
             package: package.clone(),
             presence: *probed.as_ref().unwrap_or(&Presence::Unknown),
+            // `why` is `packages.present`'s; an apply's failed query says
+            // why in its `failure.error`.
+            why: None,
         });
         if let Err(error) = probed {
             report.failure = Some(RunFailure {
@@ -1350,15 +1527,14 @@ pub async fn check_present<R: PackageRunner>(report: &ApplyReport, runner: &R) -
         .iter()
         .filter(|p| !deferred.iter().any(|d| d.key() == p.key()))
     {
-        // A query that could not run fails the check, as before.
-        let presence = plan
-            .probe(package, runner)
-            .await
-            .unwrap_or(Presence::Unknown);
+        // A query that could not run, or ran and failed, is unknown here:
+        // the check fails, with why.
+        let (presence, why) = plan.probe_why(package, runner).await;
         if presence != Presence::Present {
             check.missing.push(Found {
                 package: package.clone(),
                 presence,
+                why,
             });
         }
     }
@@ -1368,6 +1544,189 @@ pub async fn check_present<R: PackageRunner>(report: &ApplyReport, runner: &R) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn outcome(status: RunStatus, stdout: &str, stderr: &str) -> RunOutcome {
+        let mut outcome = RunOutcome::new(status);
+        outcome.stdout = Tail::from(stdout);
+        outcome.stderr = Tail::from(stderr);
+        outcome
+    }
+
+    fn exec(code: Option<i32>, signal: Option<&str>, error: Option<ExitError>) -> RunStatus {
+        RunStatus::Exec {
+            reason: if signal.is_some() {
+                ExitReason::Signaled
+            } else {
+                ExitReason::Exited
+            },
+            exit_code: code,
+            signal: signal.map(str::to_owned),
+            error,
+        }
+    }
+
+    fn error(code: &str, step: Option<&str>, message: &str) -> ExitError {
+        ExitError {
+            code: code.to_owned(),
+            step: step.map(str::to_owned),
+            message: message.to_owned(),
+        }
+    }
+
+    /// Release item 57: a query that could not tell says how it ended,
+    /// whichever way: not started, an exit, a signal, a lost stream.
+    #[test]
+    fn why_names_how_the_query_ended() {
+        assert_eq!(
+            why(&outcome(
+                RunStatus::NotStarted {
+                    error: error("profile_unavailable", None, "")
+                },
+                "",
+                ""
+            )),
+            "not started: profile_unavailable"
+        );
+        assert_eq!(
+            why(&outcome(
+                exec(Some(2), None, None),
+                "",
+                "dpkg-query: error: cannot open\n/var/lib/dpkg/status: Permission denied\n"
+            )),
+            "exited, exit 2; stderr: dpkg-query: error: cannot open / /var/lib/dpkg/status: \
+             Permission denied"
+        );
+        // A killed query names its signal (#493 review).
+        assert_eq!(
+            why(&outcome(
+                exec(None, Some("SIGKILL"), Some(error("cpu_limit", None, ""))),
+                "",
+                ""
+            )),
+            "signaled, signal SIGKILL, error cpu_limit"
+        );
+        assert_eq!(
+            why(&outcome(RunStatus::Lost, "", "")),
+            "the run ended without its last line"
+        );
+        let mut apt = outcome(
+            RunStatus::Apt {
+                outcome: AptOutcome::Failed,
+                exit_code: Some(100),
+                error: Some(error("apt_failed", Some("install"), "E: x")),
+            },
+            "",
+            "",
+        );
+        apt.audit_seq = Some(42);
+        let said = why(&apt);
+        assert!(said.starts_with("apt "), "{said}");
+        assert!(
+            said.ends_with(", exit 100, error apt_failed (install: E: x); exec.finished #42"),
+            "{said}"
+        );
+    }
+
+    /// A spawn that failed says at which step and why (release item 57's
+    /// `spawn_failed`, exit 125), as an exec error and as not started.
+    #[test]
+    fn a_failed_spawn_says_its_step_and_message() {
+        let spawn = error(
+            "spawn_failed",
+            Some("chdir"),
+            "/workspace/.home: No such file or directory\n",
+        );
+        assert_eq!(
+            why(&outcome(exec(Some(125), None, Some(spawn.clone())), "", "")),
+            "exited, exit 125, error spawn_failed (chdir: /workspace/.home: No such file or \
+             directory)"
+        );
+        assert_eq!(
+            why(&outcome(RunStatus::NotStarted { error: spawn }, "", "")),
+            "not started: spawn_failed (chdir: /workspace/.home: No such file or directory)"
+        );
+        let long = failed(&error("c", None, &format!("{}\u{1b}", "y".repeat(400))));
+        assert!(long.starts_with("c (yyy") && long.ends_with("…)"), "{long}");
+        assert!(
+            !long.contains('\u{1b}') && long.chars().count() <= WHY_CHARS + 4,
+            "{long}"
+        );
+    }
+
+    /// Both outputs, escaped as item 53 escapes (controls and bidi), capped
+    /// after the joining, cut between characters; which was cut short; and
+    /// the record that has the rest (#493 review).
+    #[test]
+    fn why_shows_both_outputs_escaped_capped_and_cut() {
+        // stdout too, not only when stderr is empty.
+        assert_eq!(
+            why(&outcome(
+                exec(Some(0), None, None),
+                "??? hello\n",
+                "warning: x\n"
+            )),
+            "exited, exit 0; stderr: warning: x; stdout: ??? hello"
+        );
+        // Escaped, never deleted: ESC, a bidi override, a backslash.
+        assert_eq!(
+            why(&outcome(
+                exec(Some(1), None, None),
+                "",
+                "a\u{1b}[2Jb \u{202e}c \\d\n"
+            )),
+            "exited, exit 1; stderr: a\\u{1b}[2Jb \\u{202e}c \\\\d"
+        );
+        // Many short lines: the cap holds after " / " joins them.
+        let lines = "ab\n".repeat(200);
+        let said = why(&outcome(exec(Some(1), None, None), "", &lines));
+        let shown = said.split("stderr: ").nth(1).unwrap();
+        assert!(
+            shown.starts_with('…') && shown.chars().count() <= WHY_CHARS,
+            "{said}"
+        );
+        // A multi-byte cut stays whole.
+        let said = why(&outcome(exec(Some(1), None, None), "", &"é".repeat(300)));
+        let shown = said.split("stderr: ").nth(1).unwrap();
+        assert!(
+            shown.starts_with('…') && shown.chars().skip(1).all(|c| c == 'é'),
+            "{said}"
+        );
+        assert_eq!(shown.chars().count(), WHY_CHARS);
+        // A cut answer is said: for npm and cargo it is unknown by itself.
+        let mut cut = outcome(exec(Some(0), None, None), "{\"dependencies\":", "");
+        cut.stdout.truncated = true;
+        cut.audit_seq = Some(7);
+        assert_eq!(
+            why(&cut),
+            "exited, exit 0; stdout: {\"dependencies\":; stdout cut short; exec.finished #7"
+        );
+        // The marks and zero-width characters, and a C1 control, escaped too
+        // (#493 re-review).
+        assert_eq!(
+            why(&outcome(
+                exec(Some(1), None, None),
+                "",
+                "a\u{200e}b\u{200f}c\u{61c}d\u{200b}e\u{200c}f\u{200d}g\u{feff}h\u{9b}i\n"
+            )),
+            "exited, exit 1; stderr: a\\u{200e}b\\u{200f}c\\u{61c}d\\u{200b}e\\u{200c}f\\u{200d}g\\u{feff}h\\u{9b}i"
+        );
+        // A cut that lands on escapes: a run of ESC at the end is kept as
+        // whole `\u{1b}` units, never half of one.
+        let said = why(&outcome(
+            exec(Some(1), None, None),
+            "",
+            &format!("{}{}", "z".repeat(100), "\u{1b}".repeat(60)),
+        ));
+        let shown = said.split("stderr: ").nth(1).unwrap();
+        assert!(shown.starts_with('…'), "{said}");
+        assert!(shown.chars().count() <= WHY_CHARS, "{said}");
+        let body = shown.trim_start_matches(['…', 'z']);
+        assert!(
+            !body.is_empty() && body.len().is_multiple_of("\\u{1b}".len()),
+            "{said}"
+        );
+        assert!(body.split("\\u{1b}").all(str::is_empty), "{said}");
+    }
 
     #[test]
     fn a_tail_keeps_the_end_on_a_character_boundary() {

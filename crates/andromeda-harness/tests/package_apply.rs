@@ -177,6 +177,7 @@ fn exited(code: i32, stdout: &str, stderr: &str) -> RunOutcome {
             reason: ExitReason::Exited,
             exit_code: Some(code),
             error: None,
+            signal: None,
         })
     }
 }
@@ -806,6 +807,7 @@ fn execution_endings_map_to_failures() {
         reason,
         exit_code: code,
         error: None,
+        signal: None,
     };
     assert!(classify(&exec(ExitReason::Exited, Some(0))).is_ok());
     for (status, reason) in [
@@ -837,6 +839,7 @@ fn execution_endings_map_to_failures() {
                     step: None,
                     message: String::new(),
                 }),
+                signal: None,
             },
             FailureReason::Failed,
         ),
@@ -995,6 +998,7 @@ async fn undo_never_removes_what_the_diff_did_not_newly_install() {
             ..pkg(PackageManager::Npm, "typescript")
         },
         presence: Presence::Absent,
+        why: None,
     });
     let before = fake.calls().len();
     let undone = undo(&forged, &fake).await;
@@ -1020,6 +1024,7 @@ async fn an_undo_after_a_failed_apply_removes_what_went_in_before_it() {
                 reason: ExitReason::Timeout,
                 exit_code: None,
                 error: None,
+                signal: None,
             }))
         }
         _ => None,
@@ -1077,6 +1082,13 @@ async fn packages_present_queries_every_install() {
     assert_eq!(check.missing.len(), 1);
     assert_eq!(check.missing[0].package.name, "requests");
     assert_eq!(check.missing[0].presence, Presence::Unknown);
+    // Release item 57: the check says why it could not tell.
+    assert_eq!(
+        check.missing[0].why.as_deref(),
+        Some("exited, exit 1; stderr: /usr/bin/python3: No module named pip")
+    );
+    // An absent package needs no why.
+    assert!(before.missing.iter().all(|f| f.why.is_none()));
 }
 
 /// An unreadable answer before the apply counts as present: the undo
@@ -1557,6 +1569,7 @@ async fn a_query_that_could_not_run_fails_the_apply_before_any_step() {
                 reason: ExitReason::SpawnFailed,
                 exit_code: Some(125),
                 error: Some(exit_error("spawn_failed")),
+                signal: None,
             }),
             Some(exit_error("spawn_failed")),
         ),
@@ -1568,6 +1581,7 @@ async fn a_query_that_could_not_run_fails_the_apply_before_any_step() {
                 reason: ExitReason::Killed,
                 exit_code: None,
                 error: None,
+                signal: None,
             }),
             Some(made_up(
                 "query_killed",
@@ -1580,6 +1594,7 @@ async fn a_query_that_could_not_run_fails_the_apply_before_any_step() {
                 reason: ExitReason::Timeout,
                 exit_code: None,
                 error: None,
+                signal: None,
             }),
             Some(made_up(
                 "query_timeout",

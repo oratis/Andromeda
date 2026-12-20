@@ -166,6 +166,7 @@ pub(super) fn presence(p: &Package, outcome: &RunOutcome) -> Presence {
         reason: ExitReason::Exited,
         exit_code: Some(code),
         error: None,
+        signal: _,
     } = &outcome.status
     else {
         return Presence::Unknown;
@@ -192,6 +193,7 @@ pub(super) fn failed(p: &Package, outcome: &RunOutcome) -> bool {
         reason: ExitReason::Exited,
         exit_code: Some(code),
         error: None,
+        signal: _,
     } = &outcome.status
     else {
         return false;
@@ -316,6 +318,7 @@ mod tests {
                 reason: ExitReason::Exited,
                 exit_code: Some(code),
                 error: None,
+                signal: None,
             })
         }
     }
@@ -444,6 +447,7 @@ mod tests {
                 reason: ExitReason::Timeout,
                 exit_code: None,
                 error: None,
+                signal: None,
             },
             RunStatus::Exec {
                 reason: ExitReason::Exited,
@@ -453,6 +457,7 @@ mod tests {
                     step: None,
                     message: String::new(),
                 }),
+                signal: None,
             },
         ] {
             let mut out = exited(0, "ii \n", "");
