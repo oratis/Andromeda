@@ -214,6 +214,7 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
             json!({"providers": [{"id": "anthropic", "enabled": true, "secret_present": true,
                 "last_probe": {"ok": true, "http_status": 200}}]}),
         ),
+        ("/v2/harness", StatusCode::OK, harness(&[])),
         (
             "/v2/audit",
             StatusCode::OK,
@@ -229,6 +230,42 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
         ),
     ]);
     routes
+}
+
+/// `GET /v2/harness` with the factory plugin, an Andromeda tool, and
+/// `lisa` (extra LISA-domain items).
+fn harness(lisa: &[Value]) -> Value {
+    let mut hooks = vec![
+        json!({"kind": "hook", "name": "andromeda", "domain": "lisa",
+        "path": "plugins/andromeda", "ring": "ring0", "since_generation": 1,
+        "source": "factory", "summary": "the policy gate (Ring 0)"}),
+    ];
+    let mut tools = vec![
+        json!({"kind": "tool", "name": "repo_digest", "domain": "andromeda",
+        "path": "tools/repo_digest", "ring": "ring2", "since_generation": 1,
+        "source": "factory", "summary": "summarise a repository"}),
+    ];
+    for item in lisa {
+        if item["path"] == "mcp.json" {
+            tools.push(item.clone());
+        } else {
+            hooks.push(item.clone());
+        }
+    }
+    json!({"generation": 3, "components": [
+        {"component": "tools", "items": tools},
+        {"component": "hooks", "items": hooks}]})
+}
+
+/// A LISA-domain item of `GET /v2/harness`.
+fn lisa_item(path: &str, servers: Option<&[&str]>, summary: &str) -> Value {
+    let mut item = json!({"kind": if path == "mcp.json" { "lisa_config" } else { "hook" },
+        "name": path.rsplit('/').next().unwrap(), "domain": "lisa", "path": path,
+        "ring": "ring2", "since_generation": 2, "source": "change", "summary": summary});
+    if let Some(servers) = servers {
+        item["mcp_servers"] = json!(servers);
+    }
+    item
 }
 
 /// A `generation.activated` record as `GET /v2/audit` gives the operator.
@@ -315,6 +352,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "sandbox",
             "services",
             "providers",
+            "mcp_servers",
             "generation",
             "approvals",
             "stopped",
@@ -836,6 +874,7 @@ fn every_daemon_string_is_sanitized() {
                 body["providers"] = json!([{"id": evil, "enabled": true, "secret_present": true,
                     "last_probe": {"ok": false}}]);
             }
+            "/v2/harness" => *body = harness(&[lisa_item("mcp.json", Some(&[evil]), "")]),
             "/v2/audit" => {
                 *body = audit_page(
                     vec![activated(
@@ -1739,6 +1778,123 @@ fn factory_update_pages_back_for_the_latest_image_update() {
     assert!(message.contains("latest 5000"), "{message}");
     // Two runs (JSON and human), five pages each.
     assert_eq!(seen.lock().unwrap().len(), 10);
+}
+
+/// T11-15 deferred (coordinator, 2026-12-13): doctor names the third-party
+/// MCP servers LISA has, and says they run unsandboxed in this version,
+/// with LISA's credentials. The factory plugin and Andromeda's tools are
+/// not among them; a plugin without a `.mcp.json` (`[]`) adds none; a
+/// configuration whose servers the answer does not name (it does not
+/// parse, or `mcp.json` on an andromedad from before `mcp_servers`) is
+/// said by path; none passes. Unknown is not none (ADR 0007): a plugin the
+/// answer says nothing about, or no `components`, skips; a plugin name is
+/// sanitized.
+#[test]
+fn mcp_servers_are_named_and_said_to_run_unsandboxed() {
+    let run = |items: Vec<Value>| {
+        let mut routes = complete();
+        for (path, _, body) in &mut routes {
+            if *path == "/v2/harness" {
+                *body = harness(&items);
+            }
+        }
+        let server = serve(routes);
+        let path = bin();
+        let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "mcp_servers")
+            .unwrap()
+            .clone();
+        (
+            check["status"].as_str().unwrap().to_owned(),
+            check["message"].as_str().unwrap().to_owned(),
+        )
+    };
+
+    let (status, message) = run(vec![]);
+    assert_eq!(
+        (status.as_str(), message.as_str()),
+        ("pass", "no third-party MCP server is configured for LISA")
+    );
+
+    let (status, message) = run(vec![
+        lisa_item("mcp.json", Some(&["github", "zeta"]), ""),
+        lisa_item("plugins/notes", Some(&["notes-db"]), ""),
+        lisa_item("plugins/quiet", Some(&[]), ""),
+        lisa_item("plugins/broken", None, "plugins/broken/.mcp.json: not JSON"),
+    ]);
+    assert_eq!(status, "warn", "{message}");
+    for part in [
+        "3 third-party MCP server(s): github, zeta, notes-db (plugin notes)",
+        "also in plugins/broken (servers not named here)",
+        "not sandboxed by the executor",
+        "LISA's own child with LISA's privileges, network and environment",
+        "the model gateway token and LISA_WEB_TOKEN included",
+        "`andromeda mcp wrap` (v0.2.x)",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(
+        !message.contains("quiet") && !message.contains("andromeda (plugin"),
+        "{message}"
+    );
+
+    // An andromedad from before `mcp_servers`: the configuration is said.
+    let (status, message) = run(vec![lisa_item("mcp.json", None, "")]);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.starts_with("LISA has third-party MCP configuration in mcp.json"),
+        "{message}"
+    );
+
+    // A plugin the answer says nothing about is not "none".
+    let (status, message) = run(vec![lisa_item("plugins/old", None, "")]);
+    assert_eq!(status, "skip", "{message}");
+    assert!(
+        message.contains("did not say whether plugins/old"),
+        "{message}"
+    );
+    let (status, message) = run(vec![
+        lisa_item("mcp.json", Some(&["github"]), ""),
+        lisa_item("plugins/old", None, ""),
+    ]);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains("did not say about plugins/old"),
+        "{message}"
+    );
+
+    // The plugin's name comes from andromedad: sanitized.
+    let (_, message) = run(vec![lisa_item("plugins/x\u{1b}[2Jy", Some(&["s"]), "")]);
+    assert!(!message.contains('\u{1b}'), "{message}");
+
+    // No `components`: skip, not pass.
+    let mut routes = complete();
+    for (path, _, body) in &mut routes {
+        if *path == "/v2/harness" {
+            *body = json!({"generation": 3});
+        }
+    }
+    let server = serve(routes);
+    let path = bin();
+    let report: Value =
+        serde_json::from_slice(&doctor(&server.path, path.path(), &["--json", "doctor"]).stdout)
+            .unwrap();
+    assert_eq!(status_of(&checks(&report), "mcp_servers"), "skip");
+
+    let mut routes = complete();
+    routes.retain(|(path, _, _)| *path != "/v2/harness");
+    let server = serve(routes);
+    let path = bin();
+    let report: Value =
+        serde_json::from_slice(&doctor(&server.path, path.path(), &["--json", "doctor"]).stdout)
+            .unwrap();
+    assert_eq!(status_of(&checks(&report), "mcp_servers"), "skip");
 }
 
 /// F04 §6.2.2 check 4(a): from a shell with `no_new_privs` (here a thread

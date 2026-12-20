@@ -318,7 +318,11 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
         }
         Kind::ExecuteProgram | Kind::Scheduled => vec![execute_program(row, tool, &folded()?)],
         Kind::McpConfig => {
-            let path = lisa_home().join("mcp.json");
+            // Spelled as the file tools spell a path (`resolve`), so the
+            // `mcp` tool and a `write` to `mcp.json` name one file the same
+            // way on every host (macOS: `/private/var`).
+            let path = canon(&lisa_home().join("mcp.json"))
+                .map_err(|reason| refuse("invalid_tool_input", reason))?;
             if input.get("action").and_then(Value::as_str) == Some("list") {
                 vec![Action::Inspect { path }]
             } else {

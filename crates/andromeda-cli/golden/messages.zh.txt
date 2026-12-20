@@ -648,6 +648,11 @@
 [Doctor::ToolHomeNotReported] andromedad 没有报告工具账户的家目录（早于发布清单第 57 项，那时家目录缺失会出错）：请更新它
 [Doctor::Approvals] 没有待确认事项
 [Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
+[Doctor::McpServersNone] LISA 没有配置第三方 MCP 服务器
+[Doctor::McpServersUnsandboxed] 2 个第三方 MCP 服务器：github、notes-db (plugin notes)。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限、网络与环境（模型网关令牌与 LISA_WEB_TOKEN 在内），直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点
+[Doctor::McpServersUnsandboxed] 1 个第三方 MCP 服务器：github；另在 plugins/broken（这里列不出服务器名）；andromedad 没有说 plugins/old。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限、网络与环境（模型网关令牌与 LISA_WEB_TOKEN 在内），直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点
+[Doctor::McpServersUnsandboxed] LISA 有第三方 MCP 配置，在 mcp.json（这里列不出服务器名）。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限、网络与环境（模型网关令牌与 LISA_WEB_TOKEN 在内），直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点
+[Doctor::McpServersUnreported] andromedad 没有说 plugins/notes、plugins/quiet 是否配置了 MCP 服务器（`mcp_servers` 之前的 andromedad）
 [Doctor::FactoryPinned] 镜像更新到代际 7 时，34 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml、lisa:skills/demo/SKILL.md 等，另有 2 个；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
 [Doctor::FactoryPinned] 镜像更新到代际 7 时，1 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
 [Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本；operator 的 `andromeda doctor` 会列出它们

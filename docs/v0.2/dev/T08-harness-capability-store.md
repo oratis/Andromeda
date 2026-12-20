@@ -371,6 +371,9 @@ $ANDROMEDA_HOME/
 - **`harness_view`**：`GET /v2/harness` 的内容。11 个部件按 §4.11 的顺序给出。
   - **Andromeda 域**：从生效的树里读，工具的 `summary` 取自 `tool.toml` 的 `description`。
   - **LISA 域**：从当前代际的覆盖里读，另把出厂插件列为 Ring 0 的 `plugins/andromeda`。`mcp.json` 归在 tools 部件，`heartbeat.json` 归在 schedules 部件。
+  - **`mcp_servers`**：`mcp.json` 条目与插件条目多这一项，按名字排序列出配置的 MCP 服务器，**只有名字**（不含命令、参数、环境或 URL，它们可能带密钥）；没有 `.mcp.json` 的插件为空列表，其余条目没有这个键（没有这个键因此不等于“没有服务器”）。
+    解析与 V9 用同一个函数（`mcpServers`，插件的 `.mcp.json` 也可以就是这张表）；解析不了时没有 `mcp_servers`，`summary` 写明哪个文件、什么原因。供 `doctor` 的 `mcp_servers` 一项列出第三方服务器（T11-15 推迟，T11 §4.4.4 末尾）；
+    测试 `the_view_names_lisas_mcp_servers`（两种形式、没有 `.mcp.json` 的插件为空列表、出厂插件不带、不解析的说明原因、JSON 里不出现命令与 URL）。
   - **`since_generation`**：沿 `parent` 链回溯，找到该项（文件，或目录及其下全部条目）内容未变的最早代际。祖先代际已被清理（T08-15）时，历史从仍在的最老一代算起。
   - **`source`**：只来自出厂层的项为 `factory`；其余取 `since_generation` 那一代的来源。
 - **接线（Track A，T04）**：
@@ -706,7 +709,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - `channels: ChannelHosts`：默认 `ChannelUrls`，取通道配置里每个 URL 的主机；没有 URL 的通道拒绝，因为新增通道必须记入 `adds_egress`，而 T02 对没有任何标记的 Ring 2 变更直接放行。T11 给出通道表后替换。
   - `pricing_enabled`：成本预算的警告用。
 - **留给后续**：
-  - `mcp.json` 的 stdio 服务器必须经 `andromeda mcp wrap`（T11-15）；
+  - `mcp.json` 的 stdio 服务器必须经 `andromeda mcp wrap`（T11-15，推迟到 v0.2.x）；
   - `ui/` 的完整校验（T08-16）；
   - V11 改为调用 T08-10 的 `PackagePlan::validate`（两者谁后合入谁接上；版本号、名字与数量现在已由 V11 自己检查）；
   - `tree.rs` 的 `next_entries` 与 T08-8 的同名函数合为一份。

@@ -438,7 +438,7 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 没有这个原因、且 `owner_isolation` 为 `nft`（数据包过滤，拒绝工具账户 `agent` 的一切连接）或 `landlock_port`（Landlock 的连接规则，只约束执行器启动的工具，消息里说明 `docker exec -u agent` 这类进程不在其内）时通过并点名机制与它覆盖的范围；应答里没有这个字段（Q3 之前的守护进程），或为 `none`、不认识的值而没有原因时为 skip，不当作挡住了（ADR 0007）。姿态里没有 `degraded` 列表时它与 `posture.personal_data` 失败；
 单元测试 `the_owner_port_passes_only_when_a_mechanism_closes_it`）
 （`daemon`、`api_version`、`identity`、`posture.boundary`、`posture.principal_separation`、`posture.sandbox`、`posture.egress`、`posture.limits`、`posture.resources`、`posture.personal_data`、`posture.harness`、`posture.lisa_web`、`posture.package_channel`、
-`sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`drift`、`tool_home`、`drift.adoption`、`factory_update`、`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。`drift` 与 `generation.current_verified` 按 F06 §3.1 的表（#372 的 `drift` 对象；`current_verified` 由 T04-16 给出），见下面 `generation` 与 `drift` 两段；两者都没有时（旧守护进程）`drift` 为 `skip`、`generation` 为 `warn`（没报告验证状态，不当作通过）。与上文不同或补充之处（含 #245 评审后）：
+`sandbox`、`services`、`providers`、`mcp_servers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`drift`、`tool_home`、`drift.adoption`、`factory_update`、`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。`drift` 与 `generation.current_verified` 按 F06 §3.1 的表（#372 的 `drift` 对象；`current_verified` 由 T04-16 给出），见下面 `generation` 与 `drift` 两段；两者都没有时（旧守护进程）`drift` 为 `skip`、`generation` 为 `warn`（没报告验证状态，不当作通过）。与上文不同或补充之处（含 #245 评审后）：
 - **人读输出**：首行是版本行（`Andromeda <版本> · andromedad <版本> · API v2 · 状态卷 schema <n> · profile <p>`），之后是 T07 §4.10 的 6 行姿态块（T07-11，#296），
   再之后每项一行（`✔`、`!`、`✘`、`-` 加名称与说明，名称按最长的对齐），最后一行是各状态的计数，即上面的示例；名称不翻译，说明随 `--lang`。
 - **姿态**（T07 §4.10）：没有边界（`none`、`unknown`）、主体分离降级、`sandbox_backend` 为 `none`、出网不受控（`none`）、个人数据对工具可见（`personal_data_unhidden`）、
@@ -459,6 +459,12 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   为 0 时 `pass`；为 1 时 `warn`（不是 `fail`，其他功能照常），说明从这个 shell 做出的每个批准决定都会被拒（失败关闭），点名常见原因（以 `--security-opt no-new-privileges` 启动的容器，`docker exec` 进来的 shell 会继承；
   从带 `NoNewPrivileges=` 的 systemd 单元里起的终端），并让操作员换一个不带它的 shell 批准；读不到、没有这一行或层数过深时也是 `warn`（“未知”，andromedad 同样拒绝）；只有根本没有 `/proc` 时 `skip`（#318 评审）。CLI 自己从不设置这个标志（`src/privs.rs`；测试见下）；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
+- **`mcp_servers`**（T11-15 推迟到 v0.2.x，协调方 2026-12-13；T11 §4.4.4 末尾）：读 `GET /v2/harness`，列出 LISA 域条目的 `mcp_servers`（`mcp.json` 的服务器照名字列，插件的写成 `名字 (plugin 插件)`；出厂的 `plugins/andromeda` 不算）。
+  有任何一个就 `warn`：本版本里它们不在执行器的沙箱中，本地服务器作为 LISA 自己的子进程、带着 LISA 的权限、网络与环境（模型网关令牌与 `LISA_WEB_TOKEN` 在内）运行，直到 `andromeda mcp wrap`（v0.2.x），结果会给会话打污点；没有就 `pass`；404、403 为 `skip`。
+  说不清的不算“没有”（ADR 0007）：应答没有 `components`，或有插件条目没有 `mcp_servers`（新的守护进程对没有 `.mcp.json` 的插件给空列表），且没有别的可警告时为 `skip`；有可警告的时，警告里另列出这些插件。插件名取自守护进程，经净化。
+  andromedad 自 #418 起路由 `GET /v2/harness`（T08-4），出厂容器里没有第三方 MCP 服务器，这一项为 `pass`；容器启动检查不再把它记作待完成步骤。
+  给不出服务器名的配置（`.mcp.json` 不能解析时条目的 `summary` 说明原因，或没有 `mcp_servers` 字段的旧守护进程上的 `mcp.json`）按路径列出，同样 `warn`。
+  测试：`mcp_servers_are_named_and_said_to_run_unsandboxed`（没有时 `pass`；三个名字、不解析的插件按路径、空列表的插件与出厂插件不列；旧守护进程的 `mcp.json`；没说的插件单独为 `skip`、与服务器同在时列进警告；插件名经净化；没有 `components` 与 404 为 `skip`），以及 `every_daemon_string_is_sanitized` 里的服务器名。
 - **`factory_update`**（T08 发布项 30，Track A 的 #410 给启动时生成的 `generation.activated` 加上 `overlay`（`kept` 或 `dropped`）、`conflicts`、`conflict_paths`（前 32 个）、`conflicts_unlisted`）：从 `GET /v2/audit?kind=generation.activated&limit=1000` 起新到旧读，沿 `next.before_seq` 至多 5 页。
   - 只有启动时生成的激活带 `source`（对所有主体可见）：第一条 `factory_update` 就是最近一次镜像更新，其余激活（变更、回滚、恢复、rescue）跳过；先遇到 `factory`（首次启动）时 `pass`（首次启动之后没有镜像更新）；记录读完（没有下一页）还没遇到 `factory` 时 `skip`：更早的记录已被保留期（90 天、1 GiB）清理，镜像更新保留了什么无从知道，不当作“没有”（ADR 0007，#411 评审）；5 页读完还没找到时同样 `skip`（更早的没有读）。
   - `overlay` 为 `dropped`（或 operator 才看得到的 `overlay_dropped` 原因不为空）时 `warn`：覆盖在新出厂层上没有通过检查、被丢弃，覆盖的文件现在都是出厂的内容，覆盖还在上一代里，修好后可以回滚过去；operator 另看到原因。

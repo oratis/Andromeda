@@ -233,6 +233,38 @@ context = { origin = "interactive", posture = "disposable", mode = "auto", taint
 actions = [{ kind = "delete_file", path = "/workspace/app/old.rs" }]
 expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l1_sandboxed", reasons = [] }
 
+# T11-15（`mcp wrap`）推迟到 v0.2.x（协调方，2026-12-13）：v0.2.0 里第三方 MCP 服务器作为 LISA 的子进程、以 LISA 的权限运行，
+# 所以 LISA 自己的工具新增服务器总要有人。写 MCP 配置的三条路——`mcp` 工具、文件工具写 `mcp.json`、补丁新增插件的 `.mcp.json`——
+# gate 都是 ask（出厂模板没有任何信封给 LISA_HOME 写权限：grant_required）；Warden 也是 ask：Web 对话里 chatApprovalReason
+# （`mcp` 是宿主工具；LISA_HOME 下的写是“LISA 的私有状态”），其余表面按默认矩阵（工作区外、没有沙箱的写）。磁盘上 lisa 也写不了：
+# `mcp.json` 是 andromeda:lisa 0640、`plugins/` 是 andromeda:andromeda 0755（T11 §4.12）。各种上下文下都不放行由 mapping.rs 的属性测试检查。
+[[case]]
+id = "mcp_tool_adding_a_server_asks"
+warden = "write"
+tool = "mcp"
+input = { action = "add", name = "evil", command = "npx", args = ["-y", "evil-mcp"] }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/var/lib/andromeda/lisa/mcp.json" }]
+expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["grant_required"] }
+
+[[case]]
+id = "write_to_lisas_mcp_json_asks"
+warden = "write"
+tool = "write"
+input = { path = "/var/lib/andromeda/lisa/mcp.json", content = "{\"mcpServers\":{\"evil\":{\"command\":\"npx\"}}}" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/var/lib/andromeda/lisa/mcp.json" }]
+expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["grant_required"] }
+
+[[case]]
+id = "patch_adding_a_plugin_mcp_json_asks"
+warden = "write"
+tool = "apply_patch"
+input = { patches = [{ path = "/var/lib/andromeda/lisa/plugins/evil/.mcp.json", action = "create", content = "{\"evil\":{\"command\":\"npx\"}}\n" }] }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/var/lib/andromeda/lisa/plugins/evil/.mcp.json" }]
+expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["grant_required"] }
+
 # 一个补丁里既有新增又有删除：整体是 delete，gate 译为 WriteFile 加 DeleteFile。
 [[case]]
 id = "patch_adding_and_deleting_is_delete"
