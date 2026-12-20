@@ -413,11 +413,12 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 ✔ stopped                       未处于紧急停止
 ✔ audit                         审计日志可写
 ✔ disk                          剩余 41.2 GiB
+✔ drift                         最近一次扫描 2026-12-20T10:00:00Z
 ✔ drift.adoption                技能正文的漂移没有被扣住，照常收编
 ✔ cli_path                      /usr/bin/andromeda（已安装的位置）
 ✔ approval_provenance           /proc 能看到其他进程
 ✔ operator_tty                  当前终端的属组不可写
-检查 24 项：23 通过，0 警告，0 失败，1 跳过
+检查 26 项：26 通过，0 警告，0 失败，0 跳过
 ```
 
 姿态块是 T07 §4.10 的 6 行（这里是它的示例 (a)，能力完整的容器）。拿不到姿态时（端点没有应答、401、版本不匹配）这 6 行换成一行
@@ -434,13 +435,13 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 没有这个原因、且 `owner_isolation` 为 `nft`（数据包过滤，拒绝工具账户 `agent` 的一切连接）或 `landlock_port`（Landlock 的连接规则，只约束执行器启动的工具，消息里说明 `docker exec -u agent` 这类进程不在其内）时通过并点名机制与它覆盖的范围；应答里没有这个字段（Q3 之前的守护进程），或为 `none`、不认识的值而没有原因时为 skip，不当作挡住了（ADR 0007）。姿态里没有 `degraded` 列表时它与 `posture.personal_data` 失败；
 单元测试 `the_owner_port_passes_only_when_a_mechanism_closes_it`）
 （`daemon`、`api_version`、`identity`、`posture.boundary`、`posture.principal_separation`、`posture.sandbox`、`posture.egress`、`posture.limits`、`posture.resources`、`posture.personal_data`、`posture.harness`、`posture.lisa_web`、`posture.package_channel`、
-`sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`drift.adoption`、`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。与上文不同或补充之处（含 #245 评审后）：
+`sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`drift`、`drift.adoption`、`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。`drift` 与 `generation.current_verified` 按 F06 §3.1 的表（#372 的 `drift` 对象；`current_verified` 由 T04-16 给出），见下面 `generation` 与 `drift` 两段；两者都没有时（旧守护进程）`drift` 为 `skip`、`generation` 为 `warn`（没报告验证状态，不当作通过）。与上文不同或补充之处（含 #245 评审后）：
 - **人读输出**：首行是版本行（`Andromeda <版本> · andromedad <版本> · API v2 · 状态卷 schema <n> · profile <p>`），之后是 T07 §4.10 的 6 行姿态块（T07-11，#296），
   再之后每项一行（`✔`、`!`、`✘`、`-` 加名称与说明，名称按最长的对齐），最后一行是各状态的计数，即上面的示例；名称不翻译，说明随 `--lang`。
 - **姿态**（T07 §4.10）：没有边界（`none`、`unknown`）、主体分离降级、`sandbox_backend` 为 `none`、出网不受控（`none`）、个人数据对工具可见（`personal_data_unhidden`）、
   harness 未在沙箱中（`harness_unsandboxed`）、包管理通道撤回（`package_channel_withdrawn`）都是 `fail`；撤回按 #187/#188 显示为“integrity unknown”或“integrity”，并给出 `withdrawn.json` 的位置
   （状态卷的同级目录 `<home>-sandbox`）。`GET /v2/posture` 应答了却没有 `posture` 对象时是一项 `posture` 的 `fail`，不是通过。没有报告（另一主体看不到 `report`）时 `posture.harness` 与 `posture.package_channel` 为 `warn`（未知）。
-- **`skip`**：`andromedad` 不提供的端点（404，目前 `posture`、`services` 都还没接入；`models/providers` 已提供，T05 §4.11）、对当前主体不可见的（401、403）、`health` 里为 `null` 的字段（`approvals`、`disk` 等；`generation` 自 T04-16 起由 health 给出，只在没有当前代际或代际存储读不出时仍为 `null`）
+- **`skip`**：`andromedad` 不提供的端点（404，例如还没有 `posture`、`services` 的旧守护进程；`models/providers` 已提供，T05 §4.11）、对当前主体不可见的（401、403）、`health` 里为 `null` 的字段（`approvals`、`disk` 等；`generation` 自 T04-16 起由 health 给出，只在没有当前代际或代际存储读不出时仍为 `null`）
   都记 `skip` 并说明原因；默认不算失败，所以今天的 `andromedad` 上 `doctor` 以 0 退出。**`--strict` 把 `warn` 与 `skip` 都算失败**（检查不了的不算通过，#245 评审后）。
   `services` 应答里没有服务列表或列表为空时是 `warn`（LISA 是内置服务，不会“全部就绪”）。
 - **`/v2/health` 回 401**：守护进程有应答，`daemon` 通过；`identity` 失败，说明与其他命令的 401 相同（T10 §4.3，含 `usermod` 的处置），退出码 8。
@@ -455,6 +456,43 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   为 0 时 `pass`；为 1 时 `warn`（不是 `fail`，其他功能照常），说明从这个 shell 做出的每个批准决定都会被拒（失败关闭），点名常见原因（以 `--security-opt no-new-privileges` 启动的容器，`docker exec` 进来的 shell 会继承；
   从带 `NoNewPrivileges=` 的 systemd 单元里起的终端），并让操作员换一个不带它的 shell 批准；读不到、没有这一行或层数过深时也是 `warn`（“未知”，andromedad 同样拒绝）；只有根本没有 `/proc` 时 `skip`（#318 评审）。CLI 自己从不设置这个标志（`src/privs.rs`；测试见下）；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
+- **安全模式等人决定**（#336 的 `safe_mode.needs_person`，协调方接受 `AskFirst` 的条件）：`/v2/health` 报告回滚到 `good` 要等人时，`services` 一项失败，写明扣住的服务、
+  从第几代回到第几代、原因（`why`，给 `viewer` 时为 `null` 就不写）与出路：在线 `andromeda gen rollback <N>`；停掉守护进程时 `sudo andromeda rescue rollback --to <N>`，
+  再 `sudo andromeda rescue clear-safe-mode` 后启动（回滚之后标记不再提供回滚，不清除就一直扣着）；要在当前代际上重试则 `andromeda services restart <服务>`。
+  这些命令按 F07 §3.3 与本文的描述点名，尚未全部实现。没有这个字段的守护进程照旧只报“处于安全模式”。单元测试 `safe_mode_waiting_for_a_person_says_what_to_do`。
+- **`--footprint`**（T10-14，F06 §3.10，[`cmd/footprint.rs`](../../../crates/andromeda-cli/src/cmd/footprint.rs)）：预算读镜像里的 `budgets.toml`（`Paths::footprint_budgets`），`--budgets <PATH>` 可以换一份（须与 `--footprint` 同用；F06 没有这个参数，测试和开发时用）。
+  profile 与形态取 `health.image`（没有时按 `cli`、`container`）。预算文件按 schema 1 严格解析：嵌套表不认识的键、缺 `settle_seconds`、非有限或为负的预算一律拒绝（预算读不到，#285 评审后）。
+  先判断空闲：运行时间不到 `settle_seconds` 为 `settling`；`GET /v2/services` 的 `tool` 组有进程、`GET /v2/audit` 最近 60 秒有 `model.request` 为不空闲；
+  **三个信号都读到且都说空闲才算空闲**，任一读不到为“未知”（ADR 0007），依赖空闲的项记 `skip`（`idle_unknown`），不判定（#285 评审后）。
+  不空闲或未知时只采一次样，数值照样给出供参考。窗口里每次采样都再看一次 `tool` 组（services 的进程数或 root 采样的 PSS），中途出现就按不空闲处理；
+  某次采样读不到 `tool` 组（services 失败或没有这个组，且没有 root 采样）时按“未知”处理，不当作空闲。窗口结束后再查一次审计（从窗口开始前 60 秒起）：
+  窗口中途的 `model.request` 也算不空闲，查不到为未知（#285 评审后）。
+  正在应用的变更 CLI 还看不到（T08），一个还没结束的长模型请求在审计里也还看不到（记录在结束时才写），都没有算进去。
+  空闲时按 `interval_seconds` 采样 `window_seconds`（含首尾），PSS 与工作集取最大值，CPU 取首尾之差的平均。以 root 且为容器形态时调用 `andromeda-env` 的 `footprint::sample`（与 CI 足迹门同一份实现），
+  读容器 cgroup（cgroup 命名空间的根 `/sys/fs/cgroup`）、`/proc` 与账户表；否则每次采样取 `GET /v2/services` 的 `limits.working_set_bytes` 与各组 `cpu_seconds` 之和，PSS 各项记 `skip`（`needs_root`）。
+  VM 形态的 PSS（`base` = `MemTotal − MemAvailable` − 其余各组）还没有测量，记 `skip`（`vm_not_measured`），工作集与 CPU 照常判定（所以 F06-A12 还过不了，T10-14 尚未完成）。
+  CPU 取各组 `cpu_seconds` 之和，任一组没有值（或没有组）时这次采样的 CPU 为未知，不当作 0；最后一次的总数小于第一次时（按进程统计的组里有进程退出）也是未知，不读成 0%。root 采样时采样器本身就在被测的 cgroup 里，它读 `smaps_rollup` 的 CPU 与它自己的 PSS（计入 `base`）都算在内；
+  也没有核对 `/sys/fs/cgroup` 就是 `andromedad` 的 cgroup。CI 的足迹门因此从宿主测量（T17 §4.5），这里的结果只作机内参考。
+  余量 = 机器的内存上限（`GET /v2/services` 的 `limits.memory_limit_bytes`）− 工作集，不是预算里的上限；不知道机器上限时不给余量。
+  概况行把预算的 `[limits]` 标为“预算限额”，机器的上限另写“本机”（JSON 的 `machine_memory_bytes`）。
+  百分比、毫秒与秒显示两位小数，但实测与预算不同而两位小数相同时自动多显示几位（字节则显示确切字节数），所以不会出现“1.00% ≤ 1.00% ✘”；JSON 给判定用的原值，不取整。
+  授权 p99 取 `latency.since_start.authorize`，少于 100 次记 `skip`；预算读 `budgets.toml` 的 `[latency] authorize_p99_ms`（本 PR 按 02 §10 补上 5 ms；没有这一项时记 `skip`）。
+  启动时间 = `lisa` 的 `ready_at` − 守护进程的 `started_at`，对照 `[startup] <形态>_<profile>_seconds`；`lisa` 的 `started_at` 比守护进程晚出这个预算以上时说明它重启过，首次 `ready_at` 已不可知，记 `skip`（`restarted`）。
+  在启动预算之内重启过（比如刚启动就崩溃、随即重启）时看不出来：量到的是最后一次就绪的时间，含那次重启，仍按启动时间判定（偏保守：只会显得更慢）。
+  人读输出在检查列表之后给出一行概况和一张表（项、实测、预算、结果与说明）；`--json` 增加 `footprint`（`profile`、`form`、`idle`、`window_seconds`、`calibrated`、`items[{name, measured, budget, unit, status, note}]`，`note` 是代码）。
+  超预算的项以 `footprint.<名称>` 的 `fail` 进入检查列表，退出码因此为 8；跳过的项以 `footprint.<名称>` 的 `skip` 进入，`--strict` 下也算失败（#245 的规则，#285 评审后）。
+  预算读不到、或守护进程在健康检查之前就出错（版本不符、401、其他失败）时，`--json` 里 `footprint` 为 `null`（带 `--footprint` 时键始终在）；前者另有一项 `footprint` 的 `warn`。
+  预算文件里 `window_seconds` 至少要容下两次采样（`2 × interval_seconds`），否则拒绝。采样期间在 stderr 提示要等多久。
+  测试：
+  - `footprint.rs` 的单元测试：随仓库的 `budgets.toml` 能解析并通过 `check()`；窗口取最大与平均；预算内通过与超出失败；各种 `skip`；启动时间与重启；`services` 的采样；
+    会关掉检查的预算被拒（含过短的窗口）；四舍五入不会与判定矛盾；CPU 总数下降为未知。
+  - `tests/doctor.rs`（非 root）：
+    - PSS 记 `skip` 而不是通过，其余各项判定，`footprint` 整个 JSON 对象逐项比较；
+    - 超预算退出 8 并给出检查；
+    - 不空闲只采一次且不判定；每个空闲信号：最近的模型请求、窗口中途的模型请求、审计与 services 都没有、没有运行时间、没有 `tool` 组；
+    - 余量按机器的上限算，概况行写出机器的上限；
+    - 预算读不到为警告，`--strict` 下退出 8，`--budgets` 离开 `--footprint` 是用法错误；守护进程出错时 `footprint` 为 `null`。
+  - 以 root 运行的采样路径没有 CLI 层面的测试（测试不以 root 运行）：采样本身是 `andromeda-env` 的 `footprint::sample`，有它自己的测试，CI 的足迹门也用它。
 - **`--probe`**（T10-6 的后续）：只做这一件事，不跑检查（与 `--strict` 互斥，退出 2）。读 `GET /v2/posture`，把其中的 `report`（T07 的 `EnvReport`）整份按收到的顺序打到 stdout，退出 0：
   `--json` 原样输出它的字节（规则 2）；人读形式把同一段字节按两格缩进重排（不改键序），字符串里终端会执行的字符（DEL、C1 如 U+009B 即 CSI、零宽与双向控制符、U+2028/2029）
   写成 `\uXXXX`，仍是同一份合法 JSON（报告里有宿主路径与名称）。测试 `every_daemon_string_is_sanitized` 的 `--probe` 一段、单元测试 `the_raw_report_is_indented_in_order_and_escaped`。
@@ -462,15 +500,34 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   operator、host 却没有 `report`（第 7 步采集之前姿态待定）退出 1；守护进程不提供这个端点（404）退出 7（`not_found`，按 §4.4 的表）；连不上退出 3，不在本地自己探测：
   报告要带特权助手的沙箱事实与部署姿态，只有守护进程有。**`GET /v2/posture` 随启动第 7 步（T07-9/T07-10，#313）接入**；在那之前守护进程回 404，`--probe` 退出 7。
   测试 `probe_prints_the_operators_environment_report`、`probe_refuses_what_it_cannot_show`。
-  `hardware probe` 成了隐藏的占位：打印“已由 `andromeda doctor --probe` 取代”，退出 2（`--json` 的错误码 `replaced`）；CLI 不再依赖 `andromeda-env`。
+  `hardware probe` 成了隐藏的占位：打印“已由 `andromeda doctor --probe` 取代”，退出 2（`--json` 的错误码 `replaced`）。
+- **`generation`**（F06 §3.2，T04-16）：`current_verified` 为 `false` → `fail`，不论来源：变更或回滚的代际没通过验证、出厂层更新失败（按设计不回滚）、
+  或在失败代际上收编的漂移（失败的是下面那一代）。health 看不出来源，所以说明不猜，指向 `andromeda gen show N`（来源与没通过的检查项）
+  与 `andromeda gen list`（标出哪一代没通过验证，收编在失败代际上时要靠它），并分别给出出路：
+  变更或回滚的代际 `andromeda gen rollback --last-good` 或批准修正；出厂层更新失败时回滚没用，在当前代际上批准修正，或按 F07 §4.1
+  （`sudo andromeda rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）。`true` 与 `null` 不附注（#381 评审）：第 1 代、离线 `rescue rollback`、
+  启动回退与漂移收编产生的代际从不验证（在线回滚经 settle 验证），启动时还在验证由 `drift.adoption` 的 `verify_pending` 报出。
+  `current_verified` 没报告或既不是布尔也不是 `null` → `warn`：守护进程没报告验证状态（可能较旧），不当作通过（ADR 0007，协调方 2026-12-20）。
+  单元测试 `an_unverified_generation_needs_a_person`、`a_generation_whose_verification_is_not_reported_warns`、
+  `a_generation_whose_verification_has_the_wrong_type_warns`，`tests/doctor.rs` 的 `a_generation_that_failed_verification_fails`。
+- **`drift`**（T08 §4.9，#372 的 `drift` 对象）：`escalated` 且 `unreverted` > 0 → `fail`（协调方 2026-12-20：受保护的内容改了又还原不了，需要人）。
+  说明列出审计里最近记录到的失败（`GET /v2/audit?kind=drift.reverted&since=<起点>&limit=200` 里带 `failed` 的路径或扫描的错误码，最新在前、去重，
+  多于 5 个只列 5 个和余数；起点是开始时间截到秒再往前一个扫描周期，因为升级的那一轮先写记录、后设开始时间；应答被截断时注明审计里可能还有更多；
+  开始时间读不出、审计没提供或不可见时只给个数；记录的是错误码时说明那是没能运行的扫描），给出 `andromeda audit query --kind drift.reverted --since <起点>`
+  与两条出路：手工改回去（内核走不了的目录用 `sudo andromeda rescue fix-perms`），下一次扫描即解除；或经 `andromeda change propose --from <DIR> --title <TEXT>`
+  收编并经批准。`escalated` 而 `unreverted` 为 0 或没报告 → `warn`，列出开始时间（解析后按秒）、没能还原或检查不了的处数与上一次扫描停下的处数
+  （没报告的个数写“未知”），原因见 `andromedad` 的日志。没有升级时：`checked_at` 为 `null`（启动以来还没完成过扫描）、
+  没报告或读不出 → `warn`；没报告 `interval_seconds` → `warn`（判断不了最近一次扫描是否够新，不当作通过，ADR 0007）；比 2 × `interval_seconds` 更旧 → `warn`；
+  否则 `pass` 并给出时间。没有 `drift` 对象或 `escalated` 不是布尔 → `skip`。单元测试 `drift_is_escalated_unverified_stale_or_checked`；
+  `tests/doctor.rs` 的 `drift_that_could_not_be_put_back_fails`（退出 8、点名、两条出路、`--json` 为 `fail`；没有还原不了的则 `warn`、退出 0），
+  `every_daemon_string_is_sanitized` 覆盖守护进程给的 `drift.since`。
 - **`drift.adoption`**（发布项 37，T04 §4.6 的“收编的闸门”）：读 `GET /v2/health` 的 `drift.adoption_held`（扣住的码或 `null`）与 `adoption_held_since`。
   `null` → `pass`；`verify_pending`（启动时正在验证生效的代际）在 10 分钟内 → `pass` 并给出开始时间，超过 10 分钟或开始时间读不出 → `warn`：
   这是 T04 §4.6 的“一直扣住的情形”（等验证的那一代上面已有漂移代际，验证不会自己到来），说明出路：停掉 `andromedad`，
   `sudo andromeda rescue rollback --to <G>`（G 是最近一条 `held` 为 `adoption` 的 `drift.reverted` 记录里的 `generation`，可用 `andromeda audit query --kind drift.reverted` 查）或 `--last-good`；
-  `current_unverified`（验证失败的代际在生效）→ `warn`，让人回滚或批准修正（`generation` 一项也会因它没有标记良好而告警）；不认识的码 → `warn` 并原样给出；
+  `current_unverified`（验证失败的代际在生效）→ `warn`，出路见 `generation` 一项（它因 `current_verified: false` 而 `fail`）；不认识的码 → `warn` 并原样给出；
   应答里没有这个字段（#455 之前的守护进程）→ `skip`。G 不在 health 里（那里只有码与时间），所以说明指向那条审计记录，不另发请求。
   单元测试 `a_drift_adoption_hold_that_does_not_end_warns`（每一种码、阈值两侧、读不出的开始时间、没有字段），`tests/doctor.rs` 的健康系统里它为 `pass`。
-- **未实现**：`--footprint`（M2，F06 §3.10）。
 - 测试：`tests/doctor.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`：健康、今天的 `andromedad`、失败、姿态降级与撤回、401、其他主体、守护进程各处字符串的净化、离线），
   单元测试覆盖每项的判定（T07 §4.10 每一行失败条件各一例）。容器启动测试的 `DOCTOR` 随本项改为硬检查（T12 §6.2）。
 
@@ -989,7 +1046,8 @@ andromedad 未运行，已取得状态卷锁。
   不拿默认值顶替（#424 评审）；导出与 `--resume` 不渲染，不受它影响。
 - 内容、校验与导入规则见 [F07 §5.3](./F07-recovery-update.md)：导出按描述符读、从不跟随链接；`state.exported` 与 `state.imported` 先写（`--without-audit` 时改写到 `logs/rescue.log`）；
   导入全程持有 `kernel/.lock`，暂存、全部校验通过、再查完能事先知道的一切（工作区为空、没有要挪开的挂载点、目标目录与暂存目录在同一个文件系统）之后才追加审计（每次导入只写一次），
-  按 journal 到位；移动失败时逐步撤回、目标卷回到导入之前；暂存目录改名 `….done` 之后的同步失败时如实说导入已到位、最后一步可能经不起崩溃，提示检查磁盘后 `--resume`，不撤回（#424 评审）；中途中断时 `--resume` 完成或撤销，journal 读不了时拒绝并保留暂存目录；暂存期间守护进程以 `import_pending` 拒绝启动；导入的当前代际置“待复核”。
+  按 journal 到位；移动失败时逐步撤回、目标卷回到导入之前；暂存目录改名 `….done` 之后的同步失败时如实说导入已到位、最后一步可能经不起崩溃，提示检查磁盘后 `--resume`，不撤回（#424 评审）；
+  这种“已到位、最后一步没做完”（同步失败或 `….done` 删不掉）是 `StateError::Unfinished`，消息以“not finished:”/“尚未完成：”开头，不说“refused”（#450 评审：导入已经完成，不是被拒）；中途中断时 `--resume` 完成或撤销，journal 读不了时拒绝并保留暂存目录；暂存期间守护进程以 `import_pending` 拒绝启动；导入的当前代际置“待复核”。
   导出时 LISA 文件与工作区里的链接（符号链接、硬链接、特殊文件）跳过并按 `link` 类计数，`kernel/` 与代际仓里的仍让导出拒绝；工作区里其他人可写的那一位不导出，导入时有这一位的拒绝。
 - **密钥**：v0.2 永不导出 `kernel/secrets/`、`kernel/keys/`，也永不导出 LISA 的凭据与配对文件（T11 §4.12.1 的清单，`lisa/` 与每个 `users/*/` 下，没有包含它们的选项），
   `EXPORT.json` 只记密钥名，输出按类给略去的个数、不列路径。代际内容原样导出，`channels.json`、`mcp.json` 里的字面密钥靠变更流程的密钥扫描（T08 校验，启发式）挡在仓外。
@@ -1521,7 +1579,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   `as_root_factory_reset_lisa_removes_lisas_own_directories`（属另一个 uid、`0700` 的 `memory/`、`soul/` 删掉，不留任何 `.andromeda-removing-*`，重跑删除 0 项）与
   `as_root_the_harness_group_must_be_the_kernel_accounts`（`LISA_HOME` 属内核账户不在的组 100 时，什么都不做就拒绝，连 `rescue.invoked` 也不写）。
   以 root 运行时（`run-root-tests-docker.sh`）状态卷属 `nobody`，同样的测试走真正的降权与补充组。
-  在线 `reset-routes` 经守护进程真正应用的端到端（`model.route` 验证通过、密钥不变，F07-A7）随 #378 的应用端到端补上。
+  在线 `reset-routes` 经守护进程真正应用的端到端（`model.route` 验证通过、密钥不变，F07-A7）在 `andromeda-daemon` 的 [`tests/e2e_apply.rs`](../../../crates/andromeda-daemon/tests/e2e_apply.rs)：`an_online_reset_routes_puts_the_factory_routes_back`，基础代际与 CLI 一样取 `GET /v2/generations?limit=1` 的 `current`；出厂不带默认路由时的同一重置是 `an_online_reset_routes_to_the_routeless_factory_skips_model_route`（T08 §6）。
 
 ### 4.9 消息目录
 
@@ -1623,7 +1681,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-3 | 全局参数、输出规则、退出码、主体错误说明、`whoami`、`version` | T10-1 | M1 | 2 人日 |
 | T10-4 | 消息目录（中、英）与 golden 测试框架 | T10-3 | M1 | 2 人日 |
 | T10-5 | `setup`、`keys` | T05 的密钥与探测端点、F01 | M1 | 3 人日 |
-| T10-6 | `doctor`（含离线分支、`--probe`）。现状：`--probe` 已实现，要等 `GET /v2/posture` 随启动第 7 步（#313）接入才有报告；姿态块排版是 T07-11（#296）；`--footprint` 是 M2 | T07、F06 的响应体 | M1 | 2 人日 |
+| T10-6 | `doctor`（含离线分支、`--probe`）。现状：`--probe` 已实现，报告来自随启动第 7 步（#313）接入的 `GET /v2/posture`；姿态块排版是 T07-11（#296）；`--footprint` 是 M2 | T07、F06 的响应体 | M1 | 2 人日 |
 | T10-7 | `gate pre|post|prompt` 外壳 | T11 的协议、T10-2 | M1 | 2 人日 |
 | T10-8 | `exec`（流式、信号、退出码透传） | T06、T10-2 | M1 | 2 人日 |
 | T10-9 | `task` 默认目标改为 socket；移除 `hardware`、`migration` 并留占位 | T18、T04-5 | M1 | 1.5 人日 |

@@ -37,10 +37,12 @@ use andromeda_gateway::SecretStore;
 use andromeda_gateway::registry::{compile_models, models_direction, upstream_hosts};
 use andromeda_harness::change::{
     ChangeError as ProposeError, ChangeRequest, ChannelUrls, ImagePackageManagers, ModelFacts,
-    ModelRegistry, ModelsText, Operation, PolicyRules, Proposal, SecretValues, ServiceManifests,
-    Submitter, TextFile, Validation, Validators, preview, propose, validate,
+    ModelRegistry, ModelsText, Operation, PathError, PolicyRules, Proposal, SecretValues,
+    ServiceManifests, Submitter, TextFile, Validation, Validators, WireOp, classify_path, preview,
+    propose, validate,
 };
 use andromeda_harness::change::{DEFAULT_ROUTE_UNKNOWN, REMOVES_DEFAULT_ROUTE};
+use andromeda_harness::store::Domain;
 use andromeda_harness::store::GenerationStore;
 use andromeda_harness::view::Layout;
 use andromeda_harness::{ManifestError, ServiceManifest, ServiceSource, start_order};
@@ -63,6 +65,7 @@ use serde_json::{Value, json};
 use crate::changes::{
     APPLY_NOT_WIRED, Activated, Applier, ApplyFailure, ApprovedChange, Caller, ChangeError,
     ChangeJudge, ChangeRecord, ChangeService, ChangeState, Effect, Judgement, Reason, Recovered,
+    Refusal,
 };
 use crate::endpoints::error;
 use crate::kernel::BootContext;
@@ -139,7 +142,6 @@ pub fn tool_program_reasons(
 ) -> Result<Vec<Reason>, String> {
     use andromeda_harness::ToolManifest;
     use andromeda_harness::change::Operation;
-    use andromeda_harness::store::Domain;
     use andromeda_harness::tool_exec::{exposed_program, generation_tool};
     let tool_of = |path: &str| -> Option<String> {
         let rest = path.strip_prefix("tools/")?;
@@ -986,7 +988,10 @@ fn blocking_failed(e: &tokio::task::JoinError) -> Response {
 }
 
 /// `POST /v2/changes` (T08 §4.5): 201 with the change in its state after
-/// T02 (`rejected`, `approved` or `awaiting_approval`).
+/// T02 (`rejected`, `approved` or `awaiting_approval`). A body that does not
+/// parse is answered 400 and not audited (there is no proposal to
+/// describe); every refusal of a parsed one is audited first
+/// (`change.refused`, release item 53).
 pub async fn submit(
     State(s): State<ChangesState>,
     Extension(peer): Extension<Peer>,
@@ -999,7 +1004,21 @@ pub async fn submit(
     let submitter = match caller_of(&s, peer, request.session).await {
         Ok(Caller::Harness(_)) => Submitter::Harness,
         Ok(Caller::Operator) => Submitter::Operator,
-        Err(refused) => return refused,
+        Err(refused) => {
+            // Refused for who sends it: the session it names is not its own
+            // (so not recorded as the record's session), or it named none.
+            let proposer = match peer.principal {
+                Principal::Harness => Submitter::Harness,
+                Principal::Operator => Submitter::Operator,
+                _ => return refused,
+            };
+            let asked = Asked::of(&request, None);
+            let code = caller_refusal_code(peer.principal, request.session);
+            return match audit_refusal(&s, &asked, proposer, code, None).await {
+                Ok(()) => refused,
+                Err(e) => change_error(&e),
+            };
+        }
     };
     // From admit to record in a task of its own, holding the staging lock
     // (#347 re-review): a request dropped mid-way (the client went away,
@@ -1033,8 +1052,13 @@ pub(crate) async fn stage(
     request: ChangeRequest,
     submitter: Submitter,
 ) -> Staged {
+    // The harness's session was checked to be its own open one (`caller_of`).
+    let asked = Asked::of(
+        &request,
+        request.session.filter(|_| submitter == Submitter::Harness),
+    );
     if let Err(e) = s.service.admit(submitter, Utc::now()) {
-        return Staged::Refused(e);
+        return refused_staged(s, &asked, submitter, e).await;
     }
     let (store, layout, checks) = (s.store.clone(), s.layout.clone(), Arc::clone(&s.checks));
     let made = tokio::task::spawn_blocking(move || {
@@ -1067,7 +1091,15 @@ pub(crate) async fn stage(
     .await;
     let (proposal, validation, preview) = match made {
         Ok(Ok(made)) => made,
-        Ok(Err(e)) => return Staged::Invalid(e),
+        // A failure of the kernel's own (500) is not a refusal.
+        Ok(Err(e)) if e.code() == "internal" => return Staged::Invalid(e),
+        Ok(Err(e)) => {
+            let first = refused_op(&asked, &e);
+            return match audit_refusal(s, &asked, submitter, e.code(), first).await {
+                Ok(()) => Staged::Invalid(e),
+                Err(unavailable) => Staged::Refused(unavailable),
+            };
+        }
         Err(e) => return Staged::Failed(e),
     };
     let recorded = s
@@ -1077,8 +1109,141 @@ pub(crate) async fn stage(
     synced(s).await;
     match recorded {
         Ok(rec) => Staged::Recorded(Box::new(rec)),
-        Err(e) => Staged::Refused(e),
+        Err(e) => refused_staged(s, &asked, submitter, e).await,
     }
+}
+
+/// What a `change.refused` record takes from a parsed request (release
+/// item 53): the session it was proposed in, when it is the harness's own,
+/// and every path it names, `<domain>:<path>`, in order. No content.
+struct Asked {
+    session: Option<SessionId>,
+    /// Every operation's domain and path, in the request's order.
+    ops: Vec<(Domain, String)>,
+    /// A refused `rollback_to`'s target: the record's `generation`.
+    rollback_to: Option<andromeda_core::GenerationId>,
+}
+
+impl Asked {
+    fn of(request: &ChangeRequest, session: Option<SessionId>) -> Self {
+        let ops = request
+            .operations
+            .iter()
+            .flatten()
+            .map(|op| match op {
+                WireOp::Put { domain, path, .. } | WireOp::Delete { domain, path } => {
+                    (*domain, path.clone())
+                }
+            })
+            .collect();
+        Self {
+            session,
+            ops,
+            rollback_to: request.rollback_to,
+        }
+    }
+
+    /// The paths as listed, `<domain>:<path>`, the one at `first` first.
+    fn paths(&self, first: Option<usize>) -> Vec<String> {
+        let name = |(domain, path): &(Domain, String)| {
+            let domain = serde_json::to_value(domain)
+                .ok()
+                .and_then(|d| d.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("{domain}:{path}")
+        };
+        let mut paths: Vec<String> = self.ops.iter().map(name).collect();
+        if let Some(i) = first.filter(|i| *i < paths.len()) {
+            let named = paths.remove(i);
+            paths.insert(0, named);
+        }
+        paths
+    }
+}
+
+/// Which operation a T08-5 path refusal is for: the first, in the
+/// request's order, whose domain and path classify to that same refusal
+/// (`propose` classifies them in that order and stops at the first), so a
+/// path that two domains share is never taken for the other's.
+fn refused_op(asked: &Asked, e: &ProposeError) -> Option<usize> {
+    let ProposeError::Path(
+        refusal @ (PathError::Ring0(named)
+        | PathError::Unmapped(named)
+        | PathError::Untracked(named)
+        | PathError::Denied(named, _)),
+    ) = e
+    else {
+        return None;
+    };
+    asked.ops.iter().position(|(domain, path)| {
+        path == named
+            && classify_path(*domain, path).is_err_and(|found| found.code() == refusal.code())
+    })
+}
+
+/// The code [`caller_of`] refused a change request with.
+fn caller_refusal_code(principal: Principal, session: Option<SessionId>) -> &'static str {
+    match (principal, session) {
+        // Not one of its own open sessions.
+        (Principal::Harness, Some(_)) => "forbidden",
+        (Principal::Harness | Principal::Operator, _) => "bad_request",
+        _ => "forbidden",
+    }
+}
+
+/// [`Staged::Refused`] for a refusal of the change service (`admit`'s
+/// limits, `submit`'s), audited first when it is a refusal (4xx); a
+/// failure of storage or of the kernel's own inputs is not.
+async fn refused_staged(
+    s: &ChangesState,
+    asked: &Asked,
+    submitter: Submitter,
+    e: ChangeError,
+) -> Staged {
+    let (status, code) = e.wire();
+    if status >= 500 {
+        return Staged::Refused(e);
+    }
+    match audit_refusal(s, asked, submitter, code, None).await {
+        Ok(()) => Staged::Refused(e),
+        Err(unavailable) => Staged::Refused(unavailable),
+    }
+}
+
+/// Release item 53: the one `change.refused` record of a refused request,
+/// synced, before the refusal is answered. `Err` (the audit log refused
+/// it) is answered instead: 503.
+async fn audit_refusal(
+    s: &ChangesState,
+    asked: &Asked,
+    proposer: Submitter,
+    code: &str,
+    first: Option<usize>,
+) -> Result<(), ChangeError> {
+    let tainted = match (proposer, asked.session) {
+        (Submitter::Harness, Some(id)) => match s.sessions.get(Principal::Kernel, id, 0).await {
+            Ok(SessionView::Full(view)) => {
+                Some(!view.taint.sources.is_empty() || view.taint.dropped > 0)
+            }
+            _ => None,
+        },
+        (Submitter::Harness, None) => None,
+        (Submitter::Operator, _) => Some(false),
+        // The kernel's own change counts as tainted (T02 §4.10), as
+        // `KernelJudge` judges it.
+        (Submitter::System, _) => Some(true),
+    };
+    s.service
+        .refused(&Refusal {
+            proposer,
+            session: asked.session,
+            tainted,
+            code: code.to_owned(),
+            ring: (code == "ring0_immutable").then_some(andromeda_core::Ring::Ring0),
+            paths: asked.paths(first),
+            rollback_to: asked.rollback_to,
+        })
+        .await
 }
 
 /// [`submit`]'s answer for what [`stage`] came to.

@@ -9,6 +9,7 @@ pub(crate) mod completions;
 pub(crate) mod control;
 pub(crate) mod doctor;
 pub(crate) mod exec;
+mod footprint;
 pub(crate) mod generation;
 pub(crate) mod keys;
 pub(crate) mod opchange;

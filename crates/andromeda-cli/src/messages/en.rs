@@ -4,8 +4,9 @@ use std::fmt::Write as _;
 
 use super::{
     ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, ChangeMsg, Code, ConsoleMsg, ConsoleState,
-    DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg, OpsMsg, RescueMsg,
-    RescueTarget, SessionMsg, StateMsg, StateResumed, Step, ViewMsg, Who, grouped,
+    DoctorMsg, ExecEnd, ExecMsg, FootprintItem, FootprintNote, GenMsg, GenSource, KeysMsg,
+    Membership, Msg, OpsMsg, RescueMsg, RescueTarget, SessionMsg, StateMsg, StateResumed, Step,
+    ViewMsg, Who, bytes, grouped,
 };
 
 fn who(who: &Who) -> String {
@@ -1731,10 +1732,12 @@ fn doctor(message: &DoctorMsg) -> String {
         }
         DoctorMsg::Egress { value } => match value.as_str() {
             "enforced" => "outbound network enforced".to_owned(),
-            "cooperative" => {
-                "outbound network cooperative: the allowlist is not enforced by the kernel"
-                    .to_owned()
-            }
+            "cooperative" => "outbound network cooperative: the allowlist is not enforced by the \
+                              kernel, and LISA's subagents, task-engine runs and scheduled \
+                              heartbeats can fetch a URL with a literal IP address directly, \
+                              outside the proxy (give the container CAP_NET_ADMIN before it \
+                              handles untrusted content)"
+                .to_owned(),
             other => format!("outbound network {other}: nothing controls outbound traffic"),
         },
         DoctorMsg::LimitsDelegated => "cgroup limits delegated".to_owned(),
@@ -1847,6 +1850,30 @@ fn doctor(message: &DoctorMsg) -> String {
             Some(service) => format!("in safe mode (because of {service})"),
             None => "in safe mode".to_owned(),
         },
+        DoctorMsg::SafeModeNeedsPerson {
+            service,
+            from,
+            to,
+            why,
+        } => {
+            let number = |n: &Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let held = service.as_deref().unwrap_or("its service");
+            format!(
+                "in safe mode{}: going back from generation {} to generation {} needs a \
+                 person{}. Online: `andromeda gen rollback {to}`; with andromedad stopped: \
+                 `sudo andromeda rescue rollback --to {to}`, then `sudo andromeda rescue \
+                 clear-safe-mode`, then start andromedad; to retry the current generation: \
+                 `andromeda services restart {held}`",
+                service
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!(" (because of {s})")),
+                number(from),
+                number(to),
+                why.as_deref()
+                    .map_or_else(String::new, |why| format!(": {why}")),
+                to = number(to),
+            )
+        }
         DoctorMsg::ProvidersOk { providers } => {
             format!("the last probe passed: {}", list(providers))
         }
@@ -1875,6 +1902,97 @@ fn doctor(message: &DoctorMsg) -> String {
             }
             line
         }
+        DoctorMsg::GenerationUnverified { current } => format!(
+            "generation {current}, or a failed generation it was built on, did not pass \
+             verification: a person must act. `andromeda gen show {current}` shows its source and \
+             the failed checks, and `andromeda gen list` marks which generation failed \
+             verification. After a change or a rollback: `andromeda gen rollback \
+             --last-good`, or approve a change that fixes it. After a factory (image) update a \
+             rollback does not help: approve a fix on the current generation, or follow F07 \
+             §4.1 (`sudo andromeda rescue factory-reset --level harness` and reapply the fix, or \
+             go back to the previous image)"
+        ),
+        DoctorMsg::GenerationUnreported { current } => format!(
+            "generation {current}: andromedad did not report its verification state (possibly an \
+             older andromedad)"
+        ),
+        DoctorMsg::DriftUnreverted {
+            since,
+            from,
+            count,
+            recorded,
+            more,
+        } => {
+            let mut shown = match recorded.len() {
+                0 => String::new(),
+                n if n <= 5 => format!(
+                    "; the most recent recorded failures: {}",
+                    recorded.join(", ")
+                ),
+                n => format!(
+                    "; the most recent recorded failures: {} and {} more",
+                    recorded[..5].join(", "),
+                    n - 5
+                ),
+            };
+            if *more && !recorded.is_empty() {
+                shown.push_str(" (the audit may hold more)");
+            }
+            format!(
+                "drift handling escalated{}: {count} protected place(s) could not be put back or \
+                 checked{shown}. A person must act. `andromeda audit query --kind \
+                 drift.reverted{}` lists them (the records with `failed`, and why; a code rather \
+                 than a path is a scan that could not run, and andromedad's log says what it \
+                 needs). Put them back by hand (a tree the kernel cannot walk: `sudo andromeda \
+                 rescue fix-perms`) and the next drift scan clears this, or adopt the change \
+                 through `andromeda change propose --from <DIR> --title <TEXT>` and its approval",
+                since
+                    .as_deref()
+                    .map(|since| format!(" since {since}"))
+                    .unwrap_or_default(),
+                from.as_deref()
+                    .map(|from| format!(" --since {from}"))
+                    .unwrap_or_default()
+            )
+        }
+        DoctorMsg::DriftEscalated {
+            since,
+            unreverted,
+            truncated,
+        } => {
+            let count = |n: &Option<u64>| {
+                n.map_or_else(|| "an unknown number of".to_owned(), |n| n.to_string())
+            };
+            format!(
+                "drift handling escalated{}: {} place(s) could not be put back or checked, and \
+                 the last scan stopped at {} place(s). The drift.reverted records name the paths \
+                 that failed to revert; andromedad's log says why",
+                since
+                    .as_deref()
+                    .map(|since| format!(" since {since}"))
+                    .unwrap_or_default(),
+                count(unreverted),
+                count(truncated)
+            )
+        }
+        DoctorMsg::DriftNotVerified => "no drift scan has completed since andromedad started: \
+                                        it started moments ago, or its scans fail (see its log)"
+            .to_owned(),
+        DoctorMsg::DriftUnreadable => "andromedad does not report when it last scanned for \
+                                       drift in a form this CLI reads"
+            .to_owned(),
+        DoctorMsg::DriftPeriodUnknown { at } => format!(
+            "last scan {at}, but andromedad does not report its scan period, so whether that is \
+             recent cannot be judged"
+        ),
+        DoctorMsg::DriftStale {
+            since,
+            interval_seconds,
+        } => format!(
+            "drift scan stale since {since}: none completed for over two scan periods \
+             ({interval_seconds}s); see andromedad's log"
+        ),
+        DoctorMsg::DriftChecked { at } => format!("last scan {at}"),
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,
@@ -1907,8 +2025,8 @@ fn doctor(message: &DoctorMsg) -> String {
             since.as_deref().unwrap_or("an unknown time")
         ),
         DoctorMsg::AdoptionFailedInForce => "drift adoption is held: a generation whose \
-                                             verification failed is in force (roll it back or \
-                                             approve a fix)"
+                                             verification failed is in force (the generation \
+                                             check says what to do)"
             .to_owned(),
         DoctorMsg::AdoptionUnknown { code } => {
             format!("drift adoption is held for a reason this CLI does not know: {code}")
@@ -1992,6 +2110,93 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("check    andromedad --check {status}: {output}")
             }
         }
+        DoctorMsg::FootprintSampling { seconds } => {
+            format!("measuring the footprint for {seconds} s…")
+        }
+        DoctorMsg::FootprintHeader {
+            profile,
+            form,
+            cpus,
+            memory,
+            machine,
+            idle,
+            window_seconds,
+            calibrated,
+        } => {
+            let machine = machine
+                .as_ref()
+                .map(|machine| format!(" · this machine {machine}"))
+                .unwrap_or_default();
+            let idle = match idle {
+                Some(true) => "idle ✔",
+                Some(false) => "not idle: results for reference only",
+                None => "idle ?",
+            };
+            let window = if *window_seconds == 0 {
+                "one sample".to_owned()
+            } else {
+                format!("window {window_seconds} s")
+            };
+            let calibrated = if *calibrated {
+                "budgets calibrated"
+            } else {
+                "budgets not calibrated (targets, 02 §10)"
+            };
+            format!(
+                "Footprint · profile {profile} · {form} · budget limits {cpus} CPUs / {memory}\
+                 {machine} · {idle} · {window} · {calibrated}"
+            )
+        }
+        DoctorMsg::FootprintColumns => "ITEM\tMEASURED\tBUDGET\tRESULT".to_owned(),
+        DoctorMsg::FootprintItemName { item } => footprint_item(item),
+        DoctorMsg::FootprintNoteText { note } => footprint_note(note),
+        DoctorMsg::FootprintOver {
+            item,
+            measured,
+            budget,
+        } => format!(
+            "{} is {measured}, over its budget ({budget})",
+            footprint_item(item)
+        ),
+        DoctorMsg::FootprintSkipped { item, note } => match note {
+            Some(note) => format!(
+                "{} was not judged ({})",
+                footprint_item(item),
+                footprint_note(note)
+            ),
+            None => format!("{} was not judged", footprint_item(item)),
+        },
+        DoctorMsg::FootprintBudgets { error } => {
+            format!("the footprint budgets could not be read, so nothing was measured: {error}")
+        }
+    }
+}
+
+fn footprint_item(item: &FootprintItem) -> String {
+    match item {
+        FootprintItem::Pss(group) => format!("{group} PSS"),
+        FootprintItem::WorkingSet => "working set".to_owned(),
+        FootprintItem::IdleCpu => "idle CPU".to_owned(),
+        FootprintItem::AuthorizeP99 => "authorization p99".to_owned(),
+        FootprintItem::Startup => "start to chat".to_owned(),
+    }
+}
+
+fn footprint_note(note: &FootprintNote) -> String {
+    match note {
+        FootprintNote::NeedsRoot => "needs root".to_owned(),
+        FootprintNote::VmNotMeasured => "not measured in a VM yet".to_owned(),
+        FootprintNote::NotIdle => "not idle".to_owned(),
+        FootprintNote::Settling => "still settling after start".to_owned(),
+        FootprintNote::NotReported => "andromedad does not report it".to_owned(),
+        FootprintNote::NoBudget => "no budget in budgets.toml".to_owned(),
+        FootprintNote::FewSamples { count } => format!("only {count} samples"),
+        FootprintNote::Samples { count } => format!("{} samples", grouped(*count)),
+        FootprintNote::Headroom { bytes: left } => format!("{} left", bytes(*left)),
+        FootprintNote::ExcludesRuntime => "without the container runtime".to_owned(),
+        FootprintNote::IdleUnknown => "idle could not be told".to_owned(),
+        FootprintNote::Restarted => "lisa restarted since".to_owned(),
+        FootprintNote::Unreadable { error } => format!("could not read: {error}"),
     }
 }
 
@@ -3212,6 +3417,7 @@ fn state(message: &StateMsg) -> String {
             "the audit record cannot be written: {error}; nothing was done (--without-audit writes it to logs/rescue.log instead)"
         ),
         StateMsg::Refused { error } => format!("refused: {error}"),
+        StateMsg::Unfinished { error } => format!("not finished: {error}"),
         StateMsg::Verify { error } => format!("verification failed: {error}"),
         StateMsg::Version { error } => format!("not an archive this release can import: {error}"),
         StateMsg::Target { error } => format!("this volume cannot take an import: {error}"),
