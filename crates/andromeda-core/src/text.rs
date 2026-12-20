@@ -1,9 +1,10 @@
 //! Characters that hide or reorder the text a person reads (T10 §4.4 rule
-//! 7, F04 §6.2). One set for every place that shows text it did not write:
-//! the CLI's `output::sanitize`, the daemon's refused-change paths (release
-//! item 53) and the harness's package-check failure detail (release item
-//! 57). Each caller escapes them in its own format; controls are left to
-//! the callers, which treat newline and tab differently.
+//! 7, F04 §6.2), shared by the CLI's `output::sanitize`, andromedad's
+//! refused-change paths (release item 53) and approval summaries, and the
+//! harness's package-check failure detail (release item 57). Some older
+//! escapes elsewhere still keep narrower lists of their own. Each caller
+//! escapes these in its own format; controls are left to the callers,
+//! which treat newline and tab differently.
 
 /// Whether `c` hides or reorders text when shown: the bidirectional
 /// embeddings, overrides and isolates (U+202A–U+202E, U+2066–U+2069) and
