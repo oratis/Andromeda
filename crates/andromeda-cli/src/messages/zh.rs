@@ -1714,6 +1714,9 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::ToolHomeWrongOwner => {
             "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启：andromeda-init 会创建一个新的（它只接管空的，有文件的会拒绝）。不要 chown：那样会留下被放进去的文件".to_owned()
         }
+        DoctorMsg::ToolHomeInsecureMode => {
+            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）同组或其他账户可写，它们可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启：andromeda-init 会创建一个新的，权限 0700。不要 chmod：那样会留下被放进去的文件".to_owned()
+        }
         DoctorMsg::ToolHomeUnknown { code } => {
             format!("andromedad 报告工具账户的家目录为 {code}，本 CLI 不认识")
         }

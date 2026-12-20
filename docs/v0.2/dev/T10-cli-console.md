@@ -519,11 +519,12 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   `every_daemon_string_is_sanitized` 覆盖守护进程给的 `drift.since`。
 - **`tool_home`**（发布清单第 57 项）：读 `GET /v2/health` 的 `executor.open` 与 `executor.tool_home`（工具账户 `agent` 的家目录 `<workspace>/.home`，
   0700；执行器的每次运行以它为 `HOME`，软件包步骤以它为工作目录）。执行器打开（`open: true`）而 `tool_home` 为 `null` → `pass`；
-  `missing`、`not_a_directory`、`unreadable`、`wrong_owner` → `fail`，因为这时守护进程拒绝执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤，
+  `missing`、`not_a_directory`、`unreadable`、`wrong_owner`、`insecure_mode`（同组或其他账户可写，#495 评审）→ `fail`，因为这时守护进程拒绝执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤，
   503 `tool_home_unavailable`）。说明按原因给出与 `andromeda-init`（T04 §4.11 的 `tool_home`）一致的出路：缺失就重启（`andromeda-init` 在工作区挂上之后
   以 agent、0700 创建它；不运行 `andromeda-init` 的部署用 `install -d -o agent -g agent -m 0700 <workspace>/.home`）；不是目录时 `andromeda-init`
   拒绝启动，删掉或改名那个路径上的文件或链接再重启；读不了是 andromedad 自己 `stat` 失败，只重启没用，要查工作区卷的权限与挂载；属别的账户
-  （协调方 2026-12-20：它可能放进工具运行时会读的文件）时，先检查，再挪到一边或删掉，然后重启，`andromeda-init` 创建新的；不要 chown，那样会留下被放进去的文件。
+  （协调方 2026-12-20：它可能放进工具运行时会读的文件）时，先检查，再挪到一边或删掉，然后重启，`andromeda-init` 创建新的；不要 chown，那样会留下被放进去的文件。同组或其他账户可写（`insecure_mode`）
+  出路相同，不要 chmod，理由一样。
   不认识的值 → `warn`。执行器没打开（`open: false`）→ `warn`，单独说明（没有运行能开始）。没有 `executor` 对象、没有 `tool_home`、或 `open` 不是布尔
   → `warn`：早于第 57 项的守护进程，正是家目录缺失会出错的那一种；不当作就绪，也不 `skip`（ADR 0007，#494 评审：容器启动测试接受警告）。
   健康应答里没有路径（对每个主体都一样，工作区可配置），所以说明写“`<workspace>/.home`，缺省为 `/workspace/.home`”。

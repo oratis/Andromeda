@@ -722,8 +722,9 @@ fn from_health(health: &Value) -> Vec<Check> {
 /// account's home, `<workspace>/.home`, which every executor run uses as
 /// `HOME` (and package steps as their working directory). With the
 /// executor open (`open: true`), `tool_home` is null when the home is in
-/// place, or why it is not: `missing`, `not_a_directory`, `unreadable` and
-/// `wrong_owner` fail, as andromedad refuses every run then (503
+/// place, or why it is not: `missing`, `not_a_directory`, `unreadable`,
+/// `wrong_owner` and `insecure_mode` (group- or other-writable, #495 review)
+/// fail, as andromedad refuses every run then (503
 /// `tool_home_unavailable`); an unknown code warns. The executor not open
 /// warns on its own. Anything else (no `executor` object, no `tool_home`,
 /// `open` not a boolean) is an andromedad older than item 57, the one that
@@ -747,6 +748,7 @@ fn tool_home(executor: &Value) -> Check {
                 },
             ),
             "wrong_owner" => check(NAME, Status::Fail, DoctorMsg::ToolHomeWrongOwner),
+            "insecure_mode" => check(NAME, Status::Fail, DoctorMsg::ToolHomeInsecureMode),
             other => check(
                 NAME,
                 Status::Warn,
@@ -2240,7 +2242,8 @@ mod tests {
     }
 
     /// `health.executor.tool_home` (release item 57): in place passes; a
-    /// missing, non-directory, unreadable or foreign-owned home fails; an
+    /// missing, non-directory, unreadable, foreign-owned or group- or
+    /// other-writable home fails; an
     /// unknown answer warns; the executor not open warns; an andromedad
     /// older than item 57 (no object, no `tool_home`, a strange `open`)
     /// warns, never a skip the boot test would reject (#494 review).
@@ -2270,6 +2273,10 @@ mod tests {
         assert_eq!(
             of(json!({"open": true, "tool_home": "wrong_owner"})),
             (Status::Fail, DoctorMsg::ToolHomeWrongOwner)
+        );
+        assert_eq!(
+            of(json!({"open": true, "tool_home": "insecure_mode"})),
+            (Status::Fail, DoctorMsg::ToolHomeInsecureMode)
         );
         assert_eq!(
             of(json!({"open": true, "tool_home": "gone\u{1b}[2J"})),

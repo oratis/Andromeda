@@ -2562,12 +2562,14 @@ pub(crate) enum DoctorMsg {
     /// `health.executor.tool_home` null with the executor open.
     ToolHomeReady,
     /// The tool account's home is `missing`, `not_a_directory` or
-    /// `unreadable` (release item 57): package runs and checks fail.
+    /// `unreadable` (release item 57): every executor run is refused.
     ToolHomeUnusable {
         reason: String,
     },
     /// The tool account's home is owned by another account.
     ToolHomeWrongOwner,
+    /// The tool account's home is group- or other-writable (#495 review).
+    ToolHomeInsecureMode,
     /// A `tool_home` this CLI does not know, shown as given.
     ToolHomeUnknown {
         code: String,
@@ -6077,6 +6079,7 @@ mod tests {
             DoctorMsg::ToolHomeReady => "ToolHomeReady",
             DoctorMsg::ToolHomeUnusable { .. } => "ToolHomeUnusable",
             DoctorMsg::ToolHomeWrongOwner => "ToolHomeWrongOwner",
+            DoctorMsg::ToolHomeInsecureMode => "ToolHomeInsecureMode",
             DoctorMsg::ToolHomeUnknown { .. } => "ToolHomeUnknown",
             DoctorMsg::ToolHomeExecutorClosed => "ToolHomeExecutorClosed",
             DoctorMsg::ToolHomeNotReported => "ToolHomeNotReported",
@@ -6237,6 +6240,7 @@ mod tests {
         "TerminalGroupWritable",
         "TerminalPrivate",
         "ToolHomeExecutorClosed",
+        "ToolHomeInsecureMode",
         "ToolHomeNotReported",
         "ToolHomeReady",
         "ToolHomeUnknown",
@@ -6603,6 +6607,7 @@ mod tests {
                 reason: "unreadable".into(),
             },
             DoctorMsg::ToolHomeWrongOwner,
+            DoctorMsg::ToolHomeInsecureMode,
             DoctorMsg::ToolHomeUnknown {
                 code: "gone".into(),
             },

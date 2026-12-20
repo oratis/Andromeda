@@ -2011,6 +2011,16 @@ fn doctor(message: &DoctorMsg) -> String {
                                           one and refuses a non-empty one). Do not chown it: \
                                           that would keep any files planted inside"
             .to_owned(),
+        DoctorMsg::ToolHomeInsecureMode => "the tool account's home (<workspace>/.home; \
+                                       /workspace/.home by default) is writable by its group \
+                                       or by others, who could plant files tool runs read: \
+                                       every executor run (agent commands, `andromeda exec`, \
+                                       package steps) is refused with 503 \
+                                       tool_home_unavailable. Inspect it, then move it aside \
+                                       or remove it, and restart: andromeda-init creates a \
+                                       fresh one, mode 0700. Do not chmod it: that would keep \
+                                       any files planted inside"
+            .to_owned(),
         DoctorMsg::ToolHomeUnknown { code } => {
             format!(
                 "andromedad reports the tool account's home as {code}, which this CLI does not know"
