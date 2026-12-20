@@ -370,7 +370,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 - **远程 HTTP MCP 也是 v0.2.0 的已知限制**（协调方 2026-12-20）：LISA 的 HTTP MCP 客户端与连接器（Notion、Slack、Linear、Drive 等）走同一条
   钉住地址的抓取路径，按名字给出的服务器在任何档位都连不上。没有 F 文档的验收条件或本文的承诺要求它在 v0.2.0 可用：Andromeda 只把
   `entry.type = "command"` 的工具暴露给 LISA（`andromeda-harness` 的 `tool_call.rs`、`tool_exec.rs`），T08 的 `mcp_http` 工具只做清单校验；
-  `mcp.json` 里的服务器只能经批准的变更加入，T11-15（`mcp wrap`）推迟到 v0.2.x。替代：stdio 的 MCP 服务器，或 `andromeda_exec`。
+  `mcp.json` 里的服务器只能经批准的变更加入，T11-15 的 `mcp wrap` 还没有。替代：首选 `andromeda_exec`；stdio 的 MCP 服务器也连得上，但没有 `mcp wrap` 时它以 `lisa` 身份、在执行器之外运行，能读写 LISA_HOME，只该加可信的服务器。
   `doctor` 暂不就此告警：`GET /v2/harness` 只给服务器的名字，不给传输与地址（v0.2.x）。之后：L13 的开关同样覆盖 LISA 的 MCP 客户端传输，
   或由 Andromeda 提供 HTTP 桥（与 T11-15 的 `mcp wrap` 一起，协调方记录的 v0.2.x 项）。
 - **替代**：在执行器里用 `curl`（经 `andromeda_exec` 或 `bash`；走 exec-* 代理，域名由代理解析），照常按白名单与审批。

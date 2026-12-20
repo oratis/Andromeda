@@ -76,7 +76,9 @@ KNOWN_LIMITATIONS = [
     ("LISA's remote HTTP MCP servers and connectors (Notion, Slack, Linear, Drive and the like) "
      "cannot connect",
      "They fetch through the same path as `web_fetch` (release item 52), so a server given by host "
-     "name is not reached in any posture. Use a stdio MCP server, or `andromeda_exec`. Lifted with "
+     "name is not reached in any posture. Use `andromeda_exec`. A stdio MCP server also connects, "
+     "but until `andromeda mcp wrap` exists it runs as LISA's own account, outside the executor, "
+     "and can read and write LISA's home: add only one you trust. Lifted with "
      "upstream L13 or an Andromeda-side HTTP bridge, in v0.2.x."),
 ]
 

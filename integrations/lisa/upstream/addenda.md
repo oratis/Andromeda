@@ -202,8 +202,10 @@ Proposal:
   resolution, `isBlockedIp` on every answer, the pinned connection.
 - **Switch the default transport, not one tool.** With the opt-in,
   `fetchFollowingSafeRedirects`' default transport skips local resolution
-  and pinning and sends each hop with the ambient dispatcher (the global
-  `ProxyAgent`), so `web_fetch`, `kb_ingest` and the watchers all follow.
+  and pinning and sends each hop through a `ProxyAgent` that knows only
+  the configured proxy, so `web_fetch`, `kb_ingest` and the watchers all
+  follow. Not the global dispatcher: once L12 lands it consults
+  `NO_PROXY`, which this path must not.
   Connectors that call the pinned transport and resolver directly should
   take the same switch (or route through `fetchFollowingSafeRedirects`),
   and so should the HTTP MCP client's transport: under the opt-in, every
