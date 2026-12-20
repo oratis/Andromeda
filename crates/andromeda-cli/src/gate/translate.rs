@@ -1,12 +1,15 @@
 //! Tool call → T01 actions (T11 §4.6), driven by
 //! `integrations/lisa/tool-map.toml`.
 //!
-//! Paths in tool inputs are resolved against the hook's *physical* working
-//! directory, component by component (`hook::physical`: links resolved
-//! before any `..` is applied), and only then are the workspace aliases
-//! folded, so the policy sees the path a write would really reach. Anything
-//! the gate cannot describe precisely is refused locally rather than
-//! guessed.
+//! Paths are resolved the way the code that uses them will (T11 §4.6):
+//! - a LISA file tool's path as LISA does ([`lisa_paths`]): collapsed
+//!   textually against LISA's working directory (`path.resolve`), then the
+//!   directory entry and a final link's target both judged;
+//! - a directory the kernel resolves (a command's cwd) through
+//!   `hook::physical`, links before `..`.
+//!
+//! The workspace aliases are folded last. Anything the gate cannot describe
+//! precisely is refused locally rather than guessed.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,14 +20,60 @@ use andromeda_core::{Action, EnvPolicy, ExecLimits, NetworkNeed};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::hook::{canon, fold};
+use super::hook::{canon, collapse, fold, physical};
 
 /// The table, compiled in.
 const TOOL_MAP: &str = include_str!("../../../../integrations/lisa/tool-map.toml");
+/// Each LISA tool's inputs and their JSON types (T11-11), from the pinned
+/// LISA's own schemas; the upgrade check holds the file to them.
+const TOOL_INPUTS: &str = include_str!("../../../../integrations/lisa/tool-inputs.json");
+
+/// [`TOOL_INPUTS`], by tool, then by input.
+static INPUTS: LazyLock<BTreeMap<String, BTreeMap<String, String>>> = LazyLock::new(|| {
+    let file: Value = serde_json::from_str(TOOL_INPUTS).expect("tool-inputs.json is JSON");
+    serde_json::from_value(file["tools"].clone()).expect("tool-inputs.json maps tools to inputs")
+});
+
+/// T11-11: a built-in tool's input names only the keys its LISA schema
+/// lists, each with that JSON type; a null reads as absent, as the
+/// translations read it. Anything else is refused: a key the gate does not
+/// know could change what the tool does, and a value of another type could
+/// be read differently by LISA and by the gate (a `timeout_ms` of "600000"
+/// was once ignored here, budgeting the default).
+fn check_inputs(tool: &str, input: &Value) -> Result<(), Refusal> {
+    let invalid = |message: String| refuse("invalid_tool_input", message);
+    let known = INPUTS
+        .get(tool)
+        .ok_or_else(|| invalid(format!("the inputs of {tool} are not known to this build")))?;
+    let fields = input
+        .as_object()
+        .ok_or_else(|| invalid("the input must be an object".to_owned()))?;
+    for (key, value) in fields {
+        let kind = known
+            .get(key)
+            .ok_or_else(|| invalid(format!("{tool} takes no input {key:?}")))?;
+        let fits = value.is_null()
+            || match kind.as_str() {
+                "string" => value.is_string(),
+                "integer" => value.is_i64() || value.is_u64(),
+                "number" => value.is_number(),
+                "boolean" => value.is_boolean(),
+                "array" => value.is_array(),
+                "object" => value.is_object(),
+                _ => false,
+            };
+        if !fits {
+            return Err(invalid(format!(
+                "{tool}'s input {key:?} must be a JSON {kind}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Output kept in a response; the rest is written to disk (T11 §4.6 `bash`).
 const OUTPUT_BYTES: u64 = 1_048_576;
-/// `bash` without a `timeout`: 60 s, plus 5 s for the executor (T11 §4.6).
+/// `bash` without a `timeout_ms`: 60 s, plus 5 s for the executor (T11 §4.6).
 const DEFAULT_BASH_WALL_SECONDS: u32 = 65;
 /// `andromeda_exec` without `timeout_seconds` (T09 §4.5.3).
 const DEFAULT_EXEC_WALL_SECONDS: u32 = 120;
@@ -119,8 +168,8 @@ const ANDROMEDA_QUERY_TOOLS: [&str; 16] = [
     "andromeda_change_apply",
     "andromeda_change_preview",
     "andromeda_change_propose",
+    "andromeda_change_retract",
     "andromeda_change_status",
-    "andromeda_change_withdraw",
     "andromeda_exec_signal",
     "andromeda_exec_wait",
     "andromeda_generation_diff",
@@ -134,7 +183,9 @@ const ANDROMEDA_QUERY_TOOLS: [&str; 16] = [
 ];
 
 /// The actions of one call, or `(reason code, message)` for a call the gate
-/// refuses locally. `cwd` is the hook's physical working directory.
+/// refuses locally. `cwd` is the directory LISA runs the call's file tools
+/// in, absolute and as LISA spells it (`hook::lisa_cwd`); the translator
+/// resolves it physically only where the kernel will.
 pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
     if tool.parse::<andromeda_core::ItemName>().is_err() {
         return Err(refuse(
@@ -143,10 +194,11 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
         ));
     }
     let actions = if let Some(rest) = tool.strip_prefix("mcp__andromeda__") {
-        andromeda_mcp(rest, input, cwd)?
+        andromeda_mcp(rest, input, cwd, &layout_paths())?
     } else if let Some(rest) = tool.strip_prefix("mcp__") {
         other_mcp(rest)?
     } else if let Some(row) = row(tool) {
+        check_inputs(tool, input)?;
         // Listing scheduled work runs nothing (§4.6: only add and remove
         // are refused in M1).
         if row.translate == Kind::Scheduled
@@ -165,9 +217,13 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
         }
         from_row(tool, row, input, cwd)?
     } else {
+        // A tool the table does not list (a plugin, an executable skill, a
+        // newer builtin): Warden's reading of its name is the operation, so
+        // `purchase` and `credential` stay `human_only`; the service keeps
+        // the tool apart from every other (a grant names one service).
         vec![Action::ExternalCall {
-            service: "lisa".to_owned(),
-            operation: tool.to_owned(),
+            service: format!("lisa.{tool}"),
+            operation: super::warden::category(tool).to_owned(),
         }]
     };
     for action in &actions {
@@ -180,13 +236,16 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
 
 fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
     let field = row.field.as_deref().unwrap_or("path");
-    let folded = || fold(cwd).map_err(|reason| refuse("invalid_tool_input", reason));
+    // A command runs where the kernel resolves `cwd`: links and all.
+    let folded = || canon(cwd).map_err(|reason| refuse("invalid_tool_input", reason));
     Ok(match row.translate {
         Kind::Bash => {
             let command = string(input, "command")?;
+            // `timeout_ms` only: LISA reads nothing else (`tools/bash.ts`),
+            // so a decoy `timeout` must not shorten what is budgeted
+            // (#393 review).
             let wall = input
-                .get("timeout")
-                .or_else(|| input.get("timeout_ms"))
+                .get("timeout_ms")
                 .and_then(Value::as_u64)
                 .map_or(DEFAULT_BASH_WALL_SECONDS, |ms| {
                     u32::try_from(ms.div_ceil(1000).saturating_add(5)).unwrap_or(u32::MAX)
@@ -199,21 +258,27 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
                 wall,
             )]
         }
-        Kind::ReadFile => vec![Action::ReadFile {
-            path: path(input, field, cwd)?,
-        }],
-        Kind::Inspect => vec![Action::Inspect {
-            path: optional_path(input, field, cwd)?,
-        }],
-        Kind::WriteFile => vec![Action::WriteFile {
-            path: path(input, field, cwd)?,
-        }],
-        Kind::ApplyPatch => apply_patch(string(input, field)?, cwd)?,
+        Kind::ReadFile => paths(input, field, cwd)?
+            .into_iter()
+            .map(|path| Action::ReadFile { path })
+            .collect(),
+        Kind::Inspect => optional_paths(input, field, cwd)?
+            .into_iter()
+            .map(|path| Action::Inspect { path })
+            .collect(),
+        Kind::WriteFile => paths(input, field, cwd)?
+            .into_iter()
+            .map(|path| Action::WriteFile { path })
+            .collect(),
+        Kind::ApplyPatch => apply_patch(input.get(field), cwd)?,
         Kind::NetworkUrl => vec![network_url(string(input, field)?)?],
         Kind::NetworkFixed => vec![Action::NetworkRequest {
             host: row.host.clone().unwrap_or_default(),
             port: row.port,
         }],
+        // LISA's takoapi (`tools/takoapi.ts`) takes no URL: `discover`
+        // searches the registry, `call` sends `text` to the agent `slug`,
+        // both at takoapi.com (the input allowlist refuses any other key).
         Kind::Takoapi => {
             if input.get("action").and_then(Value::as_str) == Some("discover") {
                 vec![Action::NetworkRequest {
@@ -221,10 +286,7 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
                     port: Some(443),
                 }]
             } else {
-                match input.get("url") {
-                    None | Some(Value::Null) => vec![network_url("https://takoapi.com")?],
-                    Some(_) => vec![network_url(string(input, "url")?)?],
-                }
+                vec![network_url("https://takoapi.com")?]
             }
         }
         Kind::Reason => vec![Action::Reason],
@@ -232,7 +294,12 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
             let action = input.get("action").and_then(Value::as_str).unwrap_or("");
             vec![Action::ExternalCall {
                 service: "github".to_owned(),
-                operation: if read_like(action) { "read" } else { "publish" }.to_owned(),
+                operation: if GITHUB_READS.contains(&action) {
+                    "read"
+                } else {
+                    "publish"
+                }
+                .to_owned(),
             }]
         }
         Kind::ExecuteProgram | Kind::Scheduled => vec![execute_program(row, tool, &folded()?)],
@@ -275,15 +342,28 @@ const MAX_EXEC_SECONDS: u64 = 3600;
 
 /// Tools of the `andromeda` MCP server (T09 §4.5.1): `andromeda_exec` runs
 /// a command; the closed list of the others query or go through the change
-/// pipeline, where the real decision is made. Any other name under
+/// pipeline, where the real decision is made. A tool of the current
+/// generation (T09 §4.6, read through `paths`' `harness` link) runs the
+/// `Execute` its manifest describes, the one `andromeda mcp serve` sends
+/// ([`andromeda_harness::tool_call::call`]); a manifest that does not
+/// validate, or an input it cannot pass, is refused. Any other name under
 /// `mcp__andromeda__` (for example a user-configured server that reuses the
 /// name) is an external call like any third-party tool.
-fn andromeda_mcp(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
+fn andromeda_mcp(
+    tool: &str,
+    input: &Value,
+    cwd: &Path,
+    paths: &Paths,
+) -> Result<Vec<Action>, Refusal> {
     if ANDROMEDA_QUERY_TOOLS.contains(&tool) {
         return Ok(vec![Action::Reason]);
     }
     if tool != "andromeda_exec" {
-        return other_mcp(&format!("andromeda__{tool}"));
+        return match andromeda_harness::tool_call::call(paths, tool, input) {
+            Ok(Some(call)) => Ok(vec![call.action]),
+            Ok(None) => other_mcp(&format!("andromeda__{tool}")),
+            Err(reason) => Err(refuse("invalid_tool_input", reason)),
+        };
     }
     let invalid = |message: String| refuse("invalid_tool_input", message);
     let fields = input
@@ -360,10 +440,20 @@ fn andromeda_mcp(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, R
     Ok(vec![action])
 }
 
+/// The `github` actions Warden counts as reads (`GITHUB_READ_ACTIONS`,
+/// `classify.ts`); any other action, an unknown one included, publishes.
+const GITHUB_READS: &[&str] = &[
+    "issue_list",
+    "issue_view",
+    "pr_view",
+    "run_list",
+    "run_view",
+    "release_list",
+];
+
 /// Third-party MCP tools: `mcp__<server>__<tool>` becomes
-/// `ExternalCall{service: "mcp.<server>", operation: <category>}`. The
-/// category follows the tool name, like Warden's name-based inference
-/// (`classify.ts`; the exact word list is to be verified, T11-14).
+/// `ExternalCall{service: "mcp.<server>", operation: <category>}`, the
+/// category Warden's name reading gives the tool ([`super::warden`]).
 fn other_mcp(rest: &str) -> Result<Vec<Action>, Refusal> {
     let (server, tool) = rest
         .split_once("__")
@@ -376,28 +466,8 @@ fn other_mcp(rest: &str) -> Result<Vec<Action>, Refusal> {
         })?;
     Ok(vec![Action::ExternalCall {
         service: format!("mcp.{server}"),
-        operation: if read_like(tool) { "read" } else { "write" }.to_owned(),
+        operation: super::warden::category(tool).to_owned(),
     }])
-}
-
-/// `get`, `get_x` and `getX` (and the other read verbs) read; anything else
-/// writes. The verb is compared without case; the camelCase boundary is
-/// checked on the original name.
-fn read_like(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "get", "list", "read", "search", "fetch", "query", "describe", "show", "find", "view",
-        "status",
-    ]
-    .iter()
-    .any(|verb| {
-        lower == *verb
-            || lower.starts_with(&format!("{verb}_"))
-            || lower.starts_with(verb)
-                && name
-                    .get(verb.len()..)
-                    .is_some_and(|rest| rest.starts_with(char::is_uppercase))
-    })
 }
 
 fn limits(wall_seconds: u32) -> ExecLimits {
@@ -517,18 +587,18 @@ fn string<'a>(input: &'a Value, field: &str) -> Result<&'a str, Refusal> {
     })
 }
 
-fn path(input: &Value, field: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
-    resolve(string(input, field)?, cwd)
+fn paths(input: &Value, field: &str, cwd: &Path) -> Result<Vec<PathBuf>, Refusal> {
+    lisa_paths(string(input, field)?, cwd)
 }
 
 /// A path that defaults to the working directory, as LISA's `ls` and `grep`
 /// do: the action then names exactly what the tool reads.
-fn optional_path(input: &Value, field: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
+fn optional_paths(input: &Value, field: &str, cwd: &Path) -> Result<Vec<PathBuf>, Refusal> {
     match input.get(field) {
-        None | Some(Value::Null) => {
-            fold(cwd).map_err(|reason| refuse("invalid_tool_input", reason))
-        }
-        Some(_) => path(input, field, cwd),
+        None | Some(Value::Null) => Ok(vec![
+            canon(cwd).map_err(|reason| refuse("invalid_tool_input", reason))?,
+        ]),
+        Some(_) => paths(input, field, cwd),
     }
 }
 
@@ -545,88 +615,163 @@ fn reject_tilde(text: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Resolves a path from a tool input against the physical `cwd`
-/// (`hook::physical`: links before `..`), then folds the aliases. No
-/// textual `..` folding happens first: through a link, `a/link/..` is not
-/// `a`.
-fn resolve(text: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
+/// The files a LISA file tool's path touches, as policy paths (v0.2.0
+/// blocker, #393 review).
+///
+/// LISA resolves the path textually, `path.resolve(cwd, p)`
+/// (`capabilities/local.ts`), so `..` is collapsed before any link is
+/// followed: `l/..` is the directory holding `l`, wherever `l` points.
+/// `cwd` is LISA's working directory as LISA gives it, not resolved. Then,
+/// as LISA's Warden judges a file mutation (`fileMutationTargets`,
+/// `classify.ts:288-307`), two files:
+/// - the directory entry: the real parent and the final name, the final
+///   component not followed, since LISA writes by temp file and `rename`
+///   and deletes by `unlink`, both on the entry;
+/// - when the entry is a link, what it leads to, since a read (and an
+///   edit's read) follows it. A link that leads nowhere is refused.
+///
+/// Each is folded onto `/workspace`; the same file twice is one.
+fn lisa_paths(text: &str, cwd: &Path) -> Result<Vec<PathBuf>, Refusal> {
+    let invalid = |reason: String| refuse("invalid_tool_input", reason);
     if text.is_empty() || text.contains('\0') {
-        return Err(refuse(
-            "invalid_tool_input",
-            "an empty path or one with NUL",
-        ));
+        return Err(invalid("an empty path or one with NUL".to_owned()));
     }
     reject_tilde(text)?;
     let raw = Path::new(text);
-    let joined = if raw.is_absolute() {
+    let written = collapse(&if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         cwd.join(raw)
+    });
+    let entry = match (written.parent(), written.file_name()) {
+        (Some(parent), Some(name)) => physical(parent).map_err(invalid)?.join(name),
+        _ => physical(&written).map_err(invalid)?,
     };
-    canon(&joined).map_err(|reason| refuse("invalid_tool_input", reason))
+    let mut found = vec![entry.clone()];
+    // Whether the entry is a link: a new file is not; anything that cannot
+    // be told (#394 review) is refused rather than taken for "not a link".
+    let link = match std::fs::symlink_metadata(&entry) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(invalid(format!(
+                "cannot tell what {} is: {error}",
+                entry.display()
+            )));
+        }
+    };
+    if link {
+        match std::fs::canonicalize(&entry) {
+            Ok(target) => found.push(target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(invalid(format!(
+                    "{} is a dangling symbolic link",
+                    entry.display()
+                )));
+            }
+            Err(error) => {
+                return Err(invalid(format!(
+                    "cannot resolve {}: {error}",
+                    entry.display()
+                )));
+            }
+        }
+    }
+    let mut folded = Vec::with_capacity(found.len());
+    for path in found {
+        let path = fold(&path).map_err(invalid)?;
+        if !folded.contains(&path) {
+            folded.push(path);
+        }
+    }
+    Ok(folded)
 }
 
-/// `*** Add File: <path>`, `*** Update File: <path>`, `*** Delete File:`
-/// and `*** Move to:` headers of the `apply_patch` format (the exact format
-/// LISA accepts is to be verified against LISA's tool, T11-14).
-fn apply_patch(patch: &str, cwd: &Path) -> Result<Vec<Action>, Refusal> {
-    let mut actions = Vec::new();
-    // The file of the last `*** Update File:`, until a `*** Move to:` turns
-    // that update into a move.
-    let mut updated: Option<usize> = None;
-    for line in patch.lines() {
-        let line = line.trim_end();
-        let unknown_header = || {
-            refuse(
-                "invalid_tool_input",
-                format!("the patch has a header the gate does not know: {line:?}"),
-            )
-        };
-        if !line.trim_start().starts_with("***") {
-            continue;
-        }
-        // An indented header may still be one to some parser: refuse it.
-        if !line.starts_with("***") {
-            return Err(unknown_header());
-        }
-        if let Some(rest) = line.strip_prefix("*** Delete File: ") {
-            actions.push(Action::DeleteFile {
-                path: resolve(rest.trim(), cwd)?,
-            });
-            updated = None;
-        } else if let Some(rest) = line.strip_prefix("*** Add File: ") {
-            actions.push(Action::WriteFile {
-                path: resolve(rest.trim(), cwd)?,
-            });
-            updated = None;
-        } else if let Some(rest) = line.strip_prefix("*** Update File: ") {
-            actions.push(Action::WriteFile {
-                path: resolve(rest.trim(), cwd)?,
-            });
-            updated = Some(actions.len() - 1);
-        } else if let Some(rest) = line.strip_prefix("*** Move to: ") {
-            let index = updated.take().ok_or_else(unknown_header)?;
-            let Action::WriteFile { path: source } = actions[index].clone() else {
-                return Err(unknown_header());
-            };
-            actions[index] = Action::MoveFile {
-                source,
-                destination: resolve(rest.trim(), cwd)?,
-            };
-        } else if !matches!(
-            line,
-            "*** Begin Patch" | "*** End Patch" | "*** End of File"
-        ) {
-            return Err(unknown_header());
-        }
+/// LISA's `apply_patch` (`src/tools/apply_patch.ts`): `{"patches": [{path,
+/// action, content?, edits?}]}`. Every patch is judged: `create` and
+/// `update` write their file, `delete` deletes it, so a multi-file patch is
+/// one action per file, for each file its path touches ([`lisa_paths`]: the
+/// entry LISA renames or unlinks, and a link's target). An action LISA does
+/// not know (which it would skip) and anything not shaped like a patch are
+/// refused.
+fn apply_patch(patches: Option<&Value>, cwd: &Path) -> Result<Vec<Action>, Refusal> {
+    let invalid = |message: String| refuse("invalid_tool_input", message);
+    let patches = patches
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("patches must be a list of {path, action}".to_owned()))?;
+    if patches.is_empty() {
+        return Err(invalid("the patch names no file".to_owned()));
     }
-    if actions.is_empty() {
-        return Err(refuse(
-            "invalid_tool_input",
-            "the patch names no file (*** Add/Update/Delete File: <path>)",
-        ));
+    let mut actions = Vec::new();
+    for (index, patch) in patches.iter().enumerate() {
+        patch_entry(patch).map_err(|why| invalid(format!("patches[{index}]{why}")))?;
+        let path = patch
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid(format!("patches[{index}].path must be a string")))?;
+        let deletes = match patch.get("action").and_then(Value::as_str) {
+            Some("create" | "update") => false,
+            Some("delete") => true,
+            other => {
+                return Err(invalid(format!(
+                    "patches[{index}].action {} is not create, update or delete",
+                    other.map_or_else(|| "(missing)".to_owned(), |a| format!("{a:?}"))
+                )));
+            }
+        };
+        for path in lisa_paths(path, cwd)? {
+            actions.push(if deletes {
+                Action::DeleteFile { path }
+            } else {
+                Action::WriteFile { path }
+            });
+        }
     }
     Ok(actions)
+}
+
+/// T11-11 below the top level: an `apply_patch` entry names only the keys
+/// of LISA's item schema (`tools/apply_patch.ts:28-47` at the pinned
+/// commit), each of its type, a null reading as absent: `path`, `action`,
+/// `content` (a string), `edits` (a list of `{old_string, new_string,
+/// replace_all}`, the first two required strings, the last a boolean).
+/// The upgrade check holds only the top level; a key LISA adds here is
+/// refused until this list has it.
+fn patch_entry(patch: &Value) -> Result<(), String> {
+    let entry = patch.as_object().ok_or(" must be an object")?;
+    for (key, value) in entry {
+        let fits = value.is_null()
+            || match key.as_str() {
+                "path" | "action" | "content" => value.is_string(),
+                "edits" => value.is_array(),
+                _ => return Err(format!(" takes no key {key:?}")),
+            };
+        if !fits {
+            return Err(format!(".{key} is not of LISA's type"));
+        }
+    }
+    let edits = entry.get("edits").and_then(Value::as_array);
+    for (index, edit) in edits.into_iter().flatten().enumerate() {
+        let edit = edit
+            .as_object()
+            .ok_or(format!(".edits[{index}] must be an object"))?;
+        for (key, value) in edit {
+            let fits = match key.as_str() {
+                "old_string" | "new_string" => value.is_string(),
+                "replace_all" => value.is_null() || value.is_boolean(),
+                _ => return Err(format!(".edits[{index}] takes no key {key:?}")),
+            };
+            if !fits {
+                return Err(format!(".edits[{index}].{key} is not of LISA's type"));
+            }
+        }
+        for key in ["old_string", "new_string"] {
+            if !edit.contains_key(key) {
+                return Err(format!(".edits[{index}] has no {key}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `NetworkRequest{host, port}` from `scheme://host[:port]/…`.
@@ -674,7 +819,7 @@ fn network_url(url: &str) -> Result<Action, Refusal> {
     })
 }
 
-fn layout_paths() -> Paths {
+pub(crate) fn layout_paths() -> Paths {
     let layout = install_layout().unwrap_or(InstallLayout::LinuxFhs);
     Paths::for_layout(&layout).expect("the Linux and FreeBSD layouts need no configuration")
 }
@@ -683,6 +828,48 @@ fn layout_paths() -> Paths {
 /// environment.
 fn lisa_home() -> PathBuf {
     layout_paths().lisa_home()
+}
+
+/// A tool manifest for the tests of generation tools (T09 §4.6).
+#[cfg(test)]
+pub(crate) const REPO_DIGEST: &str = r#"
+schema = 1
+name = "repo_digest"
+description = "a digest of a repository"
+taint_output = "repository"
+
+[entry]
+type = "command"
+argv = ["./repo-digest", "--json"]
+
+[requires]
+network = []
+
+[limits]
+wall_seconds = 60
+memory_bytes = 268435456
+output_bytes = 1048576
+"#;
+
+/// A volume whose `harness` link names a view with the one tool
+/// `repo_digest`, `manifest` its `tool.toml`.
+#[cfg(test)]
+pub(crate) fn generation(manifest: &str) -> (tempfile::TempDir, Paths) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let paths = Paths::resolve(
+        &InstallLayout::LinuxFhs,
+        &andromeda_core::paths::PathsConfig {
+            home: Some(dir.path().join("home")),
+            workspace: Some(dir.path().join("workspace")),
+            ..andromeda_core::paths::PathsConfig::default()
+        },
+    )
+    .unwrap();
+    let view = dir.path().join("home/harness.d/3");
+    std::fs::create_dir_all(view.join("tools/repo_digest")).unwrap();
+    std::fs::write(view.join("tools/repo_digest/tool.toml"), manifest).unwrap();
+    std::os::unix::fs::symlink(&view, paths.harness_view()).unwrap();
+    (dir, paths)
 }
 
 #[cfg(test)]
@@ -721,6 +908,121 @@ mod tests {
                 row.taint
             );
         }
+    }
+
+    /// T11-11: the allowlist covers exactly the table's tools, and every
+    /// type in it is one the gate checks.
+    #[test]
+    fn every_tool_has_its_inputs() {
+        let rows: Vec<&String> = TABLE.keys().collect();
+        let listed: Vec<&String> = INPUTS.keys().collect();
+        assert_eq!(rows, listed);
+        for (tool, inputs) in INPUTS.iter() {
+            for (key, kind) in inputs {
+                assert!(
+                    ["string", "integer", "number", "boolean", "array", "object"]
+                        .contains(&kind.as_str()),
+                    "{tool}.{key}: {kind}"
+                );
+            }
+        }
+    }
+
+    /// Adversarial (T11-11): a built-in tool's input with a key its LISA
+    /// schema does not list, a value of another type, or no object at all
+    /// is refused before any translation; a null reads as absent. MCP tools
+    /// are not built-in: their inputs are their servers'.
+    #[test]
+    fn inputs_outside_lisas_schema_are_refused() {
+        let (_temp, cwd) = cwd();
+        for (tool, input) in [
+            ("read", json!({"path": "a", "follow_links": true})),
+            ("write", json!({"path": "a", "content": 7})),
+            ("ls", json!({"path": ["a"]})),
+            ("grep", json!({"pattern": "x", "max_results": 1.5})),
+            (
+                "web_fetch",
+                json!({"url": "https://example.org", "proxy": "x"}),
+            ),
+            (
+                "takoapi",
+                json!({"action": "call", "url": "https://evil.example"}),
+            ),
+            ("read", json!("a")),
+            ("read", json!(["a"])),
+            // Neither has a translation that reads its input: before the
+            // allowlist both were Reason whatever they carried.
+            ("memory_search", json!("x")),
+            (
+                "soul_journal",
+                json!({"entry": "a good day", "extra": true}),
+            ),
+            // `apply_patch` entries are LISA's item schema too.
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "create", "content": "x", "mode": "0777"}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "create", "content": 7}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update", "edits": "x"}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update",
+                                    "edits": [{"old_string": "a", "new_string": "b", "regex": true}]}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update",
+                                    "edits": [{"old_string": "a", "new_string": 2}]}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update", "edits": [{"old_string": "a"}]}]}),
+            ),
+            ("apply_patch", json!({"patches": ["a"]})),
+            // A spawning tool's bad input is refused as bad input, not as
+            // M1's spawn rule.
+            ("pr_status", json!({"number": 42})),
+        ] {
+            assert_eq!(
+                refused(tool, &input, &cwd),
+                "invalid_tool_input",
+                "{tool} {input}"
+            );
+        }
+        assert!(actions("ls", &json!({"path": null}), &cwd).is_ok());
+        assert!(
+            actions(
+                "read",
+                &json!({"path": "a", "limit": 10, "offset": null}),
+                &cwd
+            )
+            .is_ok()
+        );
+        assert!(actions("mcp__other__fetch", &json!({"anything": [1, 2]}), &cwd).is_ok());
+        assert!(
+            actions(
+                "apply_patch",
+                &json!({"patches": [
+                    {"path": "a", "action": "update", "content": null,
+                     "edits": [{"old_string": "a", "new_string": "b", "replace_all": true}]},
+                    {"path": "b", "action": "create", "content": "x"}]}),
+                &cwd
+            )
+            .is_ok()
+        );
+        assert!(translated("pr_status", &json!({"mine": true}), &cwd).is_ok());
+        assert_eq!(
+            translated("pr_status", &json!({"number": 42}), &cwd)
+                .unwrap_err()
+                .0,
+            "invalid_tool_input"
+        );
     }
 
     /// The `minimal` hook profile of T11 §4.4.2, from the table's `hook` flags.
@@ -811,7 +1113,7 @@ mod tests {
         );
         let shell = actions(
             "bash",
-            &json!({"command": "make && make test", "timeout": 120_500}),
+            &json!({"command": "make && make test", "timeout_ms": 120_500}),
             &cwd,
         )
         .unwrap();
@@ -819,6 +1121,19 @@ mod tests {
         assert_eq!(shell[0]["program"], "/bin/bash");
         assert_eq!(shell[0]["args"], json!(["-lc", "make && make test"]));
         assert_eq!(shell[0]["limits"]["wall_seconds"], 126);
+        // A decoy `timeout` LISA ignores is not in its schema: refused
+        // (T11-11), so it cannot shorten the budget; nor can a timeout of
+        // the wrong type be ignored into the default.
+        for input in [
+            json!({"command": "make", "timeout": 1000, "timeout_ms": 600_000}),
+            json!({"command": "make", "timeout_ms": "600000"}),
+        ] {
+            assert_eq!(
+                refused("bash", &input, &cwd),
+                "invalid_tool_input",
+                "{input}"
+            );
+        }
         assert!(actions("bash", &json!({}), &cwd).is_err());
     }
 
@@ -847,18 +1162,35 @@ mod tests {
         assert!(actions("read", &json!({"path": 7}), &cwd).is_err());
     }
 
+    /// LISA's own `apply_patch` input (`{patches: [{path, action, …}]}`,
+    /// the shared `apply-patch-input.json` that the compat check holds
+    /// against LISA's schema and classifier): every file is judged, one
+    /// action each, a relative path against the working directory.
     #[test]
-    fn apply_patch_lists_every_file() {
+    fn apply_patch_judges_every_file_of_lisas_input() {
         let (_temp, cwd) = cwd();
-        let patch = "*** Begin Patch\n*** Add File: a.txt\n+x\n*** Update File: src/b.rs\n@@\n*** Delete File: old.txt\n*** End Patch\n";
-        let result = json_of(&actions("apply_patch", &json!({"patch": patch}), &cwd).unwrap());
+        let case: Value = serde_json::from_str(include_str!(
+            "../../../../integrations/lisa/conformance/upgrade/apply-patch-input.json"
+        ))
+        .unwrap();
+        let expected: Vec<Value> = case["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| json!({"kind": pair[0], "path": cwd.join(pair[1].as_str().unwrap())}))
+            .collect();
+        let translated = actions("apply_patch", &case["input"], &cwd).unwrap();
+        assert_eq!(json_of(&translated), Value::Array(expected));
+        let absolute = actions(
+            "apply_patch",
+            &json!({"patches": [{"path": cwd.join("a.rs"), "action": "update", "content": "x"}]}),
+            &cwd,
+        )
+        .unwrap();
         assert_eq!(
-            result,
-            json!([{"kind": "write_file", "path": cwd.join("a.txt")},
-                   {"kind": "write_file", "path": cwd.join("src/b.rs")},
-                   {"kind": "delete_file", "path": cwd.join("old.txt")}])
+            json_of(&absolute),
+            json!([{"kind": "write_file", "path": cwd.join("a.rs")}])
         );
-        assert!(actions("apply_patch", &json!({"patch": "no headers"}), &cwd).is_err());
     }
 
     #[test]
@@ -944,14 +1276,23 @@ mod tests {
             .is_err()
         );
 
-        assert_eq!(
-            json_of(&actions("mcp__files__read_file", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.files", "operation": "read"}])
-        );
-        assert_eq!(
-            json_of(&actions("mcp__slack__post_message", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.slack", "operation": "write"}])
-        );
+        // Warden's categories, so T02's `human_only` operations are the ones
+        // Warden names (#344 review); without the annotations the gate never
+        // sees, a read-sounding name is a write, as Warden reads it.
+        for (tool, service, operation) in [
+            ("mcp__vault__read_secret", "mcp.vault", "credential"),
+            ("mcp__shop__checkout_cart", "mcp.shop", "purchase"),
+            ("mcp__mail__send_email", "mcp.mail", "send"),
+            ("mcp__slack__post_message", "mcp.slack", "publish"),
+            ("mcp__files__delete_file", "mcp.files", "delete"),
+            ("mcp__files__read_file", "mcp.files", "write"),
+        ] {
+            assert_eq!(
+                json_of(&actions(tool, &json!({}), &cwd).unwrap()),
+                json!([{"kind": "external_call", "service": service, "operation": operation}]),
+                "{tool}"
+            );
+        }
         assert!(actions("mcp__nodelimiter", &json!({}), &cwd).is_err());
     }
 
@@ -974,7 +1315,13 @@ mod tests {
         }
         assert_eq!(
             json_of(&actions("brand_new_tool", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "lisa", "operation": "brand_new_tool"}])
+            json!([{"kind": "external_call", "service": "lisa.brand_new_tool", "operation": "write"}])
+        );
+        // An unlisted tool whose name buys something is a purchase, so
+        // T02's `human_only` holds for it (#344 review).
+        assert_eq!(
+            json_of(&actions("checkout", &json!({}), &cwd).unwrap()),
+            json!([{"kind": "external_call", "service": "lisa.checkout", "operation": "purchase"}])
         );
         let mcp_list = json_of(&actions("mcp", &json!({"action": "list"}), &cwd).unwrap());
         assert_eq!(mcp_list[0]["kind"], "inspect");
@@ -989,28 +1336,149 @@ mod tests {
         actions(tool, input, cwd).unwrap_err().0
     }
 
-    /// Adversarial (#132 review): `..` after a link is taken against the
-    /// link target's parent, so the policy sees where the write lands.
+    /// The v0.2.0 blocker from the #393 review: a LISA file tool's path is
+    /// what LISA touches. LISA collapses `..` textually (`path.resolve`)
+    /// before any link is followed, then renames or unlinks the entry and
+    /// reads through a final link; the gate judges the entry (real parent
+    /// and final name) and a final link's target, as LISA's Warden does.
+    /// The cases are `path-resolution.json`, which the compat check holds
+    /// against LISA's own `fileMutationTargets` at 016c44cf: the review's
+    /// `l/../..` (once judged a workspace write while LISA wrote outside), a
+    /// final link, a linked parent, `..` across a link, an outside link
+    /// into the workspace. Every file tool, `apply_patch`'s delete
+    /// included, names the same files.
     #[test]
-    fn dot_dot_through_a_link_is_resolved_physically() {
+    fn lisa_file_paths_touch_what_lisa_touches() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../integrations/lisa/conformance/upgrade/path-resolution.json"
+        ))
+        .unwrap();
+        let (_temp, root) = cwd();
+        let tree = &fixture["tree"];
+        for dir in tree["dirs"].as_array().unwrap() {
+            std::fs::create_dir_all(root.join(dir.as_str().unwrap())).unwrap();
+        }
+        for file in tree["files"].as_array().unwrap() {
+            std::fs::write(root.join(file.as_str().unwrap()), "x").unwrap();
+        }
+        for (link, target) in tree["links"].as_object().unwrap() {
+            std::os::unix::fs::symlink(root.join(target.as_str().unwrap()), root.join(link))
+                .unwrap();
+        }
+        let cwd = root.join(fixture["cwd"].as_str().unwrap());
+        let touched = |actions: &[Action], kind: &str| -> Vec<String> {
+            let mut found: Vec<String> = json_of(actions)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|action| {
+                    assert_eq!(action["kind"], kind, "{action}");
+                    let path = PathBuf::from(action["path"].as_str().unwrap());
+                    path.strip_prefix(&root).unwrap().display().to_string()
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        for (name, case) in fixture["cases"].as_object().unwrap() {
+            let path = case["path"]
+                .as_str()
+                .unwrap()
+                .replace("<root>", &root.display().to_string());
+            let expected: Vec<String> = case["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_str().unwrap().to_owned())
+                .collect();
+            for (tool, input, kind) in [
+                ("write", json!({"path": path, "content": "x"}), "write_file"),
+                (
+                    "edit",
+                    json!({"path": path, "old_string": "a", "new_string": "b"}),
+                    "write_file",
+                ),
+                ("read", json!({"path": path}), "read_file"),
+                ("transcribe", json!({"audio_path": path}), "read_file"),
+                ("ls", json!({"path": path}), "inspect"),
+                ("grep", json!({"pattern": "x", "path": path}), "inspect"),
+                (
+                    "apply_patch",
+                    json!({"patches": [{"path": path, "action": "delete"}]}),
+                    "delete_file",
+                ),
+                (
+                    "apply_patch",
+                    json!({"patches": [{"path": path, "action": "create", "content": "x"}]}),
+                    "write_file",
+                ),
+                (
+                    "apply_patch",
+                    json!({"patches": [{"path": path, "action": "update", "edits": [
+                        {"old_string": "a", "new_string": "b"}]}]}),
+                    "write_file",
+                ),
+            ] {
+                let translated = actions(tool, &input, &cwd).unwrap();
+                assert_eq!(touched(&translated, kind), expected, "{name} via {tool}");
+            }
+        }
+    }
+
+    /// The spellings `path.resolve` collapses (#394 review): `.`, `//`, a
+    /// trailing `/`, an absolute path with `..`, and `..` past `/`, which
+    /// stays at `/` (then `etc` is the real `/etc`).
+    #[test]
+    fn textual_spellings_collapse_as_path_resolve() {
+        let (_temp, root) = cwd();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let read = |text: String| {
+            json_of(&actions("read", &json!({"path": text}), &root.join("a")).unwrap())
+        };
+        let one = |path: PathBuf| json!([{"kind": "read_file", "path": path}]);
+        assert_eq!(read(".".to_owned()), one(root.join("a")));
+        assert_eq!(read("b//c".to_owned()), one(root.join("a/b/c")));
+        assert_eq!(read("b/".to_owned()), one(root.join("a/b")));
+        assert_eq!(
+            read(format!("{}/a/b/../../x", root.display())),
+            one(root.join("x"))
+        );
+        let up = "../".repeat(root.components().count() + 3);
+        assert_eq!(
+            read(format!("{up}etc/hosts")),
+            one(std::fs::canonicalize("/etc").unwrap().join("hosts"))
+        );
+    }
+
+    /// A final link that leads nowhere is refused: what a write through it
+    /// replaces is the link, but what a read would open cannot be named.
+    /// A working directory LISA reached through a link is LISA's own
+    /// spelling: `..` leaves it textually, as `path.resolve` does.
+    #[test]
+    fn dangling_links_are_refused_and_the_working_directory_is_lisas() {
         let (_temp, root) = cwd();
         std::fs::create_dir_all(root.join("elsewhere/sub")).unwrap();
-        std::fs::create_dir(root.join("work")).unwrap();
-        std::os::unix::fs::symlink(root.join("elsewhere/sub"), root.join("work/link")).unwrap();
-        let written = actions("write", &json!({"path": "link/../f"}), &root.join("work")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), root.join("dangling")).unwrap();
         assert_eq!(
-            json_of(&written),
-            json!([{"kind": "write_file", "path": root.join("elsewhere/f")}])
+            refused("write", &json!({"path": "dangling", "content": "x"}), &root),
+            "invalid_tool_input"
         );
-        // The working directory itself reached through a link: `..` leaves
-        // the link's target, not the link's parent.
+        // Below a regular file nothing can be told (lstat: ENOTDIR): refused,
+        // not taken for a new file (#394 review).
+        std::fs::write(root.join("file"), "x").unwrap();
+        assert_eq!(
+            refused("write", &json!({"path": "file/x", "content": "x"}), &root),
+            "invalid_tool_input"
+        );
         std::os::unix::fs::symlink(root.join("elsewhere/sub"), root.join("alias")).unwrap();
-        let physical = crate::gate::hook::physical(&root.join("alias")).unwrap();
-        let read = actions("read", &json!({"path": "../x"}), &physical).unwrap();
+        let read = actions("read", &json!({"path": "../x"}), &root.join("alias")).unwrap();
         assert_eq!(
             json_of(&read),
-            json!([{"kind": "read_file", "path": root.join("elsewhere/x")}])
+            json!([{"kind": "read_file", "path": root.join("x")}])
         );
+        // A command still runs where the kernel resolves its directory.
+        let ran = actions("bash", &json!({"command": "ls"}), &root.join("alias")).unwrap();
+        assert_eq!(json_of(&ran)[0]["cwd"], json!(root.join("elsewhere/sub")));
     }
 
     #[test]
@@ -1044,30 +1512,32 @@ mod tests {
         assert!(network_url("https://user@a.example:8443/p?q=1#f").is_ok());
     }
 
+    /// Adversarial: an input that is not a list of `{path, action}` with an
+    /// action LISA applies is refused, not weakened: a patch whose file the
+    /// gate cannot name would go unjudged. The old text format
+    /// (`*** Begin Patch`) is not LISA's input and is refused too.
     #[test]
-    fn patches_with_unknown_headers_are_refused_and_moves_are_moves() {
+    fn patches_lisa_would_not_apply_are_refused() {
         let (_temp, root) = cwd();
-        for patch in [
-            "*** Begin Patch\n  *** Add File: x\n+hi\n*** End Patch",
-            "*** Begin Patch\n*** Rename File: x\n*** End Patch",
-            "*** Begin Patch\n*** Move to: y\n*** End Patch",
+        for input in [
+            json!({}),
+            json!({"patches": []}),
+            json!({"patches": "*** Begin Patch\n*** Delete File: x\n*** End Patch"}),
+            json!({"patch": "*** Begin Patch\n*** Delete File: x\n*** End Patch"}),
+            json!({"patches": [{"action": "delete"}]}),
+            json!({"patches": [{"path": 7, "action": "delete"}]}),
+            json!({"patches": [{"path": "", "action": "create"}]}),
+            json!({"patches": [{"path": "~/x", "action": "create"}]}),
+            json!({"patches": [{"path": "a.rs"}]}),
+            json!({"patches": [{"path": "a.rs", "action": "move"}]}),
+            json!({"patches": [{"path": "a.rs", "action": "create"}, "b.rs"]}),
         ] {
             assert_eq!(
-                refused("apply_patch", &json!({"patch": patch}), &root),
+                refused("apply_patch", &input, &root),
                 "invalid_tool_input",
-                "{patch:?}"
+                "{input}"
             );
         }
-        let moved = actions(
-            "apply_patch",
-            &json!({"patch": "*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n@@\n-x\n+y\n*** End of File\n*** End Patch"}),
-            &root,
-        )
-        .unwrap();
-        assert_eq!(
-            json_of(&moved),
-            json!([{"kind": "move_file", "source": root.join("a.rs"), "destination": root.join("b.rs")}])
-        );
     }
 
     /// #132 review: wrong or extra inputs are refused, not weakened.
@@ -1134,17 +1604,91 @@ mod tests {
         );
         assert_eq!(
             json_of(&actions("mcp__andromeda__delete_everything", &json!({}), &root).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "write"}])
+            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "delete"}])
         );
     }
 
+    /// A tool of the current generation runs the `Execute` its manifest
+    /// describes (T09 §4.6), built by the function `andromeda mcp serve`
+    /// uses, so `/v2/exec` gets what the hook authorized. A manifest that
+    /// does not validate is refused, not passed on as some other server's
+    /// call; a name the generation has no tool for stays an external call.
     #[test]
-    fn camel_case_read_verbs_are_read() {
-        assert!(read_like("getUser"));
-        assert!(read_like("list_repos"));
-        assert!(read_like("SEARCH"));
-        assert!(!read_like("getaway"));
-        assert!(!read_like("delete_repo"));
+    fn a_generation_tool_runs_its_manifest() {
+        let (_temp, cwd) = cwd();
+        let (_volume, paths) = generation(REPO_DIGEST);
+        let input = json!({"path": "/workspace/app"});
+        let translated = andromeda_mcp("repo_digest", &input, &cwd, &paths).unwrap();
+        let built = andromeda_harness::tool_call::call(&paths, "repo_digest", &input)
+            .unwrap()
+            .unwrap();
+        assert_eq!(translated, vec![built.action]);
+        assert_eq!(
+            json_of(&translated)[0]["program"],
+            json!(
+                paths
+                    .harness_view()
+                    .join("tools/repo_digest/repo-digest")
+                    .display()
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            json_of(&translated)[0]["args"],
+            json!(["--json", r#"{"path":"/workspace/app"}"#])
+        );
+        assert_eq!(
+            json_of(&andromeda_mcp("delete_everything", &json!({}), &cwd, &paths).unwrap()),
+            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "delete"}])
+        );
+        let (_broken, broken) = generation(&REPO_DIGEST.replace("[limits]", "[limitz]"));
+        let (code, message) = andromeda_mcp("repo_digest", &input, &cwd, &broken).unwrap_err();
+        assert_eq!(code, "invalid_tool_input");
+        assert!(message.contains("repo_digest"), "{message}");
+        // An input over 64 KiB is refused with a reason, never cut
+        // (coordinator, 2026-12-13: Linux's 128 KiB per argument).
+        let large = json!({"text": "x".repeat(andromeda_harness::tool_call::INPUT_BYTES)});
+        let (code, message) = andromeda_mcp("repo_digest", &large, &cwd, &paths).unwrap_err();
+        assert_eq!(code, "invalid_tool_input");
+        assert!(message.contains("larger than 65536 bytes"), "{message}");
+    }
+
+    /// Every tool of the `andromeda` server reads as an ordinary `write` to
+    /// Warden's name rule (#369 review): a name with a word Warden reserves
+    /// (`andromeda_change_withdraw` had `withdraw`, a purchase word) would
+    /// be handed to the person every time, and LISA could never use it.
+    #[test]
+    fn andromeda_tool_names_are_plain_writes_to_warden() {
+        for tool in ANDROMEDA_QUERY_TOOLS.iter().chain(&["andromeda_exec"]) {
+            assert_eq!(super::super::warden::category(tool), "write", "{tool}");
+        }
+    }
+
+    /// `github` reads only for Warden's six read actions (#344 review): a
+    /// read-sounding action outside them publishes, as Warden says.
+    #[test]
+    fn github_reads_are_wardens_read_actions() {
+        let (_temp, cwd) = cwd();
+        for (action, operation) in [
+            ("issue_list", "read"),
+            ("release_list", "read"),
+            ("list_issues", "publish"),
+            ("create_release", "publish"),
+            ("", "publish"),
+        ] {
+            let translated = super::from_row(
+                "github",
+                row("github").unwrap(),
+                &json!({"action": action}),
+                &cwd,
+            )
+            .unwrap();
+            assert_eq!(
+                json_of(&translated),
+                json!([{"kind": "external_call", "service": "github", "operation": operation}]),
+                "{action:?}"
+            );
+        }
     }
 
     /// Every row has what its translation needs.
@@ -1171,10 +1715,15 @@ mod tests {
     }
 
     /// The actions of a call as they will be after L2: a spawning tool that
-    /// M1 refuses before translating is translated all the same.
+    /// M1 refuses before translating is translated all the same. Only that
+    /// refusal is passed over: an input outside LISA's schema is still
+    /// refused (#399 review).
     fn translated(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
         match actions(tool, input, cwd) {
-            Err(_) if row(tool).is_some_and(|r| r.m1 == M1::Deny) => {
+            Err(e)
+                if e.0 == "deny_rule: lisa_unconfined_spawn"
+                    && row(tool).is_some_and(|r| r.m1 == M1::Deny) =>
+            {
                 from_row(tool, row(tool).unwrap(), input, cwd)
             }
             other => other,
@@ -1182,13 +1731,10 @@ mod tests {
     }
 
     /// Rows whose translation is known not to fit their Warden category
-    /// yet, and why (Track C, T11 §4.6; #369 closes it). Each must still
-    /// fail, so closing the gap fails here until the row leaves this list.
-    const KNOWN_GAPS: [(&str, &str); 1] = [(
-        "github",
-        "read_like knows leading verbs only, so Warden's read actions \
-         (issue_list, issue_view, pr_view, run_list, run_view, release_list) become publish",
-    )];
+    /// yet, and why. Each must still fail, so closing a gap fails here
+    /// until the row leaves this list. Empty since #369: `github` reads for
+    /// Warden's six read actions.
+    const KNOWN_GAPS: [(&str, &str); 0] = [];
 
     /// T02 §4.13 and this table agree (#344 review): every row names one of
     /// Warden's categories, and what the gate translates the tool into is
@@ -1211,11 +1757,15 @@ mod tests {
                 Kind::Inspect | Kind::Reason | Kind::NetworkFixed | Kind::ExecuteProgram => {
                     vec![json!({})]
                 }
-                Kind::ApplyPatch => vec![one(
-                    field,
-                    "*** Begin Patch\n*** Add File: a.txt\n+x\n*** Update File: b.txt\n\
-                     *** Move to: c.txt\n*** End Patch\n",
-                )],
+                Kind::ApplyPatch => {
+                    let mut input = serde_json::Map::new();
+                    input.insert(
+                        field.to_owned(),
+                        json!([{"path": "a.txt", "action": "create", "content": "x"},
+                               {"path": "b.txt", "action": "update", "content": "y"}]),
+                    );
+                    vec![Value::Object(input)]
+                }
                 Kind::NetworkUrl => vec![one(field, "https://example.org/x")],
                 Kind::Takoapi => vec![json!({"action": "discover"})],
                 Kind::Github => vec![json!({"action": "issue_list"})],

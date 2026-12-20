@@ -224,7 +224,8 @@ if [[ -n "$image" ]]; then
     key=''
     # No andromeda_collect: logs and the audit hold conversation content,
     # and the report directory is uploaded.
-    lisa_turn "$container" "List the files in the current directory with the bash tool." ||
+    lisa_turn "$container" "List the files in the current directory with the bash tool." \
+        --lisa-approvals approve ||
         fail "lisa-turn"
     andromeda=ok
 fi

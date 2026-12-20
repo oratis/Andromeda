@@ -47,7 +47,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.100.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
         with:
           toolchain: 1.100.1
           components: clippy,rustfmt
@@ -55,10 +55,14 @@ jobs:
       - run: cargo fmt --all -- --check
         if: matrix.runner == 'ubuntu-24.04'
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p andromeda-runtime --lib --locked -- -D warnings # the shipped lib, without fault-injection (T03-12)
       # The cargo-fuzz crate (T06-19) has its own workspace and lockfile:
       # checking it with --locked keeps that lockfile in step with the
       # executor's dependencies (#199 review). Stable, no instrumentation.
       - run: cargo check --locked --manifest-path crates/andromeda-executor/fuzz/Cargo.toml --bins
+        if: matrix.runner == 'ubuntu-24.04'
+      # The state archive reader's cargo-fuzz crate (T10-18), the same way.
+      - run: cargo check --locked --manifest-path crates/andromeda-pax/fuzz/Cargo.toml --bins
         if: matrix.runner == 'ubuntu-24.04'
       - run: cargo test --workspace --locked
       - run: tests/ci/check-cli-deps.sh
@@ -66,6 +70,33 @@ jobs:
       - name: Run root-only executor tests
         if: runner.os == 'Linux'
         run: tests/ci/run-root-tests.sh
+
+  cli-musl:
+    # The static CLI's Linux targets, which release.yml builds (release item
+    # 54): a break only one target has (libc lacked SYS_kexec_file_load for
+    # aarch64 musl) shows on every pull request, not first at a release
+    # (crate-only pull requests do not run the Release dry run).
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked --package andromeda-cli --target "$TARGET"
 
   executor-docker:
     # T06 §6: the root-only executor tests also run in a default Docker
@@ -115,6 +146,78 @@ jobs:
           ANDROMEDA_DOCKER_SYS_ADMIN: fallback
         run: tests/ci/run-root-tests-docker.sh
 
+  lisa-compat:
+    # T11 §6, T11-11: the pinned LISA, installed as the images install it
+    # (integrations/lisa/runtime, npm ci --omit=dev --omit=optional
+    # --ignore-scripts, on the Node lisa.lock.toml pins), against what
+    # Andromeda relies on: its version and X-Lisa-API-Version, a
+    # tool-map.toml row for every registry tool, and the bwrap argv the
+    # shim is tested against. An upgrade of LISA has to pass it. Not in the
+    # nightly run: the pinned LISA does not change between pushes (T17
+    # §4.8.1, where the nightly runs supply-chain and audit).
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Node, as lisa.lock.toml pins it
+        run: |
+          read -r version amd64 arm64 < <(python3 -c 'import tomllib; n = tomllib.load(open("integrations/lisa/lisa.lock.toml", "rb"))["node"]; print(n["version"], n["sha256_amd64"], n["sha256_arm64"])')
+          sh images/linux/scripts/fetch-node.sh "$version" amd64 "$amd64" "$arm64" "$RUNNER_TEMP/node"
+      - name: LISA, as the images install it
+        run: |
+          cp -R integrations/lisa/runtime "$RUNNER_TEMP/lisa"
+          cd "$RUNNER_TEMP/lisa"
+          PATH="$RUNNER_TEMP/node/bin:$PATH" npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
+      # T11 §6, T11-11: the plugin Andromeda installs, read back by this
+      # LISA's own loader, and the hook exit codes, timeouts and matchers
+      # the gate relies on, from its own runner.
+      - name: Plugin layout and hook semantics (T11 §6)
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/plugin.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6, T11-11: the MCP handshake (T09) between this LISA's own MCP
+      # client and the andromeda server, replayed from the server's goldens.
+      - name: MCP handshake (T11 §6)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/mcp.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6, T11-11: the gateway's LisaModelEnv against this LISA's own
+      # router and providers (F24's two tiers, F25's aliases).
+      - name: Model variables (T11 §6)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/models.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6.1 (LD4): this LISA's real web server, started as L1/L4 would
+      # be switched on, against LD1–LD3; the answer must be lisa.lock.toml's
+      # desktop_view.
+      - name: LD checks (T11 §6.1)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/ld/check.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      - name: Upgrade checks (T11 §6)
+        # Every check reports, whichever failed first.
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 integrations/lisa/conformance/upgrade/check.py
+          --node "$RUNNER_TEMP/node/bin/node"
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # G-E2, the LISA side (T11 §8, T11-14): every case of the shared
+      # mapping file through this LISA's own Warden; the Rust side is the
+      # rust job's `mapping` test.
+      - name: G-E2, the LISA side (T11 §8)
+        # Like the steps above: it reports whichever of them failed.
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/run.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+          --mapping tests/policy-mapping.toml
+
   supply-chain:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -134,7 +237,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.3
       - run: tests/ci/check-advisory-ignores.sh

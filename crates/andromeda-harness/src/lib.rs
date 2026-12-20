@@ -10,6 +10,8 @@ pub mod manifest;
 pub mod package_apply;
 pub mod reload;
 pub mod store;
+pub mod tool_call;
+pub mod tool_exec;
 pub mod view;
 
 pub use manifest::harness::{BudgetWindow, Budgets, HarnessToml, PostureOverrides, Warning};

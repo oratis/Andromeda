@@ -137,6 +137,10 @@ pub(super) fn rollback_with(
     // A target whose objects do not match is corrupt and cannot be used
     // (§4.12).
     store.check(rollback.to)?;
+    // A current generation whose own objects are missing or do not match
+    // (F07 §4.1's "cannot be materialized") is rolled back from without
+    // reading what it held (T08 §4.10; coordinator 2026-12-13).
+    let damaged = store.check(current).is_err();
     let base = store.manifest(current)?;
     let target = store.manifest(rollback.to)?;
     if current == rollback.to || target.entries == base.entries {
@@ -176,6 +180,7 @@ pub(super) fn rollback_with(
             layout,
             generation: current,
             manifest: &base,
+            damaged,
         },
         &ChangeId::new(),
         &manifest,
@@ -195,13 +200,14 @@ pub fn mark_good(
     generation: GenerationId,
     now: DateTime<Utc>,
 ) -> Result<(), ApplyError> {
-    mark(store, generation, now, true)
+    mark(store, generation, now, true, None).map(drop)
 }
 
 /// The end of an observation period without a critical service in
 /// `Failed` (§4.10): as [`mark_good`], but the review flag stays. Only a
 /// human clears it: a tainted generation that ran quietly for half an hour
-/// is still for a human to look at.
+/// is still for a human to look at. A timer-driven caller, whose decision
+/// is made outside the store's lock, uses [`mark_observed_if_current`].
 ///
 /// # Errors
 /// As [`mark_good`].
@@ -210,16 +216,40 @@ pub fn mark_observed(
     generation: GenerationId,
     now: DateTime<Utc>,
 ) -> Result<(), ApplyError> {
-    mark(store, generation, now, false)
+    mark(store, generation, now, false, None).map(drop)
 }
 
+/// [`mark_observed`], only while `generation` is current, checked under
+/// the store's lock: andromedad's automatic mark decides outside the lock,
+/// and a generation that stopped being current meanwhile (an apply or a
+/// rollback in between) is not marked (#475 review). `Ok(false)` then:
+/// nothing was read or written.
+///
+/// # Errors
+/// As [`mark_good`].
+pub fn mark_observed_if_current(
+    store: &GenerationStore,
+    generation: GenerationId,
+    now: DateTime<Utc>,
+) -> Result<bool, ApplyError> {
+    mark(store, generation, now, false, Some(generation))
+}
+
+/// The mark, with the lock held; with `expected`, only while it is current
+/// (`Ok(false)` otherwise, before anything is read).
 fn mark(
     store: &GenerationStore,
     generation: GenerationId,
     now: DateTime<Utc>,
     reviewed: bool,
-) -> Result<(), ApplyError> {
+    expected: Option<GenerationId>,
+) -> Result<bool, ApplyError> {
     let lock = store.lock()?;
+    if let Some(expected) = expected
+        && store.pointers()?.current != Some(expected)
+    {
+        return Ok(false);
+    }
     let mut meta = known(store, &lock, generation)?;
     meta.marked_good_at = Some(meta.marked_good_at.unwrap_or(now));
     if reviewed {
@@ -229,7 +259,7 @@ fn mark(
     if store.pointers()?.good.is_none_or(|good| good < generation) {
         store.set_good(&lock, generation)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// `pin` and `unpin`: a pinned generation is never pruned.
@@ -366,10 +396,16 @@ pub trait FallbackGate {
 /// system, and `gate` says T02 would let the `system` make the change back
 /// unasked. Otherwise nothing changes: [`Fallback::NeedsPerson`].
 ///
+/// Every decision here is about the `current` it read, outside the store's
+/// lock, so the rollback is made only while that generation is still
+/// current (#467 review; Track B, 2026-12-14): another activation between
+/// the reads and the rollback's lock (the start verification's own
+/// rollback, say) makes it `generation_conflict`, and nothing is made.
+///
 /// # Errors
 /// As [`rollback`]. `drift_pending` means LISA wrote tracked content the
 /// drift scan (T08-13) has not handled: the daemon runs it, then tries
-/// again.
+/// again. `generation_conflict`: `current` moved meanwhile.
 pub fn fallback_at_start(
     store: &GenerationStore,
     layout: &ApplyLayout,
@@ -451,7 +487,7 @@ pub fn fallback_at_start(
             now,
         },
         Packages::Leave,
-        None,
+        Some(current),
     )?;
     Ok(Fallback::RolledBack(Box::new(applied)))
 }
