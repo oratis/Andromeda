@@ -514,7 +514,7 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 | `LISA_MODEL_SMALL` | small 档的 `lisa_model`；没有 small 路由时等于 `LISA_MODEL` | **必须显式设置**，否则 LISA 自动选小模型，会被白名单拒绝 |
 | `LISA_MODEL_FALLBACK` | `[fallback].strong` 各项的 `lisa_model`，逗号分隔 | 没有时不设 |
 | `NO_PROXY` | `127.0.0.1,localhost,::1` | 总是设置：网关的回环基址必须直连，不经代理 |
-| `HTTPS_PROXY`、`HTTP_PROXY` | T06 签发给 LISA 的 harness-* 出网凭据（`http://harness-<id>:<口令>@127.0.0.1:7780`） | **只在签发了这个凭据时设置**（T11 §9 第 13 条，协调方 2026-12-13，选项 a）：LISA 的 `web_fetch` 等经 T06 的出网代理，按信封与姿态放行。由 andromedad 在派生 `lisa` 时加入（`KernelRequests`，每次派生一个凭据），不在网关的 `set` 里、不进摘要；也不在 `unset` 里（`config.env` 由 andromedad 生成，不含它们） |
+| `HTTPS_PROXY`、`HTTP_PROXY` | T06 签发给 LISA 的 harness-* 出网凭据（`http://harness-<id>:<口令>@127.0.0.1:7780`） | **只在签发了这个凭据时设置**（T11 §9 第 13 条，协调方 2026-12-13，选项 a）：LISA 的 `web_search` 等走全局 fetch 的流量经 T06 的出网代理，按信封与姿态放行（`web_fetch` 自己解析并钉住地址连接，不经代理，v0.2.0 里 gate 拒绝它，已知限制，T11 §4.4.3）。由 andromedad 在派生 `lisa` 时加入（`KernelRequests`，每次派生一个凭据），不在网关的 `set` 里、不进摘要；也不在 `unset` 里（`config.env` 由 andromedad 生成，不含它们） |
 
 **为什么代理变量不会把令牌带出去**（选项 a 的依据）：令牌只发往回环基址 `127.0.0.1:7780`，`NO_PROXY` 让守规矩的客户端直连。固定版本的 LISA（016c44cf）不理会 `NO_PROXY`：它的全局 `ProxyAgent` 把模型请求以绝对 URI 形式（`POST http://127.0.0.1:7780/anthropic/v1/messages`，带 `Proxy-Authorization`）发给代理口。7780 的监听器把发往它自己源（`http://<监听地址>:<端口>`）的绝对 URI 请求还原成普通的网关请求，丢掉 `Proxy-Authorization`、照常校验网关令牌，从不转发（#403，协调方 2026-12-13 的第 1 种办法）；对其他回环目的地的 `CONNECT` 与绝对 URI 一律 403（`deny_host` 与禁止的地址段，T06 §4.9）。令牌因此到不了本机之外。`ALL_PROXY` 仍不设：它还会被 SOCKS 等别的协议采用，不在这次决定之内。
 

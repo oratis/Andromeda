@@ -65,7 +65,7 @@
         "listChanged": false
       }
     },
-    "instructions": "Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat. LISA's web_fetch does not work under Andromeda v0.2.0 (LISA has no name resolution here): use web_search, or curl through bash.",
+    "instructions": "Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat.",
     "protocolVersion": "2025-06-18",
     "serverInfo": {
       "name": "andromeda",

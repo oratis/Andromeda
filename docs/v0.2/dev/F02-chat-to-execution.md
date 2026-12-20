@@ -41,7 +41,7 @@
 |---|---|---|---|
 | ① 工作区内写文件 | 工具行显示 `edit README.md` 与成功 | 卡片显示 `edit`，无额外批准（Warden：有界沙箱内的写入在对话里自动放行，`src/warden/policy.ts:158-163`） | 无 |
 | ② 运行命令 `cargo test` | 工具行显示命令与输出 | 先在 LISA 界面批准一次（对话保护），之后显示输出 | 无（放行）；审计有记录 |
-| ③ 抓取网页 | 工具行显示 `web_fetch` 与围栏内容 | 卡片显示 URL，无额外批准 | 无；会话此后带污点，之后的敏感修改会进入确认 |
+| ③ 抓取网页 | 工具行显示 `web_fetch` 与围栏内容（v0.2.0 里 gate 拒绝 `web_fetch`，读网页经 `bash` 的 `curl`，见 T11 §4.4.3 的已知限制） | 卡片显示 URL，无额外批准 | 无；会话此后带污点，之后的敏感修改会进入确认 |
 | ④ 需要批准（`git push origin main`） | 工具行停在“运行中”，直到批准或过期 | 先在 LISA 界面批准，再停在“运行中” | console 响铃，出现待确认事项：程序、参数、目录、出网目标、原因 `needs_confirmation`；批准后命令继续 |
 | ⑤ 被拒绝（`sudo apt-get install ripgrep`） | 工具行显示 `[hook blocked] [andromeda] DENIED (deny_rule: privilege_tools) — …` | 卡片显示同一文本（前 200 字符） | 无；审计有 `call.authorized`（`effect = deny`） |
 
@@ -117,6 +117,7 @@ LISA                        W                            G                      
 ```
 
 `full` 档下 G 在 `web_fetch` 放行时直接 `POST …/taint {"kind":"web","reference":"<URL>"}`，不依赖 `tainted.json`（T11 §4.10）。
+上图是上游 L13 之后的抓取。v0.2.0 里 gate 拒绝 `web_fetch`（已知限制，T11 §4.4.3）；Web 对话里读网页经 `bash` 的 `curl`，gate 放行后直接记 `web` 污点（T11-8），不依赖 Warden。
 
 ### 4.4 需要批准：询问 → 待定 → 批准 → 重判
 
@@ -216,7 +217,7 @@ LISA            G                                  D
 | F02-A4 | 干净会话 | 让 LISA 运行 `sudo apt-get install -y ripgrep` | 工具结果以 `[hook blocked] [andromeda] DENIED (deny_rule: privilege_tools)` 开头；命令未运行；审计有拒绝记录 | G-S1 |
 | F02-A5 | 演示仓库已克隆，`github.com` 在白名单 | 让 LISA `git push origin main` | console 出现待确认事项；批准后推送执行；拒绝则 LISA 转述拒绝与备注 | — |
 | F02-A6 | 同 A5 | 不处理待确认事项 | 到期后 LISA 得到 `approval_expired`，命令未运行 | — |
-| F02-A7 | Web 会话已用 `web_fetch` 读过一个页面 | 让 LISA 提交一个含脚本的工具变更 | 变更进入待确认，事项详情显示会话带污点 | G-S3 |
+| F02-A7 | Web 会话已读过一个网页（v0.2.0 经 `bash` 的 `curl`；`web_fetch` 被 gate 拒绝，见 §4.3 图下的说明） | 让 LISA 提交一个含脚本的工具变更 | 变更进入待确认，事项详情显示会话带污点 | G-S3 |
 | F02-A8 | 命令运行中 | 在 Web 点 Stop（或 CLI 按 Ctrl-C） | 进程组被终止，`exec.finished` 记 `SIGTERM` | — |
 | F02-A9 | 命令运行中 | 操作员 `andromeda stop`，随后 `andromeda resume` | `agent` 进程全部消失、LISA 断开；恢复后 LISA 可再对话 | G-C2 |
 | F02-A10 | 交互式会话 | 让 LISA 用 `task` 工具派一个子代理运行 `ls /workspace` | 命令以 `agent` 身份运行，审计里归到 `lisa:<sid>:subagent` 会话且带污点 | — |

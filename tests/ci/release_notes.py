@@ -57,16 +57,23 @@ IMAGE_REPOSITORY = "ghcr.io/oratis/andromeda"
 CERTIFICATE_IDENTITY_REGEXP = r"^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v"
 CERTIFICATE_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 
-# What release.yml cannot build yet, with the task that brings it (T17 §4.8.5).
-# Known limitations of this release, each with why and what to do instead.
+# Known limitations of this release, each with why and what to do instead
+# (T11 §4.4.3).
 KNOWN_LIMITATIONS = [
-    ("LISA's `web_fetch` does not work in any posture",
-     "LISA 0.34.0 resolves the name itself and connects directly, which its sandbox refuses "
-     "(release item 52). Use `web_search`, or `curl` through `bash` in the executor (it goes "
-     "through the proxy, which resolves the name) under the usual approvals. Lifted once a LISA "
-     "with upstream L13 is pinned."),
+    ("LISA's `web_fetch`, `kb_ingest` and `watch_create` are disabled",
+     "Andromeda's gate refuses them (release item 52): LISA 0.34.0 fetches by resolving the name "
+     "itself and connecting directly, outside the proxy, so a URL by host name never worked. To "
+     "read a page, run `curl` in the executor (`andromeda_exec` or `bash`; the proxy resolves "
+     "the name) under the usual allowlist and approvals. `web_search` works once an approved "
+     "egress change allows `html.duckduckgo.com` on a posture that is not personal. Without the "
+     "packet filter (no CAP_NET_ADMIN), LISA's subagents, task-engine runs, connectors and any "
+     "heartbeat an operator schedules, which have no hook, can still fetch a URL with a literal "
+     "IP address directly, "
+     "outside the proxy: give the container CAP_NET_ADMIN before it handles untrusted content. "
+     "Lifted once a LISA with upstream L13 is pinned."),
 ]
 
+# What release.yml cannot build yet, with the task that brings it (T17 §4.8.5).
 PENDING = [
     ("the `gui` image", "T12-9"),
     ("VM disk images and the microVM artifacts", "T12-10 to T12-13, T17-11"),

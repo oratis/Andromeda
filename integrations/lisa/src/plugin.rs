@@ -46,7 +46,7 @@ pub enum HookProfile {
 
 /// The `PreToolUse` and `PostToolUse` matcher of the minimal profile
 /// (T11 §4.4.2): the tools LISA's Web chat already asks about.
-pub const MINIMAL_MATCHER: &str = "^(bash|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$";
+pub const MINIMAL_MATCHER: &str = "^(bash|web_fetch|kb_ingest|watch_create|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$";
 /// LISA's timeouts for the other hooks, in milliseconds (T11 §4.4.2).
 const POST_TIMEOUT_MS: u64 = 15_000;
 const PROMPT_TIMEOUT_MS: u64 = 10_000;

@@ -760,13 +760,18 @@ class ReleaseNotesTests(unittest.TestCase):
                 self.assertIn(ISSUER, command)
 
     def test_known_limitations_are_in_the_notes(self):
-        """Release item 52: web_fetch is a known limitation, said with what to use instead."""
-        self.assertIn("\n## Known limitations\n", self.notes)
+        """Release item 52: web_fetch is a known limitation, said once, after Verify and
+        before what is not in the release yet, with what to use instead."""
+        heading = "\n## Known limitations\n"
+        self.assertEqual(self.notes.count(heading), 1)
+        self.assertLess(self.notes.index("\n## Verify\n"), self.notes.index(heading))
+        self.assertLess(self.notes.index(heading), self.notes.index("\n## Not in this release yet\n"))
+        known = self.notes.split(heading, 1)[1].split("\n## ", 1)[0]
         for what, why in release_notes.KNOWN_LIMITATIONS:
-            self.assertIn(f"- {what}: {why}\n", self.notes)
+            self.assertIn(f"- {what}: {why}\n", known)
         self.assertTrue(any("web_fetch" in what for what, _ in release_notes.KNOWN_LIMITATIONS))
-        known = self.notes.split("\n## Known limitations\n", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("web_search", known)
+        self.assertIn("web_fetch", known)
+        self.assertIn("curl", known)
 
     def test_pending_artifacts_name_their_task(self):
         for what, task in release_notes.PENDING:

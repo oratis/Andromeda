@@ -381,15 +381,8 @@ impl std::fmt::Debug for Config {
     }
 }
 
-/// What LISA's MCP client is told at `initialize`. The last sentence is
-/// release item 52's known limitation: LISA's own `web_fetch` resolves names
-/// itself and connects directly, which LISA's tier refuses, so it fails in
-/// every posture; the note keeps the model from futile calls (LISA 0.34.0
-/// cannot disable one tool), until a LISA with L13 is pinned.
 const INSTRUCTIONS: &str = "Andromeda system tools. Read the andromeda-system skill before changing \
-the system. Human confirmation happens only in the Andromeda console or the host app, never in chat. \
-LISA's web_fetch does not work under Andromeda v0.2.0 (LISA has no name resolution here): use \
-web_search, or curl through bash.";
+the system. Human confirmation happens only in the Andromeda console or the host app, never in chat.";
 
 /// Longest accepted message line (T09 §4.4.3); a longer one is skipped and
 /// answered with -32600.
@@ -1046,7 +1039,7 @@ mod tests {
                 "protocolVersion":"2025-06-18",
                 "capabilities":{"tools":{"listChanged":false}},
                 "serverInfo":{"name":"andromeda","version":"0.2.0"},
-                "instructions":"Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat. LISA's web_fetch does not work under Andromeda v0.2.0 (LISA has no name resolution here): use web_search, or curl through bash."}})
+                "instructions":"Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat."}})
         );
         let older = run(
             &[
@@ -1344,8 +1337,8 @@ mod tests {
         );
         let expected = [
             r#"{"error":{"code":-32002,"message":"the server has not been initialized"},"id":0,"jsonrpc":"2.0"}"#,
-            r#"{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},"instructions":"Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat. LISA's web_fetch does not work under Andromeda v0.2.0 (LISA has no name resolution here): use web_search, or curl through bash.","protocolVersion":"2025-06-18","serverInfo":{"name":"andromeda","version":"0.2.0"}}}"#,
-            r#"{"id":"b","jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},"instructions":"Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat. LISA's web_fetch does not work under Andromeda v0.2.0 (LISA has no name resolution here): use web_search, or curl through bash.","protocolVersion":"2025-03-26","serverInfo":{"name":"andromeda","version":"0.2.0"}}}"#,
+            r#"{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},"instructions":"Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat.","protocolVersion":"2025-06-18","serverInfo":{"name":"andromeda","version":"0.2.0"}}}"#,
+            r#"{"id":"b","jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},"instructions":"Andromeda system tools. Read the andromeda-system skill before changing the system. Human confirmation happens only in the Andromeda console or the host app, never in chat.","protocolVersion":"2025-03-26","serverInfo":{"name":"andromeda","version":"0.2.0"}}}"#,
             r#"{"error":{"code":-32700,"message":"parse error: key must be a string at line 1 column 2"},"id":null,"jsonrpc":"2.0"}"#,
             r#"{"error":{"code":-32600,"message":"batch requests are not supported"},"id":null,"jsonrpc":"2.0"}"#,
             r#"{"error":{"code":-32601,"message":"method not found"},"id":4,"jsonrpc":"2.0"}"#,
