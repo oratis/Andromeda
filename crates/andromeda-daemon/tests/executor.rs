@@ -569,6 +569,7 @@ async fn a_new_personal_mount_ends_running_executions() {
             ours: Vec::new(),
             workspace: Vec::new(),
             host_channel_vsock: false,
+            egress_proxy_running: false,
             profile: Err("not needed".into()),
             fs: Arc::new(andromeda_env::hostfs::FixtureFs::new(root.path())),
             sys: Arc::new(andromeda_env::hostfs::RealSys),
@@ -814,4 +815,434 @@ async fn boot_starts_the_mount_watcher_with_the_executor() {
     let booted = f.boot().await.unwrap();
     assert!(booted.executor.is_none() && booted.mount_watch.is_none());
     booted.stop("test").await;
+}
+
+/// Plays a helper whose every spawn starts, writes `stderr` and ends as
+/// scripted; records each spawn.
+struct Scripted {
+    exit_code: Option<i32>,
+    signal: Option<&'static str>,
+    stderr: &'static [u8],
+    seen: Arc<std::sync::Mutex<Vec<andromeda_executor::proto::SpawnRequest>>>,
+    /// When set, a spawn ends only once this is notified (a run held open).
+    hold: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl SandboxBackend for Scripted {
+    fn name(&self) -> String {
+        handshake().backend
+    }
+    fn capabilities(&self) -> Option<HelperCapabilities> {
+        Some(handshake())
+    }
+    fn spawn(
+        &self,
+        request: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        use andromeda_executor::proto::{Exit, ExitUsage, Started};
+        self.seen.lock().unwrap().push(request.clone());
+        let (exit_code, signal, stderr) = (self.exit_code, self.signal, self.stderr);
+        let hold = self.hold.clone();
+        Box::pin(async move {
+            let (events_tx, events) = tokio::sync::mpsc::channel(8);
+            let (control, control_rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                let applied = applied(&request);
+                let _ = events_tx
+                    .send(ProcessEvent::Started(Started {
+                        spawn_id: request.spawn_id,
+                        program_resolved: applied.program_resolved.clone(),
+                        launch_digest: applied.launch_digest.clone(),
+                        applied: Box::new(applied),
+                    }))
+                    .await;
+                if !stderr.is_empty() {
+                    let _ = events_tx.send(ProcessEvent::Stderr(stderr.to_vec())).await;
+                }
+                if let Some(hold) = hold {
+                    hold.notified().await;
+                }
+                let _ = events_tx
+                    .send(ProcessEvent::Exit(Exit {
+                        spawn_id: request.spawn_id,
+                        exit_code,
+                        signal: signal.map(str::to_owned),
+                        usage: ExitUsage {
+                            cpu_user_ms: None,
+                            cpu_sys_ms: None,
+                            memory_peak_bytes: None,
+                        },
+                        oom_kill: false,
+                        leftovers_killed: 0,
+                        backstop: false,
+                    }))
+                    .await;
+                // Keep the control end alive until the run has ended.
+                drop(control_rx);
+            });
+            Ok(ProcessConnection { events, control })
+        })
+    }
+    fn apt(
+        &self,
+        _: andromeda_executor::proto::AptRequest,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async { Err(BackendError::Unavailable) })
+    }
+    fn attach(
+        &self,
+        _: andromeda_executor::proto::SpawnId,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async { Err(BackendError::Unavailable) })
+    }
+    fn list(
+        &self,
+    ) -> andromeda_executor::backend::BoxFut<
+        '_,
+        Result<Vec<andromeda_executor::proto::LiveSpawn>, BackendError>,
+    > {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn kill_all(
+        &self,
+        accounts: Vec<andromeda_executor::proto::Account>,
+        blocked: bool,
+    ) -> andromeda_executor::backend::BoxFut<
+        '_,
+        Result<andromeda_executor::proto::KillAllOk, BackendError>,
+    > {
+        Box::pin(async move {
+            Ok(andromeda_executor::proto::KillAllOk {
+                accounts,
+                killed_spawns: 0,
+                swept_pids: Some(0),
+                remaining: Some(0),
+                blocked,
+            })
+        })
+    }
+    fn unblock(
+        &self,
+        _: Vec<andromeda_executor::proto::Account>,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<(), BackendError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ControlEvent> {
+        tokio::sync::broadcast::channel(1).1
+    }
+}
+
+const SELFTEST_TOOL: &str = r#"
+schema = 1
+name = "repo_digest"
+description = "a digest of a repository"
+
+[entry]
+type = "command"
+argv = ["./repo-digest", "--json"]
+
+[requires]
+network = [".example.org"]
+
+[limits]
+wall_seconds = 60
+memory_bytes = 268435456
+output_bytes = 1048576
+
+[selftest]
+argv = ["./repo-digest", "--selftest"]
+timeout_seconds = 10
+"#;
+
+/// Points the `harness` link at a view whose one tool declares a selftest.
+fn selftest_generation(booted: &andromeda_daemon::boot::Booted) {
+    let view = booted.paths.home().join("harness.d/selftest-view");
+    std::fs::create_dir_all(view.join("tools/repo_digest")).unwrap();
+    std::fs::write(view.join("tools/repo_digest/tool.toml"), SELFTEST_TOOL).unwrap();
+    let link = booted.paths.harness_view();
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&view, &link).unwrap();
+}
+
+/// #387 review M4: `kernel_parts()` gives the tool selftest the kernel's
+/// executor (`Booted.executor`): with the service open and no helper, the
+/// check is the executor's own refusal through the real runner
+/// (`ExecService::start`), not "no executor is open".
+#[tokio::test]
+async fn kernel_parts_give_the_selftest_the_executor() {
+    use andromeda_daemon::reload::CheckPorts as _;
+    use andromeda_harness::reload::Check;
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let booted = f.boot().await.unwrap();
+    assert!(booted.executor.is_some());
+    selftest_generation(&booted);
+    let generation = andromeda_core::GenerationId::new(2).unwrap();
+    let checked = booted
+        .kernel_parts()
+        .for_generation(generation)
+        .run(
+            Check::ToolSelftest("repo_digest".into()),
+            Duration::from_secs(10),
+        )
+        .await;
+    booted.stop("test").await;
+    let refused = checked.unwrap_err();
+    assert!(!refused.contains("no executor"), "{refused}");
+    assert!(refused.contains("sandbox"), "{refused}");
+}
+
+/// A booted kernel whose posture lets executions run, with a generation
+/// whose one tool declares a selftest; the temporary directory the posture
+/// reads lives as long as the second value.
+async fn ready_for_selftests(f: &Fixture) -> (andromeda_daemon::boot::Booted, tempfile::TempDir) {
+    use andromeda_daemon::posture::{Inputs, PostureState};
+    use andromeda_env::Trigger;
+    let booted = f.boot().await.unwrap();
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let table = root.path().join("proc/self/mountinfo");
+    std::fs::create_dir_all(table.parent().unwrap()).unwrap();
+    std::fs::write(&table, "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+    let state = PostureState::new(
+        Inputs {
+            deploy: andromeda_env::overrides::DeployPosture::default(),
+            harness_toml: root.path().join("none/harness.toml"),
+            identity: andromeda_env::report::IdentityFinding {
+                kernel_uid: Some(f.me),
+                harness_uid: Some(f.me + 1),
+                tool_uid: Some(f.me + 2),
+            },
+            ours: Vec::new(),
+            workspace: Vec::new(),
+            host_channel_vsock: false,
+            egress_proxy_running: false,
+            profile: Err("not needed".into()),
+            fs: Arc::new(andromeda_env::hostfs::FixtureFs::new(root.path())),
+            sys: Arc::new(andromeda_env::hostfs::RealSys),
+        },
+        Arc::clone(&booted.context),
+        booted.audit.clone(),
+    );
+    state
+        .evaluate(Trigger::Startup, Some(Some(handshake())), Utc::now())
+        .await
+        .unwrap();
+    selftest_generation(&booted);
+    (booted, root)
+}
+
+/// #387 review M4: the real runner (`ExecService` as `SelftestRunner`)
+/// over a helper that plays the run: exit 0 passes; exit 3 fails quoting
+/// the end of its stderr; a KILL fails naming the signal. The spawn is the
+/// tool's selftest, as the tool account, offline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_selftest_runner_reads_the_executions_end() {
+    use andromeda_daemon::selftest::{SelftestRunner, check};
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let (booted, _root) = ready_for_selftests(&f).await;
+    let exec = Arc::clone(booted.executor.as_ref().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut outcomes = Vec::new();
+    for (exit_code, signal, stderr) in [
+        (Some(0), None, &b""[..]),
+        (Some(3), None, &b"digest mismatch\n"[..]),
+        (None, Some("KILL"), &b""[..]),
+    ] {
+        exec.replace_backend(Arc::new(Scripted {
+            exit_code,
+            signal,
+            stderr,
+            seen: Arc::clone(&seen),
+            hold: None,
+        }));
+        let runner: &dyn SelftestRunner = &*exec;
+        outcomes.push(check(Some(runner), &booted.paths, "repo_digest").await);
+    }
+    booted.stop("test").await;
+    assert_eq!(outcomes[0], Ok(()));
+    let failed = outcomes[1].clone().unwrap_err();
+    assert!(
+        failed.contains('3') && failed.contains("digest mismatch"),
+        "{failed}"
+    );
+    assert!(outcomes[2].is_err(), "{:?}", outcomes[2]);
+    let spawned = seen.lock().unwrap();
+    assert_eq!(spawned.len(), 3);
+    assert_eq!(spawned[0].args, ["--selftest"]);
+    assert!(
+        spawned[0].program.ends_with("repo-digest"),
+        "{}",
+        spawned[0].program
+    );
+    // A tool run's environment (ExecOrigin::KernelTool, #402): its own
+    // private HOME, never the shared tool home, and no Python user site, so
+    // a tool that needs a writable HOME fails at its Tool change.
+    for run in spawned.iter() {
+        let home = std::path::Path::new(&run.env["HOME"]);
+        assert!(
+            home.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("andromeda-tool-home-"),
+            "{}",
+            home.display()
+        );
+        assert_eq!(
+            run.env.get("PYTHONNOUSERSITE").map(String::as_str),
+            Some("1")
+        );
+        for name in andromeda_executor::service::TOOL_RUN_UNSET {
+            assert!(!run.env.contains_key(name), "{name}");
+        }
+    }
+}
+
+/// Release item 44: a kernel that starts while another's tool run holds its
+/// private HOME leaves that HOME alone. Each instance has its own parent in
+/// the temporary directory; with one shared parent, the starting kernel's
+/// sweep of leftover HOMEs removed the other's live one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_starting_kernel_leaves_another_instances_run_homes_alone() {
+    use andromeda_daemon::selftest::{SelftestRunner, check};
+    let (Some(a), Some(b)) = (
+        Fixture::new_in(Path::new("/var/tmp")),
+        Fixture::new_in(Path::new("/var/tmp")),
+    ) else {
+        return;
+    };
+    let (booted, _root) = ready_for_selftests(&a).await;
+    let exec = Arc::clone(booted.executor.as_ref().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hold = Arc::new(tokio::sync::Notify::new());
+    exec.replace_backend(Arc::new(Scripted {
+        exit_code: Some(0),
+        signal: None,
+        stderr: b"",
+        seen: Arc::clone(&seen),
+        hold: Some(Arc::clone(&hold)),
+    }));
+    let paths = booted.paths.clone();
+    let run = tokio::spawn({
+        let exec = Arc::clone(&exec);
+        async move {
+            let runner: &dyn SelftestRunner = &*exec;
+            check(Some(runner), &paths, "repo_digest").await
+        }
+    });
+    let home = loop {
+        if let Some(spawn) = seen.lock().unwrap().first() {
+            break std::path::PathBuf::from(&spawn.env["HOME"]);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(home.is_dir(), "{}", home.display());
+    // Another kernel starts while the run holds its HOME.
+    let other = b.boot().await.unwrap();
+    assert!(
+        home.is_dir(),
+        "the other kernel's start removed {}",
+        home.display()
+    );
+    hold.notify_one();
+    assert_eq!(run.await.unwrap(), Ok(()));
+    // Removed with the job, which ends just after the caller saw the exit.
+    for _ in 0..100 {
+        if !home.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!home.exists(), "removed when the run ended");
+    other.stop("test").await;
+    booted.stop("test").await;
+}
+
+/// Release item 44: the kernel's parent of tool-run HOMEs is its own (named
+/// after its state volume, kernel-owned, 0711) and the same across its
+/// restarts, so an empty HOME a killed kernel left is swept at the next
+/// start; one someone else made first under that name is not used, and the
+/// fresh random parent used instead goes at the next start.
+#[tokio::test]
+async fn the_kernels_run_home_parent_is_its_own_and_swept_at_the_next_start() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let homes = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let first = f.boot().await.unwrap();
+    let paths = first.paths.clone();
+    first.stop("test").await;
+    // The parent this volume's kernel uses: the one its sweep reaches.
+    let digest = {
+        use sha2::{Digest as _, Sha256};
+        let d = Sha256::digest(
+            paths
+                .kernel_dir()
+                .join("exec")
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        d.iter().take(8).fold(String::new(), |mut name, b| {
+            use std::fmt::Write as _;
+            let _ = write!(name, "{b:02x}");
+            name
+        })
+    };
+    let parent = std::env::temp_dir().join(format!("andromeda-tool-homes-{digest}"));
+    let meta = std::fs::metadata(&parent).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o711);
+    assert_eq!(meta.uid(), f.me);
+    // What a killed kernel would leave: an empty HOME in it.
+    std::fs::create_dir(parent.join("andromeda-tool-home-left")).unwrap();
+    let second = f.boot().await.unwrap();
+    assert!(
+        homes(&parent).is_empty(),
+        "{:?} left in {}",
+        homes(&parent),
+        parent.display()
+    );
+    second.stop("test").await;
+    // #465 review minor 2: the name taken by something else, here a
+    // symlink to a directory of the kernel's (so a check that followed it
+    // would take it for the kernel's parent). It is not followed (the
+    // directory's mode stays), a fresh random parent is used and recorded,
+    // and the next start removes it and its record (00 §8).
+    let target = paths.kernel_dir().join("exec").join("squat-target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir(&parent).unwrap();
+    std::os::unix::fs::symlink(&target, &parent).unwrap();
+    let record = paths.kernel_dir().join("exec").join("tool-homes");
+    let third = f.boot().await.unwrap();
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    let random = std::path::PathBuf::from(std::fs::read_to_string(&record).unwrap().trim());
+    assert_ne!(random, parent);
+    assert!(
+        random.starts_with(std::env::temp_dir()),
+        "{}",
+        random.display()
+    );
+    let meta = std::fs::symlink_metadata(&random).unwrap();
+    assert!(meta.is_dir() && meta.uid() == f.me);
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o711);
+    third.stop("test").await;
+    std::fs::remove_file(&parent).unwrap();
+    let fourth = f.boot().await.unwrap();
+    assert!(!random.exists(), "the random parent goes at the next start");
+    assert!(!record.exists(), "and its record");
+    fourth.stop("test").await;
+    // Nothing of this test stays in the temp directory.
+    let _ = std::fs::remove_dir(&parent);
 }

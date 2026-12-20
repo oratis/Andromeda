@@ -1,0 +1,16 @@
+[package]
+name = "andromeda-pax"
+description = "A strict minimal POSIX pax archive reader and writer for state export (T10-18)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# No dependencies: the archive layer of `andromeda state export|import`
+# (F07 §5.3) is regular files and directories only, written and read here
+# rather than through a general tar crate (coordinator, 2026-12-13).
+[dependencies]
+
+[lints]
+workspace = true

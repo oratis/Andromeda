@@ -1,0 +1,64 @@
+{
+  "change": {
+    "base_generation": 1,
+    "classification": {
+      "adds_egress": [],
+      "adds_secret_refs": [],
+      "direction": "neutral",
+      "executable": true,
+      "kinds": [
+        "tool"
+      ],
+      "packages": [],
+      "ring": "ring2"
+    },
+    "created_at": "<time>",
+    "decision": {
+      "approval": "<approval>",
+      "effect": "ask",
+      "reasons": [
+        {
+          "code": "executable_content",
+          "message": "the change adds executable content"
+        },
+        {
+          "code": "tool_program_exposed",
+          "message": "harness sessions will be able to run <home>/harness/tools/notes/bin/run (a generation tool, T02 §4.5), even where the session's Exec template restricts programs"
+        }
+      ]
+    },
+    "digest": "<digest>",
+    "id": "<change>",
+    "operations": [
+      {
+        "domain": "andromeda",
+        "mode": "0755",
+        "op": "put",
+        "path": "tools/notes/bin/run",
+        "sha256": "<sha256-0>",
+        "size": 17
+      },
+      {
+        "domain": "andromeda",
+        "mode": "0644",
+        "op": "put",
+        "path": "tools/notes/tool.toml",
+        "sha256": "<sha256-1>",
+        "size": 190
+      }
+    ],
+    "proposer": "operator",
+    "rationale": "asked for",
+    "restarts": [],
+    "rollback_to": null,
+    "session": null,
+    "state": "awaiting_approval",
+    "tainted": false,
+    "title": "a change",
+    "updated_at": "<time>",
+    "validation": {
+      "findings": [],
+      "ok": true
+    }
+  }
+}

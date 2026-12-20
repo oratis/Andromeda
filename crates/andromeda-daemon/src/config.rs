@@ -192,7 +192,7 @@ section!(Limits {
 });
 
 section!(Approvals {
-    call_ttl_seconds: u64 = 600,
+    call_ttl_seconds: u64 = andromeda_lisa::DEFAULT_CALL_TTL_SECONDS,
     change_ttl_seconds: u64 = 86_400,
 });
 
@@ -223,7 +223,6 @@ section!(
     Sessions {
         checkpoint_every_records: u64 = 1000,
         cache_bytes: u64 = 16_777_216,
-        recent_calls_in_memory: u32 = 1024,
         idle_evict_seconds: u64 = 600,
         retain_closed_days: u32 = 7,
         retain_closed_max_bytes: u64 = 536_870_912,
@@ -693,27 +692,22 @@ impl DeploymentConfig {
         Ok(())
     }
 
-    /// F04 §3.5: the ranges the approval broker accepts.
+    /// F04 §3.5: the ranges the approval broker accepts. The call TTL's
+    /// check is `andromeda_lisa::check_call_ttl_seconds`, the one
+    /// `andromeda state import` reads the same configuration with (#424
+    /// review).
     fn validate_approval_ttls(&self) -> Result<(), String> {
-        for (field, value, range) in [
-            (
-                "approvals.call_ttl_seconds",
-                self.approvals.call_ttl_seconds,
-                60..=3600,
-            ),
-            (
-                "approvals.change_ttl_seconds",
-                self.approvals.change_ttl_seconds,
-                600..=604_800,
-            ),
-        ] {
-            if !range.contains(&value) {
-                return Err(format!(
-                    "{field} must be within {}–{}, not {value}",
-                    range.start(),
-                    range.end()
-                ));
-            }
+        andromeda_lisa::check_call_ttl_seconds(self.approvals.call_ttl_seconds)?;
+        let (value, range) = (
+            self.approvals.change_ttl_seconds,
+            crate::approvals::CHANGE_TTL_SECONDS,
+        );
+        if !range.contains(&value) {
+            return Err(format!(
+                "approvals.change_ttl_seconds must be within {}–{}, not {value}",
+                range.start(),
+                range.end()
+            ));
         }
         Ok(())
     }
@@ -783,10 +777,6 @@ impl DeploymentConfig {
             ("audit.retain_max_bytes", self.audit.retain_max_bytes),
             ("supervisor.stop_grace_seconds", sup.stop_grace_seconds),
             ("sessions.cache_bytes", self.sessions.cache_bytes),
-            (
-                "sessions.recent_calls_in_memory",
-                u64::from(self.sessions.recent_calls_in_memory),
-            ),
             (
                 "sessions.idle_evict_seconds",
                 self.sessions.idle_evict_seconds,

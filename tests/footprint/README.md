@@ -33,8 +33,21 @@ The `[measure_lisa]` budgets apply 50% headroom to the largest native
 observation. The CLI product targets are also enforced. Each calibration
 entry links to the underlying architecture report and, for hosted runs, its CI run.
 
-The workflow also measures the release daemon alone and then together with LISA.
-Each run uses the same verified cgroup limits. The combined run checks both
-services' readiness and compares the measured idle working set with the M0
-1.5 GiB stop condition. The measurement image does not include the planned M1
-gateway and executor. Standalone PSS values are reported separately.
+The workflow then measures the cli image as it ships (`measure-daemon.py`):
+`andromeda-init` starts the privileged helper, `andromedad` (the v2 kernel, on
+the image's `/etc/andromeda/andromedad.toml`) and LISA, in one container on fresh
+volumes with the same verified cgroup limits. It waits until
+`andromeda --quiet whoami` answers over the control socket, checks that one
+`andromedad` runs as the kernel account on that deployment file, and samples
+the idle window. Every sample must have the `base`, `kernel` and `harness`
+groups; the result is held to `[idle.cli]`: working set, CPU and each group's
+PSS, the kernel within 50 MiB (02 §10, T04). Until then the measured daemon was
+the v0.1 task API (no `--config`), which is not what ships (T03-17's finding,
+2026-12-13). Steady state under load (sessions with full recent-call windows)
+follows once T03-17 defines it.
+
+```sh
+images/linux/build.sh --target cli --arch "$arch"
+sudo python3 tests/footprint/measure-daemon.py --image "andromeda:cli-$arch" \
+    --sampler "$PWD/target/release/andromeda-testtools" --commit "$(git rev-parse HEAD)"
+```

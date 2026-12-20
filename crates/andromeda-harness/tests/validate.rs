@@ -180,12 +180,20 @@ impl SecretValues for Secrets {
     }
 }
 
-/// T05's registry, cut down: `[[provider]] host, secret`; `broken` fails.
+/// T05's registry, cut down: `[[provider]] host, secret`; `broken` fails;
+/// a default route is `[routes] chat`.
 struct Models;
 
 impl ModelRegistry for Models {
     fn compile(&self, files: ModelsText<'_>) -> Result<ModelFacts, String> {
         let mut facts = ModelFacts::default();
+        if let Some(routes) = files.routes {
+            let table: toml::Table = routes.parse().map_err(|e| format!("{e}"))?;
+            facts.default_route = table
+                .get("routes")
+                .and_then(|routes| routes.get("chat"))
+                .is_some();
+        }
         let Some(text) = files.providers else {
             return Ok(facts);
         };
@@ -259,6 +267,7 @@ impl Default for World {
             packages: ImagePackageManagers {
                 apt_channel: true,
                 programs: vec![PackageManager::Npm],
+                egress_proxy: true,
             },
         }
     }
@@ -1027,6 +1036,147 @@ fn v10_lists_the_secret_references_a_change_adds() {
     assert_eq!(v.findings[0].code, "route_without_key");
 }
 
+/// Release item 46: a change that leaves the generation without the default
+/// (`chat`) route its base has is warned of (`removes_default_route`, on
+/// `models/routes.toml`), since `model.route` does not apply without one;
+/// it stays valid. Keeping a default route (another model), or a base that
+/// has none, carries no such warning.
+#[test]
+fn removing_the_default_route_is_warned_of() {
+    let (_dir, layout, store) = home();
+    let w = World::default();
+    // The constant T02's `ChangeFacts` is set from is the code V5 writes.
+    assert_eq!(
+        andromeda_harness::change::REMOVES_DEFAULT_ROUTE,
+        "removes_default_route"
+    );
+    let removes = |v: &Validation| {
+        v.findings
+            .iter()
+            .filter(|f| f.code == andromeda_harness::change::REMOVES_DEFAULT_ROUTE)
+            .count()
+    };
+    // The base has no route (the factory state): nothing removed.
+    let (_, v) = run(
+        &store,
+        &layout,
+        &w,
+        vec![put("models/routes.toml", "0644", b"schema = 1\n[routes]\n")],
+    );
+    assert!(v.ok && removes(&v) == 0, "{:?}", v.findings);
+
+    let routed = b"schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"m1\" }\n";
+    commit(
+        &store,
+        vec![entry(
+            &store,
+            Domain::Andromeda,
+            "models/routes.toml",
+            0o644,
+            routed,
+        )],
+    );
+    for ops in [
+        vec![put("models/routes.toml", "0644", b"schema = 1\n[routes]\n")],
+        vec![put(
+            "models/routes.toml",
+            "0644",
+            b"schema = 1\n[routes]\ntriage = { provider = \"anthropic\", model = \"m2\" }\n",
+        )],
+        vec![delete("andromeda", "models/routes.toml")],
+    ] {
+        let (_, v) = run(&store, &layout, &w, ops);
+        assert!(v.ok, "a warning, not a refusal: {:?}", v.findings);
+        assert_eq!(removes(&v), 1, "{:?}", v.findings);
+        let finding = v
+            .findings
+            .iter()
+            .find(|f| f.code == "removes_default_route")
+            .unwrap();
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(finding.path.as_deref(), Some("models/routes.toml"));
+    }
+    let (_, v) = run(
+        &store,
+        &layout,
+        &w,
+        vec![put(
+            "models/routes.toml",
+            "0644",
+            b"schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"m2\" }\n",
+        )],
+    );
+    assert!(v.ok && removes(&v) == 0, "{:?}", v.findings);
+}
+
+/// Release item 46, ADR 0007: when the base's model files do not compile,
+/// V5 cannot tell whether a change without a default route removes one,
+/// and says so (`default_route_unknown`, a warning on
+/// `models/routes.toml`) rather than nothing; T02 asks about it. A result
+/// that has a default route over the same uncompilable base removed
+/// nothing: it carries neither warning, so T02 asks for nothing (Track C's
+/// condition).
+#[test]
+fn a_base_that_does_not_compile_cannot_tell_and_says_so() {
+    let (_dir, layout, store) = home();
+    let w = World::default();
+    let codes = |v: &Validation| {
+        v.findings
+            .iter()
+            .filter(|f| f.code.contains("default_route"))
+            .map(|f| (f.code.clone(), f.severity, f.path.clone()))
+            .collect::<Vec<_>>()
+    };
+    let routed = b"schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"m1\" }\n";
+    commit(
+        &store,
+        vec![
+            entry(
+                &store,
+                Domain::Andromeda,
+                "models/routes.toml",
+                0o644,
+                routed,
+            ),
+            entry(
+                &store,
+                Domain::Andromeda,
+                "models/providers.toml",
+                0o644,
+                b"broken = true\n",
+            ),
+        ],
+    );
+    let (_, v) = run(
+        &store,
+        &layout,
+        &w,
+        vec![
+            put("models/providers.toml", "0644", b""),
+            put("models/routes.toml", "0644", b"schema = 1\n[routes]\n"),
+        ],
+    );
+    assert!(v.ok, "a warning, not a refusal: {:?}", v.findings);
+    assert_eq!(
+        codes(&v),
+        [(
+            "default_route_unknown".to_owned(),
+            Severity::Warning,
+            Some("models/routes.toml".to_owned())
+        )],
+        "{:?}",
+        v.findings
+    );
+    // The base is still the uncompilable one; the result keeps `chat`.
+    let (_, v) = run(
+        &store,
+        &layout,
+        &w,
+        vec![put("models/providers.toml", "0644", b"")],
+    );
+    assert!(v.ok && codes(&v).is_empty(), "{:?}", v.findings);
+}
+
 /// V11: the packages the difference installs or removes.
 #[test]
 fn v11_lists_the_package_difference() {
@@ -1154,6 +1304,64 @@ fn v12_gives_the_ring1_direction() {
     );
 }
 
+/// V11 without T06-11's egress proxy (coordinator 2026-12-13, #380
+/// review): an npm, pip or cargo install is refused at proposal
+/// (`manager_unavailable`, saying the proxy is what is missing), not after
+/// approval in the package step; a removal still runs (offline), and apt
+/// is unaffected here. With the proxy the same install is accepted.
+#[test]
+fn v11_refuses_online_installs_without_the_egress_proxy() {
+    let (_dir, layout, store) = home();
+    let mut w = World::default();
+    w.packages.programs = vec![
+        PackageManager::Npm,
+        PackageManager::Pip,
+        PackageManager::Cargo,
+    ];
+    let with = |extra: &str| format!("schema = 1\n[[apt]]\nname = \"jq\"\n{extra}");
+    let installs = [
+        "[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n",
+        "[[pip]]\nname = \"requests\"\nversion = \"2.32.3\"\n",
+        "[[cargo]]\nname = \"ripgrep\"\nversion = \"14.1.1\"\n",
+    ];
+    for extra in installs {
+        ok(
+            &store,
+            &layout,
+            &w,
+            vec![put("packages.toml", "0644", with(extra).as_bytes())],
+        );
+    }
+    w.packages.egress_proxy = false;
+    for extra in installs {
+        let (code, message) = rejected(
+            &store,
+            &layout,
+            &w,
+            vec![put("packages.toml", "0644", with(extra).as_bytes())],
+        );
+        assert_eq!(code, "manager_unavailable", "{message}");
+        assert!(message.contains("egress proxy"), "{message}");
+    }
+    // The current generation has an npm package; removing it runs offline.
+    commit(
+        &store,
+        vec![entry(
+            &store,
+            Domain::Andromeda,
+            "packages.toml",
+            0o644,
+            with(installs[0]).as_bytes(),
+        )],
+    );
+    ok(
+        &store,
+        &layout,
+        &w,
+        vec![put("packages.toml", "0644", with("").as_bytes())],
+    );
+}
+
 /// V11 (T06 §4.4.3; coordinator, 2026-12-06): pip and cargo run on the
 /// `package-install` profile, but only where the running image has them
 /// (`manager_unavailable` otherwise; the v0.2 `cli` image ships npm only);
@@ -1213,6 +1421,12 @@ fn v11_defers_apt_and_refuses_what_cannot_run() {
             .expect("a next-start warning");
         assert_eq!(warning.severity, Severity::Warning);
         assert!(warning.message.contains("apt:"), "{}", warning.message);
+        // The next start installs; it never removes (#380 review).
+        assert!(
+            warning.message.contains("stays installed"),
+            "{}",
+            warning.message
+        );
         assert!(
             !p.classification.packages.is_empty(),
             "{:?}",

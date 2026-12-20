@@ -156,7 +156,7 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 `package_channel` 例外，依赖 T06-17（#187）：`HandshakeFacts` 必须带 `root_package_manager`（`PackageManagerReport`，`{mode, available, withdrawn, anchors}`），`andromedad` 取其中的 `mode`、`available`、`withdrawn` 与 `anchors`（T06-18：`read_only` 或 `detection`，缺省为 `detection`）填 `SandboxFacts.package_channel`（`withdrawn` 与 #187 一致，见下面的 `package_channel_withdrawn`）。通道配置为关闭时报告为 `{mode: off}`，所以带这个字段的助手总能给出值。
 `None` 只表示**没有报告**（#187 之前的助手）：无法判断 `package_channel_detection_only`，T07 不报这个原因，但缺失必须可见（ADR 0007）。doctor 的 `posture.package_channel` 行此时是 warn `unknown`，不是通过（§4.10）。
 
-实现：[`report.rs`](../../../crates/andromeda-env/src/report.rs)，golden 为 [`tests/golden/env_report.json`](../../../crates/andromeda-env/tests/golden/env_report.json)。`CgroupLevel` 的 `memory_max`、`cpu_max`、`cpuset_cpus` 保存读到的原始文本，解析结果只出现在 `ResourceFinding`，便于操作员核对；`UsernsFinding` 为 `{max_user_namespaces, unprivileged_userns_clone, apparmor_restrict}`，各项读不到为 `null`。每层对象都拒绝未知字段。“未知”一律是 `null`，不折算成某个值：`kernel_uid` 读不到为 `null`，§4.5 不会把它算进“三个 UID 两两不同且非 0”；`kvm_present` 为 `null` 表示没有探测；M7 只报告不下结论，`reliability` 为 `null`。`EnvReport::digest()` 是去掉 `collected_at` 后规范化 JSON 的 sha256（小写十六进制），用于 §4.8 的 `report_digest`；与 `Posture::digest` 去掉 `determined_at` 同理，golden 的摘要值在测试里锁定。v0.1 的 `HardwareReport` 移到 `hardware.rs`，在 T10 用 `doctor --probe` 取代 `hardware probe` 之前保留。
+实现：[`report.rs`](../../../crates/andromeda-env/src/report.rs)，golden 为 [`tests/golden/env_report.json`](../../../crates/andromeda-env/tests/golden/env_report.json)。`CgroupLevel` 的 `memory_max`、`cpu_max`、`cpuset_cpus` 保存读到的原始文本，解析结果只出现在 `ResourceFinding`，便于操作员核对；`UsernsFinding` 为 `{max_user_namespaces, unprivileged_userns_clone, apparmor_restrict}`，各项读不到为 `null`。每层对象都拒绝未知字段。“未知”一律是 `null`，不折算成某个值：`kernel_uid` 读不到为 `null`，§4.5 不会把它算进“三个 UID 两两不同且非 0”；`kvm_present` 为 `null` 表示没有探测；M7 只报告不下结论，`reliability` 为 `null`。`EnvReport::digest()` 是去掉 `collected_at` 后规范化 JSON 的 sha256（小写十六进制），用于 §4.8 的 `report_digest`；与 `Posture::digest` 去掉 `determined_at` 同理，golden 的摘要值在测试里锁定。v0.1 的 `HardwareReport` 移到 `hardware.rs`；T10 已用 `doctor --probe`（`GET /v2/posture` 的 `report`）取代 `hardware probe`，CLI 不再调用它，可以删除。
 
 ### 4.3 Linux 探测矩阵
 
@@ -297,7 +297,8 @@ pub struct PostureConfig {
     pub profile: DeployProfile,    // cli | gui；预留，v0.2.0 的 determine 不读
 }
 pub struct PostureDecision { pub posture: Posture, pub explain: Explain }
-pub struct Explain { pub kind_reasons: Vec<String>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String> }
+pub struct Explain { pub kind_reasons: Vec<String>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String>,
+                    pub owner_isolation: OwnerIsolation }   // nft | landlock_port | none（Q3，发布阻塞项 36）
 ```
 
 算法：
@@ -324,6 +325,7 @@ principal_separation = Full  当且仅当  s 存在 且 s.uid_separation 且 s.f
 egress_control = Enforced    若 s 存在 且 s.egress_filter
                = Cooperative 若 report.egress_proxy_running
                = None        其他
+（andromedad 里 egress_proxy_running 为真：第 10 步的监听口后面总有 T06 的出网代理，执行从它拿凭据。所以没有包过滤的容器是 cooperative，出网接线第一部分起）
 sandbox_backend  = s 存在 ? s.backend : "none"
 sandbox_features = s 存在 ? s.features : {}；report.mounts 为 null、含 M0 挂载，
                    或 kind = Personal 而 personal 为空时，去掉 PersonalDataHidden
@@ -332,7 +334,7 @@ degraded = §4.6 的规则逐条求值，按码排序
 determined_at = now
 ```
 
-实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`PostureConfig.profile` 是预留字段：v0.2.0 的姿态规则对 `cli` 与 `gui` 相同，`determine` 不读它。`resources_below_minimum` 在限额已知且低于门槛时产生，限额未知（`null`，例如探测到 cgroup 却读不到其上限，§4.3.2）时也产生，`message` 的括号里写明哪一项未知：未知的限额可能是任何值，不能跳过这项检查；5.5 GiB 按 5.5 × 2³⁰ 字节计。`determine` 从不读 `report.kernel` 与 `report.os`：锁定测试（`tests/determine.rs` 的 `kernel_facts_never_change_the_posture`）对多组 `KernelFinding`（Landlock ABI 0–7、`seccomp_mode` 0–2、各开关取真假与 `null`）证明它们永远不改变 `Posture`，所以推测的 `landlock_abi` 不会得出 `Landlock`，`seccomp_mode = 0` 也不会得出或否定 `Seccomp`（§4.3.3）。
+实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.owner_isolation`（Q3，用户 2026-12-13 的决定，发布阻塞项 36）说明执行器启动的工具进程靠什么连不到 LISA 的机主端口：有 `pf` 时 `nft`；没有 `pf` 但预测的 `workspace` 特征里 Landlock ABI ≥ 4 时 `landlock_port`（T06 §4.9.2 的连接规则只放行 7780）；否则 `none`，此时报 `lisa_web_loopback_trusted`。旧的报告里没有这个字段时按 `none` 读。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`PostureConfig.profile` 是预留字段：v0.2.0 的姿态规则对 `cli` 与 `gui` 相同，`determine` 不读它。`resources_below_minimum` 在限额已知且低于门槛时产生，限额未知（`null`，例如探测到 cgroup 却读不到其上限，§4.3.2）时也产生，`message` 的括号里写明哪一项未知：未知的限额可能是任何值，不能跳过这项检查；5.5 GiB 按 5.5 × 2³⁰ 字节计。`determine` 从不读 `report.kernel` 与 `report.os`：锁定测试（`tests/determine.rs` 的 `kernel_facts_never_change_the_posture`）对多组 `KernelFinding`（Landlock ABI 0–7、`seccomp_mode` 0–2、各开关取真假与 `null`）证明它们永远不改变 `Posture`，所以推测的 `landlock_abi` 不会得出 `Landlock`，`seccomp_mode = 0` 也不会得出或否定 `Seccomp`（§4.3.3）。
 
 五点说明：
 
@@ -361,7 +363,7 @@ determined_at = now
 | `workspace_looks_like_home` | 安全 | 有未被豁免的 M5h 挂载（工作区里是家目录、一组家目录或宿主根目录，§4.3.5） | `kind = personal`；`message` 提示改为挂载项目目录 |
 | `egress_not_enforced` | 安全 | `egress_control = cooperative` | 出网只是协作式；T02 第 7 步对白名单外出网逐次确认 |
 | `egress_uncontrolled` | 安全 | `egress_control = none` | 没有任何出网控制 |
-| `lisa_web_loopback_trusted` | 安全 | `egress_control` 不是 `enforced`，且固定的 LISA 把回环上的任何客户端当作机主（`LISA_TRUSTS_LOOPBACK`，v0.34.0 为真，T11 §4.11、F15） | 工具进程可能连到 `127.0.0.1:5757` 批准自己的 Warden 询问；`doctor` 标红（T11-10）。L1 或 L4 落地的版本没有此项 |
+| `lisa_web_loopback_trusted` | 安全 | `explain.owner_isolation = none`（既没有 `pf` 的拒绝，也没有 Landlock ABI ≥ 4 的连接规则，即内核低于 6.7 且没有 `NET_ADMIN`），且固定的 LISA 把回环上的任何客户端当作机主（`LISA_TRUSTS_LOOPBACK`，v0.34.0 为真，T11 §4.11、F15） | 执行器启动的工具进程可能连到 `127.0.0.1:5757` 批准自己的 Warden 询问；`doctor` 标红。L1 或 L4 落地的版本没有此项（用户 2026-12-13 的 Q3 决定，发布阻塞项 36） |
 | `no_machine_boundary` | 安全 | 边界为 `none` | `kind = personal`；L2 不满足 |
 | `boundary_unknown` | 安全 | 边界为 `unknown` 且未被 `assume_boundary` 覆盖 | 同上 |
 | `harness_unsandboxed` | 安全 | `report.harness_attestation` 存在且 `level = none` | T02 对 harness 进程内 L1 动作的隔离检查不满足 |
@@ -502,14 +504,14 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.principal_separation` | `full` | — | `degraded` |
 | `posture.sandbox` | 有 `Landlock` 与 `Seccomp` | 只有 UID 分离、NNP、rlimit | `sandbox_backend = none` |
 | `posture.egress` | `enforced` | `cooperative` | `none` |
-| `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退） | — |
+| `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退；单次执行的 cgroup 限额与批准来源检查第 2 条（F04 §6.2.2）都不可用，说明默认的 Docker 容器无法委派，提示改用 VM 单元（`Delegate=yes`），或把 `[spawner] cgroup_base` 设为属 root、cpu/memory/pids 控制器可用的子树——T06 §4.10 验证过的两种做法；`--cgroupns=private` 不行：`auto` 下助手的基是 cgroup2 的根，`Cgroups::prepare` 拒绝它，#317 评审） | — |
 | `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
 | `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
 | `posture.lisa_web` | — | 没有 `lisa_web_loopback_trusted` 时为 skip（“尚未报告”）：在 T07 报告这个码之前（T11-10），它不出现证明不了什么 | `lisa_web_loopback_trusted`：工具进程能连到 LISA 回环上的 Web 服务，而固定的 LISA 把回环客户端当作机主（T11 §4.11，T11-10） |
 | `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，且没有 T06-18 的命名空间，受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回。doctor 先看 `report.sandbox.package_channel.withdrawn`（operator、host 看得到），否则看 `message` 末尾的 `(integrity)` 或 `(integrity_unknown)`，显示为“integrity”或“integrity unknown”（其余一律按 unknown），并给出 `withdrawn.json` 的位置 |
 
-现状（T10-6，#245 评审后；T11-10 加上 `posture.lisa_web`）：十项 `posture.*` 检查已由 `andromeda doctor` 按上表判定（[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture`），名称与状态进入 `doctor --json` 的 `checks`；`posture.limits` 看特性里有没有 `cgroup_limits`，`posture.harness` 与 `posture.package_channel` 的“通过”要看 `report`（只给 operator、host），看不到时为 `warn`。人读输出在标题行之后、检查之前打印上面的 6 行姿态块（T07-11，[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture_block`，中英文各一套文字，下面示例 (a)(b)(c) 的 6 行逐字对上）：边界依据取可靠度最高的 3 个信号（可靠度相同时保持守护进程给的顺序），按信号 `id` 给出说法（`host_channel_vsock` 注明“部署配置声明”）；限额的来源与宿主 `MemTotal` 来自 `report`，只有 operator、host 看得到，其余主体只显示数值；守护进程给的文字一律经 `sanitize_line`。没有姿态时只打印一行“姿态 未知（见下面的检查）”，原因由下面的检查说明（daemon 回答了时是 `posture` 检查，否则是 `daemon`、`api_version` 或 `identity`）。body 缺少某个值或列表，或列表里有读不了的条目时，那一处显示“未知”而不是“无”（ADR 0007，#296 评审）；`report` 给出的来源为 `unknown` 时显示“来源未知”。#245 复审后：姿态里没有 `degraded` 列表时，读它的 `posture.personal_data` 与 `posture.lisa_web` 一律失败（失败关闭），不当作“没有降级”。
+现状（T10-6，#245 评审后；T11-10 加上 `posture.lisa_web`）：十项 `posture.*` 检查已由 `andromeda doctor` 按上表判定（[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture`），名称与状态进入 `doctor --json` 的 `checks`；`posture.limits` 以助手握手报告的 `report.sandbox.cgroup_delegated` 为准，看不到 `report` 时看特性里有没有 `cgroup_limits`，降级里有 `cgroup_not_delegated` 一律算未委派；未委派（默认 Docker：助手的基是 cgroup 根）只告警、从不失败（协调方，2026-12-06），两种状态都有测试（`undelegated_cgroups_warn_with_the_fix`），`posture.harness` 与 `posture.package_channel` 的“通过”要看 `report`（只给 operator、host），看不到时为 `warn`。人读输出在标题行之后、检查之前打印上面的 6 行姿态块（T07-11，[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture_block`，中英文各一套文字，下面示例 (a)(b)(c) 的 6 行逐字对上）：边界依据取可靠度最高的 3 个信号（可靠度相同时保持守护进程给的顺序），按信号 `id` 给出说法（`host_channel_vsock` 注明“部署配置声明”）；限额的来源与宿主 `MemTotal` 来自 `report`，只有 operator、host 看得到，其余主体只显示数值；守护进程给的文字一律经 `sanitize_line`。没有姿态时只打印一行“姿态 未知（见下面的检查）”，原因由下面的检查说明（daemon 回答了时是 `posture` 检查，否则是 `daemon`、`api_version` 或 `identity`）。body 缺少某个值或列表，或列表里有读不了的条目时，那一处显示“未知”而不是“无”（ADR 0007，#296 评审）；`report` 给出的来源为 `unknown` 时显示“来源未知”。#245 复审后：姿态里没有 `degraded` 列表时，读它的 `posture.personal_data` 与 `posture.lisa_web` 一律失败（失败关闭），不当作“没有降级”。
 
 **(a) 能力完整的容器**（有 `CAP_NET_ADMIN`、cgroup 已委派、宿主内核 6.12）：
 
@@ -690,7 +692,7 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | `docker-default` | 同上，但助手：未委派、无 `pf`、ABI 2 | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_abi_limited`、`lisa_web_loopback_trusted` |
 | `docker-no-landlock` | 助手特征无 `landlock` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_unavailable`、`lisa_web_loopback_trusted` |
 | `k8s-nonroot` | serviceaccount 目录；无助手 | container | disposable | degraded | cooperative | `egress_not_enforced`、`lisa_web_loopback_trusted`、`no_privileged_helper` |
-| `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`lisa_web_loopback_trusted` |
+| `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf`，Landlock ABI ≥ 4（`owner_isolation = landlock_port`，Q3） | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced` |
 | `docker-bind-home` | `/workspace` 的 root 为 `/home/alice/code` | container | personal | full | enforced | — |
 | `docker-workspace-home` | `/workspace` 是整盘（root 为 `/`），里面是一组家目录（`alice/.ssh`）：宿主 `/home` 是独立分区时的 `-v /home:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |
 | `docker-workspace-home-direct` | `/workspace` 是 root 为 `/alice` 的绑定（M6），顶层有 `.ssh`：宿主 `/home` 是独立分区时的 `-v ~:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |

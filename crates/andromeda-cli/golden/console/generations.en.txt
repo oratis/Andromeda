@@ -1,0 +1,12 @@
+ Andromeda console · operator alice · generation 17 · disposable/full/enforced · ● running   15:21:44Z
+ 1 Pending ?  2 Tasks  3 Audit  4 Budget  [5 Generations]  6 Services  7 Stop   ? help  q quit
+    GEN   TIME         SOURCE                          MARKS              TITLE
+ ▸ *17    12-03 15:20  change 5d21aa07 (harness)       current            repo_digest
+    16    12-03 11:02  change 91c04e2b (operator)      good, pinned       routes
+
+
+
+
+
+
+ Enter details   = compare with current   R roll back to this   p pin/unpin   m mark good
