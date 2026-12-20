@@ -317,6 +317,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertFalse(fnmatch.fnmatchcase(prefix + "report-G-S1_agent-arm64", pattern), pattern)
         called = workflow(ACCEPTANCE)
         self.assertIn("workflow_call", called["on"])
+        # Called, github.* is the caller's: the group must tell a release's
+        # acceptance from the standalone run's (#483 review), and from the
+        # release's own (groups compare case-insensitively).
+        group = called["concurrency"]["group"]
+        self.assertIn("${{ github.workflow }}", group)
+        self.assertFalse(group.lower().startswith(self.doc["concurrency"]["group"].split("$")[0].lower()))
+        # Called, no build cache, as the release's own builds.
+        self.assertIn("inputs.arches && 'none' || 'registry'", ACCEPTANCE.read_text())
         self.assertEqual(set(called["on"]["workflow_call"]["inputs"]), {"arches", "artifact_prefix"})
         # Every artifact name acceptance.yml uploads or downloads takes it.
         text = ACCEPTANCE.read_text()

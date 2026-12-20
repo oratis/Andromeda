@@ -51,8 +51,11 @@ on:
         options: [amd64, arm64]
         default: amd64
 
+# Called, github.* is the caller's (#483 review): the workflow's name keeps a
+# release's acceptance out of the standalone run's group for the same pull
+# request or ref, which would otherwise cancel each other.
 concurrency:
-  group: acceptance-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: acceptance-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -178,11 +181,14 @@ jobs:
           docker buildx create --use --name andromeda --driver docker-container
           docker buildx inspect --bootstrap
       # The image under test, as images.yml builds it (the registry cache is
-      # read, never written, here).
+      # read, never written, here). Called by release.yml, no cache at all,
+      # as the release builds its own (T17 §4.8.5, #483 review).
       - name: Build the cli image
+        env:
+          CACHE: ${{ inputs.arches && 'none' || 'registry' }}
         run: |
           images/linux/build.sh --target cli --arch "$ARCH" --output load \
-            --tag "andromeda:cli-$ARCH" --cache registry
+            --tag "andromeda:cli-$ARCH" --cache "$CACHE"
           mkdir -p out
           docker save "andromeda:cli-$ARCH" | zstd -T0 -3 -q -o "out/andromeda-cli-$ARCH.tar.zst"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
