@@ -3,9 +3,9 @@
 use std::fmt::Write as _;
 
 use super::{
-    ApprovalsMsg, AuditMsg, BasisSignal, Code, ConsoleMsg, ConsoleState, DoctorMsg, ExecEnd,
-    ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, StateMsg, StateResumed,
-    Step, Who,
+    ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, Code, ConsoleMsg, ConsoleState, DoctorMsg,
+    ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget,
+    StateMsg, StateResumed, Step, ViewMsg, Who, grouped,
 };
 
 fn who(who: &Who) -> String {
@@ -308,10 +308,12 @@ pub(super) fn render(message: &Msg) -> String {
         ),
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
+        Msg::Gen(message) => generation(message),
         Msg::Console(message) => console(message),
         Msg::Ops(message) => ops(message),
         Msg::Approvals(message) => approvals(message),
         Msg::Audit(message) => audit(message),
+        Msg::View(message) => view(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
@@ -1257,6 +1259,262 @@ fn audit(message: &AuditMsg) -> String {
         AuditMsg::Reconnecting { seconds } => {
             format!("andromedad did not answer; trying again in {seconds} s")
         }
+        _ => audit_check(message),
+    }
+}
+
+fn mark(passed: bool) -> char {
+    if passed { '✔' } else { '✘' }
+}
+
+fn span(first_seq: Option<u64>, last_seq: Option<u64>) -> String {
+    match (first_seq, last_seq) {
+        (Some(first), Some(last)) => format!(" (seq {first} → {last})"),
+        _ => String::new(),
+    }
+}
+
+fn records(count: u64) -> String {
+    if count == 1 {
+        "1 record".to_owned()
+    } else {
+        format!("{} records", grouped(count))
+    }
+}
+
+/// `audit verify` and `audit export` (T10-14).
+#[allow(clippy::too_many_lines)]
+fn audit_check(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::VerifyRecords { records: 0, .. } => "Audit chain: no records".to_owned(),
+        AuditMsg::VerifyRecords {
+            records: count,
+            first_seq,
+            last_seq,
+            anchored,
+            confirmed_by,
+        } => {
+            let before = first_seq.map_or(0, |seq| seq.saturating_sub(1));
+            let anchor = match (anchored, confirmed_by) {
+                (false, _) => String::new(),
+                (true, Some(by)) => format!(
+                    ", starting after seq {before} (pruned; confirmed by audit.pruned at seq {by})"
+                ),
+                (true, None) => format!(
+                    ", starting after seq {before}, which no audit.pruned record here confirms"
+                ),
+            };
+            format!(
+                "Audit chain: {}{}{anchor}",
+                records(*count),
+                span(*first_seq, *last_seq)
+            )
+        }
+        AuditMsg::VerifyChecks {
+            seq_continuous,
+            chain_intact,
+            tail,
+        } => {
+            let tail = match tail {
+                Some(matches) => format!("{} tail matches andromedad", mark(*matches)),
+                None => "– tail not compared".to_owned(),
+            };
+            let seq = match seq_continuous {
+                Some(continuous) => format!("{} sequence continuous", mark(*continuous)),
+                None => "– sequence not checked".to_owned(),
+            };
+            let chain = match chain_intact {
+                Some(intact) => format!("{} hash chain intact", mark(*intact)),
+                None => "– hash chain not checked".to_owned(),
+            };
+            format!("  {seq}   {chain}   {tail}")
+        }
+        AuditMsg::VerifyProblem {
+            problem,
+            seq,
+            line,
+            expected,
+            actual,
+        } => {
+            let at = match (seq, line) {
+                (Some(seq), Some(line)) => format!("seq {seq} (line {line}): "),
+                (Some(seq), None) => format!("seq {seq}: "),
+                (None, Some(line)) => format!("line {line}: "),
+                (None, None) => String::new(),
+            };
+            let diff = match (expected, actual) {
+                (Some(expected), Some(actual)) => {
+                    format!("; expected {expected}, found {actual}")
+                }
+                _ => String::new(),
+            };
+            format!("  ✘ {at}{}{diff}", chain_problem(*problem))
+        }
+        AuditMsg::VerifyMore { count } => format!("  … and {} more not listed", grouped(*count)),
+        AuditMsg::TimeWentBack { count } => format!(
+            "  ! {} earlier than the record before (the clock was set back)",
+            records(*count)
+        ),
+        AuditMsg::UnknownKinds { count } => format!(
+            "  ! {} of kinds this andromeda does not know (written by a newer version)",
+            records(*count)
+        ),
+        AuditMsg::VerifyTail { seq, hash } => format!(
+            "Tail: seq {seq}, hash {hash}. Keep both off this machine: a later check can show \
+             they are still on the chain."
+        ),
+        AuditMsg::VerifyPassed => "passed".to_owned(),
+        AuditMsg::VerifyNothing => "nothing was checked: the range holds no records".to_owned(),
+        AuditMsg::QuarantineHint {
+            after_seq: Some(after),
+            resume_seq: Some(resume),
+            first_from,
+        } => {
+            let first = first_from.map_or_else(String::new, |from| format!("--from-seq {from} "));
+            format!(
+                "The log skips from seq {after} to seq {resume} (the export's header says a \
+                 quarantine lies in its range). Verify each side on its own: `andromeda audit \
+                 verify {first}--to-seq {after}` and `andromeda audit verify --from-seq {}`. The \
+                 step across the skip is checked by neither: both passing is not the whole log \
+                 passing.",
+                resume + 1
+            )
+        }
+        AuditMsg::QuarantineHint { .. } => "The export's header says a quarantine lies in its \
+                                            range. Verify each side on its own with --to-seq and \
+                                            --from-seq; the step across it is checked by neither."
+            .to_owned(),
+        AuditMsg::TailMoving => "andromedad's log kept growing while the tail was compared, so \
+                                 it was not compared"
+            .to_owned(),
+        AuditMsg::VerifyFailed { problems: 1 } => {
+            "the audit chain did not verify: 1 problem".to_owned()
+        }
+        AuditMsg::VerifyFailed { problems } => format!(
+            "the audit chain did not verify: {} problems",
+            grouped(*problems)
+        ),
+        AuditMsg::TailUnknown => {
+            "andromedad did not report its audit tail, so the tail was not compared".to_owned()
+        }
+        AuditMsg::FromAfterTo => "--from-seq is after --to-seq".to_owned(),
+        AuditMsg::FileUnreadable { error } => format!("could not read the export: {error}"),
+        AuditMsg::ExportedRecords {
+            records: 0, path, ..
+        } => format!("Exported no records to {path}."),
+        AuditMsg::ExportedRecords {
+            records: count,
+            first_seq,
+            last_seq,
+            path,
+        } => format!(
+            "Exported {}{} to {path}.",
+            records(*count),
+            span(*first_seq, *last_seq)
+        ),
+        AuditMsg::ExportedBytes { bytes, path } => {
+            format!("Exported {} bytes of CSV to {path}.", grouped(*bytes))
+        }
+        AuditMsg::ExportSelection => "With --kind the export is a selection: its chain cannot \
+                                      be verified."
+            .to_owned(),
+        AuditMsg::ExportExists { path } => {
+            format!("{path} exists already; export to a new file")
+        }
+        AuditMsg::ExportWriteFailed { error } => format!("could not write the export: {error}"),
+        AuditMsg::ExportIncomplete { problem } => format!(
+            "the export andromedad sent is incomplete or altered: {}",
+            chain_problem(*problem)
+        ),
+        AuditMsg::ExportToTerminal => "will not write the audit log to a terminal: it holds the \
+                                       harness's and the model's words as written. Give a file, \
+                                       or pipe it."
+            .to_owned(),
+        AuditMsg::PartialRemoved => "The partial file was removed.".to_owned(),
+        AuditMsg::NoRecords
+        | AuditMsg::More { .. }
+        | AuditMsg::ScanLimitHit
+        | AuditMsg::Reconnecting { .. } => audit(message),
+    }
+}
+
+fn chain_problem(problem: ChainProblem) -> &'static str {
+    match problem {
+        ChainProblem::BadHeader => "not an audit export (no export header of version 1)",
+        ChainProblem::NotVerifiable => {
+            "the export is a selection (--kind), so its chain cannot be checked"
+        }
+        ChainProblem::HeaderMismatch => "the export header names another first record",
+        ChainProblem::ParseError => "not an audit record",
+        ChainProblem::SeqDuplicate => "a sequence number comes again",
+        ChainProblem::SeqGap => "sequence numbers are missing",
+        ChainProblem::ChainBroken => "the hash chain is broken",
+        ChainProblem::Incomplete => "the export ends before its end line",
+        ChainProblem::EndMismatch => "the end line does not match what was read",
+        ChainProblem::TrailingData => "lines follow the end line",
+        ChainProblem::TailMismatch => "the chain does not end where andromedad's log does",
+        ChainProblem::AnchorUnconfirmed => {
+            "the chain starts after pruned records, but no audit.pruned record confirms the anchor"
+        }
+        ChainProblem::QuarantineCrossed => {
+            "the export crosses a quarantine: the sequence skips there, and the chain past it was \
+             not checked"
+        }
+    }
+}
+
+fn view(message: &ViewMsg) -> String {
+    match message {
+        ViewMsg::UsageHeader {
+            since,
+            attribution,
+            pricing,
+        } => {
+            let attribution = match attribution.as_str() {
+                "unattributed" => "unattributed (LISA has not declared sessions)".to_owned(),
+                "session" => "per session".to_owned(),
+                other => other.to_owned(),
+            };
+            format!(
+                "Usage since {since} · session attribution: {attribution} · pricing: {}",
+                if *pricing { "on" } else { "off" }
+            )
+        }
+        ViewMsg::BudgetsHeader => "BUDGET\tREQUESTS\tINPUT TOKENS\tOUTPUT TOKENS\tCOST".to_owned(),
+        ViewMsg::BudgetToday => "today".to_owned(),
+        ViewMsg::BudgetMonth => "this month".to_owned(),
+        ViewMsg::BudgetUnattributedToday => "unattributed today".to_owned(),
+        ViewMsg::BudgetOriginToday { origin } => format!("{origin} today"),
+        ViewMsg::BudgetSession { id } => format!("session {id}"),
+        ViewMsg::BudgetOther { scope, key } => format!("{scope} {key}"),
+        ViewMsg::Exhausted { dimension } => format!("exhausted: {dimension}"),
+        ViewMsg::RowsTitle { by } => match by.as_str() {
+            "provider" => "By provider".to_owned(),
+            "model" => "By model".to_owned(),
+            "session" => "By session".to_owned(),
+            "day" => "By day".to_owned(),
+            other => format!("By {other}"),
+        },
+        ViewMsg::RowsHeader { by } => format!(
+            "{}\tREQUESTS\tFAILED\tINPUT TOKENS\tCACHED\tOUTPUT TOKENS\tESTIMATED\tCOST",
+            match by.as_str() {
+                "provider" => "PROVIDER".to_owned(),
+                "model" => "MODEL".to_owned(),
+                "session" => "SESSION".to_owned(),
+                "day" => "DATE".to_owned(),
+                other => other.to_ascii_uppercase(),
+            }
+        ),
+        ViewMsg::Total => "total".to_owned(),
+        ViewMsg::NoRows => "no model requests in this window".to_owned(),
+        ViewMsg::Resets { list } => format!("Resets: {list}"),
+        ViewMsg::HarnessHeader => {
+            "COMPONENT\tNAME\tRING\tDOMAIN\tSINCE\tSOURCE\tSUMMARY".to_owned()
+        }
+        ViewMsg::NoComponent { name, known } => {
+            format!("this generation has no component {name}; it has: {known}")
+        }
+        ViewMsg::Generation { generation } => format!("generation {generation}"),
     }
 }
 
@@ -1698,6 +1956,231 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("check    andromedad --check {status}: {output}")
             }
         }
+    }
+}
+
+/// `andromeda gen` (T10-13).
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn generation(message: &GenMsg) -> String {
+    match message {
+        GenMsg::ListColumns => "\tGEN\tCREATED\tSOURCE\tVERIFIED\tMARKS".to_owned(),
+        GenMsg::Source(source) => gen_source(source),
+        GenMsg::Verified { ok: Some(true) } => "passed".to_owned(),
+        GenMsg::Verified { ok: Some(false) } => "failed".to_owned(),
+        GenMsg::Verified { ok: None } => "not verified".to_owned(),
+        GenMsg::Marks {
+            tainted,
+            pinned,
+            good,
+        } => {
+            let mut marks = Vec::new();
+            match tainted {
+                Some(true) => marks.push("pending review"),
+                Some(false) => {}
+                None => marks.push("pending review: ?"),
+            }
+            if *pinned {
+                marks.push("pinned");
+            }
+            if *good {
+                marks.push("good");
+            }
+            // No mark is "-", as for other empty cells: a message never
+            // renders empty (`no_message_renders_empty`).
+            if marks.is_empty() {
+                return "-".to_owned();
+            }
+            marks.join(", ")
+        }
+        GenMsg::NoGenerations => "andromedad lists no generations".to_owned(),
+        GenMsg::Unreadable { key } => {
+            format!("cannot read andromedad's answer: it has no `{key}` list")
+        }
+        GenMsg::ShowTitle { generation, title } => match title {
+            Some(title) if !title.is_empty() => format!("Generation {generation}: {title}"),
+            _ => format!("Generation {generation}"),
+        },
+        GenMsg::ShowFacts {
+            parent,
+            created,
+            source,
+            tainted,
+            good_since,
+        } => {
+            let parent = parent.map_or_else(|| "none".to_owned(), |parent| parent.to_string());
+            let mut line = format!("parent {parent} · created {created} · source {source}");
+            match tainted {
+                Some(true) => line.push_str(" · pending review"),
+                Some(false) => {}
+                None => line.push_str(" · pending review: ?"),
+            }
+            if let Some(since) = good_since {
+                let _ = write!(line, " · good since {since}");
+            }
+            line
+        }
+        GenMsg::Classification {
+            ring,
+            kinds,
+            executable,
+            egress,
+        } => {
+            let executable = if *executable {
+                "executable content"
+            } else {
+                "no executable content"
+            };
+            let kinds = if kinds.is_empty() { "none" } else { kinds };
+            let egress = if egress.is_empty() { "none" } else { egress };
+            format!("{ring} · {kinds} · {executable} · new egress: {egress}")
+        }
+        GenMsg::FactoryConflicts { paths } => {
+            format!("factory files changed under this overlay: {paths}")
+        }
+        GenMsg::Check { name, ok, ms } => {
+            let mark = if *ok { '✔' } else { '✘' };
+            match ms {
+                Some(ms) => format!("  {mark} {name} ({ms} ms)"),
+                None => format!("  {mark} {name}"),
+            }
+        }
+        GenMsg::EntryColumns => "DOMAIN\tPATH\tOP\tMODE\tSHA256".to_owned(),
+        GenMsg::File { domain, path, op } => format!("=== {domain}/{path} ({op})"),
+        GenMsg::DiffCut => "… (the diff is cut at 64 KiB)".to_owned(),
+        GenMsg::Binary { size, sha256 } => {
+            let size =
+                size.map_or_else(|| "size unknown".to_owned(), |size| format!("{size} bytes"));
+            match sha256 {
+                Some(sha) => format!("binary, {size}, sha256 {sha}…"),
+                None => format!("binary, {size}"),
+            }
+        }
+        GenMsg::BinaryDeleted => "binary, deleted".to_owned(),
+        GenMsg::NoDifference { from, to } => {
+            format!("generations {from} and {to} have the same content")
+        }
+        GenMsg::NoCurrent => "andromedad reports no current generation".to_owned(),
+        GenMsg::NoPrevious => "the current generation has no parent to go back to".to_owned(),
+        GenMsg::NoGood => "no generation is marked good".to_owned(),
+        GenMsg::AlreadyCurrent { generation } => {
+            format!("generation {generation} is the current one; nothing to roll back")
+        }
+        GenMsg::RollbackPlan { from, to, files } => {
+            let files = match files {
+                0 => "no file's content changes.".to_owned(),
+                1 => "1 file changes:".to_owned(),
+                files => format!("{files} files change:"),
+            };
+            format!(
+                "This makes a new generation with the content of generation {to}; numbers \
+                 never go back and the history stays. From the current generation {from}, {files}"
+            )
+        }
+        GenMsg::PlanFile { domain, path, op } => format!("  {domain}/{path} ({op})"),
+        GenMsg::RollbackPackages => {
+            "packages.toml changes: the rollback installs or removes packages.".to_owned()
+        }
+        GenMsg::RollbackTarget {
+            generation,
+            tainted,
+            verified,
+        } => {
+            let review = match tainted {
+                Some(true) => format!(
+                    "Generation {generation} is pending review, and the new generation will be too."
+                ),
+                Some(false) => format!("Generation {generation} is not pending review."),
+                None => format!(
+                    "andromedad does not say whether generation {generation} is pending review; \
+                     the new generation takes its mark."
+                ),
+            };
+            let verified = match verified {
+                Some(true) => "Its verification passed.",
+                Some(false) => "Its verification failed.",
+                None => "It was not verified.",
+            };
+            format!("{review} {verified}")
+        }
+        GenMsg::RollbackUnassessed { from, to } => format!(
+            "Whether this loosens the policy is not assessed here: read \
+             `andromeda gen diff {from} {to}` first."
+        ),
+        GenMsg::CurrentMoved { was, now } => format!(
+            "the current generation moved from {was} to {now} after the plan was shown; \
+             nothing was sent: run the rollback again"
+        ),
+        GenMsg::Prompt => "Continue? [y/N] ".to_owned(),
+        GenMsg::RollbackNeedsYes => {
+            "a rollback needs a confirmation: pass --yes when there is no terminal to confirm on"
+                .to_owned()
+        }
+        GenMsg::Cancelled => "cancelled; nothing changed".to_owned(),
+        GenMsg::RolledBack {
+            generation,
+            to,
+            verified,
+        } => {
+            let made = generation.map_or_else(
+                || "A new generation".to_owned(),
+                |generation| format!("Generation {generation}"),
+            );
+            let verified = match verified {
+                Some(true) => " Verification passed.",
+                Some(false) => " Verification failed: see `andromeda gen show`.",
+                None => "",
+            };
+            format!("{made} is active, with the content of generation {to}.{verified}")
+        }
+        GenMsg::Pinned { generation } => format!("Generation {generation} is pinned."),
+        GenMsg::Unpinned { generation } => format!("Generation {generation} is no longer pinned."),
+        GenMsg::MarkGoodTarget {
+            generation,
+            tainted,
+        } => match tainted {
+            Some(true) => format!(
+                "This marks the current generation {generation} good and clears its \
+                 \"pending review\" mark: read `andromeda gen show {generation}` first."
+            ),
+            Some(false) => format!("This marks the current generation {generation} good."),
+            None => format!(
+                "This marks the current generation {generation} good and clears its \
+                 \"pending review\" mark if it has one: andromedad does not say."
+            ),
+        },
+        GenMsg::MarkGoodNeedsYes => "marking good a generation that may be pending review needs \
+                                     a confirmation: pass --yes when there is no terminal to \
+                                     confirm on"
+            .to_owned(),
+        GenMsg::MarkedGood { generation, good } => {
+            let mut line =
+                format!("Generation {generation} is marked good and is no longer pending review.");
+            if let Some(good) = good {
+                let _ = write!(
+                    line,
+                    " The good pointer stays at generation {good}, which `rollback --last-good` \
+                     goes to."
+                );
+            }
+            line
+        }
+    }
+}
+
+fn gen_source(source: &GenSource) -> String {
+    match source {
+        GenSource::Change {
+            change,
+            proposer: Some(proposer),
+        } => format!("change {change} ({proposer})"),
+        GenSource::Change { change, .. } => format!("change {change}"),
+        GenSource::Rollback { to: Some(to) } => format!("rollback → {to}"),
+        GenSource::Rollback { to: None } => "rollback".to_owned(),
+        GenSource::Factory => "factory".to_owned(),
+        GenSource::Drift => "drift adopted".to_owned(),
+        GenSource::FactoryUpdate => "factory update".to_owned(),
+        GenSource::Other { kind: Some(kind) } => kind.clone(),
+        GenSource::Other { kind: None } => "unknown".to_owned(),
     }
 }
 
@@ -2330,6 +2813,9 @@ fn state(message: &StateMsg) -> String {
         ),
         StateMsg::UnknownGroup { group } => format!(
             "[accounts] workspace_group names {group}, which is no group on this host"
+        ),
+        StateMsg::CallTtl { error } => format!(
+            "the deployment configuration is refused: {error} (andromedad refuses it too); nothing was read or changed"
         ),
         StateMsg::NothingToResume => "no import was cut short: nothing to resume".to_owned(),
         StateMsg::FinishedEarlier { staging } => format!(

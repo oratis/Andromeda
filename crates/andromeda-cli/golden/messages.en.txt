@@ -214,6 +214,69 @@
 [Keys::ProbeFailed disabled] openrouter ✘ the provider is not enabled; run `andromeda setup` to choose it.
 [Keys::ProbeFailed upstream_error] openrouter ✘ the provider answered with an error (HTTP 500): could not resolve openrouter.ai
 [Keys::ProbeFailed something_new] openrouter ✘ the provider answered with an error: could not resolve openrouter.ai
+[Gen::ListColumns] 	GEN	CREATED	SOURCE	VERIFIED	MARKS
+[Gen::Verified] passed
+[Gen::Verified] failed
+[Gen::Verified] not verified
+[Gen::Marks] pending review, pinned, good
+[Gen::Marks] -
+[Gen::Marks] pending review: ?, good
+[Gen::NoGenerations] andromedad lists no generations
+[Gen::Unreadable] cannot read andromedad's answer: it has no `files` list
+[Gen::ShowTitle] Generation 17: 新增 repo_digest 工具
+[Gen::ShowTitle] Generation 1
+[Gen::ShowFacts] parent 16 · created 2026-12-03 15:20 UTC · source change 5d21aa07 (harness) · pending review
+[Gen::ShowFacts] parent none · created 2026-12-01 09:00 UTC · source factory · good since 2026-12-01 09:05 UTC
+[Gen::ShowFacts] parent 16 · created 2026-12-03 15:20 UTC · source drift · pending review: ?
+[Gen::Classification] ring2 · tool · executable content · new egress: api.github.com
+[Gen::Classification] ring2 · none · no executable content · new egress: none
+[Gen::FactoryConflicts] factory files changed under this overlay: policy/base.toml
+[Gen::Check]   ✔ lisa.health (212 ms)
+[Gen::Check]   ✘ reload.policy
+[Gen::EntryColumns] DOMAIN	PATH	OP	MODE	SHA256
+[Gen::File] === andromeda/tools/repo_digest/tool.toml (put)
+[Gen::DiffCut] … (the diff is cut at 64 KiB)
+[Gen::Binary] binary, 20480 bytes, sha256 9f2c41d7a0e3…
+[Gen::Binary] binary, size unknown
+[Gen::BinaryDeleted] binary, deleted
+[Gen::NoDifference] generations 15 and 18 have the same content
+[Gen::NoCurrent] andromedad reports no current generation
+[Gen::NoPrevious] the current generation has no parent to go back to
+[Gen::NoGood] no generation is marked good
+[Gen::AlreadyCurrent] generation 17 is the current one; nothing to roll back
+[Gen::RollbackPlan] This makes a new generation with the content of generation 15; numbers never go back and the history stays. From the current generation 17, 2 files change:
+[Gen::RollbackPlan] This makes a new generation with the content of generation 15; numbers never go back and the history stays. From the current generation 17, 1 file changes:
+[Gen::RollbackPlan] This makes a new generation with the content of generation 15; numbers never go back and the history stays. From the current generation 17, no file's content changes.
+[Gen::PlanFile]   andromeda/policy/base.toml (delete)
+[Gen::RollbackPackages] packages.toml changes: the rollback installs or removes packages.
+[Gen::RollbackTarget] Generation 15 is pending review, and the new generation will be too. Its verification failed.
+[Gen::RollbackTarget] Generation 15 is not pending review. Its verification passed.
+[Gen::RollbackTarget] andromedad does not say whether generation 15 is pending review; the new generation takes its mark. It was not verified.
+[Gen::RollbackUnassessed] Whether this loosens the policy is not assessed here: read `andromeda gen diff 17 15` first.
+[Gen::CurrentMoved] the current generation moved from 17 to 18 after the plan was shown; nothing was sent: run the rollback again
+[Gen::Prompt] Continue? [y/N] 
+[Gen::RollbackNeedsYes] a rollback needs a confirmation: pass --yes when there is no terminal to confirm on
+[Gen::Cancelled] cancelled; nothing changed
+[Gen::RolledBack] Generation 18 is active, with the content of generation 15. Verification passed.
+[Gen::RolledBack] A new generation is active, with the content of generation 15.
+[Gen::RolledBack] Generation 18 is active, with the content of generation 15. Verification failed: see `andromeda gen show`.
+[Gen::Pinned] Generation 9 is pinned.
+[Gen::Unpinned] Generation 9 is no longer pinned.
+[Gen::MarkGoodTarget] This marks the current generation 17 good and clears its "pending review" mark: read `andromeda gen show 17` first.
+[Gen::MarkGoodTarget] This marks the current generation 17 good.
+[Gen::MarkGoodTarget] This marks the current generation 17 good and clears its "pending review" mark if it has one: andromedad does not say.
+[Gen::MarkGoodNeedsYes] marking good a generation that may be pending review needs a confirmation: pass --yes when there is no terminal to confirm on
+[Gen::MarkedGood] Generation 17 is marked good and is no longer pending review.
+[Gen::MarkedGood] Generation 12 is marked good and is no longer pending review. The good pointer stays at generation 17, which `rollback --last-good` goes to.
+[Gen::Source] change 5d21aa07 (harness)
+[Gen::Source] change 91c04e2b
+[Gen::Source] rollback → 12
+[Gen::Source] rollback
+[Gen::Source] factory
+[Gen::Source] drift adopted
+[Gen::Source] factory update
+[Gen::Source] imported
+[Gen::Source] unknown
 [Ops::ServicesHeader] NAME	ACCOUNT	STATE	PID	UPTIME	RESTARTS	MEMORY
 [Ops::ServicesFooter] 1 supervised process. Internal components: gateway ready · spawner ready · scheduler ready
 [Ops::Restarting] restarting lisa (starting)
@@ -292,6 +355,78 @@
 [Audit::More] more records may match; narrow with --since and --until, or page oldest first with --after-seq or --reverse
 [Audit::ScanLimitHit] andromedad stopped at its scan limit; the records shown may not be all that match
 [Audit::Reconnecting] andromedad did not answer; trying again in 5 s
+[Audit::VerifyRecords] Audit chain: 48,239 records (seq 1 → 48239)
+[Audit::VerifyRecords] Audit chain: 3 records (seq 1001 → 1003), starting after seq 1000 (pruned; confirmed by audit.pruned at seq 1002)
+[Audit::VerifyRecords] Audit chain: 3 records (seq 1001 → 1003), starting after seq 1000, which no audit.pruned record here confirms
+[Audit::VerifyRecords] Audit chain: no records
+[Audit::VerifyChecks]   ✔ sequence continuous   ✔ hash chain intact   ✔ tail matches andromedad
+[Audit::VerifyChecks]   ✘ sequence continuous   ✘ hash chain intact   – tail not compared
+[Audit::VerifyChecks]   ✔ sequence continuous   ✔ hash chain intact   ✘ tail matches andromedad
+[Audit::VerifyChecks]   – sequence not checked   – hash chain not checked   – tail not compared
+[Audit::VerifyProblem]   ✘ the export ends before its end line
+[Audit::VerifyMore]   … and 12 more not listed
+[Audit::TimeWentBack]   ! 2 records earlier than the record before (the clock was set back)
+[Audit::UnknownKinds]   ! 1 record of kinds this andromeda does not know (written by a newer version)
+[Audit::VerifyTail] Tail: seq 48239, hash 4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a. Keep both off this machine: a later check can show they are still on the chain.
+[Audit::VerifyPassed] passed
+[Audit::VerifyNothing] nothing was checked: the range holds no records
+[Audit::QuarantineHint] The log skips from seq 40000 to seq 40100 (the export's header says a quarantine lies in its range). Verify each side on its own: `andromeda audit verify --to-seq 40000` and `andromeda audit verify --from-seq 40101`. The step across the skip is checked by neither: both passing is not the whole log passing.
+[Audit::QuarantineHint] The log skips from seq 40000 to seq 40100 (the export's header says a quarantine lies in its range). Verify each side on its own: `andromeda audit verify --from-seq 1002 --to-seq 40000` and `andromeda audit verify --from-seq 40101`. The step across the skip is checked by neither: both passing is not the whole log passing.
+[Audit::QuarantineHint] The export's header says a quarantine lies in its range. Verify each side on its own with --to-seq and --from-seq; the step across it is checked by neither.
+[Audit::TailMoving] andromedad's log kept growing while the tail was compared, so it was not compared
+[Audit::VerifyFailed] the audit chain did not verify: 1 problem
+[Audit::TailUnknown] andromedad did not report its audit tail, so the tail was not compared
+[Audit::FromAfterTo] --from-seq is after --to-seq
+[Audit::FileUnreadable] could not read the export: No such file or directory (os error 2)
+[Audit::ExportedRecords] Exported 48,239 records (seq 1 → 48239) to /safe/place.ndjson.
+[Audit::ExportedRecords] Exported no records to /safe/place.ndjson.
+[Audit::ExportedBytes] Exported 1,048,576 bytes of CSV to /safe/place.csv.
+[Audit::ExportSelection] With --kind the export is a selection: its chain cannot be verified.
+[Audit::ExportExists] /safe/place.ndjson exists already; export to a new file
+[Audit::ExportWriteFailed] could not write the export: No space left on device (os error 28)
+[Audit::ExportIncomplete] the export andromedad sent is incomplete or altered: the end line does not match what was read
+[Audit::PartialRemoved] The partial file was removed.
+[Audit::ExportToTerminal] will not write the audit log to a terminal: it holds the harness's and the model's words as written. Give a file, or pipe it.
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): not an audit export (no export header of version 1); expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the export is a selection (--kind), so its chain cannot be checked; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the export header names another first record; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): not an audit record; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): a sequence number comes again; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): sequence numbers are missing; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the hash chain is broken; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the export ends before its end line; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the end line does not match what was read; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): lines follow the end line; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the chain does not end where andromedad's log does; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the chain starts after pruned records, but no audit.pruned record confirms the anchor; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the export crosses a quarantine: the sequence skips there, and the chain past it was not checked; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: unattributed (LISA has not declared sessions) · pricing: off
+[View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: per session · pricing: on
+[View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: per_hook · pricing: off
+[View::BudgetsHeader] BUDGET	REQUESTS	INPUT TOKENS	OUTPUT TOKENS	COST
+[View::BudgetToday] today
+[View::BudgetMonth] this month
+[View::BudgetUnattributedToday] unattributed today
+[View::BudgetOriginToday] heartbeat today
+[View::BudgetSession] session 7979a783
+[View::BudgetOther] run r1
+[View::Exhausted] exhausted: tokens_out
+[View::Total] total
+[View::NoRows] no model requests in this window
+[View::Resets] Resets: today 2026-12-04 00:00 UTC
+[View::HarnessHeader] COMPONENT	NAME	RING	DOMAIN	SINCE	SOURCE	SUMMARY
+[View::NoComponent] this generation has no component tool; it has: tools, skills
+[View::Generation] generation 17
+[View::RowsTitle] By provider
+[View::RowsHeader] PROVIDER	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
+[View::RowsTitle] By model
+[View::RowsHeader] MODEL	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
+[View::RowsTitle] By session
+[View::RowsHeader] SESSION	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
+[View::RowsTitle] By day
+[View::RowsHeader] DATE	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
+[View::RowsTitle] By week
+[View::RowsHeader] WEEK	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
 [Exec::NotRun] The command did not run.
 [Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
 [Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it
@@ -715,6 +850,7 @@
 [State::NewSigningKey] andromedad makes a new signing key at its next start
 [State::LisaInUse] the target's lisa/ is in use (devices 1 · the Warden store 4 · the Warden rules 1 · memory 12 · settings 1 · andromedad's plugin and system skills 2); it must hold only what `sudo andromeda rescue factory-reset --level lisa` leaves (--yes does not override this)
 [State::UnknownGroup] [accounts] workspace_group names andromeda-ws, which is no group on this host
+[State::CallTtl] the deployment configuration is refused: approvals.call_ttl_seconds must be within 60–3600, not 30 (andromedad refuses it too); nothing was read or changed
 [State::NothingToResume] no import was cut short: nothing to resume
 [State::FinishedEarlier] an earlier import (.import-5e0c) was finished and is now the volume's; this archive was not imported
 [State::ResumeFirst] an import was cut short (/tmp/t/home/.import-5e0c): run `sudo andromeda state import --resume` first, which finishes or rolls it back

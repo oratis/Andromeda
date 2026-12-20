@@ -944,6 +944,7 @@ fn failed_change(kernel: &Booted) -> GenerationId {
             name: "policy.load".into(),
             ok: false,
             ms: 3,
+            skipped: None,
         }],
     });
     store.update_meta(&lock, &meta).unwrap();
@@ -1031,6 +1032,7 @@ fn failed_generation(kernel: &Booted, source: andromeda_harness::store::Source) 
                 name: "lisa.health".into(),
                 ok: false,
                 ms: 3,
+                skipped: None,
             }],
         }),
         factory_conflicts: Vec::new(),

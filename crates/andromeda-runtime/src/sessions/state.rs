@@ -45,6 +45,12 @@ const OLDER_HASHES: u64 = 10;
 pub struct CallEntry {
     pub tool: String,
     pub request_digest: String,
+    /// The harness's `input_digest` (the hook's digest of the tool input),
+    /// as its 32 bytes: an outcome reported by `match` finds its call by it
+    /// (T03 §4.8). Hex in a checkpoint; absent in one written before it
+    /// was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "digest_hex")]
+    pub input_digest: Option<[u8; 32]>,
     pub decision: Decision,
     pub at: DateTime<Utc>,
     /// Boxed, as `execute`: most entries have neither, and each is larger
@@ -68,6 +74,41 @@ pub struct CallEntry {
     pub used_approval: Option<ApprovalId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_grants: Vec<Resource>,
+}
+
+/// A hook's input digest (64 hex digits) as its 32 bytes; `None` for
+/// anything else.
+#[must_use]
+pub fn input_digest(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    andromeda_core::encoding::hex::decode(hex)
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+/// `CallEntry::input_digest` in a checkpoint: lowercase hex.
+mod digest_hex {
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    #[allow(clippy::ref_option)] // serde's `with` passes the field by reference
+    pub fn serialize<S: Serializer>(digest: &Option<[u8; 32]>, s: S) -> Result<S::Ok, S::Error> {
+        match digest {
+            Some(bytes) => s.serialize_str(&andromeda_core::encoding::hex::encode(bytes)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
+        match Option::<String>::deserialize(d)? {
+            None => Ok(None),
+            Some(hex) => super::input_digest(&hex)
+                .map(Some)
+                .ok_or_else(|| serde::de::Error::custom("input_digest: not 64 hex digits")),
+        }
+    }
 }
 
 impl CallEntry {
@@ -96,6 +137,7 @@ impl CallEntry {
         Self {
             tool: call.tool.clone(),
             request_digest: call.request_digest.clone(),
+            input_digest: input_digest(&call.input_digest),
             decision: call.decision.clone(),
             at,
             outcome: None,
@@ -404,6 +446,23 @@ impl RecentCalls {
     /// Every call in memory, newest first: the window and the pinned calls.
     pub fn all(&self) -> impl Iterator<Item = &CallEntry> {
         self.newest(usize::MAX)
+    }
+
+    /// The call an outcome reported by `match` is for (T03 §4.8): the
+    /// oldest allowed call in memory with this `tool` and `input_digest`
+    /// that has no outcome yet, in the order the calls were decided (the
+    /// order of the hooks). Only calls in memory are matched.
+    #[must_use]
+    pub fn oldest_unreported(&self, tool: &str, input_digest: &str) -> Option<CallId> {
+        let digest = self::input_digest(input_digest)?;
+        self.order.iter().copied().find(|c| {
+            self.entries.get(c).is_some_and(|e| {
+                e.decision.effect == Effect::Allow
+                    && e.outcome.is_none()
+                    && e.tool == tool
+                    && e.input_digest == Some(digest)
+            })
+        })
     }
 
     fn put(&mut self, call: CallId, entry: CallEntry) {
