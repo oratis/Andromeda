@@ -3114,6 +3114,65 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::AuditBroken { error } => {
             format!("The audit chain does not verify: {error}. Nothing was changed.")
         }
+        RescueMsg::SessionsChecked {
+            sessions,
+            records,
+            broken,
+        } => {
+            if *broken == 0 {
+                format!("Session logs: {sessions} session(s), {records} record(s) verified: intact.")
+            } else {
+                format!(
+                    "Session logs: {sessions} session(s), {records} record(s) verified; {broken} \
+                     log(s) broken:"
+                )
+            }
+        }
+        RescueMsg::SessionBroken { session, code } => format!(
+            "  session {session}: {} ({})",
+            super::broken_log_code(*code),
+            session_code_en(*code)
+        ),
+        RescueMsg::SessionsTorn { sessions } => format!(
+            "{} log(s) end with an incomplete record, a write in progress or a torn tail startup \
+             recovery cuts (not damage, not verified): {}",
+            sessions.len(),
+            sessions.join(", ")
+        ),
+        RescueMsg::SidecarsMissing { count } => format!(
+            "{count} call-index file(s) missing (informational): an open session's are \
+             rewritten at its next start or when a lookup falls back to a full scan; a closed \
+             session's are not. Sessions closed before the call index never had them and are \
+             not counted."
+        ),
+        RescueMsg::IndexMismatch {
+            session,
+            block,
+            expected,
+            found,
+        } => {
+            let found = found.map_or_else(
+                || "the file holds no whole number of IDs or cannot be read".to_owned(),
+                |f| format!("{f} found"),
+            );
+            format!(
+                "The call index of session {session}, block {block}, does not match its log \
+                 ({expected} ID(s) expected, {found}). Informational: the log is intact. An open \
+                 session's file is rewritten at its next start or when a lookup falls back to a \
+                 full scan; a closed session's is never rewritten, and a file for no block is \
+                 never removed."
+            )
+        }
+        RescueMsg::SessionsKeyUnreadable { error } => format!(
+            "Cannot read the kernel's verifying key (kernel/keys/signing.key): {error}. No session \
+             log was verified."
+        ),
+        RescueMsg::SessionsUnreadable { error } => {
+            format!("Cannot list the session logs: {error}. No session log was verified.")
+        }
+        RescueMsg::SessionsNotIntact { broken, sessions } => {
+            format!("{broken} of {sessions} session log(s) do not verify. Nothing was changed.")
+        }
         RescueMsg::NothingToClear {
             target: RescueTarget::Stop,
         } => "There is no emergency stop to clear.".to_owned(),
@@ -3946,5 +4005,20 @@ fn console_act(message: &ConsoleMsg) -> String {
             " No confirmation code could be made: nothing can be approved".to_owned()
         }
         _ => String::new(),
+    }
+}
+
+pub(super) fn session_code_en(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "a record does not hash the one before it",
+        C::SeqGap => "records are missing, repeated or out of order",
+        C::InvalidRecord => "a line continues the chain but is not a session record",
+        C::UnreadableLine => "a line that is not JSON has records after it",
+        C::FoldError => "the records do not make one session",
+        C::MissingLog => "its checkpoint is there and its log is not",
+        C::SetAside => "it was set aside as corrupt earlier (kept as events.corrupt.jsonl)",
+        C::Unreadable => "the log could not be read",
+        C::SignatureInvalid => "an envelope or grant does not carry this kernel's signature",
     }
 }

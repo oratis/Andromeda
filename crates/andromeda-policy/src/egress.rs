@@ -18,7 +18,7 @@ use andromeda_core::{
 };
 
 use crate::evaluate::{EvalContext, deny_host_hit, normalize_host};
-use crate::rules::RuleSet;
+use crate::rules::{Compiled, RuleSet};
 use crate::session_confirm::ConfirmOrigin;
 
 /// The answer for one destination (the executor's `egress::Decision`).
@@ -144,8 +144,12 @@ pub fn egress_hosts(envelope: &Envelope, ctx: &EvalContext<'_>) -> Vec<String> {
 /// with `once_per_session` or `always` are left out.
 #[must_use]
 pub fn generation_egress_hosts(rules: &RuleSet) -> Vec<String> {
+    generation_hosts(rules.compiled())
+}
+
+fn generation_hosts(compiled: &Compiled) -> Vec<String> {
     let mut hosts = Vec::new();
-    for rule in &rules.compiled().egress {
+    for rule in &compiled.egress {
         if rule.confirmation != ConfirmationPolicy::Never {
             continue;
         }
@@ -184,18 +188,31 @@ pub fn generation_egress_hosts(rules: &RuleSet) -> Vec<String> {
 ///   never on a personal posture, and on another posture only when no
 ///   template of it asks for `@egress`. A proxied connection belongs to no
 ///   session and nobody can confirm it; on a personal posture LISA's own
-///   proxied traffic never reaches those hosts (an `allowlist` execution
-///   does, through its envelope's snapshot).
+///   proxied traffic never reaches those hosts. On another posture an
+///   `allowlist` execution does, through its envelope's snapshot; on a
+///   personal posture, in v0.2.0, not even that: the factory template's
+///   `[[egress]]` grants confirm once per session, and only a
+///   `NetworkRequest`, now refused off this list, could confirm them.
 ///
 /// The caller passes the posture in effect (degraded included) and the
 /// hosts of the current, approved generation.
 ///
 /// No envelope grant is added in v0.2.0 (release item 56, ADR 0014): LISA
 /// has one credential for every session, so a host approved in one session
-/// would be open to all of LISA's traffic.
+/// would be open to all of LISA's traffic. For the same reason `evaluate`
+/// never offers an approval for LISA's own `NetworkRequest` to a host this
+/// list (without the manifest part) does not hold.
 #[must_use]
 pub fn harness_egress_hosts(
     rules: &RuleSet,
+    posture: PostureKind,
+    manifest: &[HostPattern],
+) -> Vec<String> {
+    harness_hosts(rules.compiled(), posture, manifest)
+}
+
+fn harness_hosts(
+    compiled: &Compiled,
     posture: PostureKind,
     manifest: &[HostPattern],
 ) -> Vec<String> {
@@ -214,20 +231,107 @@ pub fn harness_egress_hosts(
     if posture == PostureKind::Personal {
         return hosts;
     }
-    let asks = rules.compiled().template.iter().any(|t| {
+    let asks = compiled.template.iter().any(|t| {
         t.posture == posture
             && t.grants.iter().any(|g| g == "@egress")
             && t.egress_confirmation
                 .is_some_and(|c| c != ConfirmationPolicy::Never)
     });
     if !asks {
-        for text in generation_egress_hosts(rules) {
+        for text in generation_hosts(compiled) {
             if !hosts.contains(&text) {
                 hosts.push(text);
             }
         }
     }
     hosts
+}
+
+/// Why LISA's own proxied connection cannot reach a host: what would help,
+/// for `no_grant`'s message (#492 review M1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LisaOff {
+    /// A personal posture: LISA's own connections reach only the hosts the
+    /// generation's harness manifests declare; `[[egress]]` never helps.
+    Personal,
+    /// The host is in the generation's `[[egress]]`, but the entry asks for
+    /// a confirmation (`confirmation` is not `never`).
+    EntryConfirms,
+    /// The host is in the generation's `[[egress]]`, but a template of this
+    /// posture asks for a confirmation of `@egress`.
+    TemplateConfirms,
+    /// Not in the generation's `[[egress]]`: an approved change can add it.
+    NotListed,
+}
+
+/// [`lisa_reaches`]'s answer with why not: `None` when LISA's own
+/// connection reaches `host` on `port`.
+pub(crate) fn lisa_off(
+    compiled: &Compiled,
+    posture: PostureKind,
+    host: &str,
+    port: Option<u16>,
+) -> Option<LisaOff> {
+    if lisa_reaches(compiled, posture, host, port) {
+        return None;
+    }
+    if posture == PostureKind::Personal {
+        return Some(LisaOff::Personal);
+    }
+    let port = port.or_else(|| andromeda_core::default_port("https"));
+    let in_entry = |rule: &crate::rules::schema::Egress| {
+        rule.hosts.iter().any(|text| {
+            let pattern = if text.starts_with('.') {
+                HostPattern::suffix(text)
+            } else {
+                HostPattern::exact(text)
+            };
+            pattern.is_ok_and(|pattern| match &rule.ports {
+                None => pattern.covers(None, host, port),
+                Some(ports) => ports.iter().any(|p| pattern.covers(Some(*p), host, port)),
+            })
+        })
+    };
+    let entries: Vec<&crate::rules::schema::Egress> = compiled
+        .egress
+        .iter()
+        .filter(|rule| in_entry(rule))
+        .collect();
+    if entries.is_empty() {
+        Some(LisaOff::NotListed)
+    } else if entries
+        .iter()
+        .all(|rule| rule.confirmation != ConfirmationPolicy::Never)
+    {
+        Some(LisaOff::EntryConfirms)
+    } else {
+        Some(LisaOff::TemplateConfirms)
+    }
+}
+
+/// Whether LISA's own proxied connection to `host` on `port` is in the
+/// generation's part of its `harness-*` list, without
+/// the manifest hosts (T08 V9), which policy never sees: `evaluate` uses it
+/// for a harness `NetworkRequest` (release item 56). A host only a manifest
+/// declares is reported out, so policy may refuse what the proxy would let
+/// through; putting the host in `[[egress]]` fixes that. `deny_host` is not
+/// checked here: the caller has.
+pub(crate) fn lisa_reaches(
+    compiled: &Compiled,
+    posture: PostureKind,
+    host: &str,
+    port: Option<u16>,
+) -> bool {
+    // The gate fills a URL's scheme port (`default_port`, as the proxy
+    // does), so `None` comes only from a request that names none, sent past
+    // the gate; LISA's fetches are https, so it is https's port. A
+    // port-qualified list entry then matches as the proxy would match the
+    // connection (#492 review).
+    let port = port.or_else(|| andromeda_core::default_port("https"));
+    harness_hosts(compiled, posture, &[]).iter().any(|text| {
+        parse_entry(text)
+            .is_some_and(|(pattern, entry_port, _)| pattern.covers(entry_port, host, port))
+    })
 }
 
 /// Decide one proxied connection to `host:port` (the port is always

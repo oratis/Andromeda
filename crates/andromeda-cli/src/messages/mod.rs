@@ -650,6 +650,50 @@ pub(crate) enum RescueMsg {
     AuditBroken {
         error: String,
     },
+    /// `audit-verify --sessions`: how many session logs and records were
+    /// verified, and how many logs are broken.
+    SessionsChecked {
+        sessions: u64,
+        records: u64,
+        broken: usize,
+    },
+    /// One broken session log, by its stable code (T03 §4.3.5).
+    SessionBroken {
+        session: String,
+        code: andromeda_runtime::sessions::BrokenLogCode,
+    },
+    /// Logs ending with an incomplete record: a write in progress or a
+    /// torn tail startup recovery cuts (informational).
+    SessionsTorn {
+        sessions: Vec<String>,
+    },
+    /// Call-index files missing (informational: an open session's are
+    /// rewritten at its next start or on a lookup fallback, a closed
+    /// session's never).
+    SidecarsMissing {
+        count: u64,
+    },
+    /// A call-index file that does not match its log (informational: the
+    /// log is intact; an open session's file is rewritten at its next start
+    /// or on a lookup fallback, a closed session's never, and a file for no
+    /// block is never removed).
+    IndexMismatch {
+        session: String,
+        block: u64,
+        expected: u64,
+        found: Option<u64>,
+    },
+    SessionsKeyUnreadable {
+        error: String,
+    },
+    SessionsUnreadable {
+        error: String,
+    },
+    /// The error `--sessions` ends with when a log is broken.
+    SessionsNotIntact {
+        broken: usize,
+        sessions: u64,
+    },
     NothingToClear {
         target: RescueTarget,
     },
@@ -2823,6 +2867,24 @@ impl FootprintNote {
             Self::Restarted => "restarted",
             Self::Unreadable { .. } => "unreadable",
         }
+    }
+}
+
+/// A broken session log's stable code as `--json` writes it (T03 §4.3.5).
+/// Exhaustive, so a new code does not compile until it is named here and
+/// explained in both languages (#457 review).
+pub(crate) fn broken_log_code(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "chain_break",
+        C::SeqGap => "seq_gap",
+        C::InvalidRecord => "invalid_record",
+        C::UnreadableLine => "unreadable_line",
+        C::FoldError => "fold_error",
+        C::MissingLog => "missing_log",
+        C::SetAside => "set_aside",
+        C::Unreadable => "unreadable",
+        C::SignatureInvalid => "signature_invalid",
     }
 }
 
@@ -6923,6 +6985,14 @@ mod tests {
             RescueMsg::AuditUnreadable { .. } => "AuditUnreadable",
             RescueMsg::AuditIntact { .. } => "AuditIntact",
             RescueMsg::AuditBroken { .. } => "AuditBroken",
+            RescueMsg::SessionsChecked { .. } => "SessionsChecked",
+            RescueMsg::SessionBroken { .. } => "SessionBroken",
+            RescueMsg::SessionsTorn { .. } => "SessionsTorn",
+            RescueMsg::SidecarsMissing { .. } => "SidecarsMissing",
+            RescueMsg::IndexMismatch { .. } => "IndexMismatch",
+            RescueMsg::SessionsKeyUnreadable { .. } => "SessionsKeyUnreadable",
+            RescueMsg::SessionsUnreadable { .. } => "SessionsUnreadable",
+            RescueMsg::SessionsNotIntact { .. } => "SessionsNotIntact",
             RescueMsg::NothingToClear { .. } => "NothingToClear",
             RescueMsg::Cleared { .. } => "Cleared",
             RescueMsg::FileFailed { .. } => "FileFailed",
@@ -6996,6 +7066,7 @@ mod tests {
         "Generations",
         "Header",
         "Hung",
+        "IndexMismatch",
         "KernelDir",
         "LisaCleared",
         "LisaLeft",
@@ -7026,6 +7097,7 @@ mod tests {
         "ResetEmpties",
         "ResetHarnessDone",
         "ResetHarnessPrompt",
+        "ResetImportPending",
         "ResetKeepIgnored",
         "ResetKeeps",
         "ResetLeft",
@@ -7039,7 +7111,6 @@ mod tests {
         "RestoreNeedsYes",
         "RestoreNext",
         "RestoreOnline",
-        "ResetImportPending",
         "RestorePrompt",
         "Restored",
         "RollbackAlready",
@@ -7067,6 +7138,13 @@ mod tests {
         "SafeModeNoService",
         "SafeModeStays",
         "SafeModeUnknown",
+        "SessionBroken",
+        "SessionsChecked",
+        "SessionsKeyUnreadable",
+        "SessionsNotIntact",
+        "SessionsTorn",
+        "SessionsUnreadable",
+        "SidecarsMissing",
         "StartupFailure",
         "Stopped",
         "StoreLeaves",
@@ -7395,6 +7473,50 @@ mod tests {
             RescueMsg::AuditBroken {
                 error: text("hash mismatch at seq 812"),
             },
+            RescueMsg::SessionsChecked {
+                sessions: 14,
+                records: 9_412,
+                broken: 0,
+            },
+            RescueMsg::SessionsChecked {
+                sessions: 14,
+                records: 9_412,
+                broken: 2,
+            },
+            RescueMsg::SessionBroken {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0001"),
+                code: andromeda_runtime::sessions::BrokenLogCode::ChainBreak,
+            },
+            RescueMsg::SessionBroken {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0002"),
+                code: andromeda_runtime::sessions::BrokenLogCode::SignatureInvalid,
+            },
+            RescueMsg::SessionsTorn {
+                sessions: vec![text("7979a783-3202-4c37-81e0-5504bb5f0003")],
+            },
+            RescueMsg::SidecarsMissing { count: 3 },
+            RescueMsg::IndexMismatch {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0004"),
+                block: 2,
+                expected: 4_096,
+                found: Some(4_090),
+            },
+            RescueMsg::IndexMismatch {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0004"),
+                block: 3,
+                expected: 120,
+                found: None,
+            },
+            RescueMsg::SessionsKeyUnreadable {
+                error: text("not a regular file"),
+            },
+            RescueMsg::SessionsUnreadable {
+                error: text("permission denied"),
+            },
+            RescueMsg::SessionsNotIntact {
+                broken: 2,
+                sessions: 14,
+            },
             RescueMsg::NothingToClear {
                 target: RescueTarget::Stop,
             },
@@ -7442,6 +7564,35 @@ mod tests {
     fn every_rescue_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = rescue_samples().iter().map(rescue_variant).collect();
         assert_eq!(sampled, name_set(RESCUE_NAMES));
+    }
+
+    /// #457 review: every broken-log code is named as `--json` writes it and
+    /// explained in both languages, each differently.
+    #[test]
+    fn every_broken_log_code_is_named_and_explained() {
+        use andromeda_runtime::sessions::BrokenLogCode as C;
+        let all = [
+            C::ChainBreak,
+            C::SeqGap,
+            C::InvalidRecord,
+            C::UnreadableLine,
+            C::FoldError,
+            C::MissingLog,
+            C::SetAside,
+            C::Unreadable,
+            C::SignatureInvalid,
+        ];
+        let mut en = BTreeSet::new();
+        let mut zh = BTreeSet::new();
+        for code in all {
+            assert_eq!(
+                serde_json::to_value(code).unwrap(),
+                serde_json::Value::from(broken_log_code(code)),
+                "{code:?}"
+            );
+            assert!(en.insert(super::en::session_code_en(code)), "{code:?}");
+            assert!(zh.insert(super::zh::session_code_zh(code)), "{code:?}");
+        }
     }
 
     #[test]
