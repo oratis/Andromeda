@@ -32,11 +32,15 @@ struct Server {
 /// A daemon that answers `routes` (path → status and body) and 404 for
 /// everything else, as andromedad does for what it does not serve.
 fn serve(routes: Vec<(&'static str, StatusCode, Value)>) -> Server {
+    listen(router(routes))
+}
+
+fn router(routes: Vec<(&'static str, StatusCode, Value)>) -> Router {
     let mut app = Router::new();
     for (path, status, body) in routes {
         app = app.route(path, get(move || async move { v2(status, &body) }));
     }
-    listen(app)
+    app
 }
 
 /// [`serve`], also recording each request's path and query string.
@@ -80,13 +84,26 @@ fn listen(app: Router) -> Server {
 
 /// [`serve`], with `/v2/audit` answering `audit` in turn (the last one
 /// repeating): a model request that shows up while the window runs.
+/// `factory_update`'s read of the activations gets an empty page and
+/// takes no turn.
 fn serve_with_audit(routes: Vec<(&'static str, StatusCode, Value)>, audit: Vec<Value>) -> Server {
     let answers = std::sync::Arc::new(std::sync::Mutex::new(audit));
     let mut app = Router::new().route(
         "/v2/audit",
-        get(move || {
+        get(move |query: axum::extract::RawQuery| {
             let answers = std::sync::Arc::clone(&answers);
             async move {
+                // factory_update's own read of the activations: none, and
+                // not one of the answers in turn.
+                if query
+                    .0
+                    .as_deref()
+                    .is_some_and(|q| q.contains("kind=generation.activated"))
+                {
+                    let none = json!({"records": [], "next": null,
+                                      "scanned_limit_hit": false, "tail_seq": 3});
+                    return v2(StatusCode::OK, &none);
+                }
                 let mut answers = answers.lock().unwrap();
                 let answer = if answers.len() > 1 {
                     answers.remove(0)
@@ -197,8 +214,38 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
             json!({"providers": [{"id": "anthropic", "enabled": true, "secret_present": true,
                 "last_probe": {"ok": true, "http_status": 200}}]}),
         ),
+        (
+            "/v2/audit",
+            StatusCode::OK,
+            audit_page(
+                vec![activated(
+                    40,
+                    json!({"generation": 3, "previous": 2, "source": "factory_update", "overlay": "kept",
+                       "overlay_dropped": null, "conflicts": 0, "conflict_paths": [],
+                       "conflicts_unlisted": 0}),
+                )],
+                None,
+            ),
+        ),
     ]);
     routes
+}
+
+/// A `generation.activated` record as `GET /v2/audit` gives the operator.
+fn activated(seq: u64, data: Value) -> Value {
+    let mut record = json!({"seq": seq, "ts": "2026-12-13T10:00:00Z",
+                            "kind": "generation.activated", "principal": "kernel",
+                            "summary": "a generation"});
+    record["data"] = data;
+    record
+}
+
+/// A page of `GET /v2/audit`, newest first; `before` continues it.
+fn audit_page(records: Vec<Value>, before: Option<u64>) -> Value {
+    let mut page = json!({"next": before.map_or(Value::Null, |b| json!({"before_seq": b})),
+                          "scanned_limit_hit": false, "tail_seq": 100});
+    page["records"] = Value::Array(records);
+    page
 }
 
 /// A directory with an `andromeda` file, standing in for `PATH`.
@@ -275,6 +322,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "drift",
             "tool_home",
             "drift.adoption",
+            "factory_update",
             "cli_path",
             "approval_provenance",
             "approval_no_new_privs",
@@ -545,6 +593,9 @@ fn drift_that_could_not_be_put_back_fails() {
     routes[0].2["drift"] = json!({"escalated": true, "since": "2026-12-20T09:00:00Z",
         "unreverted": 2, "truncated": 0, "checked_at": chrono::Utc::now().to_rfc3339(),
         "interval_seconds": 30, "adoption_held": null, "adoption_held_since": null});
+    // The drift lookup's audit, in place of factory_update's (which then
+    // finds no image update and skips).
+    routes.retain(|(path, ..)| *path != "/v2/audit");
     routes.push((
         "/v2/audit",
         StatusCode::OK,
@@ -580,7 +631,7 @@ fn drift_that_could_not_be_put_back_fails() {
     let asked = seen.lock().unwrap().clone();
     let audit: Vec<&String> = asked
         .iter()
-        .filter(|uri| uri.starts_with("/v2/audit?"))
+        .filter(|uri| uri.starts_with("/v2/audit?") && uri.contains("kind=drift.reverted"))
         .collect();
     assert_eq!(audit.len(), 1, "{asked:?}");
     for part in [
@@ -627,6 +678,8 @@ fn drift_failure_names_are_sanitized_and_fall_back_to_the_count() {
     routes[0].2["drift"] = json!({"escalated": true, "since": "2026-12-20T09:00:00Z",
         "unreverted": 2, "truncated": 0, "checked_at": chrono::Utc::now().to_rfc3339(),
         "interval_seconds": 30, "adoption_held": null, "adoption_held_since": null});
+    // Each case's audit answer replaces factory_update's.
+    routes.retain(|(path, ..)| *path != "/v2/audit");
     let path = bin();
     let line_of = |stdout: &str| {
         stdout
@@ -782,6 +835,17 @@ fn every_daemon_string_is_sanitized() {
                 body["providers"] = json!([{"id": evil, "enabled": true, "secret_present": true,
                     "last_probe": {"ok": false}}]);
             }
+            "/v2/audit" => {
+                *body = audit_page(
+                    vec![activated(
+                        9,
+                        json!({"generation": 3, "source": "factory_update", "overlay": "kept",
+                               "overlay_dropped": null, "conflicts": 1,
+                               "conflict_paths": [evil], "conflicts_unlisted": 0}),
+                    )],
+                    None,
+                );
+            }
             _ => {}
         }
     }
@@ -933,6 +997,9 @@ fn measurable(working_set: u64, tools: u64) -> Vec<(&'static str, StatusCode, Va
         "limits": {"memory_limit_bytes": 6_442_450_944_u64, "cpu_limit_millis": 2000,
                    "working_set_bytes": working_set},
         "latency": {"since_start": {"authorize": {"count": 9822, "p99_ms": 3.1}}}});
+    // The idle check's audit, in place of factory_update's (which then
+    // finds no record and skips).
+    routes.retain(|(path, ..)| *path != "/v2/audit");
     routes.push((
         "/v2/audit",
         StatusCode::OK,
@@ -1340,6 +1407,337 @@ fn an_unmeasured_footprint_is_null() {
         "{report}"
     );
     assert_eq!(report["footprint"], Value::Null);
+}
+
+/// `complete()` with `/v2/audit` answering `status` and `body`.
+fn with_audit(status: StatusCode, body: Value) -> Vec<(&'static str, StatusCode, Value)> {
+    let mut routes = complete();
+    routes.retain(|(path, _, _)| *path != "/v2/audit");
+    routes.push(("/v2/audit", status, body));
+    routes
+}
+
+/// `routes` with health's current generation set to `current`.
+fn with_current(
+    mut routes: Vec<(&'static str, StatusCode, Value)>,
+    current: u64,
+) -> Vec<(&'static str, StatusCode, Value)> {
+    for (path, _, body) in &mut routes {
+        if *path == "/v2/health" {
+            body["generation"]["current"] = json!(current);
+        }
+    }
+    routes
+}
+
+/// `factory_update`'s status and message from `--json doctor`, and its
+/// human line.
+fn factory_check(server: &Server) -> (String, String, String) {
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "factory_update")
+        .unwrap_or_else(|| panic!("{report}"))
+        .clone();
+    let human = text(&doctor(&server.path, path.path(), &["doctor"]).stdout);
+    let line = human
+        .lines()
+        .find(|l| l.contains(" factory_update "))
+        .unwrap_or_else(|| panic!("{human}"))
+        .to_owned();
+    (
+        check["status"].as_str().unwrap().to_owned(),
+        check["message"].as_str().unwrap().to_owned(),
+        line,
+    )
+}
+
+/// Release item 30 (F06 §3.1): the latest image update's record says
+/// which files kept the overlay's content over a newer factory version;
+/// doctor warns and names them. A dropped overlay is said as that, not as
+/// kept files.
+#[test]
+fn factory_update_names_the_files_the_overlay_kept() {
+    let mut paths = vec![json!("andromeda:models/routes.toml")];
+    paths.extend((1..32).map(|n| json!(format!("lisa:skills/s{n:02}/SKILL.md"))));
+    // A change (generation 9) came after the update: said as history.
+    let server = serve(with_current(
+        with_audit(
+            StatusCode::OK,
+            audit_page(
+                vec![
+                    activated(90, json!({"generation": 9, "source": "change"})),
+                    activated(
+                        80,
+                        json!({"generation": 8, "previous": 7, "source": "factory_update",
+                           "overlay_dropped": null, "conflicts": 34, "conflict_paths": paths,
+                           "conflicts_unlisted": 2}),
+                    ),
+                    activated(
+                        40,
+                        json!({"generation": 4, "source": "factory_update",
+                           "overlay_dropped": null, "conflicts": 0, "conflict_paths": [],
+                           "conflicts_unlisted": 0}),
+                    ),
+                ],
+                None,
+            ),
+        ),
+        9,
+    ));
+    let (status, message, line) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    for part in [
+        "the image update to generation 8 kept the overlay's content in 34 file(s)",
+        "andromeda:models/routes.toml, lisa:skills/s01/SKILL.md",
+        "lisa:skills/s31/SKILL.md and 2 more",
+        "that was then: generation 9 is current now",
+        "rescue reset-routes",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(!message.contains("may count files"), "{message}");
+    assert!(line.starts_with("! factory_update "), "{line}");
+
+    // Still current, and counted without an earlier factory list (#410).
+    let server = serve(with_current(
+        with_audit(
+            StatusCode::OK,
+            audit_page(
+                vec![activated(
+                    80,
+                    json!({"generation": 8, "source": "factory_update", "overlay": "kept",
+                           "overlay_dropped": null, "conflicts": 1,
+                           "conflict_paths": ["andromeda:models/routes.toml"],
+                           "conflicts_unlisted": 0, "conflicts_exact": false}),
+                )],
+                None,
+            ),
+        ),
+        8,
+    ));
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains("may count files it did not change"),
+        "{message}"
+    );
+    assert!(!message.contains("is current now"), "{message}");
+
+    let server = serve(with_audit(
+        StatusCode::OK,
+        audit_page(
+            vec![activated(
+                80,
+                json!({"generation": 8, "previous": 7, "source": "factory_update",
+                       "overlay": "dropped", "overlay_dropped": "harness.toml: unknown key",
+                       "conflicts": 0, "conflict_paths": [], "conflicts_unlisted": 0}),
+            )],
+            None,
+        ),
+    ));
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains("dropped the overlay")
+            && message.contains("harness.toml: unknown key")
+            && message.contains("still in generation 7"),
+        "{message}"
+    );
+    assert!(!message.contains("keep the overlay's content"), "{message}");
+}
+
+/// The other outcomes: a record from before release item 30 is skipped;
+/// only the first start, or nothing, passes as no image update; an update
+/// that kept nothing passes; 404 and 403 skip as for any endpoint.
+#[test]
+fn factory_update_without_kept_files() {
+    for (records, status, part) in [
+        (
+            vec![activated(
+                80,
+                json!({"generation": 8, "source": "factory_update", "overlay_dropped": null}),
+            )],
+            "skip",
+            "does not record what an image update kept",
+        ),
+        (
+            vec![
+                activated(20, json!({"generation": 2, "source": "change"})),
+                activated(
+                    1,
+                    json!({"generation": 1, "source": "factory", "overlay": "kept", "overlay_dropped": null,
+                           "conflicts": 0, "conflict_paths": [], "conflicts_unlisted": 0}),
+                ),
+            ],
+            "pass",
+            "no image update recorded",
+        ),
+        // Records run out before the first start: pruned, so unknown.
+        (vec![], "skip", "older records were pruned"),
+        (
+            vec![activated(20, json!({"generation": 2, "source": "change"}))],
+            "skip",
+            "older records were pruned",
+        ),
+        (
+            vec![activated(
+                80,
+                json!({"generation": 8, "source": "factory_update", "overlay": "kept",
+                       "overlay_dropped": null, "conflicts": 0, "conflict_paths": [], "conflicts_unlisted": 0}),
+            )],
+            "pass",
+            "(generation 8) kept no overlay over a file it changed",
+        ),
+    ] {
+        let server = serve(with_audit(StatusCode::OK, audit_page(records, None)));
+        let (got, message, _) = factory_check(&server);
+        assert_eq!(got, status, "{message}");
+        assert!(message.contains(part), "{part}: {message}");
+    }
+
+    for (code, part) in [
+        (StatusCode::NOT_FOUND, "does not report it yet"),
+        (StatusCode::FORBIDDEN, "not shown to the operator principal"),
+    ] {
+        let server = serve(with_audit(code, json!({"error": "x", "message": "x"})));
+        let (got, message, _) = factory_check(&server);
+        assert_eq!(got, "skip", "{message}");
+        assert!(message.contains(part), "{part}: {message}");
+    }
+}
+
+/// A viewer's records carry `source`, `overlay` and the counts, never
+/// the paths or the reason (F06 §3.7, #410): doctor warns with the count,
+/// names no path, and says the operator's doctor does; a dropped overlay
+/// is said as dropped, without its reason.
+#[test]
+fn factory_update_for_a_viewer_is_the_count_only() {
+    let viewer = |update: Value| {
+        let mut routes = with_audit(
+            StatusCode::OK,
+            audit_page(
+                vec![
+                    json!({"seq": 90, "kind": "generation.activated", "summary": null,
+                           "redacted": true, "data": {"generation": 9, "kind": "change"}}),
+                    json!({"seq": 80, "kind": "generation.activated", "summary": null,
+                           "redacted": true, "data": update}),
+                ],
+                None,
+            ),
+        );
+        for (path, _, body) in &mut routes {
+            if *path == "/v2/whoami" {
+                body["principal"] = json!("viewer");
+            }
+        }
+        serve(routes)
+    };
+    let server = viewer(
+        json!({"generation": 8, "source": "factory_update", "overlay": "dropped",
+                               "conflicts": 0, "conflicts_unlisted": 0}),
+    );
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains(
+            "dropped the overlay, which did not pass the check on the new factory layer;"
+        ),
+        "no reason for a viewer: {message}"
+    );
+    assert!(message.contains("an earlier generation"), "{message}");
+
+    let server = viewer(
+        json!({"generation": 8, "source": "factory_update", "overlay": "kept",
+                               "conflicts": 3, "conflicts_unlisted": 0}),
+    );
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains("generation 8") && message.contains("3 file(s)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("operator's `andromeda doctor`"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("andromeda:") && !message.contains("lisa:"),
+        "{message}"
+    );
+}
+
+/// The latest image update may be older than a page: doctor follows
+/// `next.before_seq`, newest first, and reads at most 5 pages of 1000.
+#[test]
+fn factory_update_pages_back_for_the_latest_image_update() {
+    use std::sync::{Arc, Mutex};
+    let serve_pages = |found_on: Option<&'static str>| {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&seen);
+        let mut routes = complete();
+        routes.retain(|(path, _, _)| *path != "/v2/audit");
+        let app = router(routes).route(
+            "/v2/audit",
+            get(
+                move |axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                    let log = Arc::clone(&log);
+                    async move {
+                        let query = query.unwrap_or_default();
+                        log.lock().unwrap().push(query.clone());
+                        let body = if found_on.is_some_and(|cursor| query.contains(cursor)) {
+                            audit_page(
+                                vec![activated(
+                                    12,
+                                    json!({"generation": 5, "source": "factory_update", "overlay": "kept",
+                                       "overlay_dropped": null, "conflicts": 1,
+                                       "conflict_paths": ["andromeda:models/routes.toml"],
+                                       "conflicts_unlisted": 0}),
+                                )],
+                                None,
+                            )
+                        } else {
+                            audit_page(
+                                vec![activated(
+                                    600,
+                                    json!({"generation": 60, "source": "change"}),
+                                )],
+                                Some(500),
+                            )
+                        };
+                        v2(StatusCode::OK, &body)
+                    }
+                },
+            ),
+        );
+        (listen(app), seen)
+    };
+
+    let (server, seen) = serve_pages(Some("before_seq=500"));
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(message.contains("generation 5"), "{message}");
+    let queries = seen.lock().unwrap().clone();
+    assert_eq!(
+        queries[0], "kind=generation.activated&limit=1000",
+        "{queries:?}"
+    );
+    assert_eq!(
+        queries[1], "kind=generation.activated&limit=1000&before_seq=500",
+        "{queries:?}"
+    );
+
+    let (server, seen) = serve_pages(None);
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "skip", "{message}");
+    assert!(message.contains("latest 5000"), "{message}");
+    // Two runs (JSON and human), five pages each.
+    assert_eq!(seen.lock().unwrap().len(), 10);
 }
 
 /// F04 §6.2.2 check 4(a): from a shell with `no_new_privs` (here a thread

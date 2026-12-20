@@ -1259,6 +1259,52 @@ fn network(host: &str) -> serde_json::Value {
     json!({"kind":"network_request","host":host,"port":443})
 }
 
+/// A write outside the workspace that no template grant covers: it asks
+/// (`on_uncovered = "ask"`), and approved for the session it offers and
+/// adds `files <path> write`, which covers that path and not another. A
+/// harness `network_request` to a host off LISA's list is refused
+/// `no_grant` instead (release item 56 (c)), so it no longer asks.
+fn uncovered_write(path: &str) -> serde_json::Value {
+    json!({"kind":"write_file","path":path})
+}
+
+/// A read of `path`.
+fn read_file(path: &str) -> serde_json::Value {
+    json!({"kind":"read_file","path":path})
+}
+
+/// The factory rules with one more grant in the interactive template
+/// under a personal posture: reads under `/srv`, confirmed once per
+/// session (`[grant_set.srv_read]`). It stands for the personal
+/// template's egress grants (`egress_confirmation = "once_per_session"`),
+/// whose hosts a harness `network_request` can no longer reach (release
+/// item 56 (c)): a grant's own `once_per_session` confirmation, keyed by
+/// its ID, on an action that is not mutating, so the mode adds no key of
+/// its own.
+fn personal_with_confirmed_srv_reads() -> RuleSet {
+    rules_edited(|name, text| {
+        if name != "40-templates.toml" {
+            return text;
+        }
+        let mut blocks: Vec<String> = text.split("\n[[template]]").map(str::to_owned).collect();
+        blocks[0].push_str(
+            "\n[grant_set.srv_read]\nresources = [{type=\"files\", root=\"/srv\", access=\"read\"}]\n\
+             confirmation = \"once_per_session\"\n",
+        );
+        let mut edited = 0;
+        for block in blocks.iter_mut().skip(1) {
+            if block.contains("origin = \"interactive\"")
+                && block.contains("posture = \"personal\"")
+            {
+                *block = block.replacen("grants = [", "grants = [\"srv_read\", ", 1);
+                edited += 1;
+            }
+        }
+        assert_eq!(edited, 1, "one template edited");
+        blocks.join("\n[[template]]")
+    })
+}
+
 fn codes(d: &andromeda_core::Decision) -> Vec<String> {
     d.reasons.iter().map(|r| r.code.clone()).collect()
 }
@@ -1470,7 +1516,7 @@ async fn an_ask_waits_for_its_approval_and_then_runs_once() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = request(call, json!([network("api.example.com")]));
+    let req = request(call, json!([uncovered_write("/srv/api")]));
     let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
     let first = ask(req.clone()).await.unwrap();
     assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
@@ -1496,12 +1542,12 @@ async fn an_ask_waits_for_its_approval_and_then_runs_once() {
 
     // Approved, then changed before use: the approval does not carry over.
     let other = CallId::new();
-    let asked = ask(request(other, json!([network("one.example.com")])))
+    let asked = ask(request(other, json!([uncovered_write("/srv/one")])))
         .await
         .unwrap();
     k.approvals
         .decide(asked.approval.unwrap(), ApprovalStatus::Approved);
-    let changed = ask(request(other, json!([network("two.example.com")])))
+    let changed = ask(request(other, json!([uncovered_write("/srv/two")])))
         .await
         .unwrap();
     assert_eq!(changed.effect, Effect::Ask);
@@ -1514,12 +1560,12 @@ async fn an_ask_waits_for_its_approval_and_then_runs_once() {
     assert_eq!(k.approvals.asked(), 3);
 
     let refused = CallId::new();
-    let asked = ask(request(refused, json!([network("three.example.com")])))
+    let asked = ask(request(refused, json!([uncovered_write("/srv/three")])))
         .await
         .unwrap();
     k.approvals
         .decide(asked.approval.unwrap(), ApprovalStatus::Denied);
-    let denied = ask(request(refused, json!([network("three.example.com")])))
+    let denied = ask(request(refused, json!([uncovered_write("/srv/three")])))
         .await
         .unwrap();
     assert_eq!(
@@ -1992,7 +2038,7 @@ async fn a_call_with_an_outcome_is_not_decided_again() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = request(call, json!([network("api.example.com")]));
+    let req = request(call, json!([uncovered_write("/srv/api")]));
     let asked = k
         .svc
         .authorize(Principal::Harness, id, req.clone(), now())
@@ -2182,7 +2228,7 @@ async fn a_refused_approval_request_writes_no_decision() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = request(call, json!([network("api.example.com")]));
+    let req = request(call, json!([uncovered_write("/srv/api")]));
     k.approvals
         .refuse
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3971,10 +4017,10 @@ async fn the_session_endpoints_answer_in_their_golden_shapes() {
 
     // POST /v2/sessions/{id}/authorize: an `Ask` names its approval.
     let body: CallRequest = parse(
-        br#"{"call":"c4a1b2c3-d4e5-4f60-8a7b-9c0d1e2f3a4b","tool":"web_fetch",
-        "summary":"fetch the page",
+        br#"{"call":"c4a1b2c3-d4e5-4f60-8a7b-9c0d1e2f3a4b","tool":"write_file",
+        "summary":"write the report",
         "input_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-        "actions":[{"kind":"network_request","host":"api.example.com","port":443}]}"#,
+        "actions":[{"kind":"write_file","path":"/srv/api"}]}"#,
     )
     .unwrap();
     let asked = k
@@ -4812,7 +4858,7 @@ async fn a_corrupt_closed_session_taints_its_link_and_keeps_the_lineage() {
 /// nothing for a call no `once_per_session` grant or rule covers.
 #[tokio::test]
 async fn an_asked_call_carries_the_kernels_account() {
-    // Disposable: the egress grant asks `always`.
+    // Disposable: an uncovered write asks `always`.
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
@@ -4830,7 +4876,7 @@ async fn an_asked_call_carries_the_kernels_account() {
         .authorize(
             Principal::Harness,
             id,
-            request(CallId::new(), json!([network("api.example.com")])),
+            request(CallId::new(), json!([uncovered_write("/srv/api")])),
             now(),
         )
         .await
@@ -4845,20 +4891,23 @@ async fn an_asked_call_carries_the_kernels_account() {
     assert_eq!(sent.confirms, Vec::<String>::new());
     k.stop().await;
 
-    // Personal: the template's egress grants (github.com is one) confirm
-    // once per session.
+    // Personal: a template grant that confirms once per session (here
+    // reads under /srv, standing for the egress grants a harness
+    // `network_request` no longer reaches).
     let vol = Volume {
         posture: "personal",
         ..Volume::new()
     };
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    k.ctx
+        .change(|s| s.rules = Arc::new(personal_with_confirmed_srv_reads()));
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let asked = k
         .svc
         .authorize(
             Principal::Harness,
             id,
-            request(CallId::new(), json!([network("github.com")])),
+            request(CallId::new(), json!([read_file("/srv/notes")])),
             now(),
         )
         .await
@@ -4868,7 +4917,7 @@ async fn an_asked_call_carries_the_kernels_account() {
     let details = sent.details;
     assert_eq!(sent.confirms.len(), 1, "{:?}", sent.confirms);
     assert!(
-        sent.confirms[0].starts_with("host github.com:443 (grant "),
+        sent.confirms[0].starts_with("read file /srv/notes (grant "),
         "{:?}",
         sent.confirms
     );
@@ -4907,7 +4956,7 @@ async fn an_ask_says_how_many_taint_sources_were_not_kept() {
         .authorize(
             Principal::Harness,
             id,
-            request(CallId::new(), json!([network("api.example.com")])),
+            request(CallId::new(), json!([uncovered_write("/srv/api")])),
             now(),
         )
         .await
@@ -4985,22 +5034,24 @@ async fn a_new_generation_or_posture_reissues_the_envelope() {
         ..Volume::new()
     };
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    k.ctx
+        .change(|s| s.rules = Arc::new(personal_with_confirmed_srv_reads()));
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
-    let github = || request(CallId::new(), json!([network("github.com")]));
-    // github.com's grant asks once per session: confirmed here.
+    let srv = || request(CallId::new(), json!([read_file("/srv/notes")]));
+    // The /srv grant asks once per session: confirmed here.
     let call = CallId::new();
-    let first = ask(request(call, json!([network("github.com")])))
+    let first = ask(request(call, json!([read_file("/srv/notes")])))
         .await
         .unwrap();
     assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
     k.approvals
         .decide(first.approval.unwrap(), ApprovalStatus::Approved);
-    let approved = ask(request(call, json!([network("github.com")])))
+    let approved = ask(request(call, json!([read_file("/srv/notes")])))
         .await
         .unwrap();
     assert_eq!(approved.effect, Effect::Allow, "{:?}", approved.reasons);
-    assert_eq!(ask(github()).await.unwrap().effect, Effect::Allow);
+    assert_eq!(ask(srv()).await.unwrap().effect, Effect::Allow);
     let before = k.view(id).await;
 
     k.ctx.change(|s| s.generation = generation(2));
@@ -5008,7 +5059,7 @@ async fn a_new_generation_or_posture_reissues_the_envelope() {
     // An hour on: the template would give it longer; it keeps its end.
     let hour = now() + TimeDelta::hours(1);
     let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, hour);
-    let later = ask(github()).await.unwrap();
+    let later = ask(srv()).await.unwrap();
     assert_eq!(later.effect, Effect::Allow, "{:?}", later.reasons);
     assert_eq!(k.approvals.asked(), 1, "still confirmed: not asked again");
     let after = k.view(id).await;
@@ -5029,7 +5080,7 @@ async fn a_new_generation_or_posture_reissues_the_envelope() {
     assert_eq!(audit[0]["data"]["old_envelope"], json!(before.envelope.id));
     assert_eq!(audit[0]["data"]["new_envelope"], json!(after.envelope.id));
     // Current now: the next call does not re-issue it again.
-    assert_eq!(ask(github()).await.unwrap().effect, Effect::Allow);
+    assert_eq!(ask(srv()).await.unwrap().effect, Effect::Allow);
     assert_eq!(resigned(&k, &vol, id).await.len(), 1);
 
     // The posture changes (same kind): a model call re-issues it.
@@ -5402,7 +5453,7 @@ async fn a_reissue_keeps_the_taint_and_an_earlier_approval_goes_stale() {
     assert_eq!(taint.sources.len(), 1);
     let asked = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = || request(call, json!([network("api.example.com")]));
+    let req = || request(call, json!([uncovered_write("/srv/api")]));
     let first = k
         .svc
         .authorize(Principal::Harness, asked, req(), now())
@@ -5465,6 +5516,8 @@ async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
         )
     };
     let k = vol.run(issuer(), SessionConfig::default()).await;
+    k.ctx
+        .change(|s| s.rules = Arc::new(personal_with_confirmed_srv_reads()));
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let operator = k
         .view(id)
@@ -5475,11 +5528,11 @@ async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
         .find(|g| g.source == andromeda_core::GrantSource::Operator)
         .unwrap()
         .id;
-    let github = |call| request(call, json!([network("github.com")]));
+    let srv = |call| request(call, json!([read_file("/srv/notes")]));
     let call = CallId::new();
     let first = k
         .svc
-        .authorize(Principal::Harness, id, github(call), now())
+        .authorize(Principal::Harness, id, srv(call), now())
         .await
         .unwrap();
     assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
@@ -5487,7 +5540,7 @@ async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
         .decide(first.approval.unwrap(), ApprovalStatus::Approved);
     let approved = k
         .svc
-        .authorize(Principal::Harness, id, github(call), now())
+        .authorize(Principal::Harness, id, srv(call), now())
         .await
         .unwrap();
     assert_eq!(approved.effect, Effect::Allow, "{:?}", approved.reasons);
@@ -5495,7 +5548,7 @@ async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
     k.ctx.change(|s| s.generation = generation(2));
     let d = k
         .svc
-        .authorize(Principal::Harness, id, github(CallId::new()), now())
+        .authorize(Principal::Harness, id, srv(CallId::new()), now())
         .await
         .unwrap();
     assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
@@ -5512,13 +5565,16 @@ async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
     k.stop().await;
 
     let k = vol.run(issuer(), SessionConfig::default()).await;
-    k.ctx.change(|s| s.generation = generation(2));
+    k.ctx.change(|s| {
+        s.rules = Arc::new(personal_with_confirmed_srv_reads());
+        s.generation = generation(2);
+    });
     let loaded = k.view(id).await;
     assert_eq!(loaded.envelope, after.envelope);
     assert!(loaded.envelope_current);
     let d = k
         .svc
-        .authorize(Principal::Harness, id, github(CallId::new()), now())
+        .authorize(Principal::Harness, id, srv(CallId::new()), now())
         .await
         .unwrap();
     assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
@@ -5758,9 +5814,9 @@ async fn an_approval_for_the_session_adds_its_grants() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
-    let host = |h: &str| request(CallId::new(), json!([network(h)]));
+    let target = |t: &str| request(CallId::new(), json!([uncovered_write(t)]));
     let call = CallId::new();
-    let first = ask(request(call, json!([network("api.example.com")])))
+    let first = ask(request(call, json!([uncovered_write("/srv/api")])))
         .await
         .unwrap();
     assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
@@ -5774,7 +5830,7 @@ async fn an_approval_for_the_session_adds_its_grants() {
     k.approvals.decide(approval, ApprovalStatus::Approved);
     k.approvals.session_scoped.lock().unwrap().insert(approval);
     let before = k.view(id).await;
-    let allowed = ask(request(call, json!([network("api.example.com")])))
+    let allowed = ask(request(call, json!([uncovered_write("/srv/api")])))
         .await
         .unwrap();
     assert_eq!(allowed.effect, Effect::Allow, "{:?}", allowed.reasons);
@@ -5788,6 +5844,13 @@ async fn an_approval_for_the_session_adds_its_grants() {
         .collect();
     assert_eq!(added.len(), 1);
     assert_eq!(added[0].resource, offered[0]);
+    assert_eq!(
+        offered[0],
+        andromeda_core::Resource::Files {
+            root: "/srv/api".into(),
+            access: andromeda_core::FileAccess::Write,
+        }
+    );
     assert_eq!(
         after.envelope.grants.len(),
         before.envelope.grants.len() + 1
@@ -5806,44 +5869,32 @@ async fn an_approval_for_the_session_adds_its_grants() {
         "approval_grants"
     );
 
-    // The same host again: allowed, not asked; another host still asks.
-    assert_eq!(
-        ask(host("api.example.com")).await.unwrap().effect,
-        Effect::Allow
-    );
+    // The same path again: allowed, not asked; another path still asks.
+    assert_eq!(ask(target("/srv/api")).await.unwrap().effect, Effect::Allow);
     assert_eq!(k.approvals.asked(), 1);
-    assert_eq!(
-        ask(host("b.example.com")).await.unwrap().effect,
-        Effect::Ask
-    );
+    assert_eq!(ask(target("/srv/b")).await.unwrap().effect, Effect::Ask);
 
     // For the call only: nothing is added, the next call asks again.
     let once = CallId::new();
-    let asked = ask(request(once, json!([network("c.example.com")])))
+    let asked = ask(request(once, json!([uncovered_write("/srv/c")])))
         .await
         .unwrap();
     k.approvals
         .decide(asked.approval.unwrap(), ApprovalStatus::Approved);
     let grants = k.view(id).await.envelope.grants.len();
     assert_eq!(
-        ask(request(once, json!([network("c.example.com")])))
+        ask(request(once, json!([uncovered_write("/srv/c")])))
             .await
             .unwrap()
             .effect,
         Effect::Allow
     );
     assert_eq!(k.view(id).await.envelope.grants.len(), grants);
-    assert_eq!(
-        ask(host("c.example.com")).await.unwrap().effect,
-        Effect::Ask
-    );
+    assert_eq!(ask(target("/srv/c")).await.unwrap().effect, Effect::Ask);
 
     // A new generation: the person's grant is carried, as signed.
     k.ctx.change(|s| s.generation = generation(2));
-    assert_eq!(
-        ask(host("api.example.com")).await.unwrap().effect,
-        Effect::Allow
-    );
+    assert_eq!(ask(target("/srv/api")).await.unwrap().effect, Effect::Allow);
     let kept = k.view(id).await;
     assert_eq!(kept.envelope.generation, generation(2));
     assert!(kept.envelope.grants.contains(added[0]));
@@ -5859,15 +5910,15 @@ fn person_grants(v: &andromeda_runtime::sessions::FullView) -> usize {
         .count()
 }
 
-/// Ask for `host` under `call`, approve it for the rest of the session,
-/// and ask again: allowed. The approval.
+/// Ask for a write to `target` under `call` (uncovered: it asks), approve
+/// it for the rest of the session, and ask again: allowed. The approval.
 async fn approve_for_session(
     k: &Kernel,
     id: SessionId,
     call: CallId,
-    host: &str,
+    target: &str,
 ) -> andromeda_core::ApprovalId {
-    let req = request(call, json!([network(host)]));
+    let req = request(call, json!([uncovered_write(target)]));
     let asked = k
         .svc
         .authorize(Principal::Harness, id, req.clone(), now())
@@ -5903,7 +5954,7 @@ async fn grants_owed_at_start_are_added_under_the_sessions_own_posture() {
     let k = vol.run(issuer, SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let approval = approve_for_session(&k, id, call, "api.example.com").await;
+    let approval = approve_for_session(&k, id, call, "/srv/api").await;
     assert_eq!(*k.approvals.consumed.lock().unwrap(), []);
     assert_eq!(person_grants(&k.view(id).await), 0);
     k.stop().await;
@@ -5933,7 +5984,7 @@ async fn grants_owed_at_start_are_added_under_the_sessions_own_posture() {
         .authorize(
             Principal::Harness,
             id,
-            request(CallId::new(), json!([network("api.example.com")])),
+            request(CallId::new(), json!([uncovered_write("/srv/api")])),
             now(),
         )
         .await
@@ -5962,7 +6013,7 @@ async fn grants_a_refused_reissue_did_not_add_stay_owed() {
     issuer
         .refuse_reissue
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let approval = approve_for_session(&k, id, CallId::new(), "api.example.com").await;
+    let approval = approve_for_session(&k, id, CallId::new(), "/srv/api").await;
     assert_eq!(*k.approvals.consumed.lock().unwrap(), [approval]);
     assert_eq!(person_grants(&k.view(id).await), 0);
     issuer
@@ -5973,7 +6024,7 @@ async fn grants_a_refused_reissue_did_not_add_stay_owed() {
         .authorize(
             Principal::Harness,
             id,
-            request(CallId::new(), json!([network("api.example.com")])),
+            request(CallId::new(), json!([uncovered_write("/srv/api")])),
             now(),
         )
         .await
@@ -5995,23 +6046,23 @@ async fn a_session_approval_makes_the_sessions_other_approvals_stale() {
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
-    let ask = |call, host: &str| {
+    let ask = |call, target: &str| {
         k.svc.authorize(
             Principal::Harness,
             id,
-            request(call, json!([network(host)])),
+            request(call, json!([uncovered_write(target)])),
             now(),
         )
     };
     let (a, b) = (CallId::new(), CallId::new());
-    let first_a = ask(a, "a.example.com").await.unwrap().approval.unwrap();
-    let first_b = ask(b, "b.example.com").await.unwrap().approval.unwrap();
+    let first_a = ask(a, "/srv/a").await.unwrap().approval.unwrap();
+    let first_b = ask(b, "/srv/b").await.unwrap().approval.unwrap();
     k.approvals.decide(first_a, ApprovalStatus::Approved);
     k.approvals.session_scoped.lock().unwrap().insert(first_a);
     k.approvals.decide(first_b, ApprovalStatus::Approved);
-    assert_eq!(ask(a, "a.example.com").await.unwrap().effect, Effect::Allow);
+    assert_eq!(ask(a, "/srv/a").await.unwrap().effect, Effect::Allow);
     assert_eq!(resigned(&k, &vol, id).await.len(), 1);
-    let again = ask(b, "b.example.com").await.unwrap();
+    let again = ask(b, "/srv/b").await.unwrap();
     assert_eq!(again.effect, Effect::Ask, "{:?}", again.reasons);
     assert!(
         codes(&again).contains(&"approval_stale".to_owned()),
@@ -6052,32 +6103,20 @@ async fn an_approval_a_session_approval_made_stale_is_asked_again_saying_why() {
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
-    let ask = |call, host: &str| {
+    let ask = |call, target: &str| {
         k.svc.authorize(
             Principal::Harness,
             id,
-            request(call, json!([network(host)])),
+            request(call, json!([uncovered_write(target)])),
             now(),
         )
     };
     // One approved for the session; one approved once and one still
     // pending, both asked before the first is used.
     let (granting, approved, pending) = (CallId::new(), CallId::new(), CallId::new());
-    let for_session = ask(granting, "a.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
-    let first_approved = ask(approved, "b.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
-    let first_pending = ask(pending, "c.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
+    let for_session = ask(granting, "/srv/a").await.unwrap().approval.unwrap();
+    let first_approved = ask(approved, "/srv/b").await.unwrap().approval.unwrap();
+    let first_pending = ask(pending, "/srv/c").await.unwrap().approval.unwrap();
     k.approvals.decide(for_session, ApprovalStatus::Approved);
     k.approvals
         .session_scoped
@@ -6085,19 +6124,16 @@ async fn an_approval_a_session_approval_made_stale_is_asked_again_saying_why() {
         .unwrap()
         .insert(for_session);
     k.approvals.decide(first_approved, ApprovalStatus::Approved);
-    assert_eq!(
-        ask(granting, "a.example.com").await.unwrap().effect,
-        Effect::Allow
-    );
+    assert_eq!(ask(granting, "/srv/a").await.unwrap().effect, Effect::Allow);
     let audit = resigned(&k, &vol, id).await;
     assert_eq!(audit.len(), 1);
     assert_eq!(audit[0]["data"]["reason"], "approval_grants");
 
-    for (call, host, first) in [
-        (approved, "b.example.com", first_approved),
-        (pending, "c.example.com", first_pending),
+    for (call, target, first) in [
+        (approved, "/srv/b", first_approved),
+        (pending, "/srv/c", first_pending),
     ] {
-        let again = ask(call, host).await.unwrap();
+        let again = ask(call, target).await.unwrap();
         assert_eq!(again.effect, Effect::Ask, "{:?}", again.reasons);
         assert_eq!(stale_messages(&again), [GRANTS_CHANGED]);
         let item = again.approval.unwrap();
@@ -6118,13 +6154,9 @@ async fn an_approval_a_session_approval_made_stale_is_asked_again_saying_why() {
     }
     assert_eq!(k.approvals.asked(), 5);
 
-    let item = ask(approved, "b.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
+    let item = ask(approved, "/srv/b").await.unwrap().approval.unwrap();
     k.approvals.decide(item, ApprovalStatus::Approved);
-    let d = ask(approved, "b.example.com").await.unwrap();
+    let d = ask(approved, "/srv/b").await.unwrap();
     assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
     k.stop().await;
 }
@@ -6137,31 +6169,19 @@ async fn an_approval_stale_for_another_reason_says_the_call_changed() {
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
-    let ask = |call, host: &str| {
+    let ask = |call, target: &str| {
         k.svc.authorize(
             Principal::Harness,
             id,
-            request(call, json!([network(host)])),
+            request(call, json!([uncovered_write(target)])),
             now(),
         )
     };
     // One for the session, and two asked before it is used.
     let (grants, changed, regenerated) = (CallId::new(), CallId::new(), CallId::new());
-    let for_session = ask(grants, "a.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
-    let first = ask(changed, "b.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
-    let other = ask(regenerated, "c.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
+    let for_session = ask(grants, "/srv/a").await.unwrap().approval.unwrap();
+    let first = ask(changed, "/srv/b").await.unwrap().approval.unwrap();
+    let other = ask(regenerated, "/srv/c").await.unwrap().approval.unwrap();
     k.approvals.decide(for_session, ApprovalStatus::Approved);
     k.approvals
         .session_scoped
@@ -6170,20 +6190,17 @@ async fn an_approval_stale_for_another_reason_says_the_call_changed() {
         .insert(for_session);
     k.approvals.decide(first, ApprovalStatus::Approved);
     k.approvals.decide(other, ApprovalStatus::Approved);
-    assert_eq!(
-        ask(grants, "a.example.com").await.unwrap().effect,
-        Effect::Allow
-    );
+    assert_eq!(ask(grants, "/srv/a").await.unwrap().effect, Effect::Allow);
     assert_eq!(resigned(&k, &vol, id).await.len(), 1);
 
-    // The same call, another host.
-    let d = ask(changed, "d.example.com").await.unwrap();
+    // The same call, another path.
+    let d = ask(changed, "/srv/d").await.unwrap();
     assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
     assert_eq!(stale_messages(&d), [CALL_CHANGED]);
 
     // Unchanged, but the generation changed after the grants were added.
     k.ctx.change(|s| s.generation = generation(2));
-    let d = ask(regenerated, "c.example.com").await.unwrap();
+    let d = ask(regenerated, "/srv/c").await.unwrap();
     assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
     let audit = resigned(&k, &vol, id).await;
     assert_eq!(audit.len(), 2);
@@ -6205,7 +6222,7 @@ async fn a_web_sessions_successor_has_none_of_its_grants() {
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let (web, _) = create_ref_at(&k, "web:conv_9", now()).await.unwrap();
-    approve_for_session(&k, web, CallId::new(), "api.example.com").await;
+    approve_for_session(&k, web, CallId::new(), "/srv/api").await;
     assert_eq!(person_grants(&k.view(web).await), 1);
     assert_eq!(k.view(web).await.taint.sources, []);
     let report = k.svc.maintain(hours(13)).await.unwrap();
@@ -6220,7 +6237,7 @@ async fn a_web_sessions_successor_has_none_of_its_grants() {
         .authorize(
             Principal::Harness,
             next,
-            request(CallId::new(), json!([network("api.example.com")])),
+            request(CallId::new(), json!([uncovered_write("/srv/api")])),
             hours(13),
         )
         .await
@@ -6244,7 +6261,7 @@ async fn an_approval_used_before_a_stop_is_settled_at_start() {
     let k = vol.run(issuer, SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = request(call, json!([network("api.example.com")]));
+    let req = request(call, json!([uncovered_write("/srv/api")]));
     let asked = k
         .svc
         .authorize(Principal::Harness, id, req.clone(), now())
@@ -7318,7 +7335,7 @@ async fn grants_owed_past_the_window_are_still_added() {
     issuer
         .refuse_reissue
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    approve_for_session(&k, id, CallId::new(), "api.example.com").await;
+    approve_for_session(&k, id, CallId::new(), "/srv/api").await;
     fill(&k, id, RECENT_CALLS + 8).await;
     assert!(
         k.svc
@@ -7680,7 +7697,7 @@ async fn past_eight_pinned_calls_an_execution_in_flight_stays_before_owed_grants
     let mut owed = Vec::new();
     for n in 0..PINNED_CALLS {
         let call = CallId::new();
-        approve_for_session(&k, id, call, &format!("h{n}.example.com")).await;
+        approve_for_session(&k, id, call, &format!("/srv/h{n}")).await;
         owed.push(call);
     }
     fill(&k, id, RECENT_CALLS).await;
@@ -8105,7 +8122,7 @@ async fn get_past_the_window_shows_a_call_decided_again_once() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = request(call, json!([network("a.example.com")]));
+    let req = request(call, json!([uncovered_write("/srv/a")]));
     let asked = k
         .svc
         .authorize(Principal::Harness, id, req.clone(), now())

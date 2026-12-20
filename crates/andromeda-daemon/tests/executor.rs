@@ -552,6 +552,9 @@ async fn a_new_personal_mount_ends_running_executions() {
     };
     let booted = f.boot().await.unwrap();
     let exec = Arc::clone(booted.executor.as_ref().unwrap());
+    // The fixture's tool home is the test user's: only root could hand it
+    // to the fake tool account (release item 57's owner check).
+    exec.set_tool_uid_for_tests(Some(f.me));
     exec.replace_backend(Arc::new(Holding::default()));
     let root = tempfile::tempdir_in("/var/tmp").unwrap();
     let table = root.path().join("proc/self/mountinfo");
@@ -694,6 +697,9 @@ async fn the_emergency_stop_records_executions_stopped() {
     };
     let mut kernel = f.boot().await.unwrap();
     let exec = Arc::clone(kernel.executor.as_ref().unwrap());
+    // The fixture's tool home is the test user's: only root could hand it
+    // to the fake tool account (release item 57's owner check).
+    exec.set_tool_uid_for_tests(Some(f.me));
     let holding = Arc::new(Holding::default());
     exec.replace_backend(Arc::clone(&holding) as _);
     kernel.lisa_preflight = Arc::new(Installed);
@@ -1245,4 +1251,28 @@ async fn the_kernels_run_home_parent_is_its_own_and_swept_at_the_next_start() {
     fourth.stop("test").await;
     // Nothing of this test stays in the temp directory.
     let _ = std::fs::remove_dir(&parent);
+}
+
+/// Release item 57: the health body says why runs that need the tool
+/// account's home would be refused (`executor.tool_home`, T06 §4.12.2 step 7): the
+/// fixture's home belongs to the test user, not the fixture's tool account,
+/// so `wrong_owner`; once it is gone, `missing`. `null` (the home in
+/// place) needs a home the fixture's tool account owns, which an
+/// unprivileged test cannot make: no test checks it yet.
+#[tokio::test]
+async fn the_tool_accounts_home_is_named_in_health() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.executor.is_some());
+    let router = kernel.control_router();
+    let (status, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(health["executor"]["tool_home"], "wrong_owner", "{health}");
+    std::fs::remove_dir(kernel.paths.workspace().join(".home")).unwrap();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["executor"]["tool_home"], "missing", "{health}");
+    assert_eq!(health["executor"]["open"], true, "{health}");
+    kernel.stop("test").await;
 }

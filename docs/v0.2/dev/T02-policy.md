@@ -458,6 +458,9 @@ evaluate(rules, env, req, ctx):
     need == OncePerSession 且 once × 动作的目标 的每个键都在 ctx.confirmed 里 → 不需确认，记 confirmed_this_session
       （once 由第 2 步的 Rule(mode_ask_mutating)、第 5 步的 Grant(id)、第 8 步每条 once_per_session 确认规则的 Rule(id) 组成；§9 第 12 条）
     need != Never（其余情况）                                 → Ask needs_confirmation
+ 9b harness 主体的 NetworkRequest、前面各步没有拒绝、主机不在 LISA 的 harness-* 列表里
+    （egress::lisa_reaches，不含清单主机；不带端口按 default_port("https") 即 443）
+                                                              → Deny no_grant，询问、提供的授权与确认键一并清掉（§4.11 第 9b 步）
     env.mode == ReadOnly 且 v == Ask 且 class != read          → Deny mode_read_only
 10  合成：任一 Deny → Deny；否则任一 Ask → Ask；否则 Allow。存在 Ring 0 或评级前拒绝时 risk=null；其余为各动作最高等级
     Ask：subject = ApprovalSubject{…}（§4.12），d = approval_digest(subject)
@@ -549,7 +552,7 @@ evaluate(rules, env, req, ctx):
 | `ring0_immutable` | Deny | 变更触及 Ring 0 |
 | `deny_rule` | Deny | 命中拒绝路径、拒绝主机或 `exec_rule`；`message` 带规则 `id` |
 | `human_only` | Deny | 购买、凭据类操作，只能由人完成 |
-| `no_grant` | Deny | 没有授权覆盖且不可询问；或模型调用已被覆盖、但授权或确认规则要求确认（模型调用永不询问） |
+| `no_grant` | Deny | 没有授权覆盖且不可询问；或模型调用已被覆盖、但授权或确认规则要求确认（模型调用永不询问）；或 harness 主体的 `NetworkRequest` 指向 LISA 的 `harness-*` 列表之外的主机（§4.11 第 9b 步：询问或放行一律变成 `no_grant`，人签发的授权也一样） |
 | `grant_expired` | Deny | 覆盖它的授权全部已过期 |
 | `budget_exhausted` | Deny | 会话预算或授权预算用尽；`message` 带维度名 |
 | `posture_violation` | Deny | 当前姿态与可用隔离不满足该风险等级 |
@@ -692,10 +695,10 @@ operator 直接提交（只有主体完全分离时才是第 3 行，否则同�
 | 主机归一化 | ASCII 小写，去掉一个尾部的点。非 ASCII、为空、含端口或路径（T01 不变量）→ `invalid_action`。能解析成 IP 的按地址值比较；末段全是数字或以 `0x` 开头却不是规范 IPv4 的（`127.1`、`2130706433`）→ `invalid_action` |
 | 精确条目 | 只匹配该主机，不含子域（沿用 v0.1） |
 | 后缀条目 | 以 `.` 开头，只匹配子域，不匹配裸域名；至少两个标签 |
-| 端口 | 条目未限定端口 = 任意端口；限定了端口时，请求必须带相同的显式端口（沿用 v0.1：不带端口的请求不被端口限定的授权覆盖） |
+| 端口 | 条目未限定端口 = 任意端口；限定了端口时，请求必须带相同的显式端口（沿用 v0.1：不带端口的请求不被端口限定的授权覆盖）。gate 从 URL 翻译时按 scheme 填缺省端口（`andromeda_core::default_port`：http 80、https 443，出网代理对绝对 URI 用同一个函数）；harness 主体不带端口的 `NetworkRequest` 在 `evaluate` 里从头到尾按 https 的 443 判定（覆盖、第 9b 步、提供的授权、确认键；第 4 步的 `deny_host` 仍按请求原样，即不带端口按“可能命中”处理）：gate 已按 scheme 填端口，不带端口的请求就是 https 抓取，与代理、`lisa_reaches` 同一个归一化；所以 `github.com:443` 的授权覆盖它，批准时提供的授权也是 `:443`，不会开放该主机的全部端口。批准主体里的 `actions` 保持请求原样（摘要绑定的是请求）。其他主体不带端口的请求不变（#492 评审） |
 | 拒绝优先 | `deny_host` 命中即拒，匹配该主机及其全部子域 |
 | 白名单内 | 按条目的确认策略，出厂 `never`，即预先放行 |
-| 白名单外 | 可询问的会话 → `grant_required`，批准时可选“仅此一次”或“本会话”；不可询问的会话 → `no_grant` |
+| 白名单外 | 可询问的会话 → `grant_required`，批准时可选“仅此一次”或“本会话”；不可询问的会话 → `no_grant`；harness 主体的 `NetworkRequest`（LISA 自己的请求）到 LISA 的 `harness-*` 列表之外的主机 → `no_grant`，不问（第 9b 步） |
 | `Execute.network` | `none`、`gateway_only` 不需要 `Network` 授权；`allowlist` 表示沙箱只能访问本信封 `Network` 授权列出的主机（清单由 T06 从信封取）；`full` 需要 `Resource::Exec.network = full`，出厂模板不授予 |
 | 模型服务商 | 不进白名单：模型流量只经网关 |
 
@@ -708,7 +711,7 @@ operator 直接提交（只有主体完全分离时才是第 3 行，否则同�
 - **协作式出网下的执行**：执行的白名单由信封里**全部** `Network` 授权构成（T06），因此出网不是内核级强制、且信封里有人签发的 `Network` 授权时，网络为 `allowlist`、`full` 的 `Execute`
   也逐次确认（`egress_not_enforced`），否则一次执行就能绕过对那些主机的逐次确认（§9 第 6 条的一种情形）。
 - 测试还覆盖：同一条授权必须覆盖全部包名（两条各覆盖一个不算）、只许安装的授权不覆盖升级、包名区分大小写（ADR 0012）；授权级的模型预算；来自批准的 `other` 授权不覆盖。
-- 请求没带端口时，提供的 `Network` 授权是 `port: null`，按会话批准即开放该主机的全部端口。批准界面必须写明“任意端口”（F04、T10）。
+- 请求没带端口时（harness 主体之外；harness 的按 443 判定，见上表“端口”一行），提供的 `Network` 授权是 `port: null`，按会话批准即开放该主机的全部端口。批准界面必须写明“任意端口”（F04、T10）。
 软件包、出网的语义直接由 T01 `Grant::covers` 与第 4–9 步给出，本工作项补齐上表各行的测试：未覆盖的卸载同时带 `grant_required` 与 `needs_confirmation`（Ring 0 的 `package_remove`）；
 `manager = other` 只有操作员签发的授权能覆盖。
 
@@ -717,20 +720,22 @@ operator 直接提交（只有主体完全分离时才是第 3 行，否则同�
 T03 随授权的调用存为 `AuthorizedExecute.egress_hosts`，`allowlist` 执行的凭据整次运行都按它判定。`ctx` 是批准这次执行时的同一个 `EvalContext`；
 代理连接没有人能确认，所以只收同一上下文里的 `NetworkRequest` **不经询问就能用**的授权，与 `candidates` 和第 6–9 步一致：
 发给 `ctx.principal` 且属于本会话、当时有效、预算未用完、`confirmation = never` 或本会话已确认过的 `once_per_session`，会话被污染时只收代际来源的授权（污点下限对其他来源一律询问）；
-信封本身不是发给 `ctx.principal` 的则为空。它不是 `harness-*` 的列表（那里只取 `Approval` 来源）。`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
+信封本身不是发给 `ctx.principal` 的则为空。它不是 `harness-*` 的列表（那里不取任何信封授权，发布项 56）。`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
 （代理连接没有人能确认，`once_per_session`、`always` 的条目不进），供 `svc-*` 与 operator 的执行逐次判定。
 `harness_egress_hosts(rules, posture, manifest)` 是 `harness-*` 列表里来自代际的部分（§9 第 14 条的决定）：`manifest` 是当前代际 harness 清单声明的主机
 （T08 V9：服务商上游、通道、工具的 `requires.network`、HTTP 类 MCP 服务器；它们随引入它们的变更经人批准）总在其中；
 `generation_egress_hosts` 的条目**在个人姿态下一律不加**（按姿态本身判断，不看模板：把个人模板的 `@egress` 去掉或设成 `never` 都算收紧、可以不经人同意生效，
 不能因此让 LISA 自己的流量不经确认就连上这些主机）；其他姿态下只在没有任何模板对 `@egress` 要求确认时才加入。代理连接不属于任何会话、无人能确认。
 所以个人姿态下 LISA **自己经代理的流量**到不了 `[[egress]]` 的主机，即使用户在某个会话里确认过一次指向它的 `NetworkRequest`（那次确认只记在代际来源的授权上，
-`harness-*` 列表只并入 `Approval` 来源的授权）；要用这些主机，得经工具（`NetworkRequest` 由内核代为访问，或 `allowlist` 执行的快照）。
-存活 harness 信封里 `Approval` 来源的 `Network` 授权由调用方（T04）另行并入；T04 必须传入实际生效的姿态（含降级）与当前已批准代际的清单主机。`decide_egress(rules, allowed, host, port)` 依次检查：
+`harness-*` 列表在 v0.2.0 不并入任何信封授权）；非个人姿态下要用这些主机，得经 `allowlist` 执行的快照。个人姿态下这条路在 v0.2.0 也没了：出厂个人模板的 `[[egress]]` 授权按会话确认一次，能确认它们的只有 `NetworkRequest`，而第 9b 步把这样的请求都拒绝了（见下面第 9b 步）。
+v0.2.0 的调用方（T04）不并入信封里 `Approval` 来源的 `Network` 授权（发布项 56，T06 §4.9.3；按会话限定是 v0.2.x 的目标，[ADR 0014](../../adr/0014-harness-egress-per-session.md)）；T04 必须传入实际生效的姿态（含降级）与当前已批准代际的清单主机。`decide_egress(rules, allowed, host, port)` 依次检查：
 主机合法（`HostPattern::exact`，否则 `invalid_host`）→ Ring 0 与 Ring 1 的 `deny_host`（与 `evaluate` 共用一个匹配函数：同一地址的各种写法、整个回环段都算命中）→ 允许列表（`None` 即 `full`，放行任何未被拒绝的主机），
 都不命中为 `not_granted`。命中的条目本身是该 IP 字面量时返回 `Allow { literal }`（按请求里的写法，不规范化，代理拿它与解析出的地址比较），只有这种情况代理才放行禁止网段里的地址。
 `denied_address(rules, addr, port)` 对一个解析出的地址做同样的 `deny_host` 检查，代理连接前对每个解析结果调用，所以授权的域名（或 `full` 下的任何域名）解析到被拒的地址也到不了。
 判定本身不写审计，`Allow` 也不带授权 ID；接线（T03-7、T04-4）给每个判定写审计。测试在 [`tests/egress_proxy.rs`](../../../crates/andromeda-policy/tests/egress_proxy.rs)：
 快照里没有需要确认的、被污染会话里非代际来源的、其他主体或会话的、预算用完的授权，解析出的地址也查 `deny_host`。
+
+**LISA 自己的 `NetworkRequest` 对列表外主机不问（发布项 56，协调方 2026-12-20；[ADR 0014](../../adr/0014-harness-egress-per-session.md)）**：harness 主体的 `NetworkRequest` 是 LISA 用自己的 `harness-*` 凭据出网：v0.2.0 里只有 T11 gate 对 LISA 内置工具（`web_search`、`takoapi`；`web_fetch`、`kb_ingest` 由发布项 52 在 gate 拒绝）的翻译产生它，`andromeda_exec` 与代际工具只以一个 `Execute` 授权。`evaluate` 第 9 步之后（第 9b 步）：这样的请求没有被前面的步骤拒绝、而主机不在 `harness_egress_hosts(rules, posture, [])` 里时（`egress::lisa_reaches`），一律拒绝为 `no_grant`，不产生待确认事项。**询问或放行（Ask or Allow）在列表之外一律变成 `no_grant`**：不变式是 policy 对 LISA 自己的 `NetworkRequest` 的判定与 harness 代理将要做的一致（代理在 `NoApproved` 之下只认这个列表，放行也只是看起来有效）。所以人签发的授权也放不行：operator 对列表外主机签发的 `confirmation = never` 授权，这里同样是 `no_grant`（`tests/lisa_network.rs` 的 `only_lisas_list_lets_its_own_request_through`）；这条授权在本会话里对 `exec-*`（执行的快照）照样有效。为什么：`harness-*` 列表不含任何信封授权（T06 §4.9.3），批准了 LISA 也连不上，问了只会教人点批准；会话范围的批准还会把主机悄悄加进本会话执行的快照。**不变式：只有批准后 LISA 确实连得上，才为 harness 的 `NetworkRequest` 提供批准。**两半：主机在列表里时照旧判定，会问的仍然问（例如一条对 `network_request` 要求确认的 `[[confirm]]` 规则，或污点下限；没有哪种权限模式对出网询问），批准后 LISA 连得上；主机不在列表里时，任何询问或放行都变成 `no_grant`。**端口**：gate 按 scheme 填缺省端口（`andromeda_core::default_port`），出网代理对绝对 URI 用同一个函数；harness 不带端口的请求在 `evaluate` 里从头到尾按 https 的 443 判定（覆盖、第 9b 步、提供的授权、确认键），所以限定 `:443` 的列表条目与授权都覆盖它，批准也只加 `:443`；显式的其他端口（如 8443）不被覆盖（#492 评审）。**消息按情况给出补救**（`lisa_off`），写在主机名之前，免得 gate 截到 300 个字符时把它截掉：个人姿态下说明 LISA 自己的连接只到得了代际 harness 清单声明的主机，加进 `[[egress]]` 也没用；主机在 `[[egress]]` 里但条目要求确认时，说明这条条目 LISA 自己的流量用不了（代理连接没人能确认），要把它的 `confirmation` 改成 `never`；本姿态有模板对 `@egress` 要求确认时，说明因此 `[[egress]]` 的条目都不在 LISA 的列表里，要把那个模板的 `egress_confirmation` 改成 `never`；其余说明经批准的变更把主机加进代际的 `[[egress]]`（`andromeda change propose`）。**执行**：执行的网络（`Execute`）的**判定**不变，但它们能到的主机随之变了：v0.2.0 里执行能到的主机来自代际 `[[egress]]`、operator 的授权、代际工具运行时清单里 `requires.network` 声明的主机（T06 §4.12 的代际工具运行，§4.9.3 的 `exec-*` 一行），以及列表内主机的询问按会话批准后加入的授权；不为 LISA 自己到列表外主机的流量提供批准，执行也没有逐主机的询问。个人姿态下出厂模板的 `[[egress]]` 授权按会话确认一次（`egress_confirmation = once_per_session`），能确认它们的只有 `NetworkRequest`，现在都被拒绝，所以个人姿态上执行只到得了无需确认的授权的主机：这是 v0.2.0 的后果，由 v0.2.x 的按主机执行询问取代。**已知的不精确**：policy 看不到 T08 的清单主机（列表的 `manifest` 那一半），只在清单里声明的主机在这里会被拒绝，代理其实会放行；修法是把它也写进 `[[egress]]`。列表内的主机名若解析到禁止网段，代理会拒绝（列表条目不是那个 IP 字面量），policy 却照旧判定，批准后也连不上：这要到 DNS 解析时才知道，policy 无从判断。个人姿态下列表不含 `[[egress]]`，所以 LISA 自己的请求只到得了清单主机（在这里也就都被拒绝）。测试在 [`tests/lisa_network.rs`](../../../crates/andromeda-policy/tests/lisa_network.rs)；`tests/policy-mapping.toml` 里三个原本询问的用例改为拒绝。v0.2.x（协调方记录）：与按会话的 harness 凭据一起设计一个正式的、按主机的执行流量询问，取代这条旧的副作用。
 
 ### 4.12 L3 确认摘要
 
@@ -784,13 +789,13 @@ pub struct ApprovalSubject {
 
 | Warden 类别 | 工具（举例） | Andromeda 动作 | 风险 | disposable + `auto` 下的默认判定 |
 |---|---|---|---|---|
-| `read` | `read`、`ls`、`grep`、`transcribe`；`web_fetch`、`web_search`、`takoapi discover`（出网）；`memory_search` 等无路径的读；`pr_status`、`npm_info` 等派生工具；`github` 的六个只读动作 | `Inspect`、`ReadFile`、`NetworkRequest`、`ExternalCall { operation: "read" }`；※`Reason`（无路径的读）；※`Execute`（派生工具） | L0–L3 | 读放行；出网白名单内放行、外询问；`Execute` 放行带 `ExecConstraints`；`ExternalCall` 每次确认 |
-| `self` | `memory`、`soul_*` 等；`kb_ingest`（出网） | `Reason`；`NetworkRequest`（只有 `kb_ingest`） | L0 / L3 | `Reason` 放行；`kb_ingest` 白名单外询问 |
+| `read` | `read`、`ls`、`grep`、`transcribe`；`web_fetch`、`web_search`、`takoapi discover`（出网）；`memory_search` 等无路径的读；`pr_status`、`npm_info` 等派生工具；`github` 的六个只读动作 | `Inspect`、`ReadFile`、`NetworkRequest`、`ExternalCall { operation: "read" }`；※`Reason`（无路径的读）；※`Execute`（派生工具） | L0–L3 | 读放行；出网在 LISA 的列表内按授权判定（出厂白名单内放行），列表外 `no_grant`（§4.11 第 9b 步）；`Execute` 放行带 `ExecConstraints`；`ExternalCall` 每次确认 |
+| `self` | `memory`、`soul_*` 等；`kb_ingest`（出网） | `Reason`；`NetworkRequest`（只有 `kb_ingest`） | L0 / L3 | `Reason` 放行；`kb_ingest` 白名单外 `no_grant`（§4.11 第 9b 步） |
 | `draft` | `social_compose`、`task_create`、`task_update`、`watch_create` | `Reason` | L0 | 放行 |
 | `write` | `write`、`edit`、`apply_patch`、`mcp`；名称不含其他类别词的 MCP 与未列出的工具 | `WriteFile`、`CreateDirectory`、`MoveFile`、`ExternalCall { operation: "write" }`；※ `Reason`、`Execute`（Andromeda 自己的 MCP 工具 `mcp__andromeda__*`） | L0–L3 | 工作区内放行；LISA_HOME 内询问（§9 第 16 条） |
 | `delete` | 含删除的 `apply_patch`；名称含删除词的 MCP | `DeleteFile`、`ExternalCall { operation: "delete" }`；※ `WriteFile`、`MoveFile`（同一补丁里的新增与移动） | L1 / L3 | 工作区内放行 |
 | `exec` | `bash`、`run_checks` 等派生工具、`scheduled_dispatch`；`task` | `Execute`；※`Reason`（`task`、`scheduled_dispatch list`） | L0 / L2 | 放行，`Execute` 带 `ExecConstraints` |
-| `network` | `takoapi`（`discover` 之外） | `NetworkRequest` | L3 | 白名单内放行，外询问 |
+| `network` | `takoapi`（`discover` 之外） | `NetworkRequest` | L3 | LISA 的列表内放行，列表外 `no_grant`（§4.11 第 9b 步） |
 | `send` | 名称含发送词的 MCP 与未列出的工具 | `ExternalCall { operation: "send" }` | L3 | 每次确认 |
 | `publish` | `github` 的其余动作；名称含发布词的 | `ExternalCall { operation: "publish" }` | L3 | 每次确认 |
 | `purchase` | 名称含购买词的（如 `checkout`） | `ExternalCall { operation: "purchase" }` | L3 | 拒绝，`human_only` |
@@ -1047,8 +1052,10 @@ P3 现在带着已确认的键与人签发的授权一起检查（`tests/propert
    - 不采用：只按 (授权, 种类)：几乎不收窄，跨规则的泄漏仍在。
 13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
 14. **harness 自己的出网跳过个人姿态的逐会话确认。** 已决定（review session 受仓库所有者委托，#163 合并后）：个人姿态下，harness 的出网只有
-   **经批准的 harness 清单里声明的主机**可以不经确认；其他主机与工具一样须确认。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
-   个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11），LISA 只能经工具询问后使用这些主机。
+   **经批准的 harness 清单里声明的主机**可以不经确认；其他主机 LISA 自己的流量到不了，确认了也不会让它连上（`harness-*` 列表不含任何信封授权，发布项 56）。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
+   个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11），LISA 自己的流量到不了这些主机。
+   发布项 56 之后（§4.11 第 9b 步）：LISA 自己的 `NetworkRequest` 到列表之外的主机不再询问、直接拒绝，因为批准了它也连不上。非个人姿态下要用这些主机得经 `allowlist` 执行；
+   个人姿态下这条路在 v0.2.0 也没了（出厂个人模板的 `[[egress]]` 授权要按会话确认，能确认它们的只有现在被拒的 `NetworkRequest`），由 v0.2.x 的按主机执行询问取代。
    清单主机在 T08 的 V9 接入之前为空，即个人姿态下 LISA 经代理什么也连不上（fail closed）。T06 §4.9.3 的表格同步修改。
 15. **多一条授权可能让判定更严（P3 不完全成立，T02-8 发现）**：第 5 步对每个覆盖单元独立地按 `(confirmation, issued_at, id)` 选授权，
    不看本会话已确认了哪些授权、授权的来源，也不看其他单元。三类反例（`tests/properties.rs` `extra_grants_can_make_a_decision_stricter`）：

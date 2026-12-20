@@ -213,6 +213,7 @@ async fn collect_exec(mut stream: ExecStream) -> RunOutcome {
                 out.status = RunStatus::Exec {
                     reason: exit.reason,
                     exit_code: exit.exit_code,
+                    signal: exit.signal,
                     error: exit.error,
                 };
                 break;
@@ -423,6 +424,29 @@ mod tests {
         assert_eq!(
             classify(&out.status).unwrap_err().reason,
             FailureReason::Lost
+        );
+
+        // A killed run keeps its signal (#493 review): `why` names it.
+        let (tx, rx) = mpsc::channel(16);
+        tx.send(ExecEvent::Exit(Box::new(ExitEvent {
+            signal: Some("SIGKILL".into()),
+            ..exit_event(ExitReason::Signaled, None)
+        })))
+        .await
+        .unwrap();
+        let out = collect_exec(ExecStream {
+            id: ExecId::new(),
+            events: rx,
+        })
+        .await;
+        assert_eq!(
+            out.status,
+            RunStatus::Exec {
+                reason: ExitReason::Signaled,
+                exit_code: None,
+                signal: Some("SIGKILL".into()),
+                error: None,
+            }
         );
     }
 
