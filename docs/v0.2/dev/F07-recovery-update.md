@@ -46,8 +46,8 @@
 ### 3.2 坏代际与已知良好代际
 
 - 验证失败即回滚，不需要人（T08 §4.8）。回滚本身验证也失败时停在回滚后的代际并标为未验证，关键服务不可用则进入安全模式（T08 §4.12）。
-- “已知良好”指 `generations/good` 指向的代际：观察期（`harness.toml` 的 `auto_mark_good_after_minutes`，默认 30）内没有关键服务进入 `Failed` 即自动标记，或操作员 `gen mark-good`。
-  自动标记由 `andromedad` 做（发布项 50）：当前代际已验证、健康状态为 `ok`、没有未完成的日志、服务已起来且每个关键服务都报告 `Ready`，按单调时钟连续满观察期（当前代际 `harness.toml` 里的长度）才标记，守护进程重启后重新计时；审计 `generation.marked_good` 记 `by: "system"`。漂移收编的代际不会被自动标记（T08 §4.10）。
+- “已知良好”指 `generations/good` 指向的代际：观察期（`harness.toml` 的 `auto_mark_good_after_minutes`，默认 30）内每个关键服务一直报告 `Ready`、其间没有重启即自动标记，或操作员 `gen mark-good`。
+  自动标记由 `andromedad` 做（发布项 50）：当前代际已验证、健康状态为 `ok`、没有未完成的日志、服务已起来且每个关键服务都报告 `Ready`、其间没有重启（两次查看之间的重启也算），按单调时钟连续满观察期（当前代际 `harness.toml` 里的长度）才标记，守护进程重启后重新计时；审计 `generation.marked_good` 记 `by: "system"`。漂移收编的代际不会被自动标记（T08 §4.10）。
 - 回滚生成新代际，代际号不回退（T08 §4.10）；回滚用的是**当前镜像**的出厂层（T08 §4.1）。
 - 第 1 代（出厂）永不被清理，`factory-reset --level harness` 就是回滚到它（§3.8、§11 第 6 条）。
 

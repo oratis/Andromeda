@@ -2423,19 +2423,23 @@ impl GoodSources {
         // Healthy means every critical service reported `Ready` (the
         // coordinator, 2026-12-20): no supervisor (services not started)
         // and any other state count as not healthy.
-        let (services_started, critical_failed, critical_ready) = match &self.supervisor {
-            None => (false, false, false),
-            Some(supervisor) => {
-                use crate::supervisor::ServiceState;
-                let status = supervisor.status();
-                let critical = || status.iter().filter(|service| service.critical);
-                (
-                    true,
-                    critical().any(|service| service.state == ServiceState::Failed),
-                    critical().all(|service| service.state == ServiceState::Ready),
-                )
-            }
-        };
+        let (services_started, critical_failed, critical_ready, critical_starts) =
+            match &self.supervisor {
+                None => (false, false, false, crate::good_mark::critical_starts([])),
+                Some(supervisor) => {
+                    use crate::supervisor::ServiceState;
+                    let status = supervisor.status();
+                    let critical = || status.iter().filter(|service| service.critical);
+                    (
+                        true,
+                        critical().any(|service| service.state == ServiceState::Failed),
+                        critical().all(|service| service.state == ServiceState::Ready),
+                        crate::good_mark::critical_starts(
+                            critical().map(|service| (service.name.as_str(), service.ready_at)),
+                        ),
+                    )
+                }
+            };
         // The health object may still name the generation before (it is
         // kept for its TTL): only one that names this current counts.
         let current_verified = read
@@ -2452,6 +2456,7 @@ impl GoodSources {
             services_started,
             critical_failed,
             critical_ready,
+            critical_starts,
         })
     }
 
@@ -2468,8 +2473,14 @@ impl GoodSources {
                 return Err(e);
             }
         };
-        let store = andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir())
-            .map_err(|e| e.to_string())?;
+        let store =
+            match andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir()) {
+                Ok(store) => store,
+                Err(e) => {
+                    self.mark.interrupt();
+                    return Err(e.to_string());
+                }
+            };
         self.mark
             .observe(
                 facts,

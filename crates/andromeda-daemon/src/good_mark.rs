@@ -12,9 +12,12 @@
 //!   `degraded`, `safe_mode`, `stopped` or `audit_unwritable`), no
 //!   activation journal is pending, the services are started and every
 //!   critical one has reported `Ready` (not `Failed`, a crash loop: F07
-//!   §3.3; nor starting, backing off, stopped or unknown). One that fails
-//!   starts the window again, as another current generation does, and so
-//!   does a look that cannot be made. A generation marked good already, by
+//!   §3.3; nor starting, backing off, stopped or unknown), and none of them
+//!   has started again since the window began (a restart between two
+//!   looks: the critical services' `ready_at`, [`Facts::critical_starts`],
+//!   changed; a service added to or removed from the critical set counts
+//!   too). One that fails starts the window again, as another current
+//!   generation does, and so does a look that cannot be made. A generation marked good already, by
 //!   hand or before, is left as it is.
 //! - The window is measured on the monotonic clock
 //!   ([`tokio::time::Instant`]): a suspend or a wall-clock jump does not
@@ -81,6 +84,26 @@ pub struct Facts {
     pub critical_failed: bool,
     /// Every critical service has reported `Ready`.
     pub critical_ready: bool,
+    /// A digest of the critical services' names and latest `ready_at`
+    /// ([`critical_starts`]): it changes whenever one is `Ready` again
+    /// (`ready_at` is set anew on every `Ready`), or the set changes.
+    pub critical_starts: u64,
+}
+
+/// [`Facts::critical_starts`] of `(name, ready_at)` for each critical
+/// service, in any order: the same set gives the same digest within a run
+/// of andromedad (fixed-key `DefaultHasher`), which is all it is compared
+/// within.
+#[must_use]
+pub fn critical_starts<'a>(
+    services: impl IntoIterator<Item = (&'a str, Option<DateTime<Utc>>)>,
+) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let sorted: std::collections::BTreeMap<&str, Option<DateTime<Utc>>> =
+        services.into_iter().collect();
+    let mut hasher = std::hash::DefaultHasher::new();
+    sorted.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Facts {
@@ -136,10 +159,10 @@ pub enum Tick {
 
 /// Since when the current generation has run healthy, in this run of
 /// andromedad: on the wall clock (for the record) and the monotonic clock
-/// (for the window).
+/// (for the window), with the critical services' starts then.
 #[derive(Debug, Default)]
 pub struct Observer {
-    since: Option<(GenerationId, DateTime<Utc>, Instant)>,
+    since: Option<(GenerationId, DateTime<Utc>, Instant, u64)>,
 }
 
 impl Observer {
@@ -161,11 +184,20 @@ impl Observer {
             return Tick::Interrupted(why);
         }
         let (since, since_mono) = match self.since {
-            Some((generation, since, since_mono)) if generation == facts.current => {
+            // A critical service started again since the window began: a
+            // restart between two looks is not "always healthy" (T08
+            // §4.10), however quick (#475 re-review).
+            Some((generation, _, _, starts))
+                if generation == facts.current && starts != facts.critical_starts =>
+            {
+                self.since = None;
+                return Tick::Interrupted("critical_restarted");
+            }
+            Some((generation, since, since_mono, _)) if generation == facts.current => {
                 (since, since_mono)
             }
             _ => {
-                self.since = Some((facts.current, now, mono));
+                self.since = Some((facts.current, now, mono, facts.critical_starts));
                 (now, mono)
             }
         };
@@ -327,7 +359,7 @@ impl GoodMark {
             "observed_until": now,
             "window_minutes": window.num_minutes(),
         });
-        audit
+        let seq = audit
             .append(event, Durability::Sync, now)
             .await
             .map_err(|e| format!("generation.marked_good could not be audited: {e}"))?;
@@ -346,7 +378,7 @@ impl GoodMark {
         .map_err(|e| format!("the mark could not be recorded: {e}"))?;
         if !marked {
             self.interrupt();
-            tracing::warn!(%generation, ?current, "generation.marked_good was audited, but the current generation moved before the mark: not marked, the record stands for a mark that was not made (audit first)");
+            tracing::warn!(%generation, ?current, seq, "generation.marked_good was audited, but the current generation moved before the mark: not marked, the record stands for a mark that was not made (audit first)");
             return Ok(Tick::Skipped {
                 generation,
                 current,

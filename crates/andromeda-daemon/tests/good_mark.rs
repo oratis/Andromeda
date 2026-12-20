@@ -50,6 +50,7 @@ fn healthy() -> Facts {
         services_started: true,
         critical_failed: false,
         critical_ready: true,
+        critical_starts: 1,
     }
 }
 
@@ -207,6 +208,55 @@ fn a_wall_clock_jump_is_not_healthy_time() {
             generation: g(2),
             since: t0(),
         }
+    );
+}
+
+/// #475 re-review: a critical service that started again between two
+/// looks (its `ready_at` changed, so the digest did) interrupts the window,
+/// however quickly it came back: `critical_restarted`. The window then
+/// counts from the next look, so it is not due at the old `since + window`.
+#[test]
+fn a_critical_restart_between_looks_starts_the_window_again() {
+    let window = minutes(30);
+    let mut o = Observer::default();
+    o.tick(&healthy(), t0(), mono(0), window);
+    let restarted = Facts {
+        critical_starts: 2,
+        ..healthy()
+    };
+    assert_eq!(
+        o.tick(&restarted, t0() + minutes(10), mono(10), window),
+        Tick::Interrupted("critical_restarted")
+    );
+    assert_eq!(
+        o.tick(&restarted, t0() + minutes(30), mono(30), window),
+        Tick::Watching {
+            generation: g(2),
+            since: t0() + minutes(30),
+            until: t0() + minutes(60),
+        },
+        "not due at the old since + window"
+    );
+    assert!(matches!(
+        o.tick(&restarted, t0() + minutes(60), mono(60), window),
+        Tick::Due { since, .. } if since == t0() + minutes(30)
+    ));
+}
+
+/// The digest of the critical services' starts: the same set in any
+/// order is the same; another `ready_at`, or a service added or removed,
+/// is not.
+#[test]
+fn the_critical_starts_digest_changes_with_any_start_or_the_set() {
+    use andromeda_daemon::good_mark::critical_starts;
+    let (a, b) = (Some(t0()), Some(t0() + minutes(1)));
+    let base = critical_starts([("lisa", a), ("web", b)]);
+    assert_eq!(base, critical_starts([("web", b), ("lisa", a)]));
+    assert_ne!(base, critical_starts([("lisa", b), ("web", b)]));
+    assert_ne!(base, critical_starts([("lisa", a)]));
+    assert_ne!(
+        base,
+        critical_starts([("lisa", a), ("web", b), ("db", None)])
     );
 }
 

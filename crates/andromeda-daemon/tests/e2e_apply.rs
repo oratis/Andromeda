@@ -1731,3 +1731,68 @@ async fn a_rollback_between_the_record_and_the_mark_leaves_the_generation_unmark
     );
     k.booted.stop("test").await;
 }
+
+/// #475 re-review: a restart of `lisa` between two looks (it comes back
+/// `Ready` within a moment, well under the crash-loop limit) is seen: the
+/// critical services' `ready_at` changed, so the next look is
+/// `Interrupted("critical_restarted")`, and the window starts again from
+/// there: not due at the old `since + window`, nothing marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lisa_restart_between_looks_starts_the_window_again() {
+    use andromeda_daemon::good_mark::Tick;
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let (k, made) = Box::pin(verified_with_a_one_minute_window(f)).await;
+    let (wall, mono) = (chrono::Utc::now(), tokio::time::Instant::now());
+    let at = |secs: u64| {
+        (
+            wall + chrono::Duration::seconds(i64::try_from(secs).unwrap()),
+            mono + Duration::from_secs(secs),
+        )
+    };
+    assert!(matches!(
+        k.booted.observe_good(at(0)).await.unwrap(),
+        Tick::Watching { .. }
+    ));
+    let supervisor = k.booted.supervisor.clone().expect("services started");
+    let ready_at = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "lisa")
+            .and_then(|s| s.ready_at)
+    };
+    let before = ready_at();
+    supervisor
+        .restart_and_wait("lisa", "operator")
+        .await
+        .unwrap();
+    k.lisa_up().await;
+    for _ in 0..1000 {
+        if ready_at() != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_ne!(ready_at(), before, "lisa was Ready again");
+    assert_eq!(
+        k.booted.observe_good(at(30)).await.unwrap(),
+        Tick::Interrupted("critical_restarted")
+    );
+    assert!(
+        matches!(
+            k.booted.observe_good(at(60)).await.unwrap(),
+            Tick::Watching { since, .. } if since == at(60).0
+        ),
+        "not due at the old since + window"
+    );
+    assert_ne!(
+        k.store().pointers().unwrap().good,
+        GenerationId::new(made).ok(),
+        "not marked"
+    );
+    assert_eq!(records(&k.f, "generation.marked_good").len(), 0);
+    k.booted.stop("test").await;
+}
