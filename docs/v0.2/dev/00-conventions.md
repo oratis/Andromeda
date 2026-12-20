@@ -317,6 +317,7 @@ v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名
 | 429 | `limit_exceeded` | 数量上限（会话数、待定事项数等），与预算无关（T03） |
 | 503 | `stopped` | 处于紧急停止状态 |
 | 503 | `sandbox_unavailable` | 没有可用的沙箱后端且不允许降级 |
+| 503 | `tool_home_unavailable` | 工具账户的家目录不能用：`details.reason` 为 `missing`、`not_a_directory`、`wrong_owner` 或 `unreadable`（T06 §4.12.2，发布项 57）。重试解决不了，要运维人员按原因处理（`andromeda doctor` 的 `tool_home` 一项给出出路） |
 | 503 | `apply_unavailable` | 已批准的变更暂时无法生效：生效组件未接线或内核部件未就绪；变更保持 `approved`，可稍后重试（T08）。`details.reason` 为 `not_wired` 或 `components_not_ready`；`details.part` 可选：只有某一类变更无法生效时给出（如 `packages`） |
 | 503 | `storage_unavailable` | 状态卷不可写（例如磁盘满），拒绝一切会产生审计的操作（T03、T04 §4.12） |
 | 500 | `internal_error` | 内部错误 |

@@ -142,6 +142,10 @@ fn code(code: Code) -> &'static str {
             "No sandbox backend is available and degrading is not allowed: see `andromeda \
              doctor`."
         }
+        Code::ToolHomeUnavailable => {
+            "The tool account's home (<workspace>/.home) is not usable, so no executor run can \
+             start: `andromeda doctor` says why and how to fix it."
+        }
         Code::ApplyUnavailable => {
             "The approved change cannot take effect right now; it stays approved."
         }
@@ -1969,32 +1973,57 @@ fn doctor(message: &DoctorMsg) -> String {
              ({interval_seconds}s); see andromedad's log"
         ),
         DoctorMsg::DriftChecked { at } => format!("last scan {at}"),
-        DoctorMsg::ToolHomeReady => "the tool account's home is in place".to_owned(),
-        DoctorMsg::ToolHomeUnusable { reason } => format!(
-            "the tool account's home (<workspace>/.home; /workspace/.home by default) is {}: \
-             every package install and check fails. Restart the container (andromeda-init \
-             creates it), or make it a directory owned by the tool account",
+        DoctorMsg::ToolHomeReady => {
+            "the tool account's home is in place (owned by agent, mode 0700)".to_owned()
+        }
+        DoctorMsg::ToolHomeUnusable { reason } => {
+            let refused = "every executor run (agent commands, `andromeda exec`, package \
+                           steps) is refused with 503 tool_home_unavailable";
+            let home = "the tool account's home (<workspace>/.home; /workspace/.home by default)";
             match reason.as_str() {
-                "missing" => "missing",
-                "not_a_directory" => "not a directory",
-                _ => "unreadable",
+                "missing" => format!(
+                    "{home} is missing: {refused}. Restart andromedad: andromeda-init creates it, \
+                     owned by agent, mode 0700, once the workspace is mounted. Where nothing runs \
+                     andromeda-init, create it: `install -d -o agent -g agent -m 0700 \
+                     <workspace>/.home`"
+                ),
+                "not_a_directory" => format!(
+                    "{home} is not a directory (a file or a link): {refused}. andromeda-init \
+                     refuses to start with it: remove or rename the file or link at that path, \
+                     then restart, and andromeda-init creates the directory"
+                ),
+                _ => format!(
+                    "andromedad cannot inspect {home} (a permission or I/O error): {refused}. A \
+                     restart alone does not fix this: check the permissions and mounts of the \
+                     workspace volume (andromedad's account must be able to search the \
+                     workspace; its log has the error)"
+                ),
             }
-        ),
+        }
         DoctorMsg::ToolHomeWrongOwner => "the tool account's home (<workspace>/.home; \
                                           /workspace/.home by default) is owned by another \
                                           account, which could plant files tool runs read: \
-                                          package installs and checks are refused. Restart \
-                                          the container so andromeda-init re-checks it, or \
-                                          chown it to the tool account"
+                                          every executor run (agent commands, `andromeda \
+                                          exec`, package steps) is refused with 503 \
+                                          tool_home_unavailable. Inspect it, then move it \
+                                          aside or remove it, and restart: andromeda-init \
+                                          creates a fresh one (it takes over only an empty \
+                                          one and refuses a non-empty one). Do not chown it: \
+                                          that would keep any files planted inside"
             .to_owned(),
         DoctorMsg::ToolHomeUnknown { code } => {
             format!(
                 "andromedad reports the tool account's home as {code}, which this CLI does not know"
             )
         }
-        DoctorMsg::ToolHomeNotChecked => {
-            "not checked: the executor is not open (see the sandbox and services lines)".to_owned()
-        }
+        DoctorMsg::ToolHomeExecutorClosed => "the executor is not open: no executor run can \
+                                              start, and the tool account's home was not \
+                                              checked (andromedad's log says why)"
+            .to_owned(),
+        DoctorMsg::ToolHomeNotReported => "andromedad does not report the tool account's home \
+                                           (older than release item 57, which a missing home \
+                                           broke): update it"
+            .to_owned(),
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,

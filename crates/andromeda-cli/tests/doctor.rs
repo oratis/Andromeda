@@ -355,7 +355,6 @@ fn what_andromedad_does_not_report_yet_is_skipped() {
         "approvals",
         "disk",
         "drift",
-        "tool_home",
     ] {
         assert_eq!(status_of(&checks, name), "skip", "{name}");
     }
@@ -693,10 +692,33 @@ fn a_missing_tool_home_fails() {
         .find(|line| line.starts_with("✘ tool_home "))
         .unwrap_or_else(|| panic!("no failed tool_home in {stdout}"));
     assert!(line.contains("is missing"), "{line}");
-    assert!(line.contains("andromeda-init creates it"), "{line}");
+    assert!(line.contains("503 tool_home_unavailable"), "{line}");
+    assert!(
+        line.contains("andromeda-init creates it, owned by agent, mode 0700"),
+        "{line}"
+    );
     let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(status_of(&checks(&report), "tool_home"), "fail");
+}
+
+/// Today's main daemon sends `executor: {open: true}` with no `tool_home`
+/// (#494 review): an andromedad older than release item 57, a warning
+/// (doctor exits 0), never a skip the container boot test would reject.
+#[test]
+fn an_andromedad_without_the_tool_home_field_warns() {
+    let mut routes = complete();
+    routes[0].2["executor"] = json!({"open": true});
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout));
+    let stdout = text(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("! tool_home "))
+        .unwrap_or_else(|| panic!("no warned tool_home in {stdout}"));
+    assert!(line.contains("older than release item 57"), "{line}");
 }
 
 /// #245 review: a 401 from /v2/health is the caller's identity, explained
@@ -740,6 +762,7 @@ fn every_daemon_string_is_sanitized() {
             "/v2/health" => {
                 body["drift"] = json!({"escalated": true, "since": evil, "unreverted": 1,
                     "truncated": 0, "checked_at": null, "interval_seconds": 30});
+                body["executor"] = json!({"open": true, "tool_home": evil});
             }
             "/v2/whoami" => body["principal"] = json!(evil),
             "/v2/posture" => {

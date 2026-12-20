@@ -103,6 +103,9 @@ fn code(code: Code) -> &'static str {
             "软件包步骤失败，没有生效；消息里写明是哪一步。参见 `andromeda doctor`。"
         }
         Code::SandboxUnavailable => "没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。",
+        Code::ToolHomeUnavailable => {
+            "工具账户的家目录（<workspace>/.home）不可用，执行器的运行都无法开始：`andromeda doctor` 会说明原因与修法。"
+        }
         Code::ApplyUnavailable => "已批准的变更暂时无法生效，变更保持已批准。",
         Code::StorageUnavailable => {
             "状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。"
@@ -1692,23 +1695,33 @@ fn doctor(message: &DoctorMsg) -> String {
             "漂移扫描自 {since} 起就没有更新：超过两个扫描周期（{interval_seconds} 秒）没有完成过扫描；查看 andromedad 的日志"
         ),
         DoctorMsg::DriftChecked { at } => format!("最近一次扫描 {at}"),
-        DoctorMsg::ToolHomeReady => "工具账户的家目录就绪".to_owned(),
-        DoctorMsg::ToolHomeUnusable { reason } => format!(
-            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）{}：每次软件包安装与检查都会失败。重启容器（andromeda-init 会创建它），或把它改成属工具账户的目录",
+        DoctorMsg::ToolHomeReady => "工具账户的家目录就绪（属 agent，权限 0700）".to_owned(),
+        DoctorMsg::ToolHomeUnusable { reason } => {
+            let refused = "执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable";
+            let home = "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）";
             match reason.as_str() {
-                "missing" => "不存在",
-                "not_a_directory" => "不是目录",
-                _ => "读不了",
+                "missing" => format!(
+                    "{home}不存在：{refused}。重启 andromedad：工作区挂上之后，andromeda-init 会创建它，属 agent，权限 0700。不运行 andromeda-init 的部署，自己创建：`install -d -o agent -g agent -m 0700 <workspace>/.home`"
+                ),
+                "not_a_directory" => format!(
+                    "{home}不是目录（是文件或链接）：{refused}。andromeda-init 会因它拒绝启动：删掉或改名那个路径上的文件或链接，再重启，andromeda-init 会创建目录"
+                ),
+                _ => format!(
+                    "andromedad 检查不了{home}（权限或读写错误）：{refused}。只重启解决不了：检查工作区卷的权限与挂载（andromedad 的账户要能搜索工作区；错误见它的日志）"
+                ),
             }
-        ),
+        }
         DoctorMsg::ToolHomeWrongOwner => {
-            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：软件包的安装与检查都会被拒绝。重启容器让 andromeda-init 重新检查它，或把它 chown 给工具账户".to_owned()
+            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启：andromeda-init 会创建一个新的（它只接管空的，有文件的会拒绝）。不要 chown：那样会留下被放进去的文件".to_owned()
         }
         DoctorMsg::ToolHomeUnknown { code } => {
             format!("andromedad 报告工具账户的家目录为 {code}，本 CLI 不认识")
         }
-        DoctorMsg::ToolHomeNotChecked => {
-            "没有检查：执行器没有打开（见 sandbox 与 services 两项）".to_owned()
+        DoctorMsg::ToolHomeExecutorClosed => {
+            "执行器没有打开：执行器的运行都无法开始，工具账户的家目录也没有检查（原因见 andromedad 的日志）".to_owned()
+        }
+        DoctorMsg::ToolHomeNotReported => {
+            "andromedad 没有报告工具账户的家目录（早于发布清单第 57 项，那时家目录缺失会出错）：请更新它".to_owned()
         }
         DoctorMsg::Approvals {
             pending,

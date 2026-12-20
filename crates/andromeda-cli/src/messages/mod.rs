@@ -102,13 +102,14 @@ pub(crate) enum Code {
     BudgetExhausted,
     LimitExceeded,
     SandboxUnavailable,
+    ToolHomeUnavailable,
     ApplyUnavailable,
     StorageUnavailable,
     InternalError,
 }
 
 impl Code {
-    pub(crate) const ALL: [Self; 27] = [
+    pub(crate) const ALL: [Self; 28] = [
         Self::BadRequest,
         Self::ExecNotAuthorized,
         Self::HostManaged,
@@ -133,6 +134,7 @@ impl Code {
         Self::BudgetExhausted,
         Self::LimitExceeded,
         Self::SandboxUnavailable,
+        Self::ToolHomeUnavailable,
         Self::ApplyUnavailable,
         Self::StorageUnavailable,
         Self::InternalError,
@@ -165,6 +167,7 @@ impl Code {
             Self::BudgetExhausted => "budget_exhausted",
             Self::LimitExceeded => "limit_exceeded",
             Self::SandboxUnavailable => "sandbox_unavailable",
+            Self::ToolHomeUnavailable => "tool_home_unavailable",
             Self::ApplyUnavailable => "apply_unavailable",
             Self::StorageUnavailable => "storage_unavailable",
             Self::InternalError => "internal_error",
@@ -2569,8 +2572,12 @@ pub(crate) enum DoctorMsg {
     ToolHomeUnknown {
         code: String,
     },
-    /// The executor is not open: the home was not checked.
-    ToolHomeNotChecked,
+    /// `executor.open: false`: no executor run can start, and the home was
+    /// not checked.
+    ToolHomeExecutorClosed,
+    /// No `executor.tool_home` (or a strange `open`): an andromedad older
+    /// than release item 57.
+    ToolHomeNotReported,
     Approvals {
         pending: u64,
         oldest_seconds: Option<u64>,
@@ -6071,7 +6078,8 @@ mod tests {
             DoctorMsg::ToolHomeUnusable { .. } => "ToolHomeUnusable",
             DoctorMsg::ToolHomeWrongOwner => "ToolHomeWrongOwner",
             DoctorMsg::ToolHomeUnknown { .. } => "ToolHomeUnknown",
-            DoctorMsg::ToolHomeNotChecked => "ToolHomeNotChecked",
+            DoctorMsg::ToolHomeExecutorClosed => "ToolHomeExecutorClosed",
+            DoctorMsg::ToolHomeNotReported => "ToolHomeNotReported",
             DoctorMsg::DriftEscalated { .. } => "DriftEscalated",
             DoctorMsg::DriftNotVerified => "DriftNotVerified",
             DoctorMsg::DriftUnreadable => "DriftUnreadable",
@@ -6228,7 +6236,8 @@ mod tests {
         "Summary",
         "TerminalGroupWritable",
         "TerminalPrivate",
-        "ToolHomeNotChecked",
+        "ToolHomeExecutorClosed",
+        "ToolHomeNotReported",
         "ToolHomeReady",
         "ToolHomeUnknown",
         "ToolHomeUnusable",
@@ -6597,7 +6606,8 @@ mod tests {
             DoctorMsg::ToolHomeUnknown {
                 code: "gone".into(),
             },
-            DoctorMsg::ToolHomeNotChecked,
+            DoctorMsg::ToolHomeExecutorClosed,
+            DoctorMsg::ToolHomeNotReported,
             DoctorMsg::Approvals {
                 pending: 0,
                 oldest_seconds: None,

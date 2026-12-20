@@ -719,21 +719,22 @@ fn from_health(health: &Value) -> Vec<Check> {
 }
 
 /// `tool_home` from `health.executor` (release item 57): the tool
-/// account's home, `<workspace>/.home`, that package runs and checks use.
-/// Checked only once the executor opened (`open: true`): `tool_home` is
-/// then null when it is in place, or why not. `missing`, `not_a_directory`
-/// and `unreadable` fail (every package install and check fails with it),
-/// and so does `wrong_owner` (coordinator 2026-12-20: another account
-/// could plant files tool runs read, and the daemon refuses it too); an
-/// unknown code warns.
-/// The executor not open, or an andromedad without the object, skips:
-/// unknown is never "in place" (ADR 0007).
+/// account's home, `<workspace>/.home`, which every executor run uses as
+/// `HOME` (and package steps as their working directory). With the
+/// executor open (`open: true`), `tool_home` is null when the home is in
+/// place, or why it is not: `missing`, `not_a_directory`, `unreadable` and
+/// `wrong_owner` fail, as andromedad refuses every run then (503
+/// `tool_home_unavailable`); an unknown code warns. The executor not open
+/// warns on its own. Anything else (no `executor` object, no `tool_home`,
+/// `open` not a boolean) is an andromedad older than item 57, the one that
+/// failed on a missing home: a warning, never a pass, never a skip
+/// (ADR 0007, #494 review).
 fn tool_home(executor: &Value) -> Check {
     const NAME: &str = "tool_home";
-    if executor.get("open").and_then(Value::as_bool) == Some(false) {
-        return check(NAME, Status::Skip, DoctorMsg::ToolHomeNotChecked);
-    }
     match (executor.get("open"), executor.get("tool_home")) {
+        (Some(Value::Bool(false)), _) => {
+            check(NAME, Status::Warn, DoctorMsg::ToolHomeExecutorClosed)
+        }
         (Some(Value::Bool(true)), Some(Value::Null)) => {
             check(NAME, Status::Pass, DoctorMsg::ToolHomeReady)
         }
@@ -761,7 +762,7 @@ fn tool_home(executor: &Value) -> Check {
                 code: sanitize_line(&other.to_string()),
             },
         ),
-        _ => check(NAME, Status::Skip, DoctorMsg::NotReported),
+        _ => check(NAME, Status::Warn, DoctorMsg::ToolHomeNotReported),
     }
 }
 
@@ -2200,7 +2201,7 @@ mod tests {
                 ("audit", Status::Fail),
                 ("disk", Status::Fail),
                 ("drift", Status::Skip),
-                ("tool_home", Status::Skip),
+                ("tool_home", Status::Warn),
             ]
         );
         let quiet = json!({
@@ -2231,7 +2232,7 @@ mod tests {
                 ("audit", Status::Pass),
                 ("disk", Status::Skip),
                 ("drift", Status::Skip),
-                ("tool_home", Status::Skip),
+                ("tool_home", Status::Warn),
             ]
         );
         let low = json!({"disk": {"home_free_bytes": 1u64 << 30}});
@@ -2240,7 +2241,9 @@ mod tests {
 
     /// `health.executor.tool_home` (release item 57): in place passes; a
     /// missing, non-directory, unreadable or foreign-owned home fails; an
-    /// unknown answer warns; the executor not open, or no object, skips.
+    /// unknown answer warns; the executor not open warns; an andromedad
+    /// older than item 57 (no object, no `tool_home`, a strange `open`)
+    /// warns, never a skip the boot test would reject (#494 review).
     #[test]
     fn the_tool_home_is_checked_once_the_executor_opened() {
         let of = |executor: Value| {
@@ -2286,19 +2289,28 @@ mod tests {
                 }
             )
         );
-        assert_eq!(
-            of(json!({"open": false, "tool_home": null})),
-            (Status::Skip, DoctorMsg::ToolHomeNotChecked)
-        );
+        for closed in [
+            json!({"open": false, "tool_home": null}),
+            json!({"open": false}),
+        ] {
+            assert_eq!(
+                of(closed.clone()),
+                (Status::Warn, DoctorMsg::ToolHomeExecutorClosed),
+                "{closed}"
+            );
+        }
+        // Today's main: `{open: true}` with no `tool_home`.
         for older in [
+            json!({"open": true}),
             Value::Null,
             json!({}),
-            json!({"open": true}),
             json!({"tool_home": null}),
+            json!({"tool_home": "missing"}),
+            json!({"open": "yes", "tool_home": null}),
         ] {
             assert_eq!(
                 of(older.clone()),
-                (Status::Skip, DoctorMsg::NotReported),
+                (Status::Warn, DoctorMsg::ToolHomeNotReported),
                 "{older}"
             );
         }

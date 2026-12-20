@@ -81,6 +81,7 @@
 [Code budget_exhausted] The budget is exhausted: see `andromeda usage`.
 [Code limit_exceeded] A count limit was reached (sessions, pending items and the like): finish or close some first.
 [Code sandbox_unavailable] No sandbox backend is available and degrading is not allowed: see `andromeda doctor`.
+[Code tool_home_unavailable] The tool account's home (<workspace>/.home) is not usable, so no executor run can start: `andromeda doctor` says why and how to fix it.
 [Code apply_unavailable] The approved change cannot take effect right now; it stays approved.
 [Code storage_unavailable] The state volume cannot be written (a full disk?), so nothing that must be audited can run: free space, then see `andromeda doctor`.
 [Code internal_error] andromedad failed internally: see its log, or run `andromeda doctor`.
@@ -634,13 +635,14 @@
 [Doctor::DriftPeriodUnknown] last scan 2026-12-13T10:00:00Z, but andromedad does not report its scan period, so whether that is recent cannot be judged
 [Doctor::DriftStale] drift scan stale since 2026-12-13T10:00:00Z: none completed for over two scan periods (30s); see andromedad's log
 [Doctor::DriftChecked] last scan 2026-12-13T10:00:00Z
-[Doctor::ToolHomeReady] the tool account's home is in place
-[Doctor::ToolHomeUnusable] the tool account's home (<workspace>/.home; /workspace/.home by default) is missing: every package install and check fails. Restart the container (andromeda-init creates it), or make it a directory owned by the tool account
-[Doctor::ToolHomeUnusable] the tool account's home (<workspace>/.home; /workspace/.home by default) is not a directory: every package install and check fails. Restart the container (andromeda-init creates it), or make it a directory owned by the tool account
-[Doctor::ToolHomeUnusable] the tool account's home (<workspace>/.home; /workspace/.home by default) is unreadable: every package install and check fails. Restart the container (andromeda-init creates it), or make it a directory owned by the tool account
-[Doctor::ToolHomeWrongOwner] the tool account's home (<workspace>/.home; /workspace/.home by default) is owned by another account, which could plant files tool runs read: package installs and checks are refused. Restart the container so andromeda-init re-checks it, or chown it to the tool account
+[Doctor::ToolHomeReady] the tool account's home is in place (owned by agent, mode 0700)
+[Doctor::ToolHomeUnusable] the tool account's home (<workspace>/.home; /workspace/.home by default) is missing: every executor run (agent commands, `andromeda exec`, package steps) is refused with 503 tool_home_unavailable. Restart andromedad: andromeda-init creates it, owned by agent, mode 0700, once the workspace is mounted. Where nothing runs andromeda-init, create it: `install -d -o agent -g agent -m 0700 <workspace>/.home`
+[Doctor::ToolHomeUnusable] the tool account's home (<workspace>/.home; /workspace/.home by default) is not a directory (a file or a link): every executor run (agent commands, `andromeda exec`, package steps) is refused with 503 tool_home_unavailable. andromeda-init refuses to start with it: remove or rename the file or link at that path, then restart, and andromeda-init creates the directory
+[Doctor::ToolHomeUnusable] andromedad cannot inspect the tool account's home (<workspace>/.home; /workspace/.home by default) (a permission or I/O error): every executor run (agent commands, `andromeda exec`, package steps) is refused with 503 tool_home_unavailable. A restart alone does not fix this: check the permissions and mounts of the workspace volume (andromedad's account must be able to search the workspace; its log has the error)
+[Doctor::ToolHomeWrongOwner] the tool account's home (<workspace>/.home; /workspace/.home by default) is owned by another account, which could plant files tool runs read: every executor run (agent commands, `andromeda exec`, package steps) is refused with 503 tool_home_unavailable. Inspect it, then move it aside or remove it, and restart: andromeda-init creates a fresh one (it takes over only an empty one and refuses a non-empty one). Do not chown it: that would keep any files planted inside
 [Doctor::ToolHomeUnknown] andromedad reports the tool account's home as gone, which this CLI does not know
-[Doctor::ToolHomeNotChecked] not checked: the executor is not open (see the sandbox and services lines)
+[Doctor::ToolHomeExecutorClosed] the executor is not open: no executor run can start, and the tool account's home was not checked (andromedad's log says why)
+[Doctor::ToolHomeNotReported] andromedad does not report the tool account's home (older than release item 57, which a missing home broke): update it
 [Doctor::Approvals] none pending
 [Doctor::Approvals] 2 pending, the oldest for 5m 1s
 [Doctor::NotStopped] not in emergency stop
