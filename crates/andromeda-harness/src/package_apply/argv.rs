@@ -180,6 +180,39 @@ pub(super) fn presence(p: &Package, outcome: &RunOutcome) -> Presence {
     }
 }
 
+/// Whether a query that ran (exited with a code, no error) failed rather
+/// than answered (#495 review): a non-zero exit that is not the manager's
+/// own "not installed" answer. dpkg-query: anything but 0 and exit 1 with
+/// "no packages found"; pip: anything but 0 and exit 1 with "Package(s) not
+/// found"; `cargo install --list`: anything but 0; npm (which exits 1 when
+/// nothing matches too, with a JSON object): an `error` object, or a
+/// non-zero exit without a JSON object. An answer that succeeded but is
+/// ambiguous (dpkg `iU`) is not a failure: [`presence`] makes it `Unknown`.
+pub(super) fn failed(p: &Package, outcome: &RunOutcome) -> bool {
+    let &RunStatus::Exec {
+        reason: ExitReason::Exited,
+        exit_code: Some(code),
+        error: None,
+        signal: _,
+    } = &outcome.status
+    else {
+        return false;
+    };
+    let says = |text: &str| outcome.stderr.text.contains(text);
+    match p.manager {
+        PackageManager::Apt => code != 0 && !(code == 1 && says("no packages found matching")),
+        PackageManager::Pip => code != 0 && !(code == 1 && says("Package(s) not found")),
+        PackageManager::Cargo => code != 0,
+        PackageManager::Npm => {
+            match serde_json::from_str::<serde_json::Value>(&outcome.stdout.text) {
+                Ok(tree) if tree.is_object() => tree.get("error").is_some(),
+                _ => code != 0,
+            }
+        }
+        PackageManager::Pkg | PackageManager::Other => false,
+    }
+}
+
 /// `ii ` is installed; `rc ` (configuration files only) and `un ` are
 /// not; "no packages found" (exit 1) is not. One line per architecture.
 fn dpkg(code: i32, outcome: &RunOutcome) -> Presence {

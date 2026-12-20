@@ -311,7 +311,7 @@ fn destination(head: &Head) -> Option<(String, u16, Option<String>)> {
     if authority.contains('@') {
         return None;
     }
-    let (host, port) = split_authority(authority, Some(80))?;
+    let (host, port) = split_authority(authority, andromeda_core::default_port("http"))?;
     let path = if path.starts_with('?') {
         format!("/{path}")
     } else {
@@ -358,7 +358,7 @@ fn host_header(host: &str, port: u16) -> String {
     } else {
         host.to_owned()
     };
-    if port == 80 {
+    if Some(port) == andromeda_core::default_port("http") {
         host
     } else {
         format!("{host}:{port}")

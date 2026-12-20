@@ -317,6 +317,7 @@ v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名
 | 429 | `limit_exceeded` | 数量上限（会话数、待定事项数等），与预算无关（T03） |
 | 503 | `stopped` | 处于紧急停止状态 |
 | 503 | `sandbox_unavailable` | 没有可用的沙箱后端且不允许降级 |
+| 503 | `tool_home_unavailable` | 工具账户的家目录不能用：`details.reason` 为 `missing`、`not_a_directory`、`wrong_owner`、`insecure_mode` 或 `unreadable`（T06 §4.12.2，发布项 57）。重试解决不了，要运维人员按原因处理（`andromeda doctor` 的 `tool_home` 一项给出出路） |
 | 503 | `apply_unavailable` | 已批准的变更暂时无法生效：生效组件未接线或内核部件未就绪；变更保持 `approved`，可稍后重试（T08）。`details.reason` 为 `not_wired` 或 `components_not_ready`；`details.part` 可选：只有某一类变更无法生效时给出（如 `packages`） |
 | 503 | `storage_unavailable` | 状态卷不可写（例如磁盘满），拒绝一切会产生审计的操作（T03、T04 §4.12） |
 | 500 | `internal_error` | 内部错误 |
@@ -388,7 +389,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `approval.requested`、`approval.decided`、`approval.expired`、`approval.cancelled` | 待确认事项 | T04 / F04 |
 | `approver.added`、`approver.revoked` | 审批设备登记与吊销（M5） | F04 |
 | `change.proposed`、`change.rejected`、`change.applied`、`change.withdrawn` | 变更管线 | T08 |
-| `change.refused` | 一个已解析的变更请求在成为变更之前被拒（`POST /v2/changes` 的所有拒绝：环 0、路径、校验、基础代际已过时、待定上限、提出者的会话不对）：在回答拒绝之前同步写入，写不进去就答 503 `storage_unavailable`，每个被拒请求恰好一条；主体与 `session` 是提出者的（harness 只在会话确是它自己的打开会话时）；`data = {"proposer", "session", "tainted", "code", "paths_count", "ring", "paths"}`，`code` 为拒绝的码（纯字符串），`ring` 只在 `ring0_immutable` 时为 `"ring0"`、否则 `null`，`tainted` 取自 harness 自己的会话（operator 为 `false`，内核自己的提议为 `true`），`paths` 至多 8 条（`<域>:<路径>`，反斜杠、控制字符、双向文本控制与行分隔符转义，每条至多 256 字符、不切开转义），`paths_count` 为请求里的真实条数，被拒的 `rollback_to` 的目标写在顶层 `generation`；不含内容与内容摘要。解析不了的请求体（400、`body_too_large`）不写（T08 §4.5）；架构变更，协调方 2026-12-20 批准 | T08 |
+| `change.refused` | 一个已解析的变更请求在成为变更之前被拒（`POST /v2/changes` 的所有拒绝：环 0、路径、校验、基础代际已过时、待定上限、提出者的会话不对）：在回答拒绝之前同步写入，写不进去就答 503 `storage_unavailable`，每个被拒请求恰好一条；主体与 `session` 是提出者的（harness 只在会话确是它自己的打开会话时）；`data = {"proposer", "session", "tainted", "code", "paths_count", "ring", "paths"}`，`code` 为拒绝的码（纯字符串），`ring` 只在 `ring0_immutable` 时为 `"ring0"`、否则 `null`，`tainted` 取自 harness 自己的会话（operator 为 `false`，内核自己的提议为 `true`），`paths` 至多 8 条（`<域>:<路径>`，反斜杠、控制字符与隐藏或重排文字的字符转义——后者是与 CLI 共用的 `andromeda_core::text::is_invisible`，见 T08 §4.5——每条至多 256 字符、不切开转义），`paths_count` 为请求里的真实条数，被拒的 `rollback_to` 的目标写在顶层 `generation`；不含内容与内容摘要。解析不了的请求体（400、`body_too_large`）不写（T08 §4.5）；架构变更，协调方 2026-12-20 批准 | T08 |
 | `generation.activated`、`generation.rolled_back`、`generation.marked_good`、`generation.pruned` | 代际 | T08 |
 | `generation.pinned` | 人经 `POST /v2/generations/{n}/pin` 或 `/unpin` 固定、取消固定一个代际：以调用者的主体在指针改变之前同步写入，写不进去就不改（503 `storage_unavailable`），`data = {"generation", "pinned"}`（`pinned` 为 `true` 固定、`false` 取消固定）；架构变更，协调方 2026-12-14 批准 | T08 |
 | `drift.adopted`、`drift.reverted` | 管线之外的修改被收编或被还原 | T08 |

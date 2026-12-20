@@ -412,6 +412,7 @@ mod tests {
             (429, "limit_exceeded", 9),
             (503, "stopped", 9),
             (503, "sandbox_unavailable", 1),
+            (503, "tool_home_unavailable", 1),
             (503, "apply_unavailable", 1),
             (503, "storage_unavailable", 1),
             (500, "internal_error", 1),
