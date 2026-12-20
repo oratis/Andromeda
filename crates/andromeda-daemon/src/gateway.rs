@@ -469,15 +469,17 @@ impl RulesEgress {
     }
 }
 
-/// The `Approval` `Network` grants of the live harness envelopes (T03
-/// `SessionService::approved_network`, #401), the second half of LISA's
-/// `harness-*` list.
+/// What LISA's `harness-*` list may add from the session envelopes. In
+/// v0.2.0 it adds nothing ([`NoApproved`], release item 56): LISA has one
+/// proxy credential for every session, so a union of the live envelopes'
+/// `Approval` grants would open a host approved in one session to all of
+/// LISA's traffic. The target is per-session scoping (ADR 0014, v0.2.x).
 pub trait ApprovedNetwork: Send + Sync {
     fn approved_network(&self, now: DateTime<Utc>) -> Arc<[(HostPattern, Option<u16>)]>;
 }
 
-/// None yet: until #401's session-service read is wired, LISA's list is
-/// the generation's part alone.
+/// v0.2.0's: no envelope grant, so LISA's list is the generation's part
+/// alone; an approved `Network` grant reaches only executions (`exec-*`).
 pub struct NoApproved;
 
 impl ApprovedNetwork for NoApproved {
@@ -490,7 +492,7 @@ impl ApprovedNetwork for NoApproved {
 /// `harness_egress_hosts` over the current generation's manifest hosts
 /// (T08 V9 `generation_hosts`: provider upstreams, channels, tools'
 /// `requires.network`, HTTP MCP servers; read once per generation) and the
-/// posture, plus the live harness envelopes' approved `Network` grants.
+/// posture, plus what [`ApprovedNetwork`] adds (nothing in v0.2.0).
 pub struct HarnessEgress {
     paths: Paths,
     secrets: Arc<SecretStore>,

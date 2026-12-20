@@ -1909,12 +1909,13 @@ async fn lisas_credential_reaches_no_loopback_and_is_void_after_its_end() {
 
 /// LISA's `Live` list (T06 §4.9.3): T02 `harness_egress_hosts` over the
 /// current generation's manifest hosts (its provider upstreams among them)
-/// and the posture, plus the live harness envelopes' approved `Network`
-/// grants on their ports; anything else is `not_granted`, `deny_host`
-/// first. Adversarial: taking LISA's `Live` grant as `full`, or leaving the
-/// approved grants out, would be caught here.
+/// and the posture, plus whatever its `ApprovedNetwork` source adds, on
+/// those entries' ports; anything else is `not_granted`, `deny_host` first.
+/// Production adds nothing (`NoApproved`, release item 56, ADR 0014); a fake
+/// source here checks the plumbing. Adversarial: taking LISA's `Live` grant
+/// as `full`, or dropping what the source adds, would be caught here.
 #[tokio::test]
-async fn lisas_live_list_is_the_generations_hosts_and_the_approved_grants() {
+async fn lisas_live_list_is_the_generations_hosts_and_what_its_source_adds() {
     use andromeda_daemon::gateway::{ApprovedNetwork, HarnessEgress};
     struct Approved;
     impl ApprovedNetwork for Approved {
