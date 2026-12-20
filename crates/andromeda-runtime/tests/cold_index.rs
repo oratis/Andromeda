@@ -689,3 +689,237 @@ async fn retention_counts_and_removes_the_sidecar() {
     assert!(!closed.exists(), "deleted with its sidecar");
     k.stop().await;
 }
+
+/// The verifier's between-passes hook is global in this binary: the tests
+/// that verify take this while they do.
+static VERIFYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn verified(
+    dirs: &andromeda_runtime::sessions::SessionDirs,
+) -> andromeda_runtime::sessions::SessionsVerifyReport {
+    let _alone = VERIFYING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dirs.verify_logs(&kernel_ring()).unwrap()
+}
+
+/// What the test kernel's issuer signs envelopes with (`support::kernel`).
+fn kernel_ring() -> andromeda_core::Keyring {
+    let mut ring = andromeda_core::Keyring::new();
+    ring.insert(andromeda_core::SigningKey::from_bytes(&[7; 32]).verifying_key());
+    ring
+}
+
+/// T03 §4.3.5, the offline check of the sidecars (#406's index, #408's
+/// verifier): no anchors in memory, so `verify_session_logs` compares each
+/// sealed block's sidecar with what the verified log yields for it. A
+/// correct one is no finding; a changed ID, a dropped ID, a truncated file
+/// and a file for no sealed block are each `index_mismatch` (session,
+/// block and counts) without marking the log broken; a missing one is
+/// counted, not flagged.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one case per finding
+async fn the_verifier_compares_each_sidecar_with_its_block() {
+    use andromeda_runtime::sessions::IndexCode;
+    let dir = tempfile::tempdir().unwrap();
+    let k = start(dir.path()).await;
+    let (id, _) = session(&k, CALLS).await;
+    let calls = block_file(&k, id, 0).parent().unwrap().to_owned();
+    let file = |n: usize| calls.join(format!("{n:06}.idx"));
+    let dirs = k.dirs.clone();
+    let kept = std::fs::read(file(1)).unwrap();
+    assert_eq!(kept.len() % 16, 0);
+    let ids = kept.len() as u64 / 16;
+    k.stop().await;
+    let check = || verified(&dirs);
+    let report = check();
+    assert!(report.intact, "{report:?}");
+    assert_eq!(report.index_mismatches, vec![], "correct sidecars");
+    assert_eq!(report.sidecars_missing, 0);
+
+    let restore = || std::fs::write(file(1), &kept).unwrap();
+    let mut changed = kept.clone();
+    changed[3] ^= 0x01;
+    for (what, bytes, found) in [
+        ("a changed ID", changed, Some(ids)),
+        ("a dropped ID", kept[16..].to_vec(), Some(ids - 1)),
+        ("a truncated file", kept[..kept.len() - 5].to_vec(), None),
+    ] {
+        std::fs::write(file(1), &bytes).unwrap();
+        let report = check();
+        assert!(
+            report.intact && report.broken.is_empty(),
+            "{what}: {report:?}"
+        );
+        assert_eq!(report.index_mismatches.len(), 1, "{what}: {report:?}");
+        let found_one = &report.index_mismatches[0];
+        assert_eq!(found_one.session, id, "{what}");
+        assert_eq!(found_one.code, IndexCode::IndexMismatch, "{what}");
+        assert_eq!(
+            (
+                found_one.sidecar.block,
+                found_one.sidecar.expected,
+                found_one.sidecar.found
+            ),
+            (1, ids, found),
+            "{what}"
+        );
+        // The session, the block and counts: no call ID, no path.
+        let wire = serde_json::to_value(&report.index_mismatches[0]).unwrap();
+        let keys: Vec<&String> = wire.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["block", "code", "expected", "found", "session"]);
+        assert_eq!(wire["code"], "index_mismatch");
+        assert!(!wire.to_string().contains(&dir.path().display().to_string()));
+        restore();
+    }
+
+    // A file for a block past the sealed ones.
+    let sealed = std::fs::read_dir(&calls)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".idx")
+        })
+        .count();
+    std::fs::write(file(sealed + 3), &kept[..16]).unwrap();
+    let report = check();
+    assert!(report.intact, "{report:?}");
+    assert_eq!(report.index_mismatches.len(), 1, "{report:?}");
+    assert_eq!(
+        (
+            report.index_mismatches[0].sidecar.block,
+            report.index_mismatches[0].sidecar.expected,
+            report.index_mismatches[0].sidecar.found
+        ),
+        ((sealed + 3) as u64, 0, Some(1))
+    );
+    std::fs::remove_file(file(sealed + 3)).unwrap();
+
+    // A FIFO there neither hangs the check nor counts as IDs (#454).
+    std::fs::remove_file(file(1)).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(file(1))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let d = dirs.clone();
+    let checking = tokio::task::spawn_blocking(move || verified(&d));
+    let Ok(report) = tokio::time::timeout(std::time::Duration::from_secs(20), checking).await
+    else {
+        // Let the hung open return, then fail.
+        let _ = std::fs::OpenOptions::new().write(true).open(file(1));
+        panic!("a FIFO in calls/ hung the verifier");
+    };
+    let report = report.unwrap();
+    assert_eq!(report.index_mismatches.len(), 1, "{report:?}");
+    assert_eq!(
+        (
+            report.index_mismatches[0].sidecar.block,
+            report.index_mismatches[0].sidecar.found
+        ),
+        (1, None)
+    );
+    std::fs::remove_file(file(1)).unwrap();
+    restore();
+
+    // A missing one is counted, not flagged.
+    std::fs::remove_file(file(2)).unwrap();
+    let report = check();
+    assert!(report.intact, "{report:?}");
+    assert_eq!(report.index_mismatches, vec![]);
+    assert_eq!(report.sidecars_missing, 1);
+
+    // A session with no calls/ at all never had sidecars (closed before the
+    // call index): not counted.
+    std::fs::remove_dir_all(&calls).unwrap();
+    let report = check();
+    assert!(report.intact, "{report:?}");
+    assert_eq!(
+        (report.sidecars_missing, report.index_mismatches.len()),
+        (0, 0)
+    );
+}
+
+/// A session with sealed blocks, stopped: its sidecar directory, the number
+/// of sealed blocks, and its session directories.
+async fn sealed_session(
+    home: &Path,
+) -> (
+    SessionId,
+    PathBuf,
+    usize,
+    andromeda_runtime::sessions::SessionDirs,
+) {
+    let k = start(home).await;
+    let (id, _) = session(&k, CALLS).await;
+    let calls = block_file(&k, id, 0).parent().unwrap().to_owned();
+    let dirs = k.dirs.clone();
+    k.stop().await;
+    let sealed = std::fs::read_dir(&calls)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".idx")
+        })
+        .count();
+    (id, calls, sealed, dirs)
+}
+
+/// #454 review: a block file past the pass is judged only if the log has
+/// not grown since. Between the passes andromedad appends and seals a block
+/// (its file appears): no `index_mismatch`.
+#[tokio::test]
+async fn a_log_that_grew_has_its_extra_block_files_unjudged() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, calls, sealed, dirs) = sealed_session(dir.path()).await;
+    let planted = calls.join(format!("{sealed:06}.idx"));
+    let _alone = VERIFYING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    andromeda_runtime::sessions::on_verify_between_passes(Some(Box::new(move |events: &Path| {
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(events)
+            .unwrap();
+        log.write_all(b"{\"later\":1}\n").unwrap();
+        std::fs::write(&planted, [0_u8; 16]).unwrap();
+    })));
+    let report = dirs.verify_logs(&kernel_ring());
+    andromeda_runtime::sessions::on_verify_between_passes(None);
+    let report = report.unwrap();
+    assert!(report.intact, "{report:?}");
+    assert_eq!(report.index_mismatches, vec![], "the log grew: not judged");
+}
+
+/// #454 review: a session closed during the walk (its directory moved to
+/// `closed/`) has its sidecars checked where they went.
+#[tokio::test]
+async fn a_session_closed_mid_walk_has_its_sidecars_checked_where_it_went() {
+    let dir = tempfile::tempdir().unwrap();
+    let (id, calls, _, dirs) = sealed_session(dir.path()).await;
+    let mut changed = std::fs::read(calls.join("000001.idx")).unwrap();
+    changed[0] ^= 0x01;
+    std::fs::write(calls.join("000001.idx"), &changed).unwrap();
+    let (open, closed) = (dirs.open_dir(id), dirs.closed_dir(id));
+    let _alone = VERIFYING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    andromeda_runtime::sessions::on_verify_between_passes(Some(Box::new(move |_: &Path| {
+        std::fs::create_dir_all(closed.parent().unwrap()).unwrap();
+        std::fs::rename(&open, &closed).unwrap();
+    })));
+    let report = dirs.verify_logs(&kernel_ring());
+    andromeda_runtime::sessions::on_verify_between_passes(None);
+    let report = report.unwrap();
+    assert_eq!(report.index_mismatches.len(), 1, "{report:?}");
+    assert_eq!(report.index_mismatches[0].sidecar.block, 1);
+}
