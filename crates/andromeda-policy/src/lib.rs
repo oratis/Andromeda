@@ -5,6 +5,7 @@ pub mod direction;
 pub mod egress;
 pub mod evaluate;
 mod hosts;
+pub mod mapping;
 mod paths;
 pub mod reason;
 pub mod rules;
@@ -20,14 +21,15 @@ pub use egress::{
 };
 pub use evaluate::{
     ApprovalFacts, ApprovalStatus, BrokerFacts, ChangeFacts, ChangeRows, ChangeRule, Charge,
-    EvalContext, IsolationFacts, ProgramResolver, Verdict, change_rows, evaluate,
+    EvalContext, IsolationFacts, ProgramResolver, RouteRemoval, Verdict, change_rows, evaluate,
     evaluate_model_call,
 };
+pub use mapping::{WardenMapping, warden_mapping};
 pub use reason::ReasonCode;
 pub use rules::{PathVars, RuleError, RuleErrorKind, RuleSet, RuleSource};
 pub use session_confirm::{ConfirmKey, ConfirmOrigin, kept_confirm_rules};
 pub use template::{
     EnvelopeRequest, EnvelopeSpec, GrantAllocation, GrantSpec, ParentFacts, TemplateError,
-    envelope_spec, template_budget,
+    ToolExec, envelope_spec, template_budget,
 };
 pub use v1::{DecisionEffect, EvaluationContext, PolicyDecision, PolicyEngine, PolicySet};

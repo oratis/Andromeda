@@ -17,9 +17,9 @@
 //! - **Withdraw**: the proposing session (the harness names it) or an
 //!   operator.
 //! - **Apply**: `expected_digest`, and the harness's own open session.
-//!   The applier is the kernel's [`ApplierSlot`]: until the production
-//!   applier is put in (T08-7 part 2, Track B), an apply answers 503 and
-//!   the change stays `approved`, untouched.
+//!   The applier is the kernel's [`ApplierSlot`]: boot puts the production
+//!   applier in (`applier.rs`, T08-7 part 2); with [`NotWired`] in its
+//!   place an apply answers 503 and the change stays `approved`, untouched.
 //!
 //! The broker's decisions reach the changes through `ChangeService::sync`:
 //! at start, after every change request that writes (submit, withdraw,
@@ -37,14 +37,18 @@ use andromeda_gateway::SecretStore;
 use andromeda_gateway::registry::{compile_models, models_direction, upstream_hosts};
 use andromeda_harness::change::{
     ChangeError as ProposeError, ChangeRequest, ChannelUrls, ImagePackageManagers, ModelFacts,
-    ModelRegistry, ModelsText, Operation, PolicyRules, Proposal, SecretValues, ServiceManifests,
-    Submitter, TextFile, Validators, preview, propose, validate,
+    ModelRegistry, ModelsText, Operation, PathError, PolicyRules, Proposal, SecretValues,
+    ServiceManifests, Submitter, TextFile, Validation, Validators, WireOp, classify_path, preview,
+    propose, validate,
 };
+use andromeda_harness::change::{DEFAULT_ROUTE_UNKNOWN, REMOVES_DEFAULT_ROUTE};
+use andromeda_harness::store::Domain;
 use andromeda_harness::store::GenerationStore;
 use andromeda_harness::view::Layout;
 use andromeda_harness::{ManifestError, ServiceManifest, ServiceSource, start_order};
 use andromeda_policy::{
-    ChangeFacts, ChangeRule, PathVars, RuleSet, RuleSource, change_rows, rules_direction,
+    ChangeFacts, ChangeRule, PathVars, RouteRemoval, RuleSet, RuleSource, change_rows,
+    rules_direction,
 };
 use andromeda_runtime::sessions::{KernelContext, SessionError, SessionService, SessionView};
 use axum::Extension;
@@ -61,6 +65,7 @@ use serde_json::{Value, json};
 use crate::changes::{
     APPLY_NOT_WIRED, Activated, Applier, ApplyFailure, ApprovedChange, Caller, ChangeError,
     ChangeJudge, ChangeRecord, ChangeService, ChangeState, Effect, Judgement, Reason, Recovered,
+    Refusal,
 };
 use crate::endpoints::error;
 use crate::kernel::BootContext;
@@ -90,11 +95,133 @@ pub const MAX_LIST: usize = 500;
 /// - the kernel's own change (a drift revert, `system`) is the table as a
 ///   tainted proposer.
 ///
+/// Whatever the proposer, each exposed command tool the proposal puts gets
+/// a `tool_program_exposed` reason ([`tool_program_reasons`]): an approval
+/// detail, not a change of the effect.
+///
 /// A change on another base than the context's generation is denied
 /// `generation_conflict`, as `evaluate` does for a session.
 pub struct KernelJudge {
     pub sessions: SessionService,
     pub context: Arc<BootContext>,
+    /// Where a proposal's staged content is read from, and the layout its
+    /// tool paths resolve in.
+    pub store: GenerationStore,
+    pub layout: Layout,
+}
+
+/// The reason code of [`tool_program_reasons`], registered in T02 §4.8
+/// (`ReasonCode::ToolProgramExposed`, an approval detail).
+pub const TOOL_PROGRAM_EXPOSED: &str = andromeda_policy::ReasonCode::ToolProgramExposed.as_str();
+
+/// The scope of a tool's hosts, as the person approving must read it
+/// (#402 review): per-tool host scoping is cooperative against other code
+/// running in the same account, a v0.2.0 residual (T06 §4.9.3). Added to a
+/// tool's `tool_program_exposed` message when its `requires.network` is not
+/// empty; a tool change never carries `adds_egress` as a reason (every
+/// `tools/` path is executable content, row 7), so this is its only text.
+pub const SHARED_ACCOUNT_HOSTS: &str =
+    "other code running in the session's account may also be able to reach these hosts";
+
+/// T02 §4.5's approval detail (#386): one reason per tool whose files the
+/// proposal puts anything under (`tools/<name>/…`) when the resulting tool
+/// (the base generation's, with the proposal's `tool.toml` if it puts one)
+/// is an exposed command tool (`expose_to_harness = true`, `entry.type =
+/// "command"`), naming the exact program harness sessions will be able to
+/// run: the path its envelope grant names, resolved the same way
+/// (`tool_exec::exposed_program`). Nothing for a tool the proposal
+/// deletes, one not exposed, or `mcp_*`.
+///
+/// # Errors
+/// A manifest that cannot be read or parsed (ADR 0007: the detail is not
+/// left out silently; the judgement fails, `policy_unavailable`).
+pub fn tool_program_reasons(
+    store: &GenerationStore,
+    layout: &Layout,
+    proposal: &Proposal,
+) -> Result<Vec<Reason>, String> {
+    use andromeda_harness::ToolManifest;
+    use andromeda_harness::change::Operation;
+    use andromeda_harness::tool_exec::{exposed_program, generation_tool};
+    let tool_of = |path: &str| -> Option<String> {
+        let rest = path.strip_prefix("tools/")?;
+        let (name, _) = rest.split_once('/')?;
+        (!name.is_empty()).then(|| name.to_owned())
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let mut manifests = std::collections::BTreeMap::new();
+    let mut deleted = std::collections::BTreeSet::new();
+    for op in &proposal.operations {
+        match op {
+            Operation::Put {
+                domain: Domain::Andromeda,
+                path,
+                sha256,
+                ..
+            } => {
+                let Some(name) = tool_of(path) else { continue };
+                if path == &format!("tools/{name}/tool.toml") {
+                    manifests.insert(name.clone(), sha256.clone());
+                }
+                names.insert(name);
+            }
+            Operation::Delete {
+                domain: Domain::Andromeda,
+                path,
+            } => {
+                if let Some(name) = path
+                    .strip_prefix("tools/")
+                    .map(|rest| rest.strip_suffix("/tool.toml").unwrap_or(rest))
+                    .filter(|n| !n.is_empty() && !n.contains('/'))
+                {
+                    deleted.insert(name.to_owned());
+                }
+            }
+            Operation::Put { .. } | Operation::Delete { .. } => {}
+        }
+    }
+    let mut reasons = Vec::new();
+    for name in names.difference(&deleted) {
+        let tool = match manifests.get(name) {
+            Some(sha256) => {
+                let bytes = store
+                    .objects()
+                    .get(sha256)
+                    .map_err(|e| format!("tools/{name}/tool.toml: {e}"))?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| format!("tools/{name}/tool.toml: {e}"))?;
+                Some(ToolManifest::parse(name, text).map_err(|e| e.to_string())?)
+            }
+            None => {
+                generation_tool(store, layout, proposal.base_generation, name).map_err(|e| {
+                    format!(
+                        "tools/{name}/tool.toml in generation {}: {e}",
+                        proposal.base_generation
+                    )
+                })?
+            }
+        };
+        let Some(tool) = tool else { continue };
+        let Some(program) = exposed_program(layout, name, &tool) else {
+            continue;
+        };
+        let program = program
+            .to_str()
+            .ok_or_else(|| format!("tools/{name}: the program path is not UTF-8"))?;
+        let base = format!(
+            "harness sessions will be able to run {program} (a generation tool, T02 §4.5), even where the session's Exec template restricts programs"
+        );
+        let message = if tool.requires.network.is_empty() {
+            base
+        } else {
+            format!(
+                "{base}; its runs reach {} (requires.network), and {SHARED_ACCOUNT_HOSTS}",
+                tool.requires.network.join(", ")
+            )
+        };
+        reasons.push(reason(TOOL_PROGRAM_EXPOSED, message));
+    }
+    Ok(reasons)
 }
 
 impl std::fmt::Debug for KernelJudge {
@@ -120,13 +247,49 @@ fn deny(code: &str, message: impl Into<String>) -> Judgement {
 }
 
 /// The table's answer as a judgement: a confirmation of `never` allows.
+/// The kernel's own change goes to a person: an allow becomes a question.
+fn kernel_asks(mut judged: Judgement) -> Judgement {
+    if judged.effect == Effect::Allow {
+        judged.effect = Effect::Ask;
+        judged.reasons.push(reason(
+            "kernel_change_asks",
+            "content the kernel found outside the pipeline: a person decides (T08 §4.9)",
+        ));
+    }
+    judged
+}
+
+/// What V5 found about the base generation's default (`chat`) model route
+/// (release item 46), from the report the change passed: removed when it
+/// warned [`REMOVES_DEFAULT_ROUTE`]; unknown when it warned
+/// [`DEFAULT_ROUTE_UNKNOWN`] (the base's model files do not compile), or the
+/// report did not pass, so V5 may not have run (ADR 0007: never taken as
+/// "no"); otherwise kept.
+fn route_removal(validation: &Validation) -> RouteRemoval {
+    let warned = |code: &str| validation.findings.iter().any(|f| f.code == code);
+    if warned(REMOVES_DEFAULT_ROUTE) {
+        RouteRemoval::Yes
+    } else if !validation.ok || warned(DEFAULT_ROUTE_UNKNOWN) {
+        RouteRemoval::Unknown
+    } else {
+        RouteRemoval::No
+    }
+}
+
 fn by_table(
     proposal: &Proposal,
+    removes_default_route: RouteRemoval,
     principal: Principal,
     separation: PrincipalSeparation,
     tainted: bool,
 ) -> Judgement {
-    let rows = change_rows(&proposal.classification, principal, separation, tainted);
+    let rows = change_rows(
+        &proposal.classification,
+        removes_default_route,
+        principal,
+        separation,
+        tainted,
+    );
     let effect = match rows.rule {
         ChangeRule::Deny => Effect::Deny,
         ChangeRule::Allow | ChangeRule::Confirm(andromeda_core::ConfirmationPolicy::Never) => {
@@ -151,14 +314,45 @@ impl ChangeJudge for KernelJudge {
         &'a self,
         change: ChangeId,
         proposal: &'a Proposal,
+        validation: &'a Validation,
     ) -> PortFuture<'a, Result<Judgement, String>> {
         Box::pin(async move {
+            let mut judgement = self
+                .judged(change, proposal, route_removal(validation))
+                .await?;
+            // A detail for the person approving: a denied change has no
+            // one to approve it, and its own code stays its result.
+            if judgement.effect == Effect::Deny {
+                return Ok(judgement);
+            }
+            let (store, layout, staged) =
+                (self.store.clone(), self.layout.clone(), proposal.clone());
+            let exposed =
+                tokio::task::spawn_blocking(move || tool_program_reasons(&store, &layout, &staged))
+                    .await
+                    .map_err(|e| format!("reading the proposal's tools: {e}"))??;
+            judgement.reasons.extend(exposed);
+            Ok(judgement)
+        })
+    }
+}
+
+impl KernelJudge {
+    /// The judgement by the proposer, before the approval details.
+    async fn judged(
+        &self,
+        change: ChangeId,
+        proposal: &Proposal,
+        removes_default_route: RouteRemoval,
+    ) -> Result<Judgement, String> {
+        {
             let snapshot = self.context.snapshot();
             let facts = ChangeFacts {
                 id: change,
                 content_digest: proposal.digest.as_str(),
                 base_generation: proposal.base_generation,
                 classification: &proposal.classification,
+                removes_default_route,
             };
             let separation = snapshot.posture.principal_separation;
             match proposal.proposer {
@@ -208,14 +402,31 @@ impl ChangeJudge for KernelJudge {
                         ));
                     }
                     Ok(if proposer == Submitter::Operator {
-                        by_table(proposal, Principal::Operator, separation, false)
+                        by_table(
+                            proposal,
+                            removes_default_route,
+                            Principal::Operator,
+                            separation,
+                            false,
+                        )
                     } else {
-                        // The kernel's own change counts as tainted (T02 §4.10).
-                        by_table(proposal, Principal::Kernel, separation, true)
+                        // The kernel's own change counts as tainted (T02
+                        // §4.10), and it is content found outside the
+                        // pipeline (a drift revert, T08 §4.9): a person
+                        // decides, even where T02's table would let a
+                        // tainted Ring 2 change through unasked (#372
+                        // review). A denial stays a denial.
+                        kernel_asks(by_table(
+                            proposal,
+                            removes_default_route,
+                            Principal::Kernel,
+                            separation,
+                            true,
+                        ))
                     })
                 }
             }
-        })
+        }
     }
 }
 
@@ -283,6 +494,10 @@ impl Applier for ApplierSlot {
         self.current().wired()
     }
 
+    fn unwired_part(&self, proposal: &Proposal) -> Option<&'static str> {
+        self.current().unwired_part(proposal)
+    }
+
     fn apply<'a>(
         &'a self,
         change: &'a ApprovedChange,
@@ -290,6 +505,16 @@ impl Applier for ApplierSlot {
     ) -> PortFuture<'a, Result<Activated, ApplyFailure>> {
         let applier = self.current();
         Box::pin(async move { applier.apply(change, now).await })
+    }
+
+    fn roll_back(
+        &self,
+        to: andromeda_core::GenerationId,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> PortFuture<'_, Result<Activated, ApplyFailure>> {
+        let applier = self.current();
+        Box::pin(async move { applier.roll_back(to, by, now).await })
     }
 }
 
@@ -321,14 +546,26 @@ impl std::fmt::Debug for KernelChecks {
     }
 }
 
+/// What the executor can run for packages now, as the package step
+/// (`ExecPackages`) sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageChannels {
+    /// T06's `privileged_executor()`.
+    pub privileged_executor: bool,
+    /// The egress proxy runs ([`crate::executor::egress_proxy`]).
+    pub egress_proxy: bool,
+}
+
 /// The directories of the `package-install` profile's `PATH`.
 const PACKAGE_PATH: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
 
 impl KernelChecks {
     /// From the install: the built-in providers and rules, the path
-    /// variables, the price table, and the package managers the image has.
-    /// apt runs at the next start until T06's `privileged_executor()` is
-    /// wired here (the posture, step 7): V11 says so on the change.
+    /// variables, the price table, and the package managers the image has
+    /// with what the executor can run now (`channels`): apt now only with
+    /// the root executor and the egress proxy (else at the next start, and
+    /// V11 says so on the change); npm, pip and cargo installs only with
+    /// the proxy (else refused at proposal).
     ///
     /// # Errors
     /// A built-in file cannot be read.
@@ -336,6 +573,7 @@ impl KernelChecks {
         paths: &Paths,
         secrets: Arc<SecretStore>,
         pricing: bool,
+        channels: PackageChannels,
     ) -> Result<Self, String> {
         let read = |path: std::path::PathBuf| {
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
@@ -357,7 +595,11 @@ impl KernelChecks {
                     .collect(),
             },
             pricing,
-            packages: ImagePackageManagers::probe(false, &dirs),
+            packages: ImagePackageManagers::probe(
+                channels.privileged_executor && channels.egress_proxy,
+                channels.egress_proxy,
+                &dirs,
+            ),
             lisa: crate::start::lisa_manifest(paths).ok(),
         })
     }
@@ -387,9 +629,9 @@ fn origin_host(origin: &str) -> &str {
 }
 
 /// T05's registry: V5, V9, V10 (`compile_models`), V12 (`models_direction`).
-struct Models<'a> {
-    builtin: &'a str,
-    secrets: &'a SecretStore,
+pub(crate) struct Models<'a> {
+    pub(crate) builtin: &'a str,
+    pub(crate) secrets: &'a SecretStore,
 }
 
 impl Models<'_> {
@@ -432,6 +674,7 @@ impl ModelRegistry for Models<'_> {
             hosts,
             secrets,
             warnings: findings.into_iter().map(|f| (f.code, f.message)).collect(),
+            default_route: models.routes().strong().is_some(),
         })
     }
 
@@ -544,11 +787,23 @@ pub struct ChangesState {
     /// burst that all passed `admit` would stage its content and then be
     /// refused for the full queue, with no record to count it by.
     pub(crate) staging: Arc<tokio::sync::Mutex<()>>,
+    /// The broker's [`crate::approvals::ChangeFollower`], which it holds
+    /// only weakly: kept alive with the routes.
+    pub(crate) _follower: Arc<dyn crate::approvals::ChangeFollower>,
 }
 
 impl std::fmt::Debug for ChangesState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChangesState").finish_non_exhaustive()
+    }
+}
+
+impl ChangesState {
+    /// The staging lock, held from `admit` to the record (tests hold it to
+    /// show who waits for it and who does not).
+    #[must_use]
+    pub fn staging(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.staging)
     }
 }
 
@@ -587,6 +842,7 @@ fn change_error(e: &ChangeError) -> Response {
         ChangeError::Apply { code: reason, .. } if reason != code => {
             Some(json!({"reason": reason}))
         }
+        ChangeError::PartNotWired(part) => Some(json!({"reason": APPLY_NOT_WIRED, "part": part})),
         _ => None,
     };
     error(
@@ -732,7 +988,10 @@ fn blocking_failed(e: &tokio::task::JoinError) -> Response {
 }
 
 /// `POST /v2/changes` (T08 §4.5): 201 with the change in its state after
-/// T02 (`rejected`, `approved` or `awaiting_approval`).
+/// T02 (`rejected`, `approved` or `awaiting_approval`). A body that does not
+/// parse is answered 400 and not audited (there is no proposal to
+/// describe); every refusal of a parsed one is audited first
+/// (`change.refused`, release item 53).
 pub async fn submit(
     State(s): State<ChangesState>,
     Extension(peer): Extension<Peer>,
@@ -745,7 +1004,21 @@ pub async fn submit(
     let submitter = match caller_of(&s, peer, request.session).await {
         Ok(Caller::Harness(_)) => Submitter::Harness,
         Ok(Caller::Operator) => Submitter::Operator,
-        Err(refused) => return refused,
+        Err(refused) => {
+            // Refused for who sends it: the session it names is not its own
+            // (so not recorded as the record's session), or it named none.
+            let proposer = match peer.principal {
+                Principal::Harness => Submitter::Harness,
+                Principal::Operator => Submitter::Operator,
+                _ => return refused,
+            };
+            let asked = Asked::of(&request, None);
+            let code = caller_refusal_code(peer.principal, request.session);
+            return match audit_refusal(&s, &asked, proposer, code, None).await {
+                Ok(()) => refused,
+                Err(e) => change_error(&e),
+            };
+        }
     };
     // From admit to record in a task of its own, holding the staging lock
     // (#347 re-review): a request dropped mid-way (the client went away,
@@ -758,13 +1031,34 @@ pub async fn submit(
     task.await.unwrap_or_else(|e| blocking_failed(&e))
 }
 
-/// [`submit`] from `admit` on, under the staging lock: before T08-5 stages
-/// anything, `admit` (T08 §4.14: no room, nothing written); the lock is
-/// held until the change is recorded, so what `admit` let in is counted
-/// before the next is asked.
-async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) -> Response {
+/// What staging a change came to ([`stage`]).
+pub(crate) enum Staged {
+    Recorded(Box<ChangeRecord>),
+    /// `admit` or `ChangeService::submit` refused it (the pending cap, …).
+    Refused(ChangeError),
+    /// T08-5, T08-6 or T08-12 refused or failed.
+    Invalid(ProposeError),
+    Failed(tokio::task::JoinError),
+}
+
+/// From `admit` to the record, under the staging lock the caller holds:
+/// before T08-5 stages anything, `admit` (T08 §4.14: no room, nothing
+/// written); the lock is held until the change is recorded, so what
+/// `admit` let in is counted before the next is asked. Used by
+/// [`submit`] and by the drift scan's proposals (`drift::ChangeProposals`,
+/// T08 §4.9).
+pub(crate) async fn stage(
+    s: &ChangesState,
+    request: ChangeRequest,
+    submitter: Submitter,
+) -> Staged {
+    // The harness's session was checked to be its own open one (`caller_of`).
+    let asked = Asked::of(
+        &request,
+        request.session.filter(|_| submitter == Submitter::Harness),
+    );
     if let Err(e) = s.service.admit(submitter, Utc::now()) {
-        return change_error(&e);
+        return refused_staged(s, &asked, submitter, e).await;
     }
     let (store, layout, checks) = (s.store.clone(), s.layout.clone(), Arc::clone(&s.checks));
     let made = tokio::task::spawn_blocking(move || {
@@ -797,8 +1091,16 @@ async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) 
     .await;
     let (proposal, validation, preview) = match made {
         Ok(Ok(made)) => made,
-        Ok(Err(e)) => return propose_error(&e),
-        Err(e) => return blocking_failed(&e),
+        // A failure of the kernel's own (500) is not a refusal.
+        Ok(Err(e)) if e.code() == "internal" => return Staged::Invalid(e),
+        Ok(Err(e)) => {
+            let first = refused_op(&asked, &e);
+            return match audit_refusal(s, &asked, submitter, e.code(), first).await {
+                Ok(()) => Staged::Invalid(e),
+                Err(unavailable) => Staged::Refused(unavailable),
+            };
+        }
+        Err(e) => return Staged::Failed(e),
     };
     let recorded = s
         .service
@@ -806,12 +1108,155 @@ async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) 
         .await;
     synced(s).await;
     match recorded {
-        Ok(rec) => (
+        Ok(rec) => Staged::Recorded(Box::new(rec)),
+        Err(e) => refused_staged(s, &asked, submitter, e).await,
+    }
+}
+
+/// What a `change.refused` record takes from a parsed request (release
+/// item 53): the session it was proposed in, when it is the harness's own,
+/// and every path it names, `<domain>:<path>`, in order. No content.
+struct Asked {
+    session: Option<SessionId>,
+    /// Every operation's domain and path, in the request's order.
+    ops: Vec<(Domain, String)>,
+    /// A refused `rollback_to`'s target: the record's `generation`.
+    rollback_to: Option<andromeda_core::GenerationId>,
+}
+
+impl Asked {
+    fn of(request: &ChangeRequest, session: Option<SessionId>) -> Self {
+        let ops = request
+            .operations
+            .iter()
+            .flatten()
+            .map(|op| match op {
+                WireOp::Put { domain, path, .. } | WireOp::Delete { domain, path } => {
+                    (*domain, path.clone())
+                }
+            })
+            .collect();
+        Self {
+            session,
+            ops,
+            rollback_to: request.rollback_to,
+        }
+    }
+
+    /// The paths as listed, `<domain>:<path>`, the one at `first` first.
+    fn paths(&self, first: Option<usize>) -> Vec<String> {
+        let name = |(domain, path): &(Domain, String)| {
+            let domain = serde_json::to_value(domain)
+                .ok()
+                .and_then(|d| d.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("{domain}:{path}")
+        };
+        let mut paths: Vec<String> = self.ops.iter().map(name).collect();
+        if let Some(i) = first.filter(|i| *i < paths.len()) {
+            let named = paths.remove(i);
+            paths.insert(0, named);
+        }
+        paths
+    }
+}
+
+/// Which operation a T08-5 path refusal is for: the first, in the
+/// request's order, whose domain and path classify to that same refusal
+/// (`propose` classifies them in that order and stops at the first), so a
+/// path that two domains share is never taken for the other's.
+fn refused_op(asked: &Asked, e: &ProposeError) -> Option<usize> {
+    let ProposeError::Path(
+        refusal @ (PathError::Ring0(named)
+        | PathError::Unmapped(named)
+        | PathError::Untracked(named)
+        | PathError::Denied(named, _)),
+    ) = e
+    else {
+        return None;
+    };
+    asked.ops.iter().position(|(domain, path)| {
+        path == named
+            && classify_path(*domain, path).is_err_and(|found| found.code() == refusal.code())
+    })
+}
+
+/// The code [`caller_of`] refused a change request with.
+fn caller_refusal_code(principal: Principal, session: Option<SessionId>) -> &'static str {
+    match (principal, session) {
+        // Not one of its own open sessions.
+        (Principal::Harness, Some(_)) => "forbidden",
+        (Principal::Harness | Principal::Operator, _) => "bad_request",
+        _ => "forbidden",
+    }
+}
+
+/// [`Staged::Refused`] for a refusal of the change service (`admit`'s
+/// limits, `submit`'s), audited first when it is a refusal (4xx); a
+/// failure of storage or of the kernel's own inputs is not.
+async fn refused_staged(
+    s: &ChangesState,
+    asked: &Asked,
+    submitter: Submitter,
+    e: ChangeError,
+) -> Staged {
+    let (status, code) = e.wire();
+    if status >= 500 {
+        return Staged::Refused(e);
+    }
+    match audit_refusal(s, asked, submitter, code, None).await {
+        Ok(()) => Staged::Refused(e),
+        Err(unavailable) => Staged::Refused(unavailable),
+    }
+}
+
+/// Release item 53: the one `change.refused` record of a refused request,
+/// synced, before the refusal is answered. `Err` (the audit log refused
+/// it) is answered instead: 503.
+async fn audit_refusal(
+    s: &ChangesState,
+    asked: &Asked,
+    proposer: Submitter,
+    code: &str,
+    first: Option<usize>,
+) -> Result<(), ChangeError> {
+    let tainted = match (proposer, asked.session) {
+        (Submitter::Harness, Some(id)) => match s.sessions.get(Principal::Kernel, id, 0).await {
+            Ok(SessionView::Full(view)) => {
+                Some(!view.taint.sources.is_empty() || view.taint.dropped > 0)
+            }
+            _ => None,
+        },
+        (Submitter::Harness, None) => None,
+        (Submitter::Operator, _) => Some(false),
+        // The kernel's own change counts as tainted (T02 §4.10), as
+        // `KernelJudge` judges it.
+        (Submitter::System, _) => Some(true),
+    };
+    s.service
+        .refused(&Refusal {
+            proposer,
+            session: asked.session,
+            tainted,
+            code: code.to_owned(),
+            ring: (code == "ring0_immutable").then_some(andromeda_core::Ring::Ring0),
+            paths: asked.paths(first),
+            rollback_to: asked.rollback_to,
+        })
+        .await
+}
+
+/// [`submit`]'s answer for what [`stage`] came to.
+async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) -> Response {
+    match stage(s, request, submitter).await {
+        Staged::Recorded(rec) => (
             StatusCode::CREATED,
             Json(json!({"change": change_view(&rec)})),
         )
             .into_response(),
-        Err(e) => change_error(&e),
+        Staged::Refused(e) => change_error(&e),
+        Staged::Invalid(e) => propose_error(&e),
+        Staged::Failed(e) => blocking_failed(&e),
     }
 }
 
@@ -1044,6 +1489,11 @@ pub(crate) fn stuck_outcome(store: &GenerationStore, change: ChangeId) -> Option
 /// once step 8 had acknowledged the journals (this start's own list does
 /// not survive that). `outcome_of` answers `None` when it cannot tell: the
 /// change stays for the next start.
+///
+/// Also every `applied` change marked `verified: false` whose generation
+/// the store says was rolled back (step 8's `failed_current`): it becomes
+/// `rolled_back`, even when this start's own list was lost to a crash
+/// after step 8. Any other answer leaves it applied.
 pub async fn settle_stuck(
     service: &ChangeService,
     outcome_of: impl Fn(ChangeId) -> Option<Recovered>,
@@ -1053,9 +1503,23 @@ pub async fn settle_stuck(
         .list(Some(ChangeState::Applying))
         .into_iter()
         .chain(service.list(Some(ChangeState::Verifying)));
-    let outcomes = stuck
+    let mut outcomes: Vec<_> = stuck
         .filter_map(|rec| outcome_of(rec.id).map(|outcome| (rec.id, outcome)))
         .collect();
+    let unverified = service
+        .list(Some(ChangeState::Applied))
+        .into_iter()
+        .filter(|rec| {
+            rec.result
+                .as_ref()
+                .and_then(|r| r.get("verified"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+        });
+    outcomes.extend(unverified.filter_map(|rec| match outcome_of(rec.id) {
+        Some(rolled @ Recovered::RolledBack { .. }) => Some((rec.id, rolled)),
+        _ => None,
+    }));
     settle_recovered(service, outcomes, now).await;
 }
 

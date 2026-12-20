@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use andromeda_core::Paths;
-use andromeda_gateway::registry::{CompiledModels, compile_models};
+use andromeda_gateway::registry::{CompiledModels, Finding, compile_models};
 use andromeda_gateway::secrets::api::{self, ApiError, AuditRecord};
 use andromeda_gateway::secrets::{FileBackend, SecretStore};
 use andromeda_gateway::{BackendKind, SecretsConfig, TokenStore, TokensLoad};
@@ -34,7 +34,9 @@ use crate::startup::{StartupFailure, Step};
 #[derive(Clone)]
 pub struct SecretsState {
     pub store: Arc<SecretStore>,
-    pub models: Arc<CompiledModels>,
+    /// The model gateway: which providers name a key is read from the
+    /// registry it serves now, a reloaded generation's included (T05-14).
+    pub gateway: Arc<andromeda_gateway::proxy::Gateway>,
     pub audit: AuditLog,
 }
 
@@ -99,7 +101,7 @@ pub fn open(
     config: &DeploymentConfig,
     now: chrono::DateTime<Utc>,
     layer: &ModelLayer<'_>,
-) -> Result<(SecretStore, CompiledModels, TokenStore), StartupFailure> {
+) -> Result<(SecretStore, CompiledModels, Vec<Finding>, TokenStore), StartupFailure> {
     settings(config)?;
     let root = paths.secrets_dir();
     let unavailable = |e: &dyn std::fmt::Display| {
@@ -153,7 +155,7 @@ pub fn open(
     for finding in &findings {
         tracing::warn!(?finding, "model routes");
     }
-    Ok((store, models, tokens))
+    Ok((store, models, findings, tokens))
 }
 
 /// Where the import's `secret.set` records go: the kernel's audit log, or a
@@ -253,12 +255,12 @@ pub async fn import(
     Ok(())
 }
 
-fn api_error(error: &ApiError) -> Response {
+pub(crate) fn api_error(error: &ApiError) -> Response {
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(error.body())).into_response()
 }
 
-fn reply(status: u16, body: Value) -> Response {
+pub(crate) fn reply(status: u16, body: Value) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     (status, Json(body)).into_response()
 }
@@ -286,7 +288,8 @@ fn audit_with(
 
 /// `GET /v2/secrets`.
 pub async fn list(State(s): State<SecretsState>) -> Response {
-    let view = api::list(&s.store, s.models.providers());
+    let models = s.gateway.models();
+    let view = api::list(&s.store, models.providers());
     Json(view).into_response()
 }
 
@@ -299,9 +302,10 @@ pub async fn put(
 ) -> Response {
     let body = Zeroizing::new(body.to_vec());
     let done = tokio::task::spawn_blocking(move || {
+        let models = s.gateway.models();
         api::put(
             &s.store,
-            s.models.providers(),
+            models.providers(),
             &name,
             &body,
             caller.principal,
@@ -325,9 +329,10 @@ pub async fn delete(
     Path(name): Path<String>,
 ) -> Response {
     let done = tokio::task::spawn_blocking(move || {
+        let models = s.gateway.models();
         api::delete(
             &s.store,
-            s.models.providers(),
+            models.providers(),
             &name,
             caller.principal,
             |record| audit_with(&s.audit, caller.principal, record),
@@ -342,7 +347,7 @@ pub async fn delete(
     }
 }
 
-fn internal() -> ApiError {
+pub(crate) fn internal() -> ApiError {
     ApiError {
         status: 500,
         code: "internal_error",

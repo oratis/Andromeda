@@ -34,13 +34,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use andromeda_core::{Budget, Paths, Principal, SessionId, Usage};
+use andromeda_core::{Budget, GenerationId, HostPattern, Paths, Principal, SessionId, Usage};
 use andromeda_executor::egress::{
-    CredentialTable, Decision, EgressGrant, EgressPolicy, EgressProxy, Holder, Route, route,
+    CredentialKind, CredentialTable, Decision, EgressGrant, EgressPolicy, EgressProxy, Holder,
+    Route, route,
 };
 use andromeda_gateway::audit::{
     AuditEntry, AuditError, AuditFuture, AuditPipe, GatewayAudit, clip,
@@ -49,17 +50,23 @@ use andromeda_gateway::meter::{
     Attribution, Budgets, LedgerError, LedgerFuture, LedgerKey, Metering, ModelUsageRecord,
     UsageBy, UsageLedger, UsageQuery, UsageRow,
 };
+use andromeda_gateway::probe::{ProbeResult, Prober};
 use andromeda_gateway::proxy::{ConnectionSlot, Forward, Gateway, GatewayParts, Handoff};
-use andromeda_gateway::registry::{CompiledModels, LisaModelEnv};
+use andromeda_gateway::registry::{CompiledModels, Finding, LisaModelEnv};
+use andromeda_gateway::secrets::api::{ApiError, Reply};
 use andromeda_gateway::upstream::{
     Client, Roots, StopSwitch, SystemResolver, TappedForward, Upstream,
 };
 use andromeda_gateway::{GatewayConfig, GatewayDeploy, SecretStore, TokenLabel, TokenStore};
 use andromeda_harness::manifest::harness::{BudgetWindow, HarnessToml};
-use andromeda_policy::{EgressDecision, RuleSet, decide_egress, denied_address};
+use andromeda_policy::{
+    EgressDecision, RuleSet, decide_egress, denied_address, generation_egress_hosts,
+    harness_egress_hosts,
+};
+use andromeda_runtime::sessions::{ContextSnapshot, KernelContext};
 use andromeda_runtime::usage::{self, Reservation, Source};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability, UsageStore};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -297,6 +304,7 @@ impl UsageLedger for KernelLedger {
             provider: Some(record.provider),
             model: record.model,
             usage: record.usage,
+            unpriced: record.unpriced,
         };
         let at = record.at;
         Box::pin(async move {
@@ -328,10 +336,24 @@ impl UsageLedger for KernelLedger {
     fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
         usage_rows(&self.0, query)
     }
+
+    /// T03's hourly buckets have no session (v0.2.0).
+    fn records_sessions(&self) -> bool {
+        false
+    }
 }
 
 /// The longest window `usage_rows` walks, day by day.
 pub const MAX_USAGE_DAYS: i64 = 400;
+
+/// Why `usage_rows` refuses a question by session: v0.2.0 does not record
+/// per-session usage history (T03's buckets have no session; recording it
+/// is a v0.2.x item). `KernelLedger::records_sessions` says so, so
+/// `GET /v2/usage` answers such a question 400
+/// `per_session_usage_not_recorded` before it asks (coordinator,
+/// 2026-12-14; ADR 0007); this refusal stays as the ledger's own guard.
+const PER_SESSION_NOT_RECORDED: &str =
+    "per-session usage is not recorded in this version (the ledger keeps hourly totals only)";
 
 /// `GET /v2/usage`'s rows from T03's hourly buckets (T05 §4.8.4): model
 /// requests whose hour starts in `since..until`. The buckets hold `Usage`
@@ -339,9 +361,7 @@ pub const MAX_USAGE_DAYS: i64 = 400;
 /// `None`. They have no session: by session is not answered from them.
 fn usage_rows(store: &UsageStore, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
     if query.by == UsageBy::Session || query.session.is_some() {
-        return Err(LedgerError(
-            "usage by session is not kept by the hour (T03 §4.5)".into(),
-        ));
+        return Err(LedgerError(PER_SESSION_NOT_RECORDED.into()));
     }
     let mut rows: BTreeMap<BTreeMap<String, String>, UsageRow> = BTreeMap::new();
     let last = query.until.date_naive();
@@ -352,7 +372,9 @@ fn usage_rows(store: &UsageStore, query: &UsageQuery) -> Result<Vec<UsageRow>, L
         )));
     }
     while day <= last {
-        for (key, used) in store.day(day).hours {
+        let totals = store.day(day);
+        for (key, used) in totals.hours {
+            let unpriced = totals.unpriced.get(&key).copied().unwrap_or(0);
             let Some(start) = day.and_hms_opt(u32::from(key.hour), 0, 0) else {
                 continue;
             };
@@ -374,8 +396,11 @@ fn usage_rows(store: &UsageStore, query: &UsageQuery) -> Result<Vec<UsageRow>, L
             };
             let row = rows.entry(group.clone()).or_insert_with(|| UsageRow {
                 key: group,
+                // T03's hourly buckets count it.
+                unpriced_requests: Some(0),
                 ..UsageRow::default()
             });
+            row.unpriced_requests = row.unpriced_requests.map(|n| n.saturating_add(unpriced));
             row.requests = row.requests.saturating_add(used.requests);
             row.tokens_in = row.tokens_in.saturating_add(used.tokens_in);
             row.tokens_out = row.tokens_out.saturating_add(used.tokens_out);
@@ -414,34 +439,204 @@ impl GatewayAudit for KernelAudit {
 }
 
 /// T02's answer for one proxied connection (T06 §4.9.3): `deny_host` of
-/// Ring 0 and Ring 1, then the credential's grant.
-pub struct RulesEgress(pub Arc<RuleSet>);
+/// Ring 0 and Ring 1, then the credential's grant. The rules are the ones
+/// in force in the kernel context at each connection, so a reload's new
+/// `deny_host` holds for the next connection (T04-11, #340 review): a copy
+/// taken at step 10 would let a tightening go silently unenforced.
+pub struct RulesEgress {
+    context: Arc<dyn KernelContext>,
+    harness: Option<HarnessEgress>,
+}
 
-/// The rule a `Live` grant is refused by until step 7 brings what decides
-/// it (the generation's manifests, the posture, the live envelopes).
+impl RulesEgress {
+    /// Without LISA's list: a `harness-*` `Live` grant is refused
+    /// ([`LIVE_GRANT_PENDING`]).
+    #[must_use]
+    pub fn new(context: Arc<dyn KernelContext>) -> Self {
+        Self {
+            context,
+            harness: None,
+        }
+    }
+
+    /// With what LISA's `harness-*` `Live` list is built from.
+    #[must_use]
+    pub fn with_harness(mut self, harness: HarnessEgress) -> Self {
+        self.harness = Some(harness);
+        self
+    }
+
+    fn rules(&self) -> Arc<RuleSet> {
+        Arc::clone(&self.context.snapshot().rules)
+    }
+}
+
+/// The `Approval` `Network` grants of the live harness envelopes (T03
+/// `SessionService::approved_network`, #401), the second half of LISA's
+/// `harness-*` list.
+pub trait ApprovedNetwork: Send + Sync {
+    fn approved_network(&self, now: DateTime<Utc>) -> Arc<[(HostPattern, Option<u16>)]>;
+}
+
+/// None yet: until #401's session-service read is wired, LISA's list is
+/// the generation's part alone.
+pub struct NoApproved;
+
+impl ApprovedNetwork for NoApproved {
+    fn approved_network(&self, _: DateTime<Utc>) -> Arc<[(HostPattern, Option<u16>)]> {
+        Arc::from(Vec::new())
+    }
+}
+
+/// What LISA's `harness-*` `Live` list is built from (T06 §4.9.3): T02's
+/// `harness_egress_hosts` over the current generation's manifest hosts
+/// (T08 V9 `generation_hosts`: provider upstreams, channels, tools'
+/// `requires.network`, HTTP MCP servers; read once per generation) and the
+/// posture, plus the live harness envelopes' approved `Network` grants.
+pub struct HarnessEgress {
+    paths: Paths,
+    secrets: Arc<SecretStore>,
+    approved: Arc<dyn ApprovedNetwork>,
+    manifest: Mutex<Option<(GenerationId, Arc<Vec<HostPattern>>)>>,
+}
+
+impl HarnessEgress {
+    #[must_use]
+    pub fn new(
+        paths: Paths,
+        secrets: Arc<SecretStore>,
+        approved: Arc<dyn ApprovedNetwork>,
+    ) -> Self {
+        Self {
+            paths,
+            secrets,
+            approved,
+            manifest: Mutex::new(None),
+        }
+    }
+
+    /// The generation's declared hosts, read once per generation.
+    fn manifest(&self, generation: GenerationId) -> Result<Arc<Vec<HostPattern>>, String> {
+        if let Some((cached, hosts)) =
+            &*self.manifest.lock().unwrap_or_else(PoisonError::into_inner)
+            && *cached == generation
+        {
+            return Ok(Arc::clone(hosts));
+        }
+        let store = andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| e.to_string())?;
+        let builtin = std::fs::read_to_string(self.paths.builtin_providers())
+            .map_err(|e| format!("{}: {e}", self.paths.builtin_providers().display()))?;
+        let models = crate::change_routes::Models {
+            builtin: &builtin,
+            secrets: &self.secrets,
+        };
+        let hosts = Arc::new(
+            andromeda_harness::change::generation_hosts(
+                &store,
+                &andromeda_harness::view::Layout::of(&self.paths),
+                generation,
+                &models,
+                &andromeda_harness::change::ChannelUrls,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        *self.manifest.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((generation, Arc::clone(&hosts)));
+        Ok(hosts)
+    }
+
+    /// LISA's list now, in the allowlist's string form.
+    fn list(&self, snapshot: &ContextSnapshot) -> Result<Vec<String>, String> {
+        let manifest = self.manifest(snapshot.generation)?;
+        let mut hosts = harness_egress_hosts(&snapshot.rules, snapshot.posture.kind, &manifest);
+        for (pattern, port) in self.approved.approved_network(Utc::now()).iter() {
+            if let Some(text) = allowlist_entry(pattern, *port)
+                && !hosts.contains(&text)
+            {
+                hosts.push(text);
+            }
+        }
+        Ok(hosts)
+    }
+}
+
+/// A host pattern in the egress allowlist's string form (T02 `egress`):
+/// `host` or `.suffix`, with `:port` (an IPv6 literal in brackets) when only
+/// that port is allowed.
+fn allowlist_entry(pattern: &HostPattern, port: Option<u16>) -> Option<String> {
+    let wire = serde_json::to_value(pattern).ok()?;
+    let host = wire.get("host").or_else(|| wire.get("suffix"))?.as_str()?;
+    Some(match port {
+        Some(port) if host.contains(':') => format!("[{host}]:{port}"),
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
+}
+
+/// The rule a `Live` grant of LISA's (`harness-*`) is refused by when this
+/// kernel has no list for it ([`RulesEgress::new`] alone).
 pub const LIVE_GRANT_PENDING: &str = "live_grant_pending";
 
+/// The rule LISA's `Live` grant is refused by when its generation's hosts
+/// cannot be read (fail closed).
+pub const HARNESS_HOSTS_UNKNOWN: &str = "harness_hosts_unknown";
+
 impl EgressPolicy for RulesEgress {
+    /// T06 §4.9.3's table: a snapshot (`Hosts`, `HostsOnPorts`) as issued;
+    /// `full` any host; `Live` decided now from the rules in force: an
+    /// operator's or the kernel's execution (`exec-*`) and a tool service
+    /// (`svc-*`) reach the current generation's `[[egress]]` entries that
+    /// need no confirmation (T02 `generation_egress_hosts`: nobody can
+    /// confirm a proxied connection). `deny_host` and the forbidden address
+    /// ranges come first in every case.
     fn decide(&self, holder: &Holder, host: &str, port: u16) -> Decision {
+        let snapshot = self.context.snapshot();
+        let rules = Arc::clone(&snapshot.rules);
+        let live;
         let allowed = match &holder.grant {
             EgressGrant::Hosts(hosts) | EgressGrant::HostsOnPorts { hosts, .. } => {
                 Some(hosts.as_slice())
             }
             EgressGrant::Any => None,
-            EgressGrant::Live => {
-                return Decision::Deny {
-                    rule: LIVE_GRANT_PENDING.to_owned(),
-                };
-            }
+            EgressGrant::Live => match holder.kind {
+                CredentialKind::Exec | CredentialKind::Service => {
+                    live = generation_egress_hosts(&rules);
+                    Some(live.as_slice())
+                }
+                CredentialKind::Harness => match self.harness.as_ref().map(|h| h.list(&snapshot)) {
+                    Some(Ok(list)) => {
+                        live = list;
+                        Some(live.as_slice())
+                    }
+                    Some(Err(why)) => {
+                        tracing::warn!(error = %why, "LISA's egress list cannot be read: refused");
+                        return Decision::Deny {
+                            rule: HARNESS_HOSTS_UNKNOWN.to_owned(),
+                        };
+                    }
+                    None => {
+                        return Decision::Deny {
+                            rule: LIVE_GRANT_PENDING.to_owned(),
+                        };
+                    }
+                },
+                // The apt channel's grant is always a snapshot.
+                CredentialKind::Apt => {
+                    return Decision::Deny {
+                        rule: LIVE_GRANT_PENDING.to_owned(),
+                    };
+                }
+            },
         };
-        match decide_egress(&self.0, allowed, host, port) {
+        match decide_egress(&rules, allowed, host, port) {
             EgressDecision::Allow { literal } => Decision::Allow { literal },
             EgressDecision::Deny { rule } => Decision::Deny { rule },
         }
     }
 
     fn deny_address(&self, addr: IpAddr, port: u16) -> Option<String> {
-        denied_address(&self.0, addr, port)
+        denied_address(&self.rules(), addr, port)
     }
 }
 
@@ -875,8 +1070,15 @@ async fn revoke_at_start(tokens: &Arc<TokenStore>, audit: &Arc<AuditPipe>) -> Re
 /// and each scheduled run's.
 pub struct LisaTokens {
     tokens: Arc<TokenStore>,
-    models: Arc<CompiledModels>,
+    /// The registry of the generation in force: LISA's and each run's
+    /// environment is built from what the gateway serves now, so a reload
+    /// (T05-14) reaches the next start.
+    gateway: Arc<Gateway>,
     deploy: GatewayDeploy,
+    /// The digest of the model environment the last LISA start was given
+    /// (T05 §4.5.4): a reload that changes it restarts `lisa`; `None`
+    /// before LISA was first started.
+    started: std::sync::Mutex<Option<String>>,
     harness_uid: u32,
     web_token: PathBuf,
     stopped: Arc<AtomicBool>,
@@ -984,7 +1186,11 @@ impl LisaEnvSource for LisaTokens {
                 .last
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token.id());
-            let env = LisaModelEnv::build(&self.models, &self.deploy);
+            let env = LisaModelEnv::build(&self.gateway.models(), &self.deploy);
+            *self
+                .started
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(env.digest().to_owned());
             let resolved = env.resolve(token.value());
             Ok(LisaEnv {
                 set: resolved
@@ -1054,7 +1260,7 @@ impl RunEnvSource for LisaTokens {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(token.id(), session);
-            let env = LisaModelEnv::build(&self.models, &self.deploy);
+            let env = LisaModelEnv::build(&self.gateway.models(), &self.deploy);
             let resolved = env.resolve(token.value());
             Ok(RunEnv {
                 set: resolved
@@ -1140,11 +1346,14 @@ pub struct StepTen<'a> {
     pub config: &'a DeploymentConfig,
     pub secrets: &'a Arc<SecretStore>,
     pub models: &'a Arc<CompiledModels>,
+    /// The findings of `models`' compilation (`GET /v2/models/routes`).
+    pub findings: Vec<Finding>,
     /// Loaded with the secret store (`kernel/secrets/gateway_tokens.json`).
     pub tokens: TokenStore,
     /// The current generation's (`generation_budgets`).
     pub budgets: Budgets,
-    pub rules: &'a Arc<RuleSet>,
+    /// The kernel context: the egress proxy decides with its rules.
+    pub context: &'a Arc<crate::kernel::BootContext>,
     pub audit: &'a AuditLog,
     pub usage: &'a UsageStore,
     pub stopped: &'a Arc<AtomicBool>,
@@ -1167,8 +1376,243 @@ pub struct ModelGateway {
     pub lisa: Arc<LisaTokens>,
     /// The secrets kept outside the T05 store, for the session scan.
     pub kernel_values: Arc<KernelValues>,
+    /// What an activation reloads and checks here (T04-11).
+    ports: Arc<GatewayPorts>,
     audit: Arc<AuditPipe>,
     listener: Option<TcpListener>,
+}
+
+/// The model gateway's part of an activation (T04-11, T05-14):
+/// `reload.gateway` installs the new generation's providers, routes and
+/// budgets; `model.route` probes its default route.
+pub struct GatewayPorts {
+    gateway: Arc<Gateway>,
+    metering: Arc<Metering>,
+    secrets: Arc<SecretStore>,
+    lisa: Arc<LisaTokens>,
+    /// One prober for `POST /v2/models/probe` and `model.route`, so both
+    /// share its five-second cache (T05 §4.11.3).
+    prober: Prober,
+    /// The kernel context, whose model routes a reload replaces (#383
+    /// review): new sessions are granted what the gateway now serves.
+    context: Arc<crate::kernel::BootContext>,
+    /// What `GET /v2/models/providers` and `/v2/models/routes` show: the
+    /// models installed last and that compilation's findings.
+    shown: std::sync::RwLock<Shown>,
+}
+
+/// The models step 10 or the last `reload.gateway` installed and the
+/// findings of that compilation, set together so a view never pairs one
+/// compilation's models with another's findings. They are the models of
+/// the generation in force: an activation reloads the gateway whenever the
+/// generation's model files change (a model, route or `harness.toml`
+/// change, and the rollback of one). An activation that does not reload
+/// it leaves the model files, and so these models and their findings, as
+/// they were; only the generation's number moves, and the views take that
+/// from the kernel context (`GatewayPorts::in_force`, #453 review).
+struct Shown {
+    models: Arc<CompiledModels>,
+    findings: Vec<Finding>,
+}
+
+impl std::fmt::Debug for GatewayPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayPorts").finish_non_exhaustive()
+    }
+}
+
+impl GatewayPorts {
+    /// `reload.gateway`: the providers and routes of the generation the
+    /// `harness` link names, compiled against the factory's providers and
+    /// the keys stored now (as step 10 compiles them), and its `[budget]`,
+    /// go into the gateway (T05-14 `reload`): new requests take them,
+    /// those in flight finish on the old ones. Returns whether LISA's model
+    /// environment changed against the one it was last started with: then
+    /// `lisa` restarts. Before LISA's first start there is nothing to
+    /// restart: that start takes the new environment. Blocking (reads the
+    /// generation's files).
+    ///
+    /// # Errors
+    /// The new generation's models or budgets do not compile; nothing is
+    /// installed then.
+    pub fn reload(&self, paths: &Paths) -> Result<bool, String> {
+        let builtin = paths.builtin_providers();
+        let builtin = std::fs::read_to_string(&builtin)
+            .map_err(|e| format!("cannot read {}: {e}", builtin.display()))?;
+        let view = paths.harness_view();
+        let read = |name: &str| match std::fs::read_to_string(view.join(name)) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("cannot read {name}: {e}")),
+        };
+        let (models, findings) = andromeda_gateway::registry::compile_models(
+            &builtin,
+            read("models/providers.toml")?.as_deref(),
+            read("models/routes.toml")?.as_deref(),
+            &self.secrets.index(),
+        )
+        .map_err(|e| format!("models/: {e}"))?;
+        for finding in &findings {
+            tracing::warn!(?finding, "model routes");
+        }
+        let budgets = generation_budgets(paths)?;
+        let model_routes = models.model_routes();
+        let started = self
+            .lisa
+            .started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let outcome = andromeda_gateway::reload::reload(
+            &self.gateway,
+            &self.metering,
+            &self.lisa.deploy,
+            started.as_deref().unwrap_or_default(),
+            models,
+            budgets,
+        );
+        *self.shown.write().unwrap_or_else(PoisonError::into_inner) = Shown {
+            models: self.gateway.models(),
+            findings,
+        };
+        self.context.set_model_routes(model_routes);
+        Ok(started.is_some() && outcome.lisa_env_changed)
+    }
+
+    /// The generation the views name: the one the kernel context names,
+    /// which every settled activation (rolled back or not), drift adoption
+    /// and the start set (`Parts::settled`, `BootContext::set_generation`)
+    /// before the request that caused it answers. It is the generation
+    /// changes are judged against, so `setup` can post it as
+    /// `base_generation` (#453 review). Not health's `generation.current`,
+    /// which reads the store's pointer cached for `GENERATION_TTL` and can
+    /// name the previous generation for that long after an activation.
+    fn in_force(&self) -> u64 {
+        self.context.snapshot().generation.get()
+    }
+
+    /// `GET /v2/models/providers` (T05 §4.11.1): the registry installed
+    /// last, each provider's key stored or not, and its last probe, under
+    /// the generation in force ([`GatewayPorts::in_force`]).
+    /// `degraded` is always `null`: a generation whose model layer does
+    /// not compile is refused (step 8's `no_usable_generation`, or the
+    /// activation's `reload.gateway`), so the kernel never runs on the
+    /// built-in layer alone (T04 §4.3).
+    #[must_use]
+    pub fn providers_view(&self) -> serde_json::Value {
+        let shown = self.shown.read().unwrap_or_else(PoisonError::into_inner);
+        andromeda_gateway::views::providers(&shown.models, &self.secrets, self.in_force(), None)
+    }
+
+    /// `GET /v2/models/routes` (T05 §4.11.2): the routes installed last,
+    /// what T02 is granted, LISA's model variables (no token), and their
+    /// compilation's findings with `secret_missing` taken from the keys
+    /// stored now, under the generation in force
+    /// ([`GatewayPorts::in_force`]).
+    #[must_use]
+    pub fn routes_view(&self) -> serde_json::Value {
+        let shown = self.shown.read().unwrap_or_else(PoisonError::into_inner);
+        let env = LisaModelEnv::build(&shown.models, &self.lisa.deploy);
+        andromeda_gateway::views::routes(
+            &shown.models,
+            &shown.findings,
+            &self.secrets,
+            &env,
+            self.in_force(),
+        )
+    }
+
+    /// `POST /v2/models/probe` (T05 §4.11.3) for `caller`, on the registry
+    /// new requests take. The endpoint table admits the harness, operator
+    /// and host; T05's `Prober::handle` does the rest: route admission for
+    /// the harness, `models_sample` for operator and host only. The
+    /// result is data, so a failed probe (no key, disabled, refused by the
+    /// gateway or by the provider) is still a 200 with `ok: false`.
+    ///
+    /// # Errors
+    /// 400 `bad_request` for a body that is not `{"provider", "model"?}`;
+    /// 422 `provider_unknown`.
+    pub async fn probe(
+        &self,
+        body: &[u8],
+        caller: Principal,
+        now: DateTime<Utc>,
+    ) -> Result<Reply<ProbeResult>, ApiError> {
+        self.prober
+            .handle(&self.gateway.models(), body, caller, now)
+            .await
+    }
+
+    /// Whether `model.route` is planned (T08 §4.8): the default (`chat`)
+    /// route's provider needs no key, or its key is stored; and when there
+    /// is no default route, so that the check is recorded as not applying.
+    #[must_use]
+    pub fn route_key_stored(&self) -> bool {
+        let models = self.gateway.models();
+        // No default route: `model.route` is still planned, and recorded
+        // `skipped: no_default_route` rather than dropped (ADR 0007; release
+        // item 46, which replaced #383's failure here: a factory state with
+        // no route could never verify). A change that removes the base's
+        // route is warned of at validation (`removes_default_route`).
+        let Some(route) = models.routes().strong() else {
+            return true;
+        };
+        models
+            .providers()
+            .get(&route.provider)
+            .is_some_and(|provider| {
+                provider
+                    .secret
+                    .as_ref()
+                    .is_none_or(|name| self.secrets.meta(name).is_some())
+            })
+    }
+
+    /// Whether the gateway's routes name a default (`chat`) model: without
+    /// one, `model.route` does not apply (release item 46).
+    #[must_use]
+    pub fn routes_a_default_model(&self) -> bool {
+        self.gateway.models().routes().strong().is_some()
+    }
+
+    /// `model.route`: the default route's provider answers for its model
+    /// (T05 §4.11.3, `ProbeResult::route_ok`), probed as the kernel.
+    ///
+    /// # Errors
+    /// No default route, the probe refused, or the provider did not answer
+    /// as `route_ok` needs; why.
+    pub async fn check_route(&self) -> Result<(), String> {
+        let models = self.gateway.models();
+        let route = models
+            .routes()
+            .strong()
+            .ok_or("the generation routes no default (chat) model")?
+            .clone();
+        let result = self
+            .prober
+            .probe(
+                &models,
+                &route.provider,
+                Some(&route.model),
+                Principal::Kernel,
+                Utc::now(),
+            )
+            .await
+            .map_err(|e| format!("probing {}: {e:?}", route.provider.as_str()))?;
+        if result.route_ok() {
+            return Ok(());
+        }
+        let why = match (&result.error, result.model_listed) {
+            (Some(error), _) => format!("{error:?}"),
+            (None, Some(false)) => format!("the provider does not list {}", route.model),
+            (None, _) => format!("HTTP {:?}", result.http_status),
+        };
+        Err(format!(
+            "{}/{} did not answer: {why}",
+            route.provider.as_str(),
+            route.model
+        ))
+    }
 }
 
 impl std::fmt::Debug for ModelGateway {
@@ -1226,6 +1670,7 @@ impl ModelGateway {
     /// `gateway_bind` (69) when the address cannot be bound;
     /// `secrets_config_invalid` (78) for a configuration step 1 did not
     /// catch (none is known).
+    #[allow(clippy::too_many_lines)] // Step 10's wiring, one part after another.
     pub async fn start(step: StepTen<'_>) -> Result<Self, StartupFailure> {
         let (deploy, config, listener) = bind(step.config).await?;
         let addr = deploy.listen();
@@ -1256,7 +1701,15 @@ impl ModelGateway {
         let egress_credentials = Arc::new(CredentialTable::default());
         let proxy = EgressProxy::new(
             Arc::clone(&egress_credentials),
-            Arc::new(RulesEgress(Arc::clone(step.rules))),
+            Arc::new(
+                RulesEgress::new(Arc::clone(step.context) as Arc<dyn KernelContext>).with_harness(
+                    HarnessEgress::new(
+                        step.paths.clone(),
+                        Arc::clone(step.secrets),
+                        Arc::new(NoApproved),
+                    ),
+                ),
+            ),
             Arc::new(andromeda_executor::egress::SystemResolver),
         );
         let tokens = Arc::new(step.tokens);
@@ -1290,8 +1743,9 @@ impl ModelGateway {
         load_web_token(&web_token, &kernel_values)?;
         let lisa = Arc::new(LisaTokens {
             tokens: Arc::clone(&tokens),
-            models: Arc::clone(step.models),
+            gateway: Arc::clone(&gateway),
             deploy,
+            started: std::sync::Mutex::new(None),
             harness_uid: step.harness_uid,
             web_token,
             stopped: Arc::clone(step.stopped),
@@ -1302,6 +1756,18 @@ impl ModelGateway {
             values: Arc::clone(&kernel_values),
             audit: Arc::clone(&audit),
         });
+        let ports = Arc::new(GatewayPorts {
+            gateway: Arc::clone(&gateway),
+            metering: Arc::clone(&metering),
+            secrets: Arc::clone(step.secrets),
+            lisa: Arc::clone(&lisa),
+            prober: Prober::new(Arc::clone(&metering), Arc::clone(step.secrets)),
+            context: Arc::clone(step.context),
+            shown: std::sync::RwLock::new(Shown {
+                models: Arc::clone(step.models),
+                findings: step.findings,
+            }),
+        });
         Ok(Self {
             gateway,
             addr,
@@ -1310,9 +1776,17 @@ impl ModelGateway {
             egress_credentials,
             lisa,
             kernel_values,
+            ports,
             audit,
             listener: Some(listener),
         })
+    }
+
+    /// The gateway's part of an activation (T04-11's `reload.gateway`
+    /// and `model.route`).
+    #[must_use]
+    pub fn ports(&self) -> Arc<GatewayPorts> {
+        Arc::clone(&self.ports)
     }
 
     /// Start accepting on the listener step 10 bound; `None` once it was
