@@ -297,7 +297,8 @@ pub struct PostureConfig {
     pub profile: DeployProfile,    // cli | gui；预留，v0.2.0 的 determine 不读
 }
 pub struct PostureDecision { pub posture: Posture, pub explain: Explain }
-pub struct Explain { pub kind_reasons: Vec<String>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String> }
+pub struct Explain { pub kind_reasons: Vec<String>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String>,
+                    pub owner_isolation: OwnerIsolation }   // nft | landlock_port | none（Q3，发布阻塞项 36）
 ```
 
 算法：
@@ -333,7 +334,7 @@ degraded = §4.6 的规则逐条求值，按码排序
 determined_at = now
 ```
 
-实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`PostureConfig.profile` 是预留字段：v0.2.0 的姿态规则对 `cli` 与 `gui` 相同，`determine` 不读它。`resources_below_minimum` 在限额已知且低于门槛时产生，限额未知（`null`，例如探测到 cgroup 却读不到其上限，§4.3.2）时也产生，`message` 的括号里写明哪一项未知：未知的限额可能是任何值，不能跳过这项检查；5.5 GiB 按 5.5 × 2³⁰ 字节计。`determine` 从不读 `report.kernel` 与 `report.os`：锁定测试（`tests/determine.rs` 的 `kernel_facts_never_change_the_posture`）对多组 `KernelFinding`（Landlock ABI 0–7、`seccomp_mode` 0–2、各开关取真假与 `null`）证明它们永远不改变 `Posture`，所以推测的 `landlock_abi` 不会得出 `Landlock`，`seccomp_mode = 0` 也不会得出或否定 `Seccomp`（§4.3.3）。
+实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.owner_isolation`（Q3，用户 2026-12-13 的决定，发布阻塞项 36）说明执行器启动的工具进程靠什么连不到 LISA 的机主端口：有 `pf` 时 `nft`；没有 `pf` 但预测的 `workspace` 特征里 Landlock ABI ≥ 4 时 `landlock_port`（T06 §4.9.2 的连接规则只放行 7780）；否则 `none`，此时报 `lisa_web_loopback_trusted`。旧的报告里没有这个字段时按 `none` 读。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`PostureConfig.profile` 是预留字段：v0.2.0 的姿态规则对 `cli` 与 `gui` 相同，`determine` 不读它。`resources_below_minimum` 在限额已知且低于门槛时产生，限额未知（`null`，例如探测到 cgroup 却读不到其上限，§4.3.2）时也产生，`message` 的括号里写明哪一项未知：未知的限额可能是任何值，不能跳过这项检查；5.5 GiB 按 5.5 × 2³⁰ 字节计。`determine` 从不读 `report.kernel` 与 `report.os`：锁定测试（`tests/determine.rs` 的 `kernel_facts_never_change_the_posture`）对多组 `KernelFinding`（Landlock ABI 0–7、`seccomp_mode` 0–2、各开关取真假与 `null`）证明它们永远不改变 `Posture`，所以推测的 `landlock_abi` 不会得出 `Landlock`，`seccomp_mode = 0` 也不会得出或否定 `Seccomp`（§4.3.3）。
 
 五点说明：
 
@@ -362,7 +363,7 @@ determined_at = now
 | `workspace_looks_like_home` | 安全 | 有未被豁免的 M5h 挂载（工作区里是家目录、一组家目录或宿主根目录，§4.3.5） | `kind = personal`；`message` 提示改为挂载项目目录 |
 | `egress_not_enforced` | 安全 | `egress_control = cooperative` | 出网只是协作式；T02 第 7 步对白名单外出网逐次确认 |
 | `egress_uncontrolled` | 安全 | `egress_control = none` | 没有任何出网控制 |
-| `lisa_web_loopback_trusted` | 安全 | `egress_control` 不是 `enforced`，且固定的 LISA 把回环上的任何客户端当作机主（`LISA_TRUSTS_LOOPBACK`，v0.34.0 为真，T11 §4.11、F15） | 工具进程可能连到 `127.0.0.1:5757` 批准自己的 Warden 询问；`doctor` 标红（T11-10）。L1 或 L4 落地的版本没有此项 |
+| `lisa_web_loopback_trusted` | 安全 | `explain.owner_isolation = none`（既没有 `pf` 的拒绝，也没有 Landlock ABI ≥ 4 的连接规则，即内核低于 6.7 且没有 `NET_ADMIN`），且固定的 LISA 把回环上的任何客户端当作机主（`LISA_TRUSTS_LOOPBACK`，v0.34.0 为真，T11 §4.11、F15） | 执行器启动的工具进程可能连到 `127.0.0.1:5757` 批准自己的 Warden 询问；`doctor` 标红。L1 或 L4 落地的版本没有此项（用户 2026-12-13 的 Q3 决定，发布阻塞项 36） |
 | `no_machine_boundary` | 安全 | 边界为 `none` | `kind = personal`；L2 不满足 |
 | `boundary_unknown` | 安全 | 边界为 `unknown` 且未被 `assume_boundary` 覆盖 | 同上 |
 | `harness_unsandboxed` | 安全 | `report.harness_attestation` 存在且 `level = none` | T02 对 harness 进程内 L1 动作的隔离检查不满足 |
@@ -691,7 +692,7 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | `docker-default` | 同上，但助手：未委派、无 `pf`、ABI 2 | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_abi_limited`、`lisa_web_loopback_trusted` |
 | `docker-no-landlock` | 助手特征无 `landlock` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_unavailable`、`lisa_web_loopback_trusted` |
 | `k8s-nonroot` | serviceaccount 目录；无助手 | container | disposable | degraded | cooperative | `egress_not_enforced`、`lisa_web_loopback_trusted`、`no_privileged_helper` |
-| `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`lisa_web_loopback_trusted` |
+| `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf`，Landlock ABI ≥ 4（`owner_isolation = landlock_port`，Q3） | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced` |
 | `docker-bind-home` | `/workspace` 的 root 为 `/home/alice/code` | container | personal | full | enforced | — |
 | `docker-workspace-home` | `/workspace` 是整盘（root 为 `/`），里面是一组家目录（`alice/.ssh`）：宿主 `/home` 是独立分区时的 `-v /home:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |
 | `docker-workspace-home-direct` | `/workspace` 是 root 为 `/alice` 的绑定（M6），顶层有 `.ssh`：宿主 `/home` 是独立分区时的 `-v ~:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |

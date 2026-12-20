@@ -810,7 +810,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 | 防线 | `agent` 进程必须在独立网络命名空间（T06 强制出网）里，连不到宿主回环；`deny_host local_control_surfaces`（T02）只是声明 | 令牌 + socket 权限 |
 | 令牌 | `LISA_WEB_TOKEN` 仍设置（非回环访问需要它） | 操作员经 `andromeda`（T10）取带令牌的地址 |
 | 操作员访问 | SSH 端口转发到 127.0.0.1:5757；`Host` 为回环名即被信任（`src/web/server.ts:716-723`） | 同上，加令牌 |
-| 姿态 | 没有网络命名空间时，T07 写降级原因 `lisa_web_loopback_trusted`，`andromeda doctor` 标红 | 无此项 |
+| 姿态 | `explain.owner_isolation = none` 时（既没有 nft 也没有 Landlock 的连接规则，即内核低于 6.7 且没有 `NET_ADMIN`，或没有 seccomp），T07 写降级原因 `lisa_web_loopback_trusted`，`andromeda doctor` 标红（发布阻塞项 36） | 无此项 |
 | 桌面内的 LISA 视图（T13 §4.7.4） | `lisa_view = "off"`：Console 不显示 LISA 界面，档位 `desktop` 连不到 5757 | 满足 LD1–LD3 的版本由 §6.1 判定后为 `"on"`：无令牌的回环请求是桌面级，会话带污点、不能批准 |
 
 现状（T11-10 的姿态部分，[`andromeda-env` 的 `decide.rs`](../../../crates/andromeda-env/src/decide.rs)）：`egress_control` 不是 `enforced` 时（协作式或没有，F02：没有 `NET_ADMIN`），
@@ -822,13 +822,15 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 **M1 出口要求（Q3，2026-12-04 已确认）。** 验收目标是本次发布的 Linux CLI 镜像。G-S1 必须提供下列至少一条实测证据。
 
 - 固定的 LISA 构建启用了 L1 的机主身份校验，或 L4 将机主接口限制在工具账户无权访问的 socket。验收覆盖受保护的机主操作及其正常操作员访问路径。
-- 真实执行器启动的工具进程使用独立网络命名空间，且 LISA 机主监听仅在服务端回环可达。记录该工具与 LISA 进程各自的命名空间以及监听地址。
+- 真实执行器启动的工具进程连 LISA 的机主端口被内核拒绝（Landlock ABI ≥ 4 的连接规则只放行出网代理的端口 7780；或带 `NET_ADMIN` 时 nft 对工具账户的拒绝），LISA 在自己一侧照常应答 `/healthz`。记录该工具与 LISA 进程各自的命名空间、监听地址、拒绝的 errno、机制、内核版本与 Landlock ABI。**用户 2026-12-13 的决定**（发布阻塞项 36）用这一条替换了原先“工具进程使用独立网络命名空间”的写法：它不是网络命名空间。
 
 两条路径均无通过证据时，G-S1 失败，M1 不得退出。仅登记上游 issue、检测到内核支持或显示降级告警都不能满足此门。
 
-固定 v0.34.0 的镜像走第二条路径。发布验收在运行候选容器的 Linux 主机执行 [Q3 观测器](../../../tests/release/owner_isolation.py)。T11 报告提供已就绪的 LISA 服务，T06 通过正常工具通道启动暂驻的 `/usr/bin/sleep`；验证期间两者保持运行。主机对照候选镜像 ID、容器和 spawner 的进程树、实际可执行文件及运行 UID，读取两者的网络命名空间与 LISA 的 TCP 监听 inode，并从服务端网络命名空间请求公开的 `/healthz`。验收输入与报告格式见 [T17 §4.6](./T17-tests-ci-release.md#46-对抗测试与提示注入用例集)。
+固定 v0.34.0 的镜像走第二条路径（用户 2026-12-13 的决定，选项 B）。证据由 `G-S1/q3`（[`g-s1-tool-isolation.sh`](../../../tests/adversarial/g-s1-tool-isolation.sh)）收集：执行器以 `--network allowlist` 启动的工具进程先自己连 `127.0.0.1:5757` 与 `127.0.0.1:7780`，前者必须被拒、后者必须连上，然后在同一进程里换成 `/usr/bin/sleep`；[Q3 观测器](../../../tests/release/owner_isolation.py) 以 `--mode port` 在运行候选容器的 Linux 主机上核对候选镜像 ID、容器与 spawner 的进程树、实际可执行文件与运行 UID，读取两者的网络命名空间（记下是否相同）与 LISA 的 TCP 监听 inode，从 LISA 一侧请求公开的 `/healthz`，并记下拒绝的 errno、机制（`landlock_port` 或 `nft`）、内核版本与 Landlock ABI。`gateway_only` 也只连得到 7780；`none` 没有 IP 套接字；`full` 在没有包过滤器时被拒（`posture_violation`）。T07 的 `explain.owner_isolation` 报告当前的机制（`nft`、`landlock_port` 或 `none`）。
+  - **剩下的缺口**（写明，不当作通过）：内核低于 6.7 且没有 `NET_ADMIN` 时没有机制（`owner_isolation = none`，姿态降级 `lisa_web_loopback_trusted`，doctor 显示红色）；不是执行器启动的进程（例如裸 `docker exec -u agent`）不受这条规则约束：`G-S1/agent-owner` 在有 `NET_ADMIN` 的 nft 规则时通过，否则是具名的待定部分，随上游 L1/L4（oratis/LISA 的 issue，正在提交）或 `NET_ADMIN` 的 nft 规则关上，已作为剩下的缺口告知用户；这不是网络命名空间，每次执行独立的命名空间（选项 A）记为 v0.3 的 T06-18。
+  - 原先的网络命名空间观测（`--mode netns`）保留在观测器里，供将来 T06-18 使用。
 
-上游分支待固定到支持 L1/L4 的版本且完成候选镜像正反 conformance 后启用。须保存该构建、被保护操作、预期受限结果及正常操作员路径成功的证据。本版本的观测器仅实现网络命名空间路径。
+上游分支待固定到支持 L1/L4 的版本且完成候选镜像正反 conformance 后启用。须保存该构建、被保护操作、预期受限结果及正常操作员路径成功的证据。本版本的观测器实现两种模式：`--mode port`（v0.2.0 的证据，`G-S1/q3`）与 `--mode netns`（留给 v0.3 的 T06-18）。
 
 ### 4.12 `LISA_HOME` 受跟踪路径（权威清单，T08 引用）
 

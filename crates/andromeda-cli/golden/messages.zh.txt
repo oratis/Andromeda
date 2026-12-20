@@ -61,10 +61,14 @@
 [Code exec_not_authorized] 这次执行没有放行判定：先为该调用取得授权。
 [Code host_managed] 本平台的密钥由宿主应用管理：请在宿主应用里添加或删除，不能在 guest 内操作。
 [Code not_found] 对象不存在：请核对 ID。
+[Code generation_unknown] 没有这个代际：它不存在，或已被清理。什么都没有改。
 [Code already_exists] 已经存在。
 [Code revision_conflict] 对象在此期间已被修改（或已不在待定状态）：重新获取后再试。
 [Code generation_conflict] 系统在此期间已切换到别的代际：先查看当前代际，再重新提议。
 [Code approval_digest_mismatch] 该事项在你查看之后已被修改或替换：请重新打开，按它现在的内容确认。
+[Code nothing_to_roll_back] 没有可回滚的：目标代际就是当前代际，或内容相同。
+[Code drift_pending] 有管线之外的修改尚未收编：andromedad 会先收编或还原它们。等漂移扫描跑过、或启动时的验证结束后再试；参见 `andromeda doctor`。
+[Code recovery_pending] 另一次生效正在结算，或上一次生效中断了：稍后再试。一直如此时，andromedad 下次启动时会恢复它。
 [Code invalid_task] 任务不合法。
 [Code invalid_change] 变更未通过校验。
 [Code approval_required] 该操作需要先获批准：用 `andromeda approvals list` 找到它，作出决定后再试。
@@ -73,6 +77,7 @@
 [Code posture_violation] 当前的隔离姿态不允许该操作：参见 `andromeda doctor`。
 [Code action_mismatch] 实际要执行的内容与已授权的不一致，所以没有执行。
 [Code authorization_stale] 放行判定已超过执行时限：请重新授权该调用。
+[Code package_failed] 软件包步骤失败，没有生效；消息里写明是哪一步。参见 `andromeda doctor`。
 [Code budget_exhausted] 预算已用尽：参见 `andromeda usage`。
 [Code limit_exceeded] 达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。
 [Code sandbox_unavailable] 没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。
@@ -589,8 +594,10 @@
 [Doctor::HarnessSandboxed] LISA 在沙箱中运行
 [Doctor::HarnessUnsandboxed] LISA 没有在沙箱中运行
 [Doctor::HarnessUnknown] 没有报告 LISA 的隔离（未运行，或不向当前主体显示）
-[Doctor::LisaWebReachable] 工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN）
-[Doctor::LisaWebNotReported] 尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务
+[Doctor::LisaWebReachable] 工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN，或在 Landlock ABI 4、即 Linux 6.7 及以上的内核上运行）
+[Doctor::LisaWebNotReported] 未报告：andromedad 没有说明是什么挡住工具进程经回环连到 LISA 的 Web 服务
+[Doctor::LisaWebClosed] 工具账户（agent）连不到 LISA 的机主端口：数据包过滤（nft）拒绝它的连接
+[Doctor::LisaWebClosed] 执行器启动的工具连不到 LISA 的机主端口：由 Landlock 的连接规则挡住（执行器没有启动的进程，如 docker exec -u agent，不在其内）
 [Doctor::DegradedMissing] 姿态里没有降级列表，无法确认这一项
 [Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity unknown）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
 [Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
@@ -641,6 +648,12 @@
 [Doctor::AuditWritable] 审计日志可写
 [Doctor::AuditUnwritable] 审计日志不可写：需要审计的操作都无法进行
 [Doctor::Disk] 剩余 41.2 GiB
+[Doctor::AdoptionNotHeld] 技能正文的漂移没有被扣住，照常收编
+[Doctor::AdoptionVerifying] 启动时正在验证生效的代际，漂移收编暂时扣住（自 2026-12-14T09:30:00Z 起）
+[Doctor::AdoptionStuck] 漂移收编自 2026-12-14T09:30:00Z 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 "adoption" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good
+[Doctor::AdoptionStuck] 漂移收编自 某个不知道的时间 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 "adoption" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good
+[Doctor::AdoptionFailedInForce] 漂移收编被扣住：验证失败的代际在生效（回滚它，或批准修正）
+[Doctor::AdoptionUnknown] 漂移收编因这个 CLI 不认识的原因被扣住：checks_pending
 [Doctor::CliPath] /opt/andromeda/bin/andromeda（已安装的位置）
 [Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda，不是 /opt/andromeda/bin/andromeda：请确认它是已安装的版本
 [Doctor::CliPathMissing] PATH 里没有 andromeda
