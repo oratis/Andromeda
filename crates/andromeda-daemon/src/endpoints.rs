@@ -178,7 +178,6 @@ pub const UNSERVED: &[(&str, &str, Unserved)] = {
         "signed approvals: v0.4, with T16 (T04 §4.5, coordinator 2026-12-06); the rows stay as \
          00 §4.3 has them",
     );
-    const MODELS: Unserved = Pending("#453: the /v2/models routes");
     const GENERATION_MARKS: Unserved = Pending("release item 41, part 2: pin, unpin, mark-good");
     &[
         ("POST", "/v2/approvals/{id}/signed-decide", SIGNED),
@@ -197,9 +196,6 @@ pub const UNSERVED: &[(&str, &str, Unserved)] = {
                  edition)",
             ),
         ),
-        ("GET", "/v2/models/providers", MODELS),
-        ("GET", "/v2/models/routes", MODELS),
-        ("POST", "/v2/models/probe", MODELS),
         (
             "GET",
             "/v2/events",

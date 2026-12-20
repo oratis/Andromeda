@@ -1164,7 +1164,7 @@ T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(
 没有 `chat` 路由的代际（出厂状态在设置路由之前就是这样）上它**不适用**，不是失败：不探测，验证结果里记为 `skipped: "no_default_route"`（发布项 46，T08 §4.8；`ModelGateway::routes_a_default_model`）。
 变更去掉基础代际已有的默认路由时，校验给警告 `removes_default_route`（T08 V5，接缝的 `ModelFacts::default_route`）；有默认路由而探测不成功仍然失败。
 
-**现状（T05-12，[`probe/`](../../../crates/andromeda-gateway/src/probe/mod.rs)）**：`Prober::handle(models, body, caller, now)` 实现本端点；`andromedad` 还没有路由它（按角色 harness、operator、host 的路由随网关接入，Track A），`handle` 本身不检查角色。
+**现状（T05-12，[`probe/`](../../../crates/andromeda-gateway/src/probe/mod.rs)）**：`Prober::handle(models, body, caller, now)` 实现本端点，`handle` 本身不检查角色；`andromedad` 按端点表（harness、operator、host，紧急停止时 503）路由它，与 `model.route` 共用一个 `Prober`（T04 §4.3 第 10 步的“模型端点”）。
 `Prober::probe(models, provider, model, caller, now)` 供进程内调用（T08 的 `model.route` 验证项以 `Principal::Kernel` 调用），判定用 `ProbeResult::route_ok()`。与上文的出入与补充（#210 评审后）：
 
 - **经 `Metering` 走普通请求的路径**：探测是一个由网关自己构造的请求，经 `Metering::probe` 发出，走同样的 TLS、地址过滤与上游许可，并照常写 `model.request` 审计（`token_label: "probe"`）。
@@ -1211,8 +1211,9 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 `limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
 
 **现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
-`andromedad` 路由了 `/v2/usage`（发布项 41，T04 §4.3 第 10 步）：响应体就是 `views::usage` 的，`viewer` 因没有脱敏器得到 403；内核的账本适配器（`KernelLedger`）只有小时桶，按会话的问法（`by=session`、`session=`）答 503 `storage_unavailable`。
-另外两个读接口随 #453 路由。与上文的出入与补充（#212 评审后）：
+`andromedad` 路由了前两个（T04 §4.3 第 10 步的“模型端点”：注册表、路由与 `Finding` 是网关最后装上的，代际号是内核上下文的生效代际，每次激活结算都前进；`degraded` 恒为 `null`，`viewer` 因没有脱敏器得到 403）。
+`andromedad` 也路由了 `/v2/usage`（发布项 41，T04 §4.3 第 10 步）：响应体就是 `views::usage` 的，`viewer` 因没有脱敏器得到 403；内核的账本适配器（`KernelLedger`）只有小时桶，按会话的问法（`by=session`、`session=`）答 503 `storage_unavailable`。
+与上文的出入与补充（#212 评审后）：
 
 - **`/v2/models/providers`**：`last_probe` 取自密钥元数据（T05-12 写入），只在记录里的 `provider` 就是本服务商时显示（注册表不要求 secret 名唯一，别的服务商的探测不算）；不需要 key 的服务商 `secret_present` 为 `null`；`degraded` 由 `andromedad` 传入。
 - **`/v2/models/routes`**：

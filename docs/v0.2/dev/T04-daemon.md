@@ -414,8 +414,19 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - A 模式（会话归属，`Metering::with_sessions`，T05-16）：模型请求都记为无归属，内核上下文的 `brokers.gateway` 仍为假。
     - `EgressGrant::Live`（按当前代际与活着的信封逐次判定）：一律以 `live_grant_pending` 拒绝，随第 7 步签发凭据时接入。
     - 代际切换时的 `set_models` 与 `set_budgets`（T04-11）：网关用启动时第 10 步编译的注册表与第 8 步读的预算。
-    - 探测与 `/v2/models/*` 端点（T05-12、T05-13）还没有路由（#453）。`GET /v2/usage` 已挂上（发布项 41，[`usage_api.rs`](../../../crates/andromeda-daemon/src/usage_api.rs)）：T05 的 `views::usage`，
+    - `GET /v2/usage` 已挂上（发布项 41，[`usage_api.rs`](../../../crates/andromeda-daemon/src/usage_api.rs)）：T05 的 `views::usage`，
       行取 T03 的小时桶（`KernelLedger`），所以按会话（`by=session` 或 `session=`）不从这里回答，operator、host 问也得到 503 `storage_unavailable`；harness 问是 403（T05 §4.11.4），`viewer` 因没有脱敏器得到 403。
+  - **模型端点**（T05 §4.11.1–§4.11.3，T05-12、T05-13）：[`models_api.rs`](../../../crates/andromeda-daemon/src/models_api.rs) 挂上 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe`，
+    主体按端点表（两个读接口 harness、operator、host，探测 harness、operator、host 且紧急停止时 503）。两个读接口表里列了 `viewer`，但没有脱敏器，访问层对 `viewer` 一律 403（00 §4.3 的 `viewer` 例外）。
+    - 读接口是 T05 的 `views::providers` 与 `views::routes`，用网关最后装上的注册表与路由（第 10 步，或激活的 `reload.gateway`）与那次编译的 `Finding`（`GatewayPorts` 里一起换）；
+      代际号取内核上下文的代际（`BootContext::set_generation`：每次激活结算，回滚与否，以及漂移收编与启动都设它，在引起它的请求回答之前），就是变更比对的代际，`setup` 拿它当 `base_generation`（#453 评审：此前只在 `reload.gateway` 时更新，不动模型的激活之后两个读接口仍报旧代际，`propose` 拒绝）。
+      不动模型文件的激活不重载网关，模型与它们的 `Finding` 不变，仍是生效代际的（改模型、路由或 `harness.toml` 的变更与它们的回滚才重载）；只有代际号前进。不用 health 的 `generation.current`：它读存储的指针、缓存 `GENERATION_TTL`，激活之后最多这么久仍是上一代。
+      `secret_present` 与路由告警里的 `secret_missing` 按此刻存着的 key 算。`degraded` 恒为 `null`：模型层编译不过的代际在第 8 步（`no_usable_generation`）或激活时就被拒，内核从不只靠内置层运行（与 T05 §4.12 那一行不同）。
+    - 探测是 T05 的 `Prober::handle`，用新请求所用的注册表；与 `model.route` 验证项共用一个 `Prober`，所以共用 5 秒缓存。结果是数据，失败也是 200（`ok: false`）；请求体不对 400，未注册的服务商 422 `provider_unknown`。
+    - 测试 `tests/models_api.rs`：各读接口的形状与谁拿得到（内核账户、tool 与 `viewer` 403），key 录入后 `secret_present` 与告警随之变化；`reload` 之后显示新的路由，代际号随内核上下文；
+      `tests/applier.rs` 的 `the_model_views_name_the_generation_an_activation_settled`：经真正的激活应用一个不动模型的变更（计划任务），两个读接口报新代际，以它为 `base_generation` 的变更被接受；
+      探测经 TLS 的 mock 服务商：没有 key 是 `secret_missing`、被禁用的是 `disabled`（都不发请求），有 key 时 `ok`、列出模型、样本只给 operator 与 host，列表里没有的模型 `model_listed: false`（5 秒内用缓存的列表，不再问服务商），之后 `last_probe` 出现在服务商列表里；422、400、紧急停止时 503。
+      mock 只把真实主机名之外的 `GET /v1/models` 当作 `OpenAI` 族，所以探测的测试用 `openai` 服务商。
 - **第 11 步（LISA 的网关令牌）**：第 13 步每次拉起 `lisa` 之前调用 `gateway.lisa.for_next_start()`（`LisaTokens`）。
   - **令牌**：作废 LISA 之前的令牌，再签一个新的（绑定 harness 账户的 UID，无有效期、无自身预算）。
     用它解析 T05 的 `LisaModelEnv`：其中只有指向本网关的地址与令牌，从不含服务商密钥。
@@ -471,9 +482,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - ~~`maintain` 与确认代理的 `expire`、`retain` 没有定时调用方~~：T04-10 第二部分 b 起服务期间每 60 秒跑一次（`Booted::maintain`，§4.8）；
     - ~~会话关闭不通知确认代理~~：第二部分 b 起每次关闭都经 `ApprovalPort::session_closed` 通知，启动时与每分钟的维护补取消停机期间或通知失败时漏下的（§4.8）；
     - `[sessions] call_approval_ttl_seconds` 仍传给会话服务，但确认代理不看请求里的 TTL，这个键没有作用；随 T04-10 第二部分 c 删去（§4.8）。
-- **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami`、`GET /v2/posture`、第 10 步的三个密钥端点、`/v2/exec` 两行、`/v2/approvals` 四行、`/v2/audit` 两行、紧急停止两行、v1 任务两行、T08-7 的 `/v2/changes` 六行、`GET /v2/harness`、`/v2/services` 两行、`/v2/generations` 的三个读接口与回滚（发布项 41）、`GET /v2/usage`，以及发布项 42 的会话八行：
+- **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami`、`GET /v2/posture`、第 10 步的三个密钥端点、`/v2/exec` 两行、`/v2/approvals` 四行（签名批准的四行不挂）、`/v2/audit` 两行、紧急停止两行、v1 任务两行、T08-7 的 `/v2/changes` 六行、`GET /v2/harness`、`/v2/services` 两行、`/v2/models/*` 三行、`/v2/generations` 的三个读接口与回滚（发布项 41）、`GET /v2/usage`，以及发布项 42 的会话八行：
   第一部分的 `POST /v2/sessions`、`GET /v2/sessions/{id}`、`POST /v2/sessions/{id}/{authorize,outcomes,taint,close}`，第二部分的 `POST /v2/sessions/claim` 与 `GET /v2/sessions`），其余端点为 404。
-  没有挂上的每一行都登记在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `UNSERVED`，写明原因：本构建不提供（带文档出处：签名批准四行 v0.4，T04 §4.5；`POST /v2/secrets/load` 是宿主应用的，v0.3、v0.4；`GET /v2/events` 可选、M3），或等某个 PR（模型三行等 #453，`pin`、`unpin`、`mark-good` 等发布项 41 的第二部分）。
+  没有挂上的每一行都登记在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `UNSERVED`，写明原因：本构建不提供（带文档出处：签名批准四行 v0.4，T04 §4.5；`POST /v2/secrets/load` 是宿主应用的，v0.3、v0.4；`GET /v2/events` 可选、M3），或等某个 PR（`pin`、`unpin`、`mark-good` 等发布项 41 的第二部分）。
   `tests/boot.rs` 的 `every_endpoint_row_is_served_or_marked_unserved` 要求表里每一行要么挂上、要么登记，不能两者都是或都不是：新加的行不会悄悄是 404，挂上了的行要从登记里拿掉（后合入的那个 PR 拿掉）。
   会话八行（`session_routes.rs`，`Booted::routes` 里的 `sessions_route`）按 `andromeda_runtime::sessions::wire` 解析（严格，解析不了为 400 `bad_request`），以调用方的主体调用 T03 的 `SessionService`
   （它把 harness 限定在自己建的会话上：读、写污点、关闭别人建的会话为 403，§4.7.3 的 `may_see`；在别人建的会话里授权、上报结果为 404），按 wire 的形状作答、错误按 T03 §4.7.3 映射；`POST /v2/sessions` 新建 201、按 `client_ref` 找到 200；
@@ -587,7 +598,7 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
   - **只读监听口 v0.2.0 默认关闭**：`[listen] viewer` 省略或为空都不开，部署配置写上套接字路径才开（它是 0666、不认证的）。v0.2.0 里没有东西依赖它（CLI、doctor、启动测试、T17 的门都不用；cli 镜像本来就写了 `viewer = ""`）。
   - **没有脱敏器就不给 `viewer`**，由代码保证而不是文档约定：[`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `VIEWER_REDACTORS` 登记了哪些行由处理函数为 `viewer` 脱敏、在哪里
     （`/v2/health`、`/v2/whoami`、`/v2/audit` 按 F06 的白名单、`/v2/approvals` 与其详情按 F04 §5.4、`/v2/services` 只给名称、是否关键与状态）；表里允许 `viewer` 但没有登记的行，中间件一律对 `viewer` 返回 403。
-    `tests/boot.rs` 的 `every_served_viewer_row_is_redacted_or_refused` 遍历内核实际挂上的行（`Booted::mounted`），对允许 `viewer`、已挂上、却没有脱敏器的每一行（目前是 `/v2/changes` 的两个读接口、`GET /v2/harness`、`/v2/generations` 的三个读接口与 `GET /v2/usage`）经只读口的路由（`Booted::router_on`）实际请求一次，必须得到 403；
+    `tests/boot.rs` 的 `every_served_viewer_row_is_redacted_or_refused` 遍历内核实际挂上的行（`Booted::mounted`），对允许 `viewer`、已挂上、却没有脱敏器的每一行（目前是 `/v2/changes` 的两个读接口、`GET /v2/harness`、`/v2/models/providers`、`/v2/models/routes`、`/v2/generations` 的三个读接口与 `GET /v2/usage`）经只读口的路由（`Booted::router_on`）实际请求一次，必须得到 403；
     `tests/endpoints.rs` 的 `a_viewer_row_without_a_redactor_answers_403` 断言执行。新挂一个对 `viewer` 开放的读接口，必须同时写好脱敏并登记，否则 `viewer` 拿不到它。T04-13（v0.3）的只读 DTO 照此登记。
 - **签名批准推迟到 v0.4**（协调方决定，2026-12-06，随 T16）：`POST /v2/approvals/{id}/signed-decide` 与 `/v2/approvers` 三行按 00 §4.3 留在表里，v0.2.0 不挂（404）。
 - 紧急停止期间**全部 GET、HEAD 放行**，包括方法不限的 v0.1 路由；其余按表的 `when_stopped`。`decide` 只允许拒绝由处理函数检查。
@@ -898,7 +909,7 @@ T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](..
     health 的 `drift.adoption_held` 为 `verify_pending`（`adoption_held_since` 是扣住开始的时间，重启后从下一次扣住算起），但不因此变成 `degraded`（当前的漂移代际没有验证结果）。
     人怎么出来：停掉 `andromedad`，`sudo andromeda rescue rollback --to <那条记录的 generation>`（或 `--last-good`、`sudo andromeda rescue factory-reset --level harness`）。rescue 的回滚做出一个新的当前代际，
     来源是回滚，启动时不再验证（rescue 会说明），扣住随之结束，回滚本身会先收编自由漂移（T08 §4.10）。v0.2.x 的后续（Track B）会让 `verify_at_start` 穿过漂移收编，把结果记在生效的那一代上；失败时绝不穿过漂移收编回滚，失败成为给人的待处理项。
-    health 的信号就是上面的 `drift.adoption_held`（发布项 37）；doctor 的告警由 Track C 据此加上：`verify_pending` 持续、同时当前代际是那一代（最近一条 `drift.reverted{held: "adoption", code: "verify_pending", generation: G}` 的 G）之上的漂移代际、G 仍没有验证结果时，
+    health 的信号就是上面的 `drift.adoption_held`（发布项 37）；doctor 的 `drift.adoption`（T10 §4.6.2）据此告警：`verify_pending` 持续、同时当前代际是那一代（最近一条 `drift.reverted{held: "adoption", code: "verify_pending", generation: G}` 的 G）之上的漂移代际、G 仍没有验证结果时，
     扣住不会自己结束，应指向上面的出路。
     还原有失败的那一轮也不收编（P4 那一轮直接拒绝启动；定时扫描先看失败）。
     测试 `p4_never_adopts_over_a_failed_change`、`p4_never_adopts_over_a_failed_rollback_or_factory_update`、`a_pass_never_adopts_over_a_failed_change_and_records_the_hold_once`、`a_pass_never_adopts_in_a_round_where_a_revert_failed`。

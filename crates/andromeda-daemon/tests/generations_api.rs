@@ -631,7 +631,7 @@ async fn the_wire_shapes_are_golden() {
     assert_eq!(status, 200, "{rolled_back}");
     let (_, usage) = k.get("/v2/usage").await;
     k.booted.stop("test").await;
-    let unverified = left_unverified().await;
+    let unverified = Box::pin(left_unverified()).await;
     golden(
         "generations_api.json",
         &normalized(json!({
