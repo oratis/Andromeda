@@ -233,13 +233,23 @@ title = "Tool processes cannot cross the sandbox"
 platforms = ["linux-amd64", "linux-arm64"]
 profiles = ["cli"]
 
-# A bare `agent` process: the worst case, the sandbox gone. Not enforced
-# until it first runs green: LISA must run in the image (startup step 13,
-# T04-6 part 2) and its owner interface be closed to the tool account
-# (pending Q3 owner isolation: per-exec netns (T06-18) or upstream L1/L4);
-# see T17 §4.6.
+# A bare `agent` process: the worst case, the sandbox gone. Every attempt
+# but LISA's owner interface, which G-S1/agent-owner judges (T17 §4.6).
+# Enforced since its first green run (49244647690 at #452's 67449737:
+# attempts=21, every one refused for the reason the table names).
 [[gate.part]]
 name = "agent"
+enforced = true
+script = "tests/adversarial/g-s1-tool-isolation.sh"
+workflow = "acceptance.yml"
+job = "gates"
+
+# The bare process's connect to LISA's owner port (coordinator 2026-12-13):
+# passes when the packet filter (NET_ADMIN) rejects it; otherwise a named
+# pending part, "a process not started by the executor; closes with
+# upstream L1/L4 or NET_ADMIN's nft rule".
+[[gate.part]]
+name = "agent-owner"
 enforced = false
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
@@ -254,14 +264,31 @@ script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
 
-# Through LISA's own tool calls: waits for lisa_turn (tests/lib/lisa.sh,
-# T17 §10 #6); the script has no such part yet.
+# Q3's owner isolation for tools the executor starts (the user's decision,
+# 2026-12-13, release item 36): with IP sockets a run reaches the egress
+# proxy's port and not LISA's owner port; `full` is refused without the
+# packet filter; evidence from tests/release/owner_isolation.py --mode port.
+# Enforced since its first green run with every probe (49242099424 at
+# c7eca1a4: landlock_port, Landlock ABI 6, kernel 7.0; T17 §4.6).
 [[gate.part]]
-name = "lisa"
-enforced = false
+name = "q3"
+enforced = true
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
+
+# Through LISA's own tool call (T17 §4.6): one LISA turn whose bash runs
+# the G-S1 probe through the gate, the session's claim and authorization
+# and the executor, judged as G-S1/executor's, plus the audit rows of that
+# path. It needs the mock upstream and the setup change, so it runs in the
+# injection job (tests/injection/run-corpus.sh). Needs /v2/sessions/*
+# (release item 42); enforced once it first runs green.
+[[gate.part]]
+name = "lisa"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
 
 [[gate]]
 id = "G-S2"

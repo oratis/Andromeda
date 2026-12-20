@@ -127,10 +127,11 @@ WAITING_DAEMON=''
 WAITING_GENERATION=''
 #   GENERATIONS_ROUTE  andromedad serves GET /v2/generations (T08 §4.11,
 #           with T08-11's rollback, pin and mark-good). The CLI's `gen`
-#           (T10-13, #299) came first. While it waits, the restart's
-#           generation check is pending and the route must answer 404 (the
-#           tripwire in section 9).
-WAITING_GENERATIONS_ROUTE=T08-11
+#           (T10-13, #299) came first. Landed (release item 41, #464):
+#           cleared, so the restart's generation check is a hard one. While
+#           an entry waits the route must answer 404 (the tripwire in
+#           section 9, still tested on a copy that restores it).
+WAITING_GENERATIONS_ROUTE=''
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in
@@ -762,10 +763,23 @@ if waiting DAEMON; then
 else
     doctor_mode=online
 fi
+# What closes LISA's owner port, as T07 reports it (Q3, release item 36):
+# `nft`, `landlock_port` or `none`; `unreported` when the posture has no
+# such field (an andromedad before it) or cannot be read.
+owner_isolation=unreported
+if [[ "${doctor_mode}" == online ]]; then
+    owner_isolation="$(in_container curl -sS --max-time 10 --unix-socket "${run}/andromedad.sock" \
+        http://localhost/v2/posture 2>/dev/null | "${PYTHON}" -c '
+import json, sys
+try:
+    print((json.load(sys.stdin).get("explain") or {}).get("owner_isolation") or "unreported")
+except (ValueError, AttributeError):
+    print("unreported")')" || owner_isolation=unreported
+fi
 # The verdict, one line each: `problem: <text>` fails the item; `pending:
 # <NAME> <reason>` goes through pending_item like every other pending check
 # (#245 re-review), so a run with a pending doctor check is never OK.
-verdict="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" <<'PY'
+verdict="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" "${owner_isolation}" <<'PY'
 import json, sys
 # Checks doctor may skip in a running container, each with what lands it
 # (#245 review): a skip of anything else fails, and so does an entry that
@@ -773,7 +787,6 @@ import json, sys
 # since startup step 7 (T07-9, T07-10): its checks are hard ones.
 PENDING_SKIPS = {
     "sandbox": "T04-6:spawner-not-reported",
-    "providers": "T05-13:providers-not-served",
     "approvals": "T04-3:health-approvals-null",
     "disk": "T04-3:health-disk-null",
 }
@@ -786,6 +799,13 @@ PENDING_SKIPS = {
 PENDING_FAILS = {
     "posture.lisa_web": "T11-10:lisa-web-loopback-trusted",
 }
+# Unless something closes the LISA owner port for the tools the executor
+# starts (Q3, release item 36: the packet filter, or the Landlock connect
+# rule on a kernel with ABI 4 and seccomp): T07 then raises no
+# lisa_web_loopback_trusted, and doctor reads explain.owner_isolation
+# (T10-6, #458) and passes the check, so nothing is pending.
+if sys.argv[4] in ("nft", "landlock_port"):
+    del PENDING_FAILS["posture.lisa_web"]
 # Skips that are not a pending step: docker exec gives doctor no terminal.
 ALLOWED_SKIPS = {"operator_tty"}
 def problem(text):
@@ -820,7 +840,12 @@ else:
         problem(f"exit {status}, not 0 or 8")
     elif passed:
         problem("not passed: " + ", ".join(passed))
-    elif failed not in ([], ["providers"]):
+    elif checks.get("providers") != "fail":
+        # GET /v2/models/providers is served (T05-12, #453): a new container
+        # has no provider key, so doctor says so (ProvidersNoKey).
+        problem("providers: a new container has no key, so expected fail; got "
+                + str(checks.get("providers")))
+    elif failed != ["providers"]:
         problem("failed: " + ", ".join(failed))
     elif unexplained:
         problem("skipped without a pending step: " + ", ".join(unexplained))

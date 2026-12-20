@@ -183,6 +183,15 @@ pub trait UsageLedger: Send + Sync + 'static {
     /// # Errors
     /// When the ledger cannot be read.
     fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError>;
+
+    /// Whether [`Self::query`] can answer by session (`by = session`, or a
+    /// `session`). A ledger that does not record per-session usage says so
+    /// here, and `GET /v2/usage` answers such a question 400
+    /// `per_session_usage_not_recorded` without asking it (v0.2.0's kernel
+    /// ledger; coordinator, 2026-12-14). No default: every ledger states
+    /// it, so a new one cannot answer by session with rows it does not
+    /// have (ADR 0007; Track C, #471 review).
+    fn records_sessions(&self) -> bool;
 }
 
 /// What `GET /v2/usage` groups by (§4.11.4).
@@ -473,6 +482,13 @@ impl Metering {
     /// When the ledger cannot be read.
     pub fn usage_rows(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
         self.ledger.query(query)
+    }
+
+    /// Whether the ledger can answer usage by session
+    /// ([`UsageLedger::records_sessions`]).
+    #[must_use]
+    pub fn records_sessions(&self) -> bool {
+        self.ledger.records_sessions()
     }
 
     /// Whether a ledger failure has closed the gateway.
