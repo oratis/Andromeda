@@ -216,6 +216,9 @@ grace_seconds = 10
   `found` 截到 80 个字符且控制字符换成 `?`。读文件、跑 `node --version`、发 HTTP 请求都是 `andromedad` 的事。P2、P3 见 `prepare.rs`，P4 是 T08 §4.9 的漂移检查，P6 随 T11-10。
 - 现状（T04-6 第二部分，#314）：`andromedad` 在每次拉起 `lisa` 之前运行 P1（`start::InstalledLisa`）；不一致时 `lisa` 立即 `failed`，不重试，不进安全模式。
   P2–P4 等 T08 的漂移检查接入，P5 等本文（T11）这一侧的接线；T04 §4.3 的现状记的是同一件事。
+- 现状（#424 及其后续）：P2 写入的是 `andromeda_lisa::prepare_lisa_home`，写入清单是 `seed_files`（与 `SEED_DIRS`）；P3 写入的是 `andromeda_lisa::p3`，
+  它写入的内容是 `p3_files`。andromedad 的预检与 `andromeda state import` 判断目标卷 `lisa/` 是否为出厂状态都只用这两组函数，没有第二份清单。
+  P3 的输入（钩子档、由 `[approvals] call_ttl_seconds` 推出的时限）取自 `P3Inputs::from_deployment`，`[lisa] hook_profile`（§12 第 8 条）到时就在那里读。
 
 ### 4.3 调度器动作（T04 §4.7）的命令行
 
@@ -481,8 +484,14 @@ gate 捕获所有默认会终止进程、又能被捕获的信号（见 §4.5.2 
 - `POST /v2/sessions` 按 `client_ref`（T03 §4.8 已有字段）幂等：已存在且仍打开 → 200 返回该会话；信封过期时~~为同一 `SessionId` 重签~~在这一次调用里由内核关闭并建继任会话（201），污点全部继承（T03 §4.8，见 §12 第 3 条的说明）。
 - `POST /v2/sessions/claim`（harness）：`{"match":{"tool":"<名>","input_digest":"<hex>"}}` 或 `{"match":{"exec":{"argv":[…],"cwd":"…"}},"lisa_session_hint":"…"}`
   （T11-9 评审后补充：可选 `"session":"<SessionId>"`，给出时只在该会话内认领；响应另带已授权的 `action`，见 §12 第 18 条）
-  → `{"session":"…","call":"…"|null,"client_ref":"…"}`；只认领 120 s 内放行、未认领、未执行的调用，单次有效；argv 相同而 cwd 不同时返回 `call: null`；没有则 404。
-- outcomes 支持以 `{"match":{"tool":…,"input_digest":…}}` 代替 `call`，匹配最近一次放行且未上报的调用（Post 钩子拿不到 Pre 生成的 `call`）。taint 的去重 T03 已有。
+  → 200，两种形状（#468，`andromeda-runtime` 的 `Claimed`）：
+  - 认领到：`{"session":"<SessionId>","call":"<CallId>","client_ref":"lisa:…"|null,"action":<动作>|null}`。`action` 是放行时存下的 `Execute` 的动作（T02 的 `Action`），一字不差，垫片原样交给执行器；
+    exec 形态的认领只认带 `Execute` 的调用，所以总有 `action`；没有 `Execute` 的调用（如 MCP 工具）为 `null`。
+  - argv 相同而 cwd 不同：`{"session":"<SessionId>","call":null,"client_ref":…,"action":null}`，只说出会话，**什么都不认领**（那次调用仍可认领）。
+
+  只认领 120 s 内放行、未认领、未执行、未上报的调用，单次有效；没有可认领的调用时 404。
+- outcomes 支持以 `{"match":{"tool":…,"input_digest":…}}` 代替 `call`（Post 钩子拿不到 Pre 生成的 `call`），匹配该会话里工具名与 `input_digest` 都相同、已放行、还没有结果的调用中**最早的一个**
+  （按放行的先后，即钩子的先后，先进先出；协调方裁定，T03 §4.8）；没有可匹配的调用时 404 `no_match`。同一工具以相同输入连着调用两次时，两个 Post 依次对上两次放行，不会都记到后一次上。taint 的去重 T03 已有。
 
 #### 4.5.5 时延预算（目标值，M1 在 2 CPU / 6 GiB 测量环境实测）
 
@@ -989,14 +998,26 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   - 在 LISA 副本上故意改动四处（summarize 改到 strong 档、`LISA_BASE_URL` 不再接住未知名字、别名不再算有凭据、`LISA_BASE_URL` 这条路改用 `OPENAI_API_KEY`），检查都失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：§6.1 的 LD 检查；G-E2 的 LISA 侧已由 T11-14 接上（§8）。
+- **还没做**：无；G-E2 的 LISA 侧已由 T11-14 接上（§8）。§6.1 的检查只能确认 `desktop_view = false`；改成 `true` 另需 A3、A4、A6、A7 的证据与人的决定（§6.1）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 
-- **在哪判**：CI 的 `integrations/lisa/conformance/ld/`，对固定版本的 LISA 以 `LISA_EDITION=andromeda`（或 L4 的 `LISA_WEB_REQUIRE_TOKEN=1`）启动，跑 §5.1 的 A1–A5 黑盒用例（用真实 HTTP 请求，回环无令牌、带令牌、`Host` 为非回环名三种来源）。
+- **在哪判**：CI 的 `integrations/lisa/conformance/ld/`，对固定版本的 LISA 以 `LISA_EDITION=andromeda`（或 L4 的 `LISA_WEB_REQUIRE_TOKEN=1`）启动，用真实 HTTP 请求（回环无令牌、带令牌、`Host` 为非回环名三种来源）跑 §5.1 中能在这里跑的 A1、A2、A5；
+  A3、A4、A6、A7 在 CI 里跑不了（见下面的现状），所以 CI 只能确认 `false`：改成 `true` 要另有这四项的证据与人的决定，并相应修改这项检查。
 - **记在哪**：全部通过时 `lisa.lock.toml` 写 `[capabilities] desktop_view = true`，否则 `false`；T12 构建镜像时据此生成 `/etc/andromeda/desktop.toml` 的 `lisa_view`
   （`true` → `"on"`，`false` → `"off"`）。部署配置是 Ring 0，运行时不改写；操作员可以把 `"on"` 手工改成 `"off"`，反向不允许（`andromedad --check` 报错）。
 - **运行时复核**：预检 P6（§4.2.4）。v0.34.0 不满足 LD1–LD3（F15：mac edition 回环即机主），所以出厂为 `"off"`。
+- **现状（T11-11，[`conformance/ld/check.mjs`](../../../integrations/lisa/conformance/ld/check.mjs)，`lisa-compat` 在模型变量之后跑它）**：在临时 `LISA_HOME` 里以 `LISA_EDITION=andromeda`、`LISA_WEB_REQUIRE_TOKEN=1` 与测试用的 `LISA_WEB_TOKEN` 启动固定版本 LISA 真正的 `serve --web`，
+  用真实 HTTP（`node:http`，因为 fetch 不让调用方设置 `Host`）从三种来源发请求：回环无令牌、回环带令牌、`Host` 为非回环名无令牌。
+  - 不变量（无论 LD1–LD3 怎样都必须成立，任何一条不成立检查直接失败）：回环带令牌拿得到机主级端点（200）；非回环 `Host` 无令牌被拒绝（401/403）；A2，令牌不出现在任何应答里（页面与每个 API 应答，连同状态行与响应头，`Set-Cookie` 在内），也不出现在 LISA 自己的输出里；
+    `/api/client-capabilities` 回答回环无令牌的调用方（200，带布尔的 `canApprove`），因为 LD2 的桌面级要能读它。
+  - 决定 LD1–LD3 的用例（回环无令牌）：A1，机主级端点（`/api/devices` 配对的设备、`/api/config/status` 服务商设置）拒绝它（401 或 403）；A5，`/api/client-capabilities` 说 `canApprove: false`，`/api/approvals` 说 `canApprove: false` 或拒绝，决定一个批准、开始配对都被拒绝。
+  - 不在这里跑的：A3（无令牌对话为桌面级，需要模型）、A4（层级先到钩子，需要 `full` 档或 L9）、A6（L4 的 UNIX socket 监听）、A7（不设新变量时的回归），以及 LISA 按套接字地址判断的分支（请求一律来自 127.0.0.1，变的只是 `Host`）。
+  - 判定只能确认 `false`（ADR 0007）：任何一个 LD 用例失败即不满足，锁文件必须写 `false`；LD 用例全部通过时检查都失败——锁文件写 `false` 时要人核对 A3、A4、A6、A7 后决定，写 `true` 时这四项没在这里跑、也没有机器核对的证据，所以确认不了；锁文件写 `true` 而有 LD 用例失败也失败（桌面会拿到机主权限）。
+    只有“不满足、不变量成立、锁文件写 `false`”退出 0。日志里应答中的设备令牌与带令牌的 URL 换成 `<redacted>`；LISA 先收到 SIGTERM，5 秒不退再 SIGKILL，退出后才删临时目录。
+  - 对 v0.34.0：两个开关都设了，回环无令牌仍是机主：设备与设置 200、`canApprove: true`、批准的路由放行（到“找不到”为止）、配对开始并发出设备令牌；不变量都成立。所以不满足，与锁文件的 `desktop_view = false` 一致，检查通过。
+  - 在 LISA 副本上核对过每个分支：锁文件改成 `true`（失败：机主权限）；模拟 L1 的桌面级（`client-capabilities` 回答 `canApprove: false`、机主端点拒绝无令牌）时 LD 用例全部通过，锁文件写 `false` 要人决定、写 `true` 确认不了，都失败；
+    只拒绝无令牌、连 `client-capabilities` 也拒绝的模拟违反不变量，失败；只在响应头里泄露令牌，A2 失败。
 
 ## 7. 配置项
 
@@ -1041,7 +1062,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-8 | 污点导入与钩子侧污点 | T11-6 | M1 | 1.5 人日 |
 | T11-9 | `bwrap` 垫片、程序垫片、认领、自授权、兜底会话 | T06 `/v2/exec`、认领端点 | M1 | 5 人日 |
 | T11-10 | Web 服务加固、`lisa_web_token`、姿态降级原因 | T05、T07 | M1 | 1.5 人日 |
-| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义、MCP 握手、模型变量（F24/F25）已有；§6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
+| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义、MCP 握手、模型变量（F24/F25）与 §6.1 的 LD 检查都已有（§6.1 的检查只能确认 `false`）（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
 | T11-14 | G-E2 一致性测试（LISA 侧）。现状：已实现，见 §8 | T02-12 | M2 | 3 人日 |

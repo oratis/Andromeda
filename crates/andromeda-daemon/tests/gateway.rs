@@ -1475,6 +1475,8 @@ async fn model_route_probes_the_default_route() {
     let kernel_parts = kernel.kernel_parts();
     let answers = kernel_parts.for_generation(generation);
     assert!(answers.route_key_stored());
+    // A default route: model.route applies (release item 46).
+    assert_eq!(answers.skipped(&Check::ModelRoute), None);
     let limit = Duration::from_secs(10);
     let listed = answers.run(Check::ModelRoute, limit).await;
     let unlisted = {
@@ -1495,17 +1497,27 @@ async fn model_route_probes_the_default_route() {
             .run(Check::ModelRoute, limit)
             .await
     };
+    let still_applies = kernel_parts
+        .for_generation(generation)
+        .skipped(&Check::ModelRoute);
     kernel.stop("test").await;
     assert_eq!(listed, Ok(()), "the mock lists gpt-mock-smoke");
+    // A default route that does not work still fails (release item 46).
+    assert_eq!(still_applies, None);
     let refused = unlisted.unwrap_err();
     assert!(refused.contains("gpt-not-served"), "{refused}");
 }
 
-/// No default route at all: `model.route` is still planned and fails
-/// saying so, never dropped, so a change that removes `chat` cannot verify
-/// hollow (#383 review, ADR 0007).
+/// Release item 46: a generation that routes no default (`chat`) model,
+/// as the factory state does until a route is set up (a rollback to it,
+/// say), verifies through the kernel's own ports. `model.route` is still
+/// planned, and recorded passed with `skipped: no_default_route` rather
+/// than run or left out (ADR 0007); before, it failed, so such a state
+/// could never verify and any first failed change stranded the system.
 #[tokio::test]
-async fn a_missing_default_route_fails_model_route() {
+async fn a_generation_without_a_default_route_verifies_with_model_route_skipped() {
+    use andromeda_core::HarnessKind;
+    use andromeda_harness::reload::Activation;
     let f = fixture!();
     let models = f.dir.path().join("lib/defaults/harness/models");
     fs::create_dir_all(&models).unwrap();
@@ -1513,25 +1525,43 @@ async fn a_missing_default_route_fails_model_route() {
     let kernel = f.boot().await.unwrap();
     let generation = andromeda_core::GenerationId::new(2).unwrap();
     let kernel_parts = kernel.kernel_parts();
-    next_generation(
-        &f,
-        &f.home(),
-        "schema = 1\n[routes]\n[[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-*\"]\n",
-        None,
-    );
-    kernel_parts
-        .for_generation(generation)
-        .gateway()
-        .await
-        .unwrap();
+    // The factory's routes: no route at all.
+    let factory = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../andromeda-harness/defaults/models/routes.toml"),
+    )
+    .unwrap();
+    next_generation(&f, &f.home(), &factory, None);
     let answers = kernel_parts.for_generation(generation);
+    let activation = Activation {
+        kinds: [HarnessKind::ModelRoute].into_iter().collect(),
+        ..Activation::default()
+    };
+    let verified = andromeda_daemon::reload::reload_and_verify(
+        &activation,
+        &std::collections::BTreeSet::new(),
+        &answers,
+        &answers,
+        andromeda_daemon::reload::Limits {
+            total: Duration::from_secs(30),
+            lisa_health: Duration::from_secs(10),
+        },
+    )
+    .await;
     let planned = answers.route_key_stored();
-    let checked = answers
-        .run(Check::ModelRoute, Duration::from_secs(10))
-        .await;
+    let skipped = answers.skipped(&Check::ModelRoute);
     kernel.stop("test").await;
     assert!(planned, "model.route is planned without a chat route");
-    assert!(checked.is_err(), "{checked:?}");
+    assert_eq!(skipped.as_deref(), Some("no_default_route"));
+    assert!(verified.result.ok, "{:?}", verified.failures);
+    let route = verified
+        .result
+        .checks
+        .iter()
+        .find(|c| c.name == "model.route")
+        .expect("model.route is recorded, not left out");
+    assert!(route.ok);
+    assert_eq!(route.skipped.as_deref(), Some("no_default_route"));
 }
 
 /// A `harness.toml` and model change reloads and verifies through the
