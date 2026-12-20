@@ -156,6 +156,28 @@ jobs:
         run: >-
           "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/plugin.mjs
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6, T11-11: the MCP handshake (T09) between this LISA's own MCP
+      # client and the andromeda server, replayed from the server's goldens.
+      - name: MCP handshake (T11 §6)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/mcp.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6, T11-11: the gateway's LisaModelEnv against this LISA's own
+      # router and providers (F24's two tiers, F25's aliases).
+      - name: Model variables (T11 §6)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/models.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6.1 (LD4): this LISA's real web server, started as L1/L4 would
+      # be switched on, against LD1–LD3; the answer must be lisa.lock.toml's
+      # desktop_view.
+      - name: LD checks (T11 §6.1)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/ld/check.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
       - name: Upgrade checks (T11 §6)
         # Every check reports, whichever failed first.
         if: ${{ !cancelled() }}
@@ -163,6 +185,16 @@ jobs:
           python3 integrations/lisa/conformance/upgrade/check.py
           --node "$RUNNER_TEMP/node/bin/node"
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # G-E2, the LISA side (T11 §8, T11-14): every case of the shared
+      # mapping file through this LISA's own Warden; the Rust side is the
+      # rust job's `mapping` test.
+      - name: G-E2, the LISA side (T11 §8)
+        # Like the steps above: it reports whichever of them failed.
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/run.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+          --mapping tests/policy-mapping.toml
 
   supply-chain:
     runs-on: ubuntu-24.04

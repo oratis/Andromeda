@@ -74,7 +74,8 @@
               "egress_control": "enforced", "degraded_count": 0, "digest": "a03c…"},
   "executor": {"open": true},
   "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
-            "checked_at": "2026-12-03T15:20:41Z", "interval_seconds": 30},
+            "checked_at": "2026-12-03T15:20:41Z", "interval_seconds": 30,
+            "adoption_held": null, "adoption_held_since": null},
   "audit": {"tail_seq": 48239, "tail_hash": "c1d9…", "writable": true},
   "disk": {"home_free_bytes": 44236001280, "home_total_bytes": 64424509440}
 }
@@ -86,12 +87,14 @@
 - `generation`：`current` 是当前代际，`good` 是 `good` 指向的代际（没有时为 `null`），`current_tainted` 是当前代际的待复核标记（T08 §4.9），`current_verified` 是当前代际记录的验证结果，不论它的来源（变更、回滚、出厂更新）（`true`、`false`，还没记录时为 `null`；在验证失败的代际（任何来源）上面做的漂移收编不验证，被盖住的失败仍生效，报 `false`）；只有代际编号与标志，没有变更内容与失败详情，所以 viewer 与 tool 得到同一个对象（§3.7）。存储读不了时为 `null`。
   `current_verified == false` 让 `status` 为 `degraded`，另一个代际成为当前代际时随之消失（同一个代际上后来记下的验证结果至多 2 秒后显示）；`null`（激活之后、验证记录之前的正常状态）不降级。
   这是守护进程运行中的“要人处理”状态（T04-16）：不写安全模式标记，也不自动回滚（T04 §4.6），由人回滚或批准修正。
-- `drift` 只含标志、计数、时间戳与配置的扫描间隔（`escalated`、`since`、`unreverted` 与 `truncated` 两个计数、`checked_at`、`interval_seconds`），不含路径、技能名或摘要：health 可读的范围比审计更广，哪些路径还原失败、扫描停在哪里只记在审计（`drift.reverted`）。
+- `drift` 只含标志、计数、时间戳、配置的扫描间隔与收编扣住的码（`escalated`、`since`、`unreverted` 与 `truncated` 两个计数、`checked_at`、`interval_seconds`、`adoption_held`、`adoption_held_since`），不含路径、技能名或摘要：health 可读的范围比审计更广，哪些路径还原失败、扫描停在哪里只记在审计（`drift.reverted`）。
   `escalated` 在还原或删除失败、视图修不好、扫描截断、出厂的系统技能缺失（`system_skills_missing`）时置位（`lisa` 启动前的 P4 遇到 `lisa_tree_unsafe` 也置位），`since` 是这一段升级里第一次的时间，之后失败的扫描不改它；
   **只有**一次看到全部、什么都没失败的扫描（定时扫描或 P4）清除它，待定的还原变更被批准、拒绝或撤回都不影响它（那是还原找到的内容的去留，不是树的状态）。
   扫描因其他原因跑不了（存储读不了、有未确认的应用日志）既不置位也不清除。所以原因还在就一直是 `degraded`，原因消失后下一次扫描（每 `[drift] scan_interval_seconds`）就清除，不会卡住，也不会在同一原因下来回跳。
   `checked_at` 是最近一次**跑完**的扫描（干净与否）的时间，被可重试的错误打断的不算：`escalated: false` 加零计数只表示截至 `checked_at` 是干净的，`checked_at: null` 表示还没核实过（ADR 0007）。
   `interval_seconds` 是这个守护进程实际用的 `drift.scan_interval_seconds`（T08 §4.9，默认 30，Android 5）。扫描过期不是 `degraded` 的触发条件；doctor 在 `checked_at` 为空或早于两个周期时告警（T10）。
+  `adoption_held` 是技能正文现在不被收编的原因码（`verify_pending`：生效的代际还在等启动时的验证；`current_unverified`：验证失败的代际在生效），没有扣住时为 `null`；`adoption_held_since` 是这次扣住开始的时间（换码算新的一次）。
+  取自漂移处理上一次的决定，不是每次请求重新判断，只在内存里，重启后为 `null`，直到下一次扣住（T04 §4.6 的“收编的闸门”，发布项 37）。扣住不让 `status` 降级；`verify_pending` 一直不结束时 doctor 告警（T10）。
 - 现状（T04-12，#336 review）：`safe_mode` 多一个 `needs_person`：安全模式要人回滚时（F07 §4.3，T08-11 的 `NeedsPerson`）为
   `{"generation": 17, "to": 15, "why": "…"}`（从哪一代回到哪一代、T08-11 给人的说明），否则为 `null`。`why` 是自由文本，可能带路径，viewer 与 tool 得到 `null`（§3.7；按白名单逐字段构造，不是去掉字段）；`to` 已是当前代际时（`rescue rollback` 之后还没 `clear-safe-mode`）不再报这一项，安全模式本身保留，
   这是"响应体对所有主体相同"唯一的例外。doctor 的 `services` 一项据此给出要执行的命令（T10）。
