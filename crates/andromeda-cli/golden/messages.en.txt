@@ -151,9 +151,9 @@
 [Keys::SetupModelNotListed] claude-mock-x is not in the model list anthropic returned: the key is stored, the routes are unchanged (the activation's model.route check would fail).
 [Keys::SetupRoutesKept] Routes exist and no --model was given: only the key was stored; the routes are unchanged.
 [Keys::SetupActivated] Generation 2 is active (change 0b6f2c1e): chat · plan · execute · triage · summarize → anthropic claude-mock-x. It passed its verification.
-[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet: it was withdrawn. The key is stored; the routes are unchanged.
-[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet: it could not be withdrawn and waits for an approval, but approving it applies nothing. The key is stored; the routes are unchanged.
-[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (ring1_loosen), which this CLI does not give a change yet: it was withdrawn. Enabling local is a Ring 1 loosening, which T02 lets through without asking only under full principal separation. The routes are unchanged.
+[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress); the change is left waiting. Approve it with `andromeda approvals approve 7d1e`, then apply it with `andromeda change apply 0b6f2c1e`. The key is stored; the routes change once the change is applied.
+[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress); the change is left waiting. The same change was already waiting from an earlier run, so this run's copy was withdrawn. Approve the change's approval (`andromeda approvals list` shows it), then apply it with `andromeda change apply 0b6f2c1e`. The key is stored; the routes change once the change is applied.
+[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (ring1_loosen); the change is left waiting. Enabling local is a Ring 1 loosening, which T02 lets through without asking only under full principal separation. Approve it with `andromeda approvals approve 7d1e`, then apply it with `andromeda change apply 0b6f2c1e`. The routes change once the change is applied.
 [Keys::SetupRefused] andromedad refused change 0b6f2c1e (manifest_invalid): the key is stored; the routes are unchanged.
 [Keys::SetupRefused] andromedad refused change 0b6f2c1e (manifest_invalid): the routes are unchanged.
 [Keys::SetupRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The key is stored; the routes are as they were.
@@ -174,7 +174,7 @@
 [Keys::WizardStep] Step 1 of 4  choose providers (andromeda keys add adds more later)
 [Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   not enabled; enabled in step 4 if it becomes the default provider
 [Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   not enabled; storing a key does not enable it (2 makes it the default and enables it)
-[Keys::WizardEnableNeedsApproval] With principal separation degraded, enabling a provider needs an approval, which setup cannot give yet: a change that enables one is withdrawn (exit 5).
+[Keys::WizardEnableNeedsApproval] With principal separation degraded, enabling a provider needs an approval: setup leaves that change waiting and says how to approve and apply it (exit 6).
 [Keys::WizardKeepsKey] anthropic_api_key is kept as it is.
 [Keys::WizardKeyNotDeleted] andromedad did not delete anthropic_api_key: it is still stored.
 [Keys::WizardChooseProviders] Numbers, several separated by commas: 
@@ -865,8 +865,8 @@
 [Rescue::RoutesOnlineUnclear] andromedad's answer about change 0b6f2c1e did not carry change.digest: nothing was applied; `andromeda rescue status` shows the current generation.
 [Rescue::RoutesOnlineUnclear] andromedad answered the change without change.id: whether it was submitted is not known, and nothing was applied.
 [Rescue::RoutesOnlineUnclear] andromedad's answer did not carry current: nothing was submitted.
-[Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet (it cannot check a change's digest): it was withdrawn. Nothing was applied. To reset the routes, stop andromedad (restart the container, or `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`.
-[Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet (it cannot check a change's digest): it could not be withdrawn and waits for an approval, but approving it applies nothing. Nothing was applied. To reset the routes, stop andromedad (restart the container, or `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`.
+[Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress); the change is left waiting and nothing was applied. Approve it with `andromeda approvals approve 7d1e`, then apply it with `andromeda change apply 0b6f2c1e`. Or stop andromedad (restart the container, or `systemctl stop andromedad`) and run `sudo andromeda rescue reset-routes`.
+[Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress); the change is left waiting and nothing was applied. The same change was already waiting from an earlier run, so this run's copy was withdrawn. Approve the change's approval (`andromeda approvals list` shows it), then apply it with `andromeda change apply 0b6f2c1e`. Or stop andromedad (restart the container, or `systemctl stop andromedad`) and run `sudo andromeda rescue reset-routes`.
 [Rescue::RoutesOnlineMoved] The active view is generation 17, andromedad's current one is 18: a generation is being activated. Nothing was submitted; run the command again.
 [Rescue::RoutesPinned] Done online: the two files keep an overlay equal to today's factory content, so a later image update that changes them keeps this content (listed as a factory-update conflict). With andromedad stopped, `andromeda rescue reset-routes` removes the overlay instead.
 [Rescue::ChangesNotServed] This andromedad does not serve /v2/changes yet: nothing was changed.

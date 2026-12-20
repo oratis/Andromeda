@@ -2590,6 +2590,7 @@ const ONLINE_HEALTH: &str = r#"{"status":"ok","stopped":{"active":false},"curren
 // `submit` and `ChangeError::wire`, approvals_api.rs `decide`).
 const CHANGE: &str = "0b6f2c1e-7a2d-4c3b-9e1f-5a6b7c8d9e0f";
 const APPROVAL: &str = "7f6c9a1e-2b3d-4e5f-8a9b-0c1d2e3f4a5b";
+const APPROVAL_EARLIER: &str = "1e2d3c4b-5a69-4788-9a0b-1c2d3e4f5a6b";
 
 fn digest() -> String {
     "ab".repeat(32)
@@ -2719,83 +2720,168 @@ fn reset_routes_online_submits_and_applies() {
     assert_eq!(fs::read_to_string(&secret).unwrap(), "sk-test-not-real\n");
 }
 
-/// T02 asking (coordinator, 2026-12-13): the approval is T10 §4.6.3's,
-/// which this CLI does not give a change (`approvals approve` cannot check
-/// a change's digest). Nothing is decided or applied and `--yes` approves
-/// nothing; the change is withdrawn, since approving it in the console
-/// would apply nothing and a rerun would submit another; the output names
-/// it with T02's reasons and the offline form; exit 5 (T10 §4.4). A
-/// withdrawal refused says the change waits and that approving it applies
-/// nothing.
+/// T02 asks (principal separation degraded, or the change loosens
+/// something): release item 35 lets `approvals approve` approve a change,
+/// so the change is left waiting, never withdrawn, decided or applied
+/// here; the output names T02's reasons, the approval to approve and the
+/// change to apply then, and the offline form; exit 6 (T10, rescue).
+/// `--yes` approves nothing. An approval andromedad did not name is not
+/// made up: `approvals list` shows it.
 #[test]
-fn reset_routes_online_withdraws_a_change_that_needs_an_approval() {
+fn reset_routes_online_leaves_a_change_that_needs_an_approval_waiting() {
     let v = volume();
     three_generations(&v);
-    let ask = json!({"effect": "ask", "reasons": [{"code": "adds_egress", "message": "x"}],
-                     "approval": APPROVAL});
-    let run = |name: &str, withdraw: (u16, String)| {
-        let socket = v.dir.path().join(format!("{name}.sock"));
-        let seen = andromedad_script(
-            &socket,
-            ONLINE_HEALTH,
-            vec![
+    let run =
+        |name: &str, approval: Value, extra: Vec<(String, Vec<(u16, String)>)>, args: &[&str]| {
+            let ask = json!({"effect": "ask", "reasons": [{"code": "adds_egress", "message": "x"}],
+                         "approval": approval});
+            let socket = v.dir.path().join(format!("{name}.sock"));
+            let mut routes = extra;
+            routes.extend([
                 (
                     "GET /v2/generations".to_owned(),
                     vec![(200, r#"{"current":3}"#.to_owned())],
                 ),
                 (
-                    format!("POST /v2/changes/{CHANGE}/withdraw"),
-                    vec![withdraw],
+                    "POST /v2/changes".to_owned(),
+                    vec![(201, submitted("awaiting_approval", &ask, &Value::Null))],
+                ),
+            ]);
+            let seen = andromedad_script(&socket, ONLINE_HEALTH, routes);
+            let output = rescue_on(&socket, &v.config, args, true);
+            let requests = seen.lock().unwrap().clone();
+            (output, requests)
+        };
+
+    let (output, requests) = run("named", json!(APPROVAL), vec![], &["--yes", "reset-routes"]);
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    let err = text(&output.stderr);
+    for part in [
+        format!("approval of change {CHANGE} (adds_egress)"),
+        "left waiting and nothing was applied".to_owned(),
+        format!("`andromeda approvals approve {APPROVAL}`"),
+        format!("`andromeda change apply {CHANGE}`"),
+        "run `sudo andromeda rescue reset-routes`".to_owned(),
+    ] {
+        assert!(err.contains(&part), "{part}: {err}");
+    }
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.contains("/withdraw") || r.contains("/decide") || r.contains("/apply")),
+        "{requests:?}"
+    );
+
+    // Not an approval id (v4 UUID): none is printed.
+    for (name, approval) in [("unnamed", Value::Null), ("short", json!("7d1e"))] {
+        let (output, _) = run(name, approval, vec![], &["--yes", "reset-routes"]);
+        assert_eq!(
+            output.status.code(),
+            Some(6),
+            "{name}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            text(&output.stderr).contains("`andromeda approvals list` shows it"),
+            "{name}: {}",
+            text(&output.stderr)
+        );
+    }
+
+    // --json: its own code, apart from "superseded".
+    let (output, _) = run(
+        "json",
+        json!(APPROVAL),
+        vec![],
+        &["--json", "--yes", "reset-routes"],
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains(r#""error":"awaiting_approval""#),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+/// A rerun does not pile up waiting changes (#439 review): an equivalent
+/// change (the same digest) already waiting is named, with its own
+/// approval, and this run's copy is withdrawn.
+#[test]
+fn reset_routes_online_names_an_equivalent_waiting_change() {
+    let v = volume();
+    three_generations(&v);
+    let earlier = "5a1c2d3e-4f50-4a6b-9c7d-8e9f0a1b2c3d";
+    let run =
+        |name: &str, approval: Value, extra: Vec<(String, Vec<(u16, String)>)>, args: &[&str]| {
+            let ask = json!({"effect": "ask", "reasons": [{"code": "adds_egress", "message": "x"}],
+                         "approval": approval});
+            let socket = v.dir.path().join(format!("{name}.sock"));
+            let mut routes = extra;
+            routes.extend([
+                (
+                    "GET /v2/generations".to_owned(),
+                    vec![(200, r#"{"current":3}"#.to_owned())],
                 ),
                 (
                     "POST /v2/changes".to_owned(),
                     vec![(201, submitted("awaiting_approval", &ask, &Value::Null))],
                 ),
-            ],
-        );
-        let output = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
-        let requests = seen.lock().unwrap().clone();
-        (output, requests)
-    };
+            ]);
+            let seen = andromedad_script(&socket, ONLINE_HEALTH, routes);
+            let output = rescue_on(&socket, &v.config, args, true);
+            let requests = seen.lock().unwrap().clone();
+            (output, requests)
+        };
 
-    let withdrawn = json!({"change": {"id": CHANGE, "state": "withdrawn"}}).to_string();
-    let (output, requests) = run("withdrawn", (200, withdrawn));
-    assert_eq!(output.status.code(), Some(5), "{}", text(&output.stderr));
+    // An equivalent change already waiting: this run's copy is withdrawn
+    // and the earlier one named, with its own approval.
+    let digest = digest();
+    let (output, requests) = run(
+        "again",
+        json!(APPROVAL),
+        vec![
+            (
+                "GET /v2/changes?state=awaiting_approval".to_owned(),
+                vec![(
+                    200,
+                    json!({"changes": [{"id": CHANGE, "digest": digest},
+                                              {"id": earlier, "digest": digest}]})
+                    .to_string(),
+                )],
+            ),
+            (
+                format!("GET /v2/changes/{earlier}"),
+                vec![(
+                    200,
+                    json!({"change": {"id": earlier, "state": "awaiting_approval",
+                    "digest": digest, "decision": {"effect": "ask",
+                    "reasons": [{"code": "adds_egress"}], "approval": APPROVAL_EARLIER}}})
+                    .to_string(),
+                )],
+            ),
+            (
+                format!("POST /v2/changes/{CHANGE}/withdraw"),
+                vec![(
+                    200,
+                    json!({"change": {"id": CHANGE, "state": "withdrawn"}}).to_string(),
+                )],
+            ),
+        ],
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
     let err = text(&output.stderr);
     for part in [
-        &format!("approval of change {CHANGE} (adds_egress)"),
-        "it was withdrawn. Nothing was applied",
-        "then run `sudo andromeda rescue reset-routes`",
+        format!("`andromeda approvals approve {APPROVAL_EARLIER}`"),
+        format!("`andromeda change apply {earlier}`"),
+        "already waiting from an earlier run".to_owned(),
     ] {
-        assert!(err.contains(part), "{part}: {err}");
+        assert!(err.contains(&part), "{part}: {err}");
     }
     assert!(
         requests
             .iter()
             .any(|r| r.starts_with(&format!("POST /v2/changes/{CHANGE}/withdraw"))),
-        "{requests:?}"
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.contains("/decide") || r.contains("/apply")),
-        "{requests:?}"
-    );
-
-    let final_state = error("change_final", "the change is final", None);
-    let (output, requests) = run("not-withdrawn", (409, final_state));
-    assert_eq!(output.status.code(), Some(5), "{}", text(&output.stderr));
-    let err = text(&output.stderr);
-    assert!(
-        err.contains(
-            "could not be withdrawn and waits for an approval, but approving it applies nothing"
-        ),
-        "{err}"
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.contains("/decide") || r.contains("/apply")),
         "{requests:?}"
     );
 }

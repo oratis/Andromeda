@@ -80,7 +80,7 @@ LISA 连不上任何模型时无法经对话自修复（02 §3）。原因与恢
 | 紧急停止中 | 503 `stopped` | `andromeda resume` |
 
 `rescue reset-routes`：生成一个新代际，去掉 `models/providers.toml` 与 `models/routes.toml` 两个文件的覆盖，使其等于出厂层；**密钥不动**。
-在线模式下是操作员提交并应用的等价变更（T10 §4.8；T02 要求批准时撤回变更、什么都不应用，指向停掉守护进程后的直接模式）：两个文件中与出厂层不同的 `put` 出厂层的字节，出厂层没有的 `delete`，都已相等时什么都不提交；验证项 `model.route` 立即探测默认路由。
+在线模式下是操作员提交并应用的等价变更（T10 §4.8；T02 要求批准时变更留着等待批准、什么都还不应用，说出要批准的审批项与之后的 `andromeda change apply`，也指出停掉守护进程后的直接模式）：两个文件中与出厂层不同的 `put` 出厂层的字节，出厂层没有的 `delete`，都已相等时什么都不提交；验证项 `model.route` 立即探测默认路由。
 **两种模式的差别**：变更只能写入或删除，在线完成后两个文件**留着覆盖**，内容等于今天的出厂层；之后镜像更新若改了它们，覆盖优先、仍是这份内容，只在该代际的冲突项里列出（T08-14），输出会说明这一点。
 直接模式（T08 的 `reset_routes`）去掉覆盖条目，此后跟随出厂层。要跟随以后的出厂更新，就停掉守护进程再运行一次；在线去掉条目的 `revert` 操作留到 v0.2.0 之后（T08、T10 §4.8）。
 直接模式下不跑验证，留待下次启动（T10 §4.8）。之后若出厂路由用到的服务商没有 key，`doctor` 会指明该录入哪一个。
@@ -368,7 +368,7 @@ $ sudo andromeda rescue reset-routes
 
 出厂层在用户设置路由之前没有默认（`chat`）路由，所以这一代的 `model.route` 不适用：验证结果里记为跳过（`skipped: "no_default_route"`，T08 §4.8，发布项 46），而不是失败；
 变更本身带 `removes_default_route` 警告（T08 V5）。重置之后 LISA 没有默认模型，重新运行 `andromeda setup` 选一个（它的探测会核对这条路由）。
-（协调方 2026-12-14 的裁定：去掉基础代际默认路由的变更今后要求批准，那时在线形式按 T10 §4.8 撤回变更并指向直接模式；这条随发布项 46 的后续落地。）
+（协调方 2026-12-14 的裁定：去掉基础代际默认路由的变更要求批准，发布项 47，#472）。这时在线形式按 T10 §4.8 让变更留着等批准：`andromeda approvals approve` 之后 `andromeda change apply`，退出 6；或改用直接模式。
 
 **C · `andromedad` 起不来（容器）**
 
@@ -592,7 +592,7 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 | F07-A4 | LISA 不可用、守护进程停止 | `sudo andromeda rescue rollback --last-good`，再启动守护进程 | 启动成功；`audit verify` 通过；审计里有 `rescue.invoked` | G-C2 |
 | F07-A5 | 某代际让 `andromedad` 在第 13 步之前 panic | 连续启动 3 次 | 第 4 次改用良好代际并正常启动 | G-C2 |
 | F07-A6 | 端口 7780 被占用 | 连续启动 5 次 | 每次以 69 退出，`boot.json` 的 `attempts` 不增加，不发生回滚 | — |
-| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效并通过验证（出厂层没有默认路由时 `model.route` 记为跳过 `no_default_route`，变更带 `removes_default_route` 警告，重新运行 `andromeda setup` 之前没有默认模型），密钥列表不变；那时 T02 因 `removes_default_route` 要求批准（#472），主体分离降级时在线方式撤回、退出 5，改用直接模式 | G-C2 |
+| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效并通过验证（出厂层没有默认路由时 `model.route` 记为跳过 `no_default_route`，变更带 `removes_default_route` 警告，重新运行 `andromeda setup` 之前没有默认模型），密钥列表不变；那时 T02 因 `removes_default_route` 要求批准（#472）：变更留着等批准（`andromeda approvals approve` 之后 `andromeda change apply`，在线方式退出 6），或改用直接模式 | G-C2 |
 | F07-A8 | `kernel/secrets/` 下的文件被改成别的属主与 0644 | 启动 | 以 65 退出，stderr 与 `startup-failure.json` 符合 §3.5，容器保持运行；`fix-perms` 后正常启动 | G-C2 |
 | F07-A9 | `VERSION` 写成比程序 `CURRENT` 大 1 | 启动 | `volume_too_new`；卷内任何文件的 mtime 不变 | — |
 | F07-A10 | 测试构建里注入一条在 `prepare` 中失败的迁移 | 启动 | `migration_failed`；`VERSION` 不变，`work/` 以外的文件内容逐字节不变 | G-C2 |

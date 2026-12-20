@@ -8,7 +8,8 @@
 //!   enabled is enabled in step 4 when it becomes the default provider, and
 //!   only over the factory's providers file ([`enable_refusal`] first, the
 //!   change's preview last). Without full principal separation enabling
-//!   needs an approval setup cannot give yet, which step 1 says.
+//!   needs an approval: the change is left waiting (still proven first),
+//!   with the approval and the apply to run, which step 1 says.
 //! - **Step 2**: each key typed without echo (one already stored only after
 //!   a `[y/N]`), stored (`source: tty`) and probed; a failed probe, or one
 //!   that could not be made, offers `r` (type it again), `k` (keep it and go

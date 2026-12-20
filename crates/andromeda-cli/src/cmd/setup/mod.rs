@@ -488,7 +488,7 @@ pub(super) fn write_routes(
             NotWritten::new(None, CliError::from_client(&error, client, output))
         }
     })?;
-    let (id, digest) = approved(output, submitted, choice)?;
+    let (id, digest) = approved(output, client, submitted, choice)?;
     if choice.enable {
         factory_only(output, client, &id, &digest, choice.stored)?;
     }
@@ -530,11 +530,22 @@ pub(super) fn write_routes(
             return Err(NotWritten::new(Some(id), error));
         }
     };
+    let mut error = failed(output, exit, &message);
+    if matches!(message, KeysMsg::SetupSuperseded { .. }) {
+        error = coded(error, "generation_conflict");
+    }
     Err(NotWritten {
         change: Some(id),
         generation: applied_generation,
-        error: failed(output, exit, &message),
+        error,
     })
+}
+
+/// `error` with a `--json` code of its own: exit 6 is both "left waiting"
+/// and "superseded", which a script tells apart by it (#439 review).
+fn coded(mut error: CliError, code: &str) -> CliError {
+    error.code = Some(code.to_owned());
+    error
 }
 
 /// What setup will do, decided before anything is read or written.
@@ -787,6 +798,7 @@ fn routes_toml(view: &Value, provider: &ProviderId, strong: &str, small: &str) -
 /// approved, otherwise what to say and the exit (T10 §4.4).
 fn approved(
     output: Output,
+    client: &Client,
     submitted: Submitted,
     choice: &Choice,
 ) -> Result<(String, String), NotWritten> {
@@ -794,19 +806,31 @@ fn approved(
         Submitted::Approved { id, digest } => Ok((id, digest)),
         Submitted::NeedsApproval {
             id,
+            digest,
             reasons,
-            withdrawn,
+            approval,
+            again,
         } => {
+            // The whole-file put is proven on this path too, before anyone
+            // is told to approve and apply it (#439 review): the preview
+            // is had in any state.
+            if choice.enable {
+                factory_only(output, client, &id, &digest, choice.stored)?;
+            }
             let message = KeysMsg::SetupNeedsApproval {
                 change: id.clone(),
                 reasons,
-                withdrawn,
+                approval,
+                again,
                 stored: choice.stored,
                 enabling: choice.enable.then(|| choice.provider.to_string()),
             };
             Err(NotWritten::new(
                 Some(id),
-                failed(output, exit::POLICY, &message),
+                coded(
+                    failed(output, exit::CONFLICT, &message),
+                    "awaiting_approval",
+                ),
             ))
         }
         Submitted::Refused {
@@ -826,7 +850,10 @@ fn approved(
             let message = KeysMsg::SetupSuperseded { change: id.clone() };
             Err(NotWritten::new(
                 Some(id),
-                failed(output, exit::CONFLICT, &message),
+                coded(
+                    failed(output, exit::CONFLICT, &message),
+                    "generation_conflict",
+                ),
             ))
         }
         Submitted::Unknown { id, why } => {
