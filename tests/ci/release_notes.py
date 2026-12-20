@@ -80,6 +80,14 @@ KNOWN_LIMITATIONS = [
      "but until `andromeda mcp wrap` exists it runs as LISA's own account, outside the executor, "
      "and can read and write LISA's home: add only one you trust. Lifted with "
      "upstream L13 or an Andromeda-side HTTP bridge, in v0.2.x."),
+    ("Approving network access does not widen LISA's own traffic",
+     "An approved network grant applies to executor runs in that session (`curl` in "
+     "`andromeda_exec` or `bash`, while the session is untainted), never to LISA's own process "
+     "(release item 56): LISA has one proxy credential for every session, so its own traffic "
+     "reaches only the hosts the generation allows (its manifests and `[[egress]]`; on a personal "
+     "posture the manifests alone). To let LISA itself reach a host, add it to the generation's "
+     "egress with an approved change (`andromeda change propose`). Lifted with per-session "
+     "harness credentials (ADR 0014), in v0.2.x."),
 ]
 
 # What release.yml cannot build yet, with the task that brings it (T17 §4.8.5).
