@@ -591,13 +591,16 @@ fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
         Err(e) => return Err(io_fail(&path, "open", &e.into())),
     };
     let st = fstat(&fd).map_err(|e| io_fail(&path, "inspect", &e.into()))?;
+    // `st_mode` is u32 on Linux and u16 on macOS: read through rustix's
+    // `Mode` (and masked with a literal, which takes either type), never
+    // converted, as `HomesDir::open` does (#495 re-review).
     if st.st_uid == uid {
-        if u32::from(st.st_mode) & 0o022 != 0 {
+        if Mode::from_raw_mode(st.st_mode).intersects(Mode::WGRP | Mode::WOTH) {
             return Err(fail(
                 format!(
                     "the tool account's home {} is writable by its group or others (mode {:o}): {}",
                     path.display(),
-                    u32::from(st.st_mode) & 0o7777,
+                    st.st_mode & 0o7777,
                     andromeda_executor::TOOL_HOME_INSECURE_MODE,
                 ),
                 move_aside(),
@@ -622,10 +625,7 @@ fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
     // Checked again on the same descriptor: still empty, and now the tool
     // account's with mode 0700 (only it and root can write there now).
     let after = fstat(&fd).map_err(|e| io_fail(&path, "inspect", &e.into()))?;
-    if after.st_uid != uid
-        || u32::from(after.st_mode) & 0o777 != 0o700
-        || !dir_fd_is_empty(&fd, &path)?
-    {
+    if after.st_uid != uid || after.st_mode & 0o777 != 0o700 || !dir_fd_is_empty(&fd, &path)? {
         return Err(fail(
             format!(
                 "the tool account's home {} changed while it was taken over",
