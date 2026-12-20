@@ -187,8 +187,11 @@ fn generation_hosts(compiled: &Compiled) -> Vec<String> {
 ///   never on a personal posture, and on another posture only when no
 ///   template of it asks for `@egress`. A proxied connection belongs to no
 ///   session and nobody can confirm it; on a personal posture LISA's own
-///   proxied traffic never reaches those hosts (an `allowlist` execution
-///   does, through its envelope's snapshot).
+///   proxied traffic never reaches those hosts. On another posture an
+///   `allowlist` execution does, through its envelope's snapshot; on a
+///   personal posture, in v0.2.0, not even that: the factory template's
+///   `[[egress]]` grants confirm once per session, and only a
+///   `NetworkRequest`, now refused off this list, could confirm them.
 ///
 /// The caller passes the posture in effect (degraded included) and the
 /// hosts of the current, approved generation.
