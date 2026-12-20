@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use andromeda_core::{ApprovalId, Principal, SessionId};
+use andromeda_runtime::sessions::PortFuture;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, RawQuery, State};
@@ -96,8 +97,10 @@ fn origin_facts(s: &ApprovalsState) -> crate::origin::OriginFacts {
 }
 
 /// Whether the harness created a session (`SessionService::harness_owns`;
-/// nothing before the session service runs).
-pub type Owns = Arc<dyn Fn(SessionId) -> bool + Send + Sync>;
+/// nothing before the session service runs). Asynchronous: a closed
+/// session's log is read on the blocking pool under the session service's
+/// `COLD_READS` permit (#441 review).
+pub type Owns = Arc<dyn Fn(SessionId) -> PortFuture<'static, bool> + Send + Sync>;
 
 /// What the handlers share.
 #[derive(Clone)]
@@ -333,14 +336,20 @@ pub fn render(a: &Approval, audience: Audience, list: bool) -> Value {
 }
 
 impl ApprovalsState {
-    /// Of `sessions`, those the harness created. `harness_owns` reads a
-    /// closed session's log from disk: once per session and request, off
-    /// the async threads (#287 review).
+    /// Of `sessions`, those the harness created: each asked once per
+    /// request, however many items name it (#287 review), one after
+    /// another. `harness_owns` reads a closed session's whole log on the
+    /// blocking pool under the session service's `COLD_READS` permit, so a
+    /// listing never runs a read on an async thread nor beside another
+    /// whole-log read (#441 review).
     async fn owned(&self, sessions: BTreeSet<SessionId>) -> BTreeSet<SessionId> {
-        let owns = Arc::clone(&self.owns);
-        tokio::task::spawn_blocking(move || sessions.into_iter().filter(|id| owns(*id)).collect())
-            .await
-            .unwrap_or_default()
+        let mut owned = BTreeSet::new();
+        for id in sessions {
+            if (self.owns)(id).await {
+                owned.insert(id);
+            }
+        }
+        owned
     }
 
     /// Of `items`, those `audience` may see at all.

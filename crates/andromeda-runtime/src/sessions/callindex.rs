@@ -378,7 +378,7 @@ fn follow(
         *envelope = Some(env);
     }
     if line.rec.call() == Some(call) {
-        let full: SessionLine = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        let full: SessionLine = super::record::parse_line(body).map_err(|e| e.to_string())?;
         let env = envelope
             .as_deref()
             .ok_or("a call before the session's envelope")?;
