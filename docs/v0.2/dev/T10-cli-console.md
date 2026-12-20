@@ -269,7 +269,7 @@ andromeda keys test [<PROVIDER>]
 - 向导的步骤与文案在 F01；本文只定参数。`--non-interactive` 用于镜像初始化与 CI。
 
 现状（T10-5，[`cmd/keys.rs`](../../../crates/andromeda-cli/src/cmd/keys.rs)）：`keys add`、`keys list`、`keys rm`、`keys test` 已实现；`setup` 的非交互形式、交互式向导（F01 §3.2）与已配置后的菜单（F01 §3.1）在 CLI 一侧已实现（见下面的 **`setup`** 与 **向导**）。
-**依赖（#434 评审）**：`setup` 要用的 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe` 在 `endpoints.rs` 里登记了，但 `andromedad` 还没有路由它们（T04 §4.3 第 10 步“没有接的部分”；端点本身是 T05-12、T05-13），今天回 404，所以 `setup`（向导也一样）总在读服务商列表处停下，退出码 7，什么都不写。路由它们之后才能端到端使用，CLI 不必再改。与上文不同或补充之处：
+**依赖（#434 评审）**：`setup` 要用的 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe` 由 `andromedad` 提供（T05 §4.11；#453 之前回 404）。与上文不同或补充之处：
 - **`setup`**（[`cmd/setup/mod.rs`](../../../crates/andromeda-cli/src/cmd/setup/mod.rs)，F01 §3.4）：`setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`。不带 `--non-interactive` 时是下面的 **向导**；只给了 `--provider`、`--key-file` 或 `--model` 而没有 `--non-interactive` 时退出码 2（要求一起给出）。
   - 不需要写入就能拒绝的先查，读 key 之前：紧急停止（`GET /v2/health` 的 `stopped.active`，退出码 9，F01-A15；只有明确为 `false` 才继续，缺失或不是布尔时退出码 1，ADR 0007）；服务商须在 `GET /v2/models/providers` 里（否则退出码 7）且已启用（否则退出码 2：非交互形式不启用服务商，`local` 的启用随向导）；
     要写路由时须有模型：`--model`，否则在还没有显式路由时取注册表的 `suggested.strong`，都没有则退出码 2（“需要 --model”）；已有路由而没给 `--model` 时只录 key、路由不变。
@@ -340,7 +340,7 @@ andromeda keys test [<PROVIDER>]
 - **读 key**：交互时先关回显（保留 `ECHONL`）再显示提示，读完恢复；读的过程中收到 SIGINT、SIGTERM、SIGHUP 先恢复终端再以 128 + 信号编号退出。超过 8192 字节的一行整行丢弃后重新提示，余下部分不会被当成下一个 key。
   `--stdin` 读到结束，去掉末尾一个换行（`\n` 或 `\r\n`）。`--from-file` 在打开的文件上检查：不是普通文件 → 退出码 1；属组或其他用户可读（`mode & 077`）→ 退出码 2；存好后提示删除该文件。
   本地预检不合格只报字节位置；`--stdin`、`--from-file` 时退出码 2，交互时重新提示。参数里多出的值（疑似 key）一律拒绝、不回显，退出码 2，什么都不发送。`source` 依次为 `tty`、`stdin`、`file`。
-- **服务商列表与探测尚未接入时**（`andromedad` 对 `GET /v2/models/providers`、`POST /v2/models/probe` 回 404）：在 stderr 说明“未核对是否注册”“已保存但未验证”，不算失败。
+- **服务商列表与探测不可用时**（回 404 的旧守护进程；`andromedad` 自 #453 起提供它们，T05 §4.11）：在 stderr 说明“未核对是否注册”“已保存但未验证”，不算失败。
   列表可用时，未注册的服务商退出码 7 并列出已注册的；服务商未启用、`--name` 与服务商引用的名称不同时给出提示。探测失败 key 保留，按 T05 §4.11.3 的失败类别给出说明，退出码 8。
 - **`--json`**：`keys list` 原样输出 `GET /v2/secrets` 的应答体；`keys rm` 原样输出 `DELETE` 的应答体；`keys add` 输出 `{"stored": <PUT 应答体>, "probe": <探测应答体或 null>}`，探测失败时照样输出，再以退出码 8 结束。
 - **`keys test [<PROVIDER>]`**（T10-5 第二部分）：不给服务商时测试 `GET /v2/secrets` 里已存 key 所服务的全部服务商（按 ID 排序，不被引用的 key 不算）；给了服务商时，它要先在
@@ -438,7 +438,7 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 - **姿态**（T07 §4.10）：没有边界（`none`、`unknown`）、主体分离降级、`sandbox_backend` 为 `none`、出网不受控（`none`）、个人数据对工具可见（`personal_data_unhidden`）、
   harness 未在沙箱中（`harness_unsandboxed`）、包管理通道撤回（`package_channel_withdrawn`）都是 `fail`；撤回按 #187/#188 显示为“integrity unknown”或“integrity”，并给出 `withdrawn.json` 的位置
   （状态卷的同级目录 `<home>-sandbox`）。`GET /v2/posture` 应答了却没有 `posture` 对象时是一项 `posture` 的 `fail`，不是通过。没有报告（另一主体看不到 `report`）时 `posture.harness` 与 `posture.package_channel` 为 `warn`（未知）。
-- **`skip`**：`andromedad` 不提供的端点（404，目前 `posture`、`services`、`models/providers` 都还没接入）、对当前主体不可见的（401、403）、`health` 里为 `null` 的字段（`approvals`、`disk` 等；`generation` 自 T04-16 起由 health 给出，只在没有当前代际或代际存储读不出时仍为 `null`）
+- **`skip`**：`andromedad` 不提供的端点（404，目前 `posture`、`services` 都还没接入；`models/providers` 已提供，T05 §4.11）、对当前主体不可见的（401、403）、`health` 里为 `null` 的字段（`approvals`、`disk` 等；`generation` 自 T04-16 起由 health 给出，只在没有当前代际或代际存储读不出时仍为 `null`）
   都记 `skip` 并说明原因；默认不算失败，所以今天的 `andromedad` 上 `doctor` 以 0 退出。**`--strict` 把 `warn` 与 `skip` 都算失败**（检查不了的不算通过，#245 评审后）。
   `services` 应答里没有服务列表或列表为空时是 `warn`（LISA 是内置服务，不会“全部就绪”）。
 - **`/v2/health` 回 401**：守护进程有应答，`daemon` 通过；`identity` 失败，说明与其他命令的 401 相同（T10 §4.3，含 `usermod` 的处置），退出码 8。

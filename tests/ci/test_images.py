@@ -701,8 +701,7 @@ class SbomTests(unittest.TestCase):
 # The doctor checks a running container still skips, in the order the run
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
-                          ["APPROVALS", "DISK", "POSTURE_LISA_WEB",
-                           "PROVIDERS", "SANDBOX"])
+                          ["APPROVALS", "DISK", "POSTURE_LISA_WEB", "SANDBOX"])
 
 FAKE_DOCKER = r'''#!PYTHON
 import io, json, os, sys, tarfile
@@ -927,11 +926,14 @@ if command == "exec":
         pending = ["sandbox", "approvals", "disk", "operator_tty"]
         if doctor == "posture_not_served":
             pending.append("posture")
-        if doctor == "providers_served":
-            # Served: a fresh container has no key, so it fails.
-            checks.append({"name": "providers", "status": "fail", "message": ""})
-        else:
+        # GET /v2/models/providers is served (#453): a fresh container has
+        # no key, so it fails; a skip or a pass is not what the image gives.
+        if doctor == "providers_skipped":
             pending.append("providers")
+        else:
+            checks.append({"name": "providers",
+                           "status": "pass" if doctor == "providers_passed" else "fail",
+                           "message": ""})
         checks += [{"name": name, "status": "skip", "message": ""} for name in pending]
         if doctor == "audit":
             checks[3]["status"] = "fail"
@@ -1355,8 +1357,10 @@ class ScriptTests(unittest.TestCase):
             ({"FAKE_DOCTOR": "check_failed"}, "waiting", waiting, "andromedad --check did not pass"),
             ({"FAKE_DOCTOR": "started_and_failed"}, "waiting", waiting, "a start failed"),
             ({"FAKE_DOCTOR": "unexplained_skip"}, "landed", landed, "skipped without a pending step: stopped"),
-            ({"FAKE_DOCTOR": "providers_served"}, "complete", complete,
-             "no longer skipped, clear PENDING_SKIPS: providers"),
+            ({"FAKE_DOCTOR": "providers_skipped"}, "complete", complete,
+             "providers: a new container has no key, so expected fail; got skip"),
+            ({"FAKE_DOCTOR": "providers_passed"}, "complete", complete,
+             "providers: a new container has no key, so expected fail; got pass"),
             # Step 7 has landed: a posture that is not served fails, and so
             # does a pending failure that no longer fails.
             ({"FAKE_DOCTOR": "posture_not_served"}, "complete", complete,

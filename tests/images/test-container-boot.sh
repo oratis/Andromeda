@@ -786,7 +786,6 @@ import json, sys
 # since startup step 7 (T07-9, T07-10): its checks are hard ones.
 PENDING_SKIPS = {
     "sandbox": "T04-6:spawner-not-reported",
-    "providers": "T05-13:providers-not-served",
     "approvals": "T04-3:health-approvals-null",
     "disk": "T04-3:health-disk-null",
 }
@@ -842,7 +841,12 @@ else:
         problem(f"exit {status}, not 0 or 8")
     elif passed:
         problem("not passed: " + ", ".join(passed))
-    elif failed not in ([], ["providers"]):
+    elif checks.get("providers") != "fail":
+        # GET /v2/models/providers is served (T05-12, #453): a new container
+        # has no provider key, so doctor says so (ProvidersNoKey).
+        problem("providers: a new container has no key, so expected fail; got "
+                + str(checks.get("providers")))
+    elif failed != ["providers"]:
         problem("failed: " + ", ".join(failed))
     elif unexplained:
         problem("skipped without a pending step: " + ", ".join(unexplained))
