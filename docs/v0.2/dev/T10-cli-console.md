@@ -465,10 +465,14 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   测试 `probe_prints_the_operators_environment_report`、`probe_refuses_what_it_cannot_show`。
   `hardware probe` 成了隐藏的占位：打印“已由 `andromeda doctor --probe` 取代”，退出 2（`--json` 的错误码 `replaced`）；CLI 不再依赖 `andromeda-env`。
 - **`generation`**（F06 §3.2，T04-16）：`current_verified` 为 `false` → `fail`，不论来源：变更或回滚的代际没通过验证、出厂层更新失败（按设计不回滚）、
-  或在失败代际上收编的漂移（失败的是下面那一代）。health 看不出来源，所以说明不猜，指向 `andromeda gen show N`（来源与没通过的检查项），并分别给出出路：
+  或在失败代际上收编的漂移（失败的是下面那一代）。health 看不出来源，所以说明不猜，指向 `andromeda gen show N`（来源与没通过的检查项）
+  与 `andromeda gen list`（标出哪一代没通过验证，收编在失败代际上时要靠它），并分别给出出路：
   变更或回滚的代际 `andromeda gen rollback --last-good` 或批准修正；出厂层更新失败时回滚没用，在当前代际上批准修正，或按 F07 §4.1
-  （`rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）。`null` 与没报告都不附注（#381 评审）：第 1 代、漂移收编与回滚产生的代际从不验证，
-  启动时还在验证由 `drift.adoption` 的 `verify_pending` 报出。单元测试 `an_unverified_generation_needs_a_person`，`tests/doctor.rs` 的 `a_generation_that_failed_verification_fails`。
+  （`sudo andromeda rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）。`true` 与 `null` 不附注（#381 评审）：第 1 代、离线 `rescue rollback`、
+  启动回退与漂移收编产生的代际从不验证（在线回滚经 settle 验证），启动时还在验证由 `drift.adoption` 的 `verify_pending` 报出。
+  `current_verified` 没报告或既不是布尔也不是 `null` → `warn`：守护进程没报告验证状态（可能较旧），不当作通过（ADR 0007，协调方 2026-12-20）。
+  单元测试 `an_unverified_generation_needs_a_person`、`a_generation_whose_verification_is_not_reported_warns`、
+  `a_generation_whose_verification_has_the_wrong_type_warns`，`tests/doctor.rs` 的 `a_generation_that_failed_verification_fails`。
 - **`drift`**（T08 §4.9，#372 的 `drift` 对象）：`escalated` 且 `unreverted` > 0 → `fail`（协调方 2026-12-20：受保护的内容改了又还原不了，需要人）。
   说明列出审计里自升级开始记录到的失败（`GET /v2/audit?kind=drift.reverted&since=<开始时间>` 里带 `failed` 的路径或扫描的错误码，最新在前、去重，
   多于 5 个只列 5 个和余数；开始时间读不出、审计没提供或不可见时只给个数），给出 `andromeda audit query --kind drift.reverted --since <开始时间>`

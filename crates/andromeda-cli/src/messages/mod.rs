@@ -2512,6 +2512,10 @@ pub(crate) enum DoctorMsg {
     GenerationUnverified {
         current: u64,
     },
+    /// `current_verified` not reported, or neither a boolean nor null.
+    GenerationUnreported {
+        current: u64,
+    },
     /// `health.drift.escalated` with `unreverted > 0`: protected content
     /// that could not be put back (a fail); `recorded`, the failures the
     /// audit holds since then (paths, or a scan's code), newest first.
@@ -5896,6 +5900,7 @@ mod tests {
             DoctorMsg::ProvidersNoKey => "ProvidersNoKey",
             DoctorMsg::Generation { .. } => "Generation",
             DoctorMsg::GenerationUnverified { .. } => "GenerationUnverified",
+            DoctorMsg::GenerationUnreported { .. } => "GenerationUnreported",
             DoctorMsg::DriftUnreverted { .. } => "DriftUnreverted",
             DoctorMsg::DriftEscalated { .. } => "DriftEscalated",
             DoctorMsg::DriftNotVerified => "DriftNotVerified",
@@ -5973,6 +5978,7 @@ mod tests {
         "DriftUnreverted",
         "Egress",
         "Generation",
+        "GenerationUnreported",
         "GenerationUnverified",
         "HarnessSandboxed",
         "HarnessUnknown",
@@ -6342,6 +6348,7 @@ mod tests {
                 tainted: false,
             },
             DoctorMsg::GenerationUnverified { current: 18 },
+            DoctorMsg::GenerationUnreported { current: 18 },
             DoctorMsg::DriftUnreverted {
                 since: Some("2026-12-13T10:00:00Z".into()),
                 count: 2,

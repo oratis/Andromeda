@@ -1624,8 +1624,11 @@ fn doctor(message: &DoctorMsg) -> String {
             line
         }
         DoctorMsg::GenerationUnverified { current } => format!(
-            "代际 {current}（或它所基于的某个失败代际）没通过验证：需要人处理。`andromeda gen show {current}` 显示它的来源与没通过的检查项。变更或回滚产生的代际：`andromeda gen rollback --last-good`，或批准一个修好它的变更。出厂层（镜像）更新失败时回滚没用：在当前代际上批准修正，或按 F07 §4.1 处理（`rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）"
+            "代际 {current}（或它所基于的某个失败代际）没通过验证：需要人处理。`andromeda gen show {current}` 显示它的来源与没通过的检查项，`andromeda gen list` 标出哪一代没通过验证。变更或回滚产生的代际：`andromeda gen rollback --last-good`，或批准一个修好它的变更。出厂层（镜像）更新失败时回滚没用：在当前代际上批准修正，或按 F07 §4.1 处理（`sudo andromeda rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）"
         ),
+        DoctorMsg::GenerationUnreported { current } => {
+            format!("代际 {current}：andromedad 没有报告它的验证状态（可能是较旧的 andromedad）")
+        }
         DoctorMsg::DriftUnreverted {
             since,
             count,

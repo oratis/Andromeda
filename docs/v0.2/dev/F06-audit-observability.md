@@ -41,7 +41,7 @@
 | `sandbox` | `GET /v2/services` 的 `spawner` | `ready` | — | 不可用：执行类请求会得到 `sandbox_unavailable` |
 | `services` | `GET /v2/services` | 全部 `ready` | 非关键服务 `backoff`、`failed` | 关键服务 `failed`，或处于安全模式 |
 | `providers` | `GET /v2/models/providers` 的 `last_probe`（T05） | 全部 `ok` | 部分失败 | 没有任何 `ok` 的服务商 |
-| `generation` | `health.generation` | 当前代际已标记良好（`current_verified` 为 `null` 不附注：第 1 代、漂移收编与回滚产生的代际从不验证，启动时还在验证由 `drift.adoption` 报出） | 未标记良好，或带“待复核” | `current_verified` 为 `false`（任何来源，含被漂移收编盖住的失败，§3.2）：需要人处理，见 T04 §4.3 第 8 步；说明不猜来源，指向 `andromeda gen show N`，并分别给出变更或回滚的代际与出厂层更新失败时的出路（后者回滚没用，F07 §4.1） |
+| `generation` | `health.generation` | 当前代际已标记良好，`current_verified` 为 `true` 或 `null`（`null` 不附注：第 1 代、离线 `rescue rollback`、启动回退与漂移收编产生的代际从不验证，在线回滚经 settle 验证；启动时还在验证由 `drift.adoption` 报出） | 未标记良好，或带“待复核”；`current_verified` 没报告或既不是布尔也不是 `null`：守护进程没报告验证状态（可能较旧），不当作通过（ADR 0007，协调方 2026-12-20） | `current_verified` 为 `false`（任何来源，含被漂移收编盖住的失败，§3.2）：需要人处理，见 T04 §4.3 第 8 步；说明不猜来源，指向 `andromeda gen show N` 与标出失败代际的 `andromeda gen list`，并分别给出变更或回滚的代际与出厂层更新失败时的出路（后者回滚没用，`sudo andromeda rescue factory-reset --level harness`，F07 §4.1） |
 | `approvals` | `health.approvals` | 没有超过有效期一半的待定事项 | 有（F04 §6.1） | — |
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |

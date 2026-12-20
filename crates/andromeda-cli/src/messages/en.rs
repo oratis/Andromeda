@@ -1878,11 +1878,16 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::GenerationUnverified { current } => format!(
             "generation {current}, or a failed generation it was built on, did not pass \
              verification: a person must act. `andromeda gen show {current}` shows its source and \
-             the failed checks. After a change or a rollback: `andromeda gen rollback \
+             the failed checks, and `andromeda gen list` marks which generation failed \
+             verification. After a change or a rollback: `andromeda gen rollback \
              --last-good`, or approve a change that fixes it. After a factory (image) update a \
              rollback does not help: approve a fix on the current generation, or follow F07 \
-             §4.1 (`rescue factory-reset --level harness` and reapply the fix, or go back to the \
-             previous image)"
+             §4.1 (`sudo andromeda rescue factory-reset --level harness` and reapply the fix, or \
+             go back to the previous image)"
+        ),
+        DoctorMsg::GenerationUnreported { current } => format!(
+            "generation {current}: andromedad did not report its verification state (possibly an \
+             older andromedad)"
         ),
         DoctorMsg::DriftUnreverted {
             since,

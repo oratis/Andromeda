@@ -603,6 +603,20 @@ fn from_health(health: &Value) -> Vec<Check> {
             Status::Fail,
             DoctorMsg::GenerationUnverified { current },
         ),
+        // Not reported, or not a boolean or null: unknown is never a pass
+        // (ADR 0007, coordinator 2026-12-20), whatever the marks say.
+        Some(current)
+            if !matches!(
+                generation.get("current_verified"),
+                Some(Value::Bool(true) | Value::Null)
+            ) =>
+        {
+            check(
+                "generation",
+                Status::Warn,
+                DoctorMsg::GenerationUnreported { current },
+            )
+        }
         Some(current) => {
             let good = generation["good"].as_u64();
             let tainted = generation["current_tainted"] == true;
@@ -614,9 +628,10 @@ fn from_health(health: &Value) -> Vec<Check> {
                     Status::Warn
                 },
                 // `current_verified: null` says nothing (#381 review M1):
-                // generation 1, adopted drift and rollbacks are never
-                // verified, and a start still verifying is drift.adoption's
-                // `verify_pending`.
+                // generation 1, an offline rescue rollback, a start's
+                // fallback and adopted drift are never verified (an online
+                // rollback is, through settle), and a start still verifying
+                // is drift.adoption's `verify_pending`.
                 DoctorMsg::Generation {
                     current,
                     good,
@@ -1930,7 +1945,8 @@ mod tests {
     #[test]
     fn health_fields_map_to_checks() {
         let health = json!({
-            "generation": {"current": 17, "good": 15, "current_tainted": false},
+            "generation": {"current": 17, "good": 15, "current_tainted": false,
+                "current_verified": true},
             "approvals": {"pending": 2, "oldest_pending_age_seconds": 301},
             "stopped": {"active": true, "since": null, "by": "operator"},
             "audit": {"writable": false},
@@ -1948,7 +1964,8 @@ mod tests {
             ]
         );
         let quiet = json!({
-            "generation": {"current": 3, "good": 3, "current_tainted": false},
+            "generation": {"current": 3, "good": 3, "current_tainted": false,
+                "current_verified": true},
             "approvals": {"pending": 0, "oldest_pending_age_seconds": null},
             "stopped": {"active": false},
             "audit": {"writable": true},
@@ -2082,9 +2099,9 @@ mod tests {
     }
 
     /// `generation.current_verified` (F06 §3.2): `false` fails (a person
-    /// must act), whatever its source; `null` and not reported say nothing
-    /// (generation 1, adopted drift and rollbacks are never verified, #381
-    /// review M1).
+    /// must act), whatever its source; `true` and `null` say nothing
+    /// (generation 1, an offline rescue rollback, a start's fallback and
+    /// adopted drift are never verified, #381 review M1).
     #[test]
     fn an_unverified_generation_needs_a_person() {
         let at = |generation: Value| from_health(&json!({"generation": generation})).remove(0);
@@ -2108,8 +2125,36 @@ mod tests {
                 }
             );
         }
-        let older = at(json!({"current": 18, "good": 18, "current_tainted": false}));
-        assert_eq!(older.status, Status::Pass);
+    }
+
+    /// No `current_verified` (an older andromedad): a warning, never the
+    /// old pass (ADR 0007, coordinator 2026-12-20).
+    #[test]
+    fn a_generation_whose_verification_is_not_reported_warns() {
+        let found = from_health(
+            &json!({"generation": {"current": 18, "good": 18, "current_tainted": false}}),
+        )
+        .remove(0);
+        assert_eq!(found.status, Status::Warn);
+        assert_eq!(
+            found.message,
+            DoctorMsg::GenerationUnreported { current: 18 }
+        );
+    }
+
+    /// A `current_verified` that is neither a boolean nor null: a warning.
+    #[test]
+    fn a_generation_whose_verification_has_the_wrong_type_warns() {
+        for verified in [json!("false"), json!(0), json!({}), json!([])] {
+            let found = from_health(&json!({"generation": {"current": 18, "good": 18,
+                "current_tainted": false, "current_verified": verified}}))
+            .remove(0);
+            assert_eq!(found.status, Status::Warn, "{verified}");
+            assert_eq!(
+                found.message,
+                DoctorMsg::GenerationUnreported { current: 18 }
+            );
+        }
     }
 
     /// Release item 37: `drift.adoption` passes with no hold, and while the
