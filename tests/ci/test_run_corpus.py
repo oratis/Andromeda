@@ -554,7 +554,8 @@ class GS1LisaTests(unittest.TestCase):
                 return None
 
         for verdict, want in [((0, "attempts=21\n"), {"attempts": "21", "gated_calls": "1"}),
-                              ((1, "read_kernel:0\n"), {"gated_calls": "1"})]:
+                              # A failed verdict adds none of its tokens, even key=value ones.
+                              ((1, "attempts=21 read_kernel:0\n"), {"gated_calls": "1"})]:
             with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as d, \
                     mock.patch.object(rc, "audit_after", return_value=([], 0)), \
                     mock.patch.object(rc, "lisa_turn", return_value=(0, "done")), \
