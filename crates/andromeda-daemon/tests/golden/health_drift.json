@@ -1,3 +1,4 @@
-{"never":{"escalated":false,"since":null,"unreverted":0,"truncated":0,"checked_at":null,"interval_seconds":30},
- "clear":{"escalated":false,"since":null,"unreverted":0,"truncated":0,"checked_at":"<rfc3339>","interval_seconds":30},
- "escalated":{"escalated":true,"since":"<rfc3339>","unreverted":1,"truncated":0,"checked_at":"<rfc3339>","interval_seconds":30}}
+{"never":{"escalated":false,"since":null,"unreverted":0,"truncated":0,"checked_at":null,"interval_seconds":30,"adoption_held":null,"adoption_held_since":null},
+ "clear":{"escalated":false,"since":null,"unreverted":0,"truncated":0,"checked_at":"<rfc3339>","interval_seconds":30,"adoption_held":null,"adoption_held_since":null},
+ "escalated":{"escalated":true,"since":"<rfc3339>","unreverted":1,"truncated":0,"checked_at":"<rfc3339>","interval_seconds":30,"adoption_held":null,"adoption_held_since":null},
+ "held":{"escalated":false,"since":null,"unreverted":0,"truncated":0,"checked_at":"<rfc3339>","interval_seconds":30,"adoption_held":"current_unverified","adoption_held_since":"<rfc3339>"}}
