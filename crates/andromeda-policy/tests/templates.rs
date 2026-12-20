@@ -1312,6 +1312,66 @@ fn a_reissue_continues_the_grants_for_the_same_resources() {
     assert_eq!(model.continues, None);
 }
 
+/// #386 review: a re-issue continues each generation tool's grant, so the
+/// issuer keeps its ID (`continued` runs after `tools` in `envelope_spec`);
+/// a tool the generation no longer has gets no grant, and nothing in the
+/// new spec continues its old one.
+#[test]
+fn a_reissue_keeps_a_tool_grants_id_and_drops_a_removed_tool() {
+    let p = posture(PostureKind::Disposable);
+    let origin = SessionOrigin::Interactive;
+    let rules = rules(BUILTIN, TEMPLATES);
+    let all = tools();
+    let spec = |tools: &[andromeda_policy::ToolExec], replaces: Option<&Envelope>| {
+        envelope_spec(
+            &rules,
+            &EnvelopeRequest {
+                tools,
+                replaces,
+                ..request(&origin, &p, &[])
+            },
+        )
+        .unwrap()
+    };
+    let first = spec(&all, None);
+    assert_eq!(tool_grants(&first).len(), 2, "{first:?}");
+    let old = issue_from_spec(&first, &origin, &p);
+    let names = |g: &andromeda_policy::GrantSpec, program: &str| {
+        serde_json::to_string(&g.resource)
+            .unwrap()
+            .contains(program)
+    };
+    let id_for = |program: &str| {
+        let at = first.grants.iter().position(|g| names(g, program)).unwrap();
+        old.grants[at].id
+    };
+    // The same tools again: every tool grant continues its old grant.
+    let again = spec(&all, Some(&old));
+    for program in [TOOL, NET_TOOL] {
+        let grant = tool_grants(&again)
+            .into_iter()
+            .find(|g| names(g, program))
+            .unwrap();
+        assert_eq!(grant.continues, Some(id_for(program)), "{program}");
+    }
+    // The fetcher removed: no grant names it, and its old grant's ID is
+    // continued by nothing.
+    let fewer: Vec<andromeda_policy::ToolExec> = all
+        .iter()
+        .filter(|t| t.program.as_path() != std::path::Path::new(NET_TOOL))
+        .cloned()
+        .collect();
+    let without = spec(&fewer, Some(&old));
+    assert!(!tool_grants(&without).iter().any(|g| names(g, NET_TOOL)));
+    let gone = id_for(NET_TOOL);
+    assert!(without.grants.iter().all(|g| g.continues != Some(gone)));
+    let kept = tool_grants(&without)
+        .into_iter()
+        .find(|g| names(g, TOOL))
+        .unwrap();
+    assert_eq!(kept.continues, Some(id_for(TOOL)));
+}
+
 /// T03 §4.9.3 step 2: a re-issue continues a grant whose resource the
 /// posture or the model routes narrowed (`scoped` rewrites an exec grant's
 /// network and a model grant's selectors), so an automatic tightening does

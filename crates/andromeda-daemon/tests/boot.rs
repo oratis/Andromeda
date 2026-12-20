@@ -294,8 +294,10 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert!(health["posture"]["degraded_count"].is_u64(), "{health}");
     assert_eq!(health["audit"]["writable"], true);
     assert!(health["audit"]["tail_seq"].as_u64().unwrap() >= 1);
-    let (status, missing) = get(&socket, "/v2/sessions").await;
-    assert_eq!(status, 404, "{missing}");
+    // Release item 42 serves the session list, to the operator and the
+    // host only (T03 §10 item 4): the kernel's own account is refused.
+    let (status, refused) = get(&socket, "/v2/sessions").await;
+    assert_eq!(status, 403, "{refused}");
     // T04-5: the v0.1 task API is mounted, for operator and harness only.
     let (status, refused) = get(&socket, "/v1/tasks").await;
     assert_eq!(status, 403, "{refused}");
@@ -3131,6 +3133,78 @@ async fn a_crash_loop_on_a_harness_generation_falls_back_to_good_at_the_start() 
     kernel.stop("test").await;
 }
 
+/// A gate that allows after moving `current` to `to` under the store's
+/// lock: another activation between T08-11's reads and its lock.
+struct Moving {
+    paths: andromeda_core::Paths,
+    to: u64,
+}
+
+impl andromeda_harness::apply::FallbackGate for Moving {
+    fn auto_allowed(&self, _: &mut andromeda_harness::change::Proposal) -> bool {
+        let store =
+            andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir()).unwrap();
+        let lock = store.lock().unwrap();
+        store
+            .set_current(&lock, andromeda_core::GenerationId::new(self.to).unwrap())
+            .unwrap();
+        true
+    }
+}
+
+/// #467 review (Track B, 2026-12-14): should `current` move between
+/// T08-11's decision and its lock, the fallback makes nothing and safe
+/// mode is told so (`NotMade`, "current moved … nothing made"), not that a
+/// rollback failed: no generation, no journal, `current` as the other
+/// activation left it.
+#[tokio::test]
+async fn a_fallback_whose_current_moved_meanwhile_makes_nothing() {
+    use andromeda_daemon::fallback::FallbackToGood;
+    use andromeda_daemon::safe_mode::{Earlier, Outcome, Rollback};
+    use andromeda_harness::change::Submitter;
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    assert_eq!(
+        s.change(
+            Submitter::Harness,
+            &[put("lisa", "skills/a/SKILL.md", b"two\n")]
+        ),
+        2
+    );
+    assert_eq!(
+        s.change(
+            Submitter::Harness,
+            &[put("lisa", "skills/a/SKILL.md", b"three\n")]
+        ),
+        3
+    );
+    let kernel = f.boot().await.unwrap();
+    let fallback = FallbackToGood::new(
+        paths.clone(),
+        kernel.audit.clone(),
+        std::sync::Arc::new(Moving {
+            paths: paths.clone(),
+            to: 2,
+        }) as andromeda_daemon::fallback::Gate,
+    );
+    let outcome = fallback.roll_back(g(1), Earlier::default()).await.unwrap();
+    let Outcome::NotMade(why) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(
+        why.contains("current moved from generation 3 to 2") && why.contains("nothing made"),
+        "{why}"
+    );
+    assert_eq!(s.current(), 2, "as the other activation left it");
+    assert_eq!(s.journals(), 0);
+    assert_eq!(s.store.list().unwrap().into_iter().max(), Some(g(3)));
+    kernel.stop("test").await;
+}
+
 /// T04-12 part 2 (T08 §4.10, owner's decision via the coordinator): a
 /// fallback that needs a person changes nothing, `lisa` stays held, and
 /// the marker says why (`needs_person` with T08-11's `why`: the pending
@@ -5262,6 +5336,7 @@ fn next_generation(f: &Fixture, kernel: &Booted, n: u64, verify: Option<bool>) {
                 name: "policy.load".into(),
                 ok,
                 ms: 3,
+                skipped: None,
             }],
         });
         store.update_meta(&lock, &meta).unwrap();
@@ -5365,6 +5440,7 @@ fn generation_from(
                 name: "policy.load".into(),
                 ok,
                 ms: 3,
+                skipped: None,
             }],
         }),
         factory_conflicts: Vec::new(),
@@ -5473,6 +5549,7 @@ async fn the_generation_object_is_reread_after_its_ttl() {
             name: "policy.load".into(),
             ok: false,
             ms: 3,
+            skipped: None,
         }],
     });
     store.update_meta(&lock, &meta).unwrap();

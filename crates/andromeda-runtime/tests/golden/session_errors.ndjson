@@ -2,6 +2,7 @@
 {"shape":"403 Forbidden","body":{"error":"forbidden","message":"forbidden"}}
 {"shape":"404 NotFound","body":{"details":{"reason":"session"},"error":"not_found","message":"session 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 not found"}}
 {"shape":"404 CallNotFound","body":{"details":{"reason":"call"},"error":"not_found","message":"call 7979a783-3202-4c37-81e0-5504bb5f6049 not found in this session"}}
+{"shape":"404 NoMatch","body":{"details":{"reason":"no_match"},"error":"not_found","message":"no call matches"}}
 {"shape":"404 ParentUnavailable","body":{"details":{"reason":"parent_unavailable"},"error":"not_found","message":"parent session 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 is closed or not found"}}
 {"shape":"409 CallConflict","body":{"details":{"reason":"call_conflict"},"error":"already_exists","message":"call 7979a783-3202-4c37-81e0-5504bb5f6049 was already allowed with different content"}}
 {"shape":"409 OutcomeConflict","body":{"details":{"reason":"outcome_conflict"},"error":"already_exists","message":"outcome for call 7979a783-3202-4c37-81e0-5504bb5f6049 already recorded with different content"}}

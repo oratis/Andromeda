@@ -512,8 +512,14 @@ fn seed_warden(
     report: &mut PrepareReport,
 ) -> Result<(), PrepareError> {
     const MODE: u32 = 0o2770;
-    let dir = home.join("warden");
+    // The directory is the seed's own (`warden/` for `warden/rules.json`):
+    // the two cannot drift apart.
     let rules = home.join(seed);
+    let dir = rules
+        .parent()
+        .filter(|parent| *parent != home)
+        .expect("the Warden seed is in a directory below LISA_HOME")
+        .to_path_buf();
     let write_seed =
         |rules: &Path| write_atomic(rules, bytes, owners.kernel_uid, owners.harness_gid, 0o660);
     match fs::symlink_metadata(&dir) {
