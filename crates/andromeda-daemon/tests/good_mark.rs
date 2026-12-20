@@ -12,6 +12,7 @@ use andromeda_harness::store::{GenerationStore, Source, VerifyCheck, VerifyResul
 use chrono::{DateTime, Duration, TimeZone as _, Utc};
 use serde_json::Value;
 use support::Fixture;
+use tokio::time::Instant;
 
 fn g(n: u64) -> GenerationId {
     GenerationId::new(n).unwrap()
@@ -25,6 +26,18 @@ fn minutes(n: i64) -> Duration {
     Duration::minutes(n)
 }
 
+/// The monotonic clock `n` minutes after a fixed start.
+fn mono(n: i64) -> Instant {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(std::time::Instant::now);
+    Instant::from_std(base) + minutes(n).to_std().unwrap()
+}
+
+/// Both clocks `n` minutes after `t0()`.
+fn at(n: i64) -> (DateTime<Utc>, Instant) {
+    (t0() + minutes(n), mono(n))
+}
+
 /// Every condition holds for generation 2.
 fn healthy() -> Facts {
     Facts {
@@ -34,7 +47,9 @@ fn healthy() -> Facts {
         current_verified: Some(true),
         status: "ok",
         journal_pending: false,
+        services_started: true,
         critical_failed: false,
+        critical_ready: true,
     }
 }
 
@@ -47,7 +62,7 @@ fn a_generation_healthy_for_the_window_is_due() {
     let mut o = Observer::default();
     let window = minutes(30);
     assert_eq!(
-        o.tick(&healthy(), t0(), window),
+        o.tick(&healthy(), t0(), mono(0), window),
         Tick::Watching {
             generation: g(2),
             since: t0(),
@@ -55,11 +70,11 @@ fn a_generation_healthy_for_the_window_is_due() {
         }
     );
     assert!(matches!(
-        o.tick(&healthy(), t0() + minutes(29), window),
+        o.tick(&healthy(), t0() + minutes(29), mono(29), window),
         Tick::Watching { .. }
     ));
     assert_eq!(
-        o.tick(&healthy(), t0() + minutes(30), window),
+        o.tick(&healthy(), t0() + minutes(30), mono(30), window),
         Tick::Due {
             generation: g(2),
             since: t0(),
@@ -125,28 +140,44 @@ fn any_condition_failing_starts_the_window_again() {
             },
         ),
         (
+            "services_not_started",
+            Facts {
+                services_started: false,
+                critical_ready: false,
+                ..healthy()
+            },
+        ),
+        (
             "critical_failed",
             Facts {
                 critical_failed: true,
+                critical_ready: false,
+                ..healthy()
+            },
+        ),
+        (
+            "critical_not_ready",
+            Facts {
+                critical_ready: false,
                 ..healthy()
             },
         ),
     ];
     for (why, broken) in cases {
         let mut o = Observer::default();
-        o.tick(&healthy(), t0(), window);
+        o.tick(&healthy(), t0(), mono(0), window);
         assert_eq!(
-            o.tick(&broken, t0() + minutes(20), window),
+            o.tick(&broken, t0() + minutes(20), mono(20), window),
             Tick::Interrupted(why),
             "{broken:?}"
         );
         assert_eq!(
-            o.tick(&broken, t0() + minutes(40), window),
+            o.tick(&broken, t0() + minutes(40), mono(40), window),
             Tick::Interrupted(why),
             "never due while {why}"
         );
         assert_eq!(
-            o.tick(&healthy(), t0() + minutes(41), window),
+            o.tick(&healthy(), t0() + minutes(41), mono(41), window),
             Tick::Watching {
                 generation: g(2),
                 since: t0() + minutes(41),
@@ -157,19 +188,41 @@ fn any_condition_failing_starts_the_window_again() {
     }
 }
 
+/// The window is measured on the monotonic clock: the wall clock jumping
+/// an hour ahead (a suspend, an NTP step) is not healthy time, and the
+/// record's dates still come from the wall clock. A window counted only
+/// on the monotonic clock comes due on it.
+#[test]
+fn a_wall_clock_jump_is_not_healthy_time() {
+    let window = minutes(30);
+    let mut o = Observer::default();
+    o.tick(&healthy(), t0(), mono(0), window);
+    assert!(matches!(
+        o.tick(&healthy(), t0() + minutes(60), mono(1), window),
+        Tick::Watching { since, .. } if since == t0()
+    ));
+    assert_eq!(
+        o.tick(&healthy(), t0() + minutes(61), mono(30), window),
+        Tick::Due {
+            generation: g(2),
+            since: t0(),
+        }
+    );
+}
+
 /// Another current generation starts its own window; one marked good
 /// already is left as it is.
 #[test]
 fn another_current_or_a_mark_already_made_is_not_carried_over() {
     let window = minutes(30);
     let mut o = Observer::default();
-    o.tick(&healthy(), t0(), window);
+    o.tick(&healthy(), t0(), mono(0), window);
     let three = Facts {
         current: g(3),
         ..healthy()
     };
     assert_eq!(
-        o.tick(&three, t0() + minutes(31), window),
+        o.tick(&three, t0() + minutes(31), mono(31), window),
         Tick::Watching {
             generation: g(3),
             since: t0() + minutes(31),
@@ -180,7 +233,10 @@ fn another_current_or_a_mark_already_made_is_not_carried_over() {
         marked_good: true,
         ..healthy()
     };
-    assert_eq!(o.tick(&marked, t0() + minutes(90), window), Tick::Good);
+    assert_eq!(
+        o.tick(&marked, t0() + minutes(90), mono(90), window),
+        Tick::Good
+    );
 }
 
 // --- through a booted kernel ----------------------------------------------
@@ -238,11 +294,13 @@ fn marks(f: &Fixture) -> Vec<Value> {
 
 /// What the kernel finds is what `GET /v2/health` and the store say: the
 /// current generation, its recorded verification and review flag, the
-/// status health answers, and a pending journal once one is there. Its own
-/// looks (`Booted::observe_good`) then mark the generation once it has run
-/// healthy for the window, and not while a journal is pending.
+/// status health answers, and a pending journal once one is there. With no
+/// services started (this fixture starts none) its looks never run the
+/// window: `services_not_started`, however long. The kernel-level case
+/// that marks after the window is in `tests/e2e_apply.rs`, where `lisa`
+/// really reports `Ready`.
 #[tokio::test]
-async fn the_kernel_looks_where_health_and_the_store_look_and_marks_after_the_window() {
+async fn the_kernel_looks_where_health_and_the_store_look() {
     let Some(f) = Fixture::new() else { return };
     let k = f.boot().await.unwrap();
     current(&k, 2, Some(true));
@@ -253,6 +311,7 @@ async fn the_kernel_looks_where_health_and_the_store_look_and_marks_after_the_wi
     assert!(!facts.marked_good);
     assert!(!facts.journal_pending);
     assert!(!facts.critical_failed);
+    assert!(!facts.services_started);
     let router = k.control_router();
     let (_, health) = support::call(&router, f.me + 3, "GET", "/v2/health", "").await;
     assert_eq!(facts.status, health["status"], "{health}");
@@ -266,33 +325,24 @@ async fn the_kernel_looks_where_health_and_the_store_look_and_marks_after_the_wi
     std::fs::write(dir.join(andromeda_harness::apply::JOURNAL), b"{}").unwrap();
     assert!(k.good_facts().await.unwrap().journal_pending);
     assert_eq!(
-        k.observe_good(t0()).await.unwrap(),
+        k.observe_good(at(0)).await.unwrap(),
         Tick::Interrupted("journal_pending")
     );
     std::fs::remove_dir_all(&dir).unwrap();
-    // The default window (30 minutes): watching, then marked.
-    assert!(matches!(
-        k.observe_good(t0()).await.unwrap(),
-        Tick::Watching { since, .. } if since == t0()
-    ));
-    assert!(matches!(
-        k.observe_good(t0() + minutes(29)).await.unwrap(),
-        Tick::Watching { .. }
-    ));
+    // No services started: never healthy, never marked.
+    let facts = k.good_facts().await.unwrap();
+    assert!(
+        !facts.services_started && !facts.critical_ready,
+        "{facts:?}"
+    );
+    for when in [at(0), at(30), at(90)] {
+        assert_eq!(
+            k.observe_good(when).await.unwrap(),
+            Tick::Interrupted("services_not_started")
+        );
+    }
     assert_eq!(store(&k).pointers().unwrap().good, Some(g(1)));
-    assert_eq!(
-        k.observe_good(t0() + minutes(30)).await.unwrap(),
-        Tick::Due {
-            generation: g(2),
-            since: t0(),
-        }
-    );
-    assert_eq!(store(&k).pointers().unwrap().good, Some(g(2)));
-    assert_eq!(marks(&f).len(), 1);
-    assert_eq!(
-        k.observe_good(t0() + minutes(31)).await.unwrap(),
-        Tick::Good
-    );
+    assert_eq!(marks(&f).len(), 0, "nothing marked");
     k.stop("test").await;
 }
 
@@ -307,13 +357,17 @@ async fn a_due_generation_is_audited_then_marked_good_keeping_its_review_flag() 
     current(&k, 2, Some(true));
     let facts = Facts {
         status: "ok",
+        // The fixture starts no services: these looks pass the
+        // facts, so they stand in.
+        services_started: true,
+        critical_ready: true,
         ..k.good_facts().await.unwrap()
     };
     let window = minutes(30);
     let store = store(&k);
     assert!(matches!(
         k.good_mark
-            .observe(facts, t0(), window, &store, &k.audit)
+            .observe(facts, at(0), window, &store, &k.audit)
             .await
             .unwrap(),
         Tick::Watching { .. }
@@ -321,7 +375,7 @@ async fn a_due_generation_is_audited_then_marked_good_keeping_its_review_flag() 
     assert_eq!(store.pointers().unwrap().good, Some(g(1)));
     assert_eq!(
         k.good_mark
-            .observe(facts, t0() + window, window, &store, &k.audit)
+            .observe(facts, at(30), window, &store, &k.audit)
             .await
             .unwrap(),
         Tick::Due {
@@ -352,12 +406,16 @@ async fn a_due_generation_is_audited_then_marked_good_keeping_its_review_flag() 
     // Marked: the next look leaves it, and records nothing more.
     let facts = Facts {
         status: "ok",
+        // The fixture starts no services: these looks pass the
+        // facts, so they stand in.
+        services_started: true,
+        critical_ready: true,
         ..k.good_facts().await.unwrap()
     };
     assert!(facts.marked_good);
     assert_eq!(
         k.good_mark
-            .observe(facts, t0() + minutes(90), window, &store, &k.audit)
+            .observe(facts, at(90), window, &store, &k.audit)
             .await
             .unwrap(),
         Tick::Good
@@ -381,18 +439,22 @@ async fn a_restart_starts_the_window_again() {
     current(&k, 2, Some(true));
     let facts = Facts {
         status: "ok",
+        // The fixture starts no services: these looks pass the
+        // facts, so they stand in.
+        services_started: true,
+        critical_ready: true,
         ..k.good_facts().await.unwrap()
     };
     let window = minutes(30);
     let store = store(&k);
     k.good_mark
-        .observe(facts, t0(), window, &store, &k.audit)
+        .observe(facts, at(0), window, &store, &k.audit)
         .await
         .unwrap();
     let after_restart = GoodMark::default();
     assert!(matches!(
         after_restart
-            .observe(facts, t0() + minutes(31), window, &store, &k.audit)
+            .observe(facts, at(31), window, &store, &k.audit)
             .await
             .unwrap(),
         Tick::Watching { since, .. } if since == t0() + minutes(31)
@@ -416,11 +478,15 @@ async fn a_manual_mark_stands_and_good_never_moves_back() {
     andromeda_harness::apply::mark_good(&store, g(2), t0()).unwrap();
     let facts = Facts {
         status: "ok",
+        // The fixture starts no services: these looks pass the
+        // facts, so they stand in.
+        services_started: true,
+        critical_ready: true,
         ..k.good_facts().await.unwrap()
     };
     assert_eq!(
         k.good_mark
-            .observe(facts, t0() + minutes(60), window, &store, &k.audit)
+            .observe(facts, at(60), window, &store, &k.audit)
             .await
             .unwrap(),
         Tick::Good
@@ -439,17 +505,21 @@ async fn a_manual_mark_stands_and_good_never_moves_back() {
     k.context.set_generation(g(3), None);
     let facts = Facts {
         status: "ok",
+        // The fixture starts no services: these looks pass the
+        // facts, so they stand in.
+        services_started: true,
+        critical_ready: true,
         current_verified: Some(true),
         ..k.good_facts().await.unwrap()
     };
     assert_eq!(facts.current, g(3));
     k.good_mark
-        .observe(facts, t0(), window, &store, &k.audit)
+        .observe(facts, at(0), window, &store, &k.audit)
         .await
         .unwrap();
     assert!(matches!(
         k.good_mark
-            .observe(facts, t0() + window, window, &store, &k.audit)
+            .observe(facts, at(30), window, &store, &k.audit)
             .await
             .unwrap(),
         Tick::Due { .. }
@@ -508,9 +578,9 @@ async fn a_failed_critical_service_keeps_the_window_from_running() {
     }
     let facts = k.good_facts().await.unwrap();
     assert!(facts.critical_failed, "{facts:?}");
-    for at in [t0(), t0() + minutes(30), t0() + minutes(90)] {
+    for when in [at(0), at(30), at(90)] {
         assert_eq!(
-            k.observe_good(at).await.unwrap(),
+            k.observe_good(when).await.unwrap(),
             Tick::Interrupted("critical_failed")
         );
     }
@@ -531,13 +601,229 @@ async fn a_degraded_kernel_never_marks() {
     let (_, health) = support::call(&router, f.me + 3, "GET", "/v2/health", "").await;
     assert_eq!(health["status"], "degraded", "{health}");
     assert_eq!(k.good_facts().await.unwrap().status, "degraded");
-    for at in [t0(), t0() + minutes(30), t0() + minutes(90)] {
+    for when in [at(0), at(30), at(90)] {
         assert_eq!(
-            k.observe_good(at).await.unwrap(),
+            k.observe_good(when).await.unwrap(),
             Tick::Interrupted("degraded")
         );
     }
     assert_eq!(store(&k).pointers().unwrap().good, Some(g(1)));
+    assert_eq!(marks(&f).len(), 0, "nothing marked");
+    k.stop("test").await;
+}
+
+/// Generation `n` written and made current in `store` (not the kernel's
+/// context): what an activation's switch leaves.
+fn switched(store: &GenerationStore, n: u64) {
+    use andromeda_harness::store::{Manifest, Meta};
+    let lock = store.lock().unwrap();
+    let manifest = Manifest {
+        generation: g(n),
+        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
+        entries: Vec::new(),
+    };
+    let meta = Meta {
+        generation: g(n),
+        parent: Some(g(n - 1)),
+        created_at: Utc::now(),
+        source: Source::Change {
+            change: andromeda_core::ChangeId::new(),
+        },
+        proposer: "operator".into(),
+        session: None,
+        tainted: false,
+        classification: None,
+        title: format!("generation {n}"),
+        verify: None,
+        factory_conflicts: Vec::new(),
+        marked_good_at: None,
+    };
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+}
+
+/// #475 review, B1: the look decided on generation 2, but 3 is current by
+/// the time it is due. Read again before the record, so nothing is
+/// recorded and nothing marked: `Skipped`, `good` unmoved, and the window
+/// starts again.
+#[tokio::test]
+async fn a_generation_no_longer_current_when_due_is_skipped_unrecorded() {
+    let Some(f) = Fixture::new() else { return };
+    let k = f.boot().await.unwrap();
+    current(&k, 2, Some(true));
+    let facts = Facts {
+        status: "ok",
+        services_started: true,
+        critical_ready: true,
+        ..k.good_facts().await.unwrap()
+    };
+    assert_eq!(facts.current, g(2));
+    let window = minutes(30);
+    let store = store(&k);
+    k.good_mark
+        .observe(facts, at(0), window, &store, &k.audit)
+        .await
+        .unwrap();
+    current(&k, 3, Some(true));
+    assert_eq!(
+        k.good_mark
+            .observe(facts, at(30), window, &store, &k.audit)
+            .await
+            .unwrap(),
+        Tick::Skipped {
+            generation: g(2),
+            current: Some(g(3)),
+            audited: false,
+        }
+    );
+    assert_eq!(store.meta(g(2)).unwrap().marked_good_at, None);
+    assert_eq!(store.pointers().unwrap().good, Some(g(1)), "good unmoved");
+    assert_eq!(marks(&f).len(), 0, "nothing recorded");
+    // The window starts again.
+    assert!(matches!(
+        k.good_mark
+            .observe(facts, at(31), window, &store, &k.audit)
+            .await
+            .unwrap(),
+        Tick::Watching { since, .. } if since == t0() + minutes(31)
+    ));
+    k.stop("test").await;
+}
+
+/// #475 review, B1: the current generation moves between the record and
+/// the mark (here an activation's switch to generation 3, made in the
+/// seam). T08-11's `mark_observed_if_current` checks under the store's
+/// lock, so 2 gets no `marked_good_at` and `good` stays; the record stands
+/// for a mark that was not made (audit first), and the warning path is
+/// taken: `Skipped` with `audited: true`.
+#[tokio::test]
+async fn a_generation_replaced_after_the_record_is_not_marked() {
+    let Some(f) = Fixture::new() else { return };
+    let k = f.boot().await.unwrap();
+    current(&k, 2, Some(true));
+    let facts = Facts {
+        status: "ok",
+        services_started: true,
+        critical_ready: true,
+        ..k.good_facts().await.unwrap()
+    };
+    let window = minutes(30);
+    let store = store(&k);
+    k.good_mark
+        .observe(facts, at(0), window, &store, &k.audit)
+        .await
+        .unwrap();
+    let moved = store.clone();
+    assert_eq!(
+        k.good_mark
+            .observe_with(facts, at(30), window, &store, &k.audit, move || {
+                switched(&moved, 3);
+            })
+            .await
+            .unwrap(),
+        Tick::Skipped {
+            generation: g(2),
+            current: Some(g(3)),
+            audited: true,
+        }
+    );
+    assert_eq!(store.meta(g(2)).unwrap().marked_good_at, None);
+    assert_eq!(store.pointers().unwrap().good, Some(g(1)), "good unmoved");
+    assert_eq!(marks(&f).len(), 1, "the record was written first");
+    // The window starts again.
+    assert!(matches!(
+        k.good_mark
+            .observe(facts, at(31), window, &store, &k.audit)
+            .await
+            .unwrap(),
+        Tick::Watching { since, .. } if since == t0() + minutes(31)
+    ));
+    k.stop("test").await;
+}
+
+/// #475 review, minor 1: a look that cannot be made (here the current
+/// generation's `meta.json` unreadable) interrupts the window before its
+/// error is returned: unknown is not healthy time, so once the store reads
+/// again the window counts from then, not from before.
+#[tokio::test]
+async fn a_look_that_cannot_be_made_starts_the_window_again() {
+    let Some(f) = Fixture::new() else { return };
+    let k = f.boot().await.unwrap();
+    current(&k, 2, Some(true));
+    let facts = Facts {
+        status: "ok",
+        services_started: true,
+        critical_ready: true,
+        ..k.good_facts().await.unwrap()
+    };
+    let window = minutes(30);
+    let store = store(&k);
+    k.good_mark
+        .observe(facts, at(0), window, &store, &k.audit)
+        .await
+        .unwrap();
+    let meta = k.paths.generations_dir().join("000002").join("meta.json");
+    let saved = std::fs::read(&meta).unwrap();
+    std::fs::write(&meta, b"{not json").unwrap();
+    assert!(k.observe_good(at(10)).await.is_err());
+    std::fs::write(&meta, saved).unwrap();
+    assert!(matches!(
+        k.good_mark
+            .observe(facts, at(31), window, &store, &k.audit)
+            .await
+            .unwrap(),
+        Tick::Watching { since, .. } if since == t0() + minutes(31)
+    ));
+    assert_eq!(marks(&f).len(), 0, "nothing marked");
+    k.stop("test").await;
+}
+
+/// `lisa`'s preflight passes.
+struct Passes;
+
+impl andromeda_daemon::start::LisaPreflight for Passes {
+    fn check(
+        &self,
+        _: &andromeda_core::Paths,
+    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A spawn that never comes back: `lisa` stays starting.
+struct NeverStarts;
+
+impl andromeda_daemon::supervisor::Launch for NeverStarts {
+    fn spawn(
+        &self,
+        _: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::supervisor::ServiceProcess, String>,
+    > {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The coordinator's ruling (2026-12-20): a critical service is healthy
+/// only once it has reported `Ready`. `lisa` still starting (not
+/// `Failed`) keeps the window from running: `critical_not_ready`.
+#[tokio::test]
+async fn a_critical_service_not_ready_keeps_the_window_from_running() {
+    let Some(f) = Fixture::new() else { return };
+    let mut k = f.boot().await.unwrap();
+    current(&k, 2, Some(true));
+    k.lisa_preflight = std::sync::Arc::new(Passes);
+    k.start_services_with(Some(std::sync::Arc::new(NeverStarts) as _));
+    let facts = k.good_facts().await.unwrap();
+    assert!(facts.services_started, "{facts:?}");
+    assert!(!facts.critical_failed && !facts.critical_ready, "{facts:?}");
+    for when in [at(0), at(30), at(90)] {
+        assert_eq!(
+            k.observe_good(when).await.unwrap(),
+            Tick::Interrupted("critical_not_ready")
+        );
+    }
     assert_eq!(marks(&f).len(), 0, "nothing marked");
     k.stop("test").await;
 }

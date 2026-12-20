@@ -2405,11 +2405,22 @@ impl GoodSources {
             })
             .await
             .map_err(|e| e.to_string())??;
-        let critical_failed = self.supervisor.as_ref().is_some_and(|s| {
-            s.status().iter().any(|service| {
-                service.critical && service.state == crate::supervisor::ServiceState::Failed
-            })
-        });
+        // Healthy means every critical service reported `Ready` (the
+        // coordinator, 2026-12-20): no supervisor (services not started)
+        // and any other state count as not healthy.
+        let (services_started, critical_failed, critical_ready) = match &self.supervisor {
+            None => (false, false, false),
+            Some(supervisor) => {
+                use crate::supervisor::ServiceState;
+                let status = supervisor.status();
+                let critical = || status.iter().filter(|service| service.critical);
+                (
+                    true,
+                    critical().any(|service| service.state == ServiceState::Failed),
+                    critical().all(|service| service.state == ServiceState::Ready),
+                )
+            }
+        };
         // The health object may still name the generation before (it is
         // kept for its TTL): only one that names this current counts.
         let current_verified = read
@@ -2423,18 +2434,31 @@ impl GoodSources {
             current_verified,
             status,
             journal_pending,
+            services_started,
             critical_failed,
+            critical_ready,
         })
     }
 
-    async fn observe(&self, now: DateTime<Utc>) -> Result<crate::good_mark::Tick, String> {
-        let facts = self.facts().await?;
+    async fn observe(
+        &self,
+        clock: (DateTime<Utc>, tokio::time::Instant),
+    ) -> Result<crate::good_mark::Tick, String> {
+        // A look that cannot be made interrupts the window: unknown is not
+        // healthy (ADR 0007).
+        let facts = match self.facts().await {
+            Ok(facts) => facts,
+            Err(e) => {
+                self.mark.interrupt();
+                return Err(e);
+            }
+        };
         let store = andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir())
             .map_err(|e| e.to_string())?;
         self.mark
             .observe(
                 facts,
-                now,
+                clock,
                 crate::good_mark::window(&self.paths),
                 &store,
                 &self.audit,
@@ -2449,7 +2473,10 @@ impl GoodSources {
                 () = tokio::time::sleep(crate::good_mark::TICK) => {}
                 _ = stop.wait_for(|s| *s) => return,
             }
-            if let Err(e) = self.observe(Utc::now()).await {
+            if let Err(e) = self
+                .observe((Utc::now(), tokio::time::Instant::now()))
+                .await
+            {
                 tracing::warn!(error = %e, "the automatic good mark could not look");
             }
         }
@@ -2658,13 +2685,18 @@ impl Booted {
         self.good_sources().facts().await
     }
 
-    /// One look of the automatic good mark at `now` (release item 50):
-    /// `serve` makes one every [`crate::good_mark::TICK`].
+    /// One look of the automatic good mark at `clock`, the wall clock and
+    /// the monotonic one (release item 50): `serve` makes one every
+    /// [`crate::good_mark::TICK`]. A look that cannot be made starts the
+    /// window again.
     ///
     /// # Errors
     /// The store cannot be read, or a due mark not audited or recorded.
-    pub async fn observe_good(&self, now: DateTime<Utc>) -> Result<crate::good_mark::Tick, String> {
-        self.good_sources().observe(now).await
+    pub async fn observe_good(
+        &self,
+        clock: (DateTime<Utc>, tokio::time::Instant),
+    ) -> Result<crate::good_mark::Tick, String> {
+        self.good_sources().observe(clock).await
     }
 
     fn health_state(&self) -> HealthState {
