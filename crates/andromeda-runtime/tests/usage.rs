@@ -137,6 +137,12 @@ async fn ledger_lines_are_golden() {
     let mut unattributed = model_reservation(session, 7);
     unattributed.session = None;
     store.record(unattributed, day(0)).await.unwrap();
+    // A model request booked without a price (T05 §4.11.4).
+    let unpriced = Reservation {
+        unpriced: true,
+        ..model_reservation(session, 9)
+    };
+    store.record(unpriced, day(0)).await.unwrap();
     writer.flush().await.unwrap();
     writer.shutdown().unwrap();
     let mut got = lines(dir.path(), "2026-12-04.jsonl");
@@ -155,6 +161,12 @@ async fn ledger_lines_are_golden() {
                "origin":"interactive","provider":"anthropic","model":"claude-x",
                "usage":usage_json(1, 1000, o)})
     };
+    // An unpriced charge: the same fields, then `unpriced: true` last.
+    let unpriced_what = |session: Value, o: u64| {
+        let mut what = what(session, o);
+        what["unpriced"] = json!(true);
+        what
+    };
     let s = json!(session.to_string());
     assert_eq!(
         got,
@@ -166,6 +178,8 @@ async fn ledger_lines_are_golden() {
                           "exceeded_reservation":true}}),
             json!({"v":1,"seq":3,"ts":"2026-12-04T10:00:00Z","prev":"<prev>",
                    "rec":{"type":"record","charge":what(Value::Null, 7)}}),
+            json!({"v":1,"seq":4,"ts":"2026-12-04T10:00:00Z","prev":"<prev>",
+                   "rec":{"type":"record","charge":unpriced_what(s.clone(), 9)}}),
         ]
     );
 }
@@ -249,9 +263,6 @@ async fn usage_counts_in_the_hour_it_completes() {
     writer.shutdown().unwrap();
 }
 
-/// Review blocker: compaction must not lose a reservation that is settled
-/// in a later file. Reserve at 23:59 on day D, settle at 00:01 on D+1,
-/// compact on D+15, restart.
 /// T05 §4.11.4's `unpriced_requests`: a model request booked without a
 /// price is counted per hourly bucket by its requests, whether recorded
 /// after the fact or reserved and settled (the settlement replaces the
@@ -313,13 +324,25 @@ async fn unpriced_requests_are_counted_per_hour() {
     assert_eq!(s.store.compact(day(15), 14, 400).unwrap().len(), 1);
     s.writer.flush().await.unwrap();
     s.writer.shutdown().unwrap();
-    let aggregates = std::fs::read_to_string(dir.path().join("aggregates.json")).unwrap();
-    assert!(aggregates.contains("\"unpriced\""), "{aggregates}");
+    // The on-disk shape (00 §8): the day's `unpriced` is `[{key, requests}]`.
+    let aggregates: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("aggregates.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        aggregates["days"]["2026-12-04"]["unpriced"],
+        json!([{"key": {"hour": 10, "source": "model", "provider": "anthropic",
+                        "model": "claude-x", "origin": "interactive"},
+                "requests": 2}]),
+        "{aggregates}"
+    );
     let s = start(dir.path(), day(15));
     assert_eq!(counted(&s.store), (3, vec![2]), "from aggregates.json");
     s.writer.shutdown().unwrap();
 }
 
+/// Review blocker: compaction must not lose a reservation that is settled
+/// in a later file. Reserve at 23:59 on day D, settle at 00:01 on D+1,
+/// compact on D+15, restart.
 #[tokio::test]
 async fn compaction_keeps_reservations_settled_in_a_later_file() {
     let dir = tempfile::tempdir().unwrap();

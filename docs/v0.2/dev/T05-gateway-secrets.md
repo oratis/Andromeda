@@ -908,7 +908,8 @@ pub enum LookupError { Refused(String), Unavailable(String) }
 预检：对本请求适用的每个作用域取 `used`（账本内存快照）+ 在途请求数（网关内存计数，只加 `requests`），
 `Budget::exhausted_by` 非空即拒绝，`details = {"scope":"day","key":"2026-12-03","dimension":"tokens_out","limit":…,"used":…,"resets_at":"2026-12-04T00:00:00Z"}`。
 设有 `cost_usd_micros` 上限、模型没有价格行且 `unpriced = "deny"` → 同样 429，`details.reason = "unpriced_model"`。
-`unpriced` 两种取值的含义（发布项 48，只在这里说）：`deny`（缺省）时金额上限对没有价格的模型失败即关闭，价格表关着时该作用域里的一切调用都被拒绝；`allow` 时放行，**这个模型的花费不受金额维度约束**，只受 token 与请求数约束，
+`unpriced` 两种取值的含义（发布项 48，只在这里说）：`deny`（缺省）时网关作用域（日、月、未归属日、来源日）的金额上限对没有价格的模型失败即关闭，价格表关着时这些作用域里的一切调用都被拒绝；
+会话自己的金额预算（模式 A，T05-16 接上之后由 T02 计入）不在此列：没有价格的请求在那里按 0 计入，挡不住它的花费（#480 审查，已报协调方）；`allow` 时放行，**这个模型的花费不受金额维度约束**，只受 token 与请求数约束，
 它的请求按 0 记花费，并计入用量里的 `unpriced_requests`（§4.11.4），显示为“花费未知”而不是 $0。从 `deny` 改为 `allow` 是放宽（§4.4.4 的方向表），T02 照放宽处理。
 
 token 与金额是事后计量（T02 §4.11）。代价是可能超支，界限：**并发在途请求数 × 单次请求的最大输出**，加上估算误差。
@@ -1201,9 +1202,9 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
     "used":{"requests":41,"tokens_in":402000,"tokens_out":18000,"cost_usd_micros":0},"exhausted":null,"resets_at":null}],
  "rows":[{"key":{"provider":"anthropic"},"requests":198,"failed":0,"tokens_in":1800000,"tokens_out":92000,
           "cache_read_tokens":1500000,"cache_write_tokens":40000,"estimated_requests":0,"cost_usd_micros":null,
-          "unpriced_requests":198,"partial":false}],
+          "unpriced_requests":198,"partial":true}],
  "totals":{"requests":212,"failed":14,"tokens_in":1840000,"tokens_out":96000,"cost_usd_micros":null,
-           "unpriced_requests":212,"partial":false}}
+           "unpriced_requests":212,"partial":true}}
 ```
 
 `limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`。
@@ -1211,7 +1212,7 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 **花费与未定价的请求**（发布项 48，ADR 0007）：没有价格的请求（没有 `[[price]]` 行，或价格表关着）记账时花费为 0，那是“不知道”，不是“没花钱”，所以行与 `totals` 各带：
 - `unpriced_requests`：其中没有价格的请求数（全部有价格时为 0；账本不记录这一项时为 `null`）；
 - `cost_usd_micros`：价格表关着，或所有请求都没有价格时为 `null`，否则是有价格的那些请求的花费之和；
-- `partial`：`cost_usd_micros` 是数字而 `unpriced_requests > 0`（这个数只是下限），或账本不记录 `unpriced_requests`（无法确认完整）时为 `true`，其余为 `false`。
+- `partial`：花费没有覆盖全部请求时为 `true`，即 `unpriced_requests > 0`（`cost_usd_micros` 是数字时它只是下限，为 `null` 时一个也没覆盖），或账本不记录 `unpriced_requests`（无法确认）；只在 `unpriced_requests` 为 0 时为 `false`。
 `budgets[].used` 不变。`unpriced = "allow"` 的含义见 §4.8.3。
 
 **现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。

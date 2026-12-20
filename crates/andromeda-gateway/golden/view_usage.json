@@ -50,7 +50,7 @@
       "key": {
         "provider": "openai"
       },
-      "partial": false,
+      "partial": true,
       "requests": 14,
       "tokens_in": 0,
       "tokens_out": 0,
@@ -60,7 +60,7 @@
   "totals": {
     "cost_usd_micros": null,
     "failed": null,
-    "partial": false,
+    "partial": true,
     "requests": 212,
     "tokens_in": 1800000,
     "tokens_out": 92000,

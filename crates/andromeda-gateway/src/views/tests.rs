@@ -314,7 +314,7 @@ fn the_usage_view_reports_rows_totals_and_budgets() {
     assert_eq!(
         view["totals"],
         json!({"requests": 212, "failed": null, "tokens_in": 1_800_000, "tokens_out": 92_000,
-               "cost_usd_micros": null, "unpriced_requests": 14, "partial": false})
+               "cost_usd_micros": null, "unpriced_requests": 14, "partial": true})
     );
     let day = &view["budgets"][0];
     assert_eq!(day["scope"], "day");
@@ -364,7 +364,10 @@ fn the_usage_view_reports_rows_totals_and_budgets() {
     // Every request unpriced: no cost known, never $0 (ADR 0007).
     assert_eq!(view["rows"][1]["cost_usd_micros"], Value::Null);
     assert_eq!(view["rows"][1]["unpriced_requests"], 14);
-    assert_eq!(view["rows"][1]["partial"], false);
+    assert_eq!(
+        view["rows"][1]["partial"], true,
+        "the cost covers none of them"
+    );
     // The total leaves 14 requests out: a lower bound, said so.
     assert_eq!(view["totals"]["cost_usd_micros"], 5);
     assert_eq!(view["totals"]["unpriced_requests"], 14);

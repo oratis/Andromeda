@@ -146,8 +146,9 @@ pub struct UsageRowView {
     /// Requests booked without a price; `null` when the ledger does not
     /// record it.
     pub unpriced_requests: Option<u64>,
-    /// `cost_usd_micros` is a number that leaves some requests out (a lower
-    /// bound), or one the ledger cannot confirm complete.
+    /// The cost does not cover every request: some were booked without a
+    /// price (a number is then a lower bound, `null` covers none), or the
+    /// ledger does not record which (§4.11.4).
     pub partial: bool,
 }
 
@@ -163,8 +164,9 @@ pub struct TotalsView {
 }
 
 /// What a row's or the totals' cost says (§4.11.4, ADR 0007): no number
-/// when the price table is off or nothing was priced; a number that leaves
-/// requests out is `partial`, never shown as the whole.
+/// when the price table is off or nothing was priced; `partial` whenever
+/// any request was unpriced, or the ledger cannot say (the ruling: never
+/// shown as the whole).
 struct Cost {
     cost_usd_micros: Option<u64>,
     partial: bool,
@@ -173,16 +175,10 @@ struct Cost {
 impl Cost {
     fn of(priced: bool, requests: u64, cost: u64, unpriced: Option<u64>) -> Self {
         let all_unpriced = unpriced.is_some_and(|n| n > 0 && n >= requests);
-        if !priced || all_unpriced {
-            return Self {
-                cost_usd_micros: None,
-                partial: false,
-            };
-        }
         Self {
-            cost_usd_micros: Some(cost),
-            // Not recorded: the number may leave unpriced requests out.
-            partial: unpriced.is_none_or(|n| n > 0),
+            cost_usd_micros: (priced && !all_unpriced).then_some(cost),
+            // Not recorded counts as some: the cost may leave them out.
+            partial: unpriced != Some(0),
         }
     }
 }
