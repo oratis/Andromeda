@@ -86,8 +86,10 @@ KNOWN_LIMITATIONS = [
      "(release item 56): LISA has one proxy credential for every session, so its own traffic "
      "reaches only the hosts the generation allows (its manifests and `[[egress]]`; on a personal "
      "posture the manifests alone). To let LISA itself reach a host, add it to the generation's "
-     "egress with an approved change (`andromeda change propose`). Lifted with per-session "
-     "harness credentials (ADR 0014), in v0.2.x."),
+     "egress with an approved change (`andromeda change propose`). LISA's own requests to "
+     "other hosts (such as `web_search` before `html.duckduckgo.com` is allowed) are refused "
+     "with `no_grant` and no approval is offered for them. Lifted with per-session harness "
+     "credentials (ADR 0014), in v0.2.x."),
 ]
 
 # What release.yml cannot build yet, with the task that brings it (T17 §4.8.5).

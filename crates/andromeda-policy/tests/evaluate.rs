@@ -8,6 +8,13 @@ use andromeda_policy::approval_digest;
 use common::*;
 use serde_json::{Value, json};
 
+/// The shared fixture with `example.org` on LISA's list
+/// ([`LISA_REACHES_EXAMPLE`]): the network requests here stand for calls
+/// that ask (release item 56).
+fn fixture() -> Fixture {
+    common::fixture().lisa_reaches_example()
+}
+
 #[test]
 fn step0_structure_and_envelope_deny_the_whole_call_unrated() {
     let base = fixture();
@@ -199,8 +206,9 @@ fn step4_deny_rules_win_over_any_grant() {
         let v = f.one(net(host, port));
         assert_eq!(codes(&v)[0], "deny_rule", "{host} {port:?}");
     }
+    // Not a deny rule: a host LISA's list does not hold (release item 56).
     let v = f.one(net("127.0.0.1", Some(3000)));
-    assert_eq!(codes(&v), ["grant_required"]);
+    assert_eq!(codes(&v), ["no_grant"]);
 
     for program in [
         "sudo",

@@ -23,6 +23,7 @@ readonly ANDROMEDA_IMAGE_SH_LOADED=1
 
 ANDROMEDA_IMAGE_CONTAINERS=()
 ANDROMEDA_IMAGE_VOLUMES=()
+ANDROMEDA_IMAGE_IMAGES=()
 
 # image_cleanup
 #
@@ -36,9 +37,12 @@ image_cleanup() {
     for name in ${ANDROMEDA_IMAGE_VOLUMES[@]+"${ANDROMEDA_IMAGE_VOLUMES[@]}"}; do
         docker volume rm --force "${name}" >/dev/null 2>&1 || true
     done
+    for name in ${ANDROMEDA_IMAGE_IMAGES[@]+"${ANDROMEDA_IMAGE_IMAGES[@]}"}; do
+        docker image rm --force "${name}" >/dev/null 2>&1 || true
+    done
 }
 
-# image_track_container <name> / image_track_volume <name>
+# image_track_container <name> / image_track_volume <name> / image_track_image <tag>
 #
 # Registers a name for removal on exit, before it is created, so a failure
 # half-way through creation leaves nothing behind either.
@@ -48,6 +52,11 @@ image_track_container() {
 }
 image_track_volume() {
     ANDROMEDA_IMAGE_VOLUMES+=("$1")
+    trap image_cleanup EXIT
+}
+# image_track_image <tag>: an image a test builds, removed after its containers.
+image_track_image() {
+    ANDROMEDA_IMAGE_IMAGES+=("$1")
     trap image_cleanup EXIT
 }
 
