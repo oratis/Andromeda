@@ -1554,12 +1554,17 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::HarnessSandboxed => "LISA 在沙箱中运行".to_owned(),
         DoctorMsg::HarnessUnsandboxed => "LISA 没有在沙箱中运行".to_owned(),
         DoctorMsg::LisaWebReachable => {
-            "工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN）"
+            "工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN，或在 Landlock ABI 4、即 Linux 6.7 及以上的内核上运行）"
                 .to_owned()
         }
         DoctorMsg::LisaWebNotReported => {
-            "尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务".to_owned()
+            "未报告：andromedad 没有说明是什么挡住工具进程经回环连到 LISA 的 Web 服务".to_owned()
         }
+        DoctorMsg::LisaWebClosed { mechanism } => match mechanism.as_str() {
+            "nft" => "工具账户（agent）连不到 LISA 的机主端口：数据包过滤（nft）拒绝它的连接".to_owned(),
+            "landlock_port" => "执行器启动的工具连不到 LISA 的机主端口：由 Landlock 的连接规则挡住（执行器没有启动的进程，如 docker exec -u agent，不在其内）".to_owned(),
+            other => format!("工具进程连不到 LISA 的机主端口：{other}"),
+        },
         DoctorMsg::DegradedMissing => "姿态里没有降级列表，无法确认这一项".to_owned(),
         DoctorMsg::HarnessUnknown => {
             "没有报告 LISA 的隔离（未运行，或不向当前主体显示）".to_owned()
