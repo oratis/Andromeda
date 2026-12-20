@@ -532,6 +532,14 @@ fn workspace(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
     link(ws, &in_home, done)
 }
 
+/// How to start again after a tool-home refusal, in `andromeda doctor`'s
+/// and the executor's words (#494, #495 re-review): andromeda-init runs at
+/// the container's start (in a VM, andromeda-prepare.service), never at
+/// andromedad's.
+const RESTART: &str = "restart the container (in a VM, `systemctl restart \
+                       andromeda-prepare.service`, or reboot)";
+const ALONE: &str = "restarting andromedad alone does not";
+
 /// The tool account's home, `<workspace>/.home` (`${agent_home}`, 00 §2.2,
 /// T06 §10 #6; release item 57). The image creates the account without it
 /// (`--no-create-home`, T12) and a fresh workspace is empty, so without this
@@ -562,12 +570,6 @@ fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
     };
     let path = real.join(".home");
     let (uid, gid) = owners.tool;
-    // How to start again, in `andromeda doctor`'s and the executor's words
-    // (#494, #495 re-review): andromeda-init runs at the container's start
-    // (in a VM, andromeda-prepare.service), never at andromedad's.
-    const RESTART: &str = "restart the container (in a VM, `systemctl restart \
-                           andromeda-prepare.service`, or reboot)";
-    const ALONE: &str = "restarting andromedad alone does not";
     // Moved aside, never chown-ed or chmod-ed (`never`): either would keep
     // what another account may have planted (coordinator, release item 57).
     let move_aside = |never: &str| {
