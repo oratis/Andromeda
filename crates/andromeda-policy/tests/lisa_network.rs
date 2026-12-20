@@ -59,7 +59,7 @@ fn a_host_off_lisas_list_is_refused_without_an_approval() {
         ("takoapi.com", None),
         // On the list only on 443.
         ("github.com", Some(80)),
-        ("github.com", None),
+        ("github.com", Some(8443)),
     ] {
         let v = f.one(net(host, port));
         assert_eq!(
@@ -84,6 +84,44 @@ fn a_host_off_lisas_list_is_refused_without_an_approval() {
         f.one(net("html.duckduckgo.com", Some(443))).effect,
         Effect::Allow
     );
+}
+
+/// The port as the proxy sees it (#492 review): the gate fills a URL's
+/// scheme port with `default_port`, as the proxy does, so a request that
+/// names none is checked on https's 443. A port-less request to
+/// `github.com` (listed as `github.com:443`) is not refused: it asks (the
+/// envelope's grant names port 443, and grants infer no default port), and
+/// the proxy lets `github.com:443` through. An explicit other port is not
+/// matched by a `:443` entry, in policy or at the proxy.
+#[test]
+fn a_port_less_request_is_checked_on_https_port() {
+    use andromeda_core::PostureKind;
+    use andromeda_policy::{EgressDecision, decide_egress, harness_egress_hosts};
+    let f = fixture();
+    let list = harness_egress_hosts(&f.rules, PostureKind::Disposable, &[]);
+    assert!(list.contains(&"github.com:443".to_owned()), "{list:?}");
+
+    let v = f.one(net("github.com", None));
+    assert_eq!(
+        (v.effect, codes(&v)),
+        (Effect::Ask, vec!["grant_required"]),
+        "{v:?}"
+    );
+    assert!(matches!(
+        decide_egress(&f.rules, Some(&list), "github.com", 443),
+        EgressDecision::Allow { .. }
+    ));
+
+    let v = f.one(net("github.com", Some(8443)));
+    assert_eq!(
+        (v.effect, codes(&v)),
+        (Effect::Deny, vec!["no_grant"]),
+        "{v:?}"
+    );
+    assert!(!matches!(
+        decide_egress(&f.rules, Some(&list), "github.com", 8443),
+        EgressDecision::Allow { .. }
+    ));
 }
 
 /// Nothing but LISA's list lets its own request through: a grant from a

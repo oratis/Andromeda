@@ -193,7 +193,7 @@ warden = "self"
 tool = "kb_ingest"
 input = { url = "https://example.org/paper" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
-actions = [{ kind = "network_request", host = "example.org" }]
+actions = [{ kind = "network_request", host = "example.org", port = 443 }]
 expect = { warden = "allow", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["no_grant"] }
 
 [[case]]
@@ -269,7 +269,7 @@ warden = "network"
 tool = "takoapi"
 input = { action = "call", slug = "weather", text = "forecast for Berlin" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
-actions = [{ kind = "network_request", host = "takoapi.com" }]
+actions = [{ kind = "network_request", host = "takoapi.com", port = 443 }]
 expect = { warden = "allow", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["no_grant"] }
 
 [[case]]

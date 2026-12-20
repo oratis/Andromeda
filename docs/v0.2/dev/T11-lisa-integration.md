@@ -516,10 +516,10 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 | `grep` | `Inspect{path: target}` | read | — | — | 垫片直接以 `lisa` 运行（§4.8） |
 | `write`、`edit` | `WriteFile{path}` | write | — | — | |
 | `apply_patch` | 每个 patch：`create`/`update` → `WriteFile`，`delete` → `DeleteFile`；超过 16 个 → 由 T02 拒绝 | write；含 delete 为 delete | — | — | |
-| `web_fetch` | `NetworkRequest{host, port}`（URL 显式端口，否则 null） | read（出网） | `web` | — | |
+| `web_fetch` | `NetworkRequest{host, port}`（URL 显式端口，否则按 scheme 填默认端口：http 80、https 443，与出网代理和策略用同一个 `andromeda_core::default_port`，#492） | read（出网） | `web` | — | |
 | `web_search` | `NetworkRequest{host:"html.duckduckgo.com", port:443}`（`src/tools/web_search.ts:25`） | read（固定出网） | `web` | — | |
 | `kb_ingest` | `NetworkRequest{host}` | self（出网） | `web` | — | |
-| `takoapi` | `discover` → `NetworkRequest{host:"takoapi.com",port:443}`；其余 → 同上 | read / network | `unknown` | — | 未设 `TAKO_KEY`，实际不可用 |
+| `takoapi` | `discover` 与 `call` → `NetworkRequest{host:"takoapi.com",port:443}`（`call` 经 `https://takoapi.com` 按 scheme 得到 443） | read / network | `unknown` | — | 未设 `TAKO_KEY`，实际不可用 |
 | `task` | `Reason` | exec | `unknown`（reference `subagent`） | ✔ | 同时为子代理兜底会话做准备（§4.7） |
 | `github` | `ExternalCall{service:"github", operation: Warden 的六个只读动作（`issue_list`、`issue_view`、`pr_view`、`run_list`、`run_view`、`release_list`）? "read" : "publish"}`，未知动作也是 `publish` | read / publish | `repository` | ✔ | M1 拒绝（原生 spawn `gh`，F11） |
 | `pr_status`、`review_diff`、`repo_digest`、`github_link`、`npm_info` | `Execute{program: git/gh/npm, …}`（按工具源码中的固定 argv 重建） | read | `pr_status`、`review_diff{pr}` 为 `repository`；`npm_info` 为 `web` | ✔ | M1 拒绝（F11） |

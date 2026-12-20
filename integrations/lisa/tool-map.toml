@@ -11,9 +11,10 @@
 #   inspect         Inspect{path = input[field], default: cwd}
 #   write_file      WriteFile{path = input[field]}
 #   apply_patch     one WriteFile/DeleteFile per patched file
-#   network_url     NetworkRequest{host, port} from the URL in input[field]
+#   network_url     NetworkRequest{host, port} from the URL in input[field];
+#                   a URL that names no port gets its scheme's (80, 443)
 #   network_fixed   NetworkRequest{host, port} given here
-#   takoapi         discover → takoapi.com:443, else the URL in input.url
+#   takoapi         takoapi.com:443 (discover and call alike)
 #   reason          Reason (no side effect the kernel can see)
 #   external_call   ExternalCall{service, operation} given here
 #   github          ExternalCall{github, read|publish} by input.action

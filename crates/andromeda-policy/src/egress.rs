@@ -243,8 +243,8 @@ fn harness_hosts(
     hosts
 }
 
-/// Whether LISA's own proxied connection to `host` (on `port`, or any port
-/// when `None`) is in the generation's part of its `harness-*` list, without
+/// Whether LISA's own proxied connection to `host` on `port` is in the
+/// generation's part of its `harness-*` list, without
 /// the manifest hosts (T08 V9), which policy never sees: `evaluate` uses it
 /// for a harness `NetworkRequest` (release item 56). A host only a manifest
 /// declares is reported out, so policy may refuse what the proxy would let
@@ -256,6 +256,12 @@ pub(crate) fn lisa_reaches(
     host: &str,
     port: Option<u16>,
 ) -> bool {
+    // The gate fills a URL's scheme port (`default_port`, as the proxy
+    // does), so `None` comes only from a request that names none, sent past
+    // the gate; LISA's fetches are https, so it is https's port. A
+    // port-qualified list entry then matches as the proxy would match the
+    // connection (#492 review).
+    let port = port.or_else(|| andromeda_core::default_port("https"));
     harness_hosts(compiled, posture, &[]).iter().any(|text| {
         parse_entry(text)
             .is_some_and(|(pattern, entry_port, _)| pattern.covers(entry_port, host, port))

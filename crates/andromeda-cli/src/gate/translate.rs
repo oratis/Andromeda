@@ -790,9 +790,10 @@ fn network_url(url: &str) -> Result<Action, Refusal> {
     if !url.bytes().all(rfc3986) {
         return Err(invalid());
     }
-    let rest = url
+    let (scheme, rest) = url
         .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
+        .map(|rest| ("https", rest))
+        .or_else(|| url.strip_prefix("http://").map(|rest| ("http", rest)))
         .ok_or_else(invalid)?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let authority = authority
@@ -810,9 +811,13 @@ fn network_url(url: &str) -> Result<Action, Refusal> {
     if host.is_empty() {
         return Err(invalid());
     }
+    // A URL that names no port connects to its scheme's (80, 443): filled
+    // here with the one function the egress proxy and policy use too, so
+    // the request policy checks is the connection the proxy sees (#492).
     let port = port
         .map(|text| text.parse::<u16>().map_err(|_| invalid()))
-        .transpose()?;
+        .transpose()?
+        .or_else(|| andromeda_core::default_port(scheme));
     Ok(Action::NetworkRequest {
         host: host.trim_end_matches('.').to_ascii_lowercase(),
         port,
@@ -1196,11 +1201,19 @@ mod tests {
     #[test]
     fn network_tools_name_host_and_port() {
         let (_temp, cwd) = cwd();
+        // A URL that names no port gets its scheme's (`default_port`, as the
+        // egress proxy and policy use it: #492 review); a named one is kept.
         for (url, host, port) in [
-            ("https://Example.COM/post/1", "example.com", None),
+            ("https://Example.COM/post/1", "example.com", Some(443)),
+            ("http://example.com/plain", "example.com", Some(80)),
             ("http://example.com:8080/x?y=1", "example.com", Some(8080)),
-            ("https://user:pw@api.example.com/", "api.example.com", None),
+            (
+                "https://user:pw@api.example.com/",
+                "api.example.com",
+                Some(443),
+            ),
             ("https://[2001:db8::1]:8443/", "2001:db8::1", Some(8443)),
+            ("https://[2001:db8::1]/", "2001:db8::1", Some(443)),
         ] {
             let result = json_of(&actions("web_fetch", &json!({"url": url}), &cwd).unwrap());
             assert_eq!(
