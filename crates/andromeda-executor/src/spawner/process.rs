@@ -22,11 +22,10 @@ use crate::launcher::spec::{
 };
 use crate::profile::{MemoryFallback, Profile};
 use crate::proto::{
-    Attached, Exit, ExitUsage, Frame, HelperMessage, InetRule, OnDisconnect, PtySize, PtyWritten,
-    Signal, SignalTarget, SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned,
-    Started, StdioMode,
+    Attached, Exit, ExitUsage, Frame, HelperMessage, OnDisconnect, PtySize, PtyWritten, Signal,
+    SignalTarget, SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned, Started,
+    StdioMode,
 };
-use andromeda_core::NetworkNeed;
 
 /// `RLIMIT_NPROC` without a cgroup: account-wide (T06 §4.10.2).
 pub const FALLBACK_NPROC: u64 = 2048;
@@ -114,18 +113,7 @@ async fn finish_sink(sink: Option<Sink>, message: HelperMessage) {
     }
 }
 
-/// The seccomp tier for IP sockets (T06 §4.9.2).
-#[must_use]
-pub fn egress_tier(network: NetworkNeed, packet_filter: bool) -> InetRule {
-    match (packet_filter, network) {
-        (true, _) | (false, NetworkNeed::Allowlist | NetworkNeed::Full) => InetRule::Allow,
-        (false, NetworkNeed::None) => InetRule::DenyAll,
-        (false, NetworkNeed::GatewayOnly) => InetRule::DenyDgramRaw,
-    }
-}
-
-/// The model gateway and egress proxy port (00 §4.2).
-pub const GATEWAY_PORT: u16 = 7780;
+pub use super::{GATEWAY_PORT, connect_ports, egress_tier, refused_network};
 
 /// The claims a spawn is resolved against. Clients get the current report
 /// (after the selftest); the selfcheck gets the startup report, because it
@@ -178,7 +166,7 @@ fn resolve(
         },
         cgroup_dir,
         oom_score_adj: Some(profile.oom_score_adj),
-        egress_tier: egress_tier(request.network, packet_filter),
+        egress_tier: egress_tier(request.network, packet_filter, profile.landlock_net),
         landlock: Some(LandlockPlan {
             read: profile.read.clone(),
             write: profile.write.clone(),
@@ -189,10 +177,7 @@ fn resolve(
                 .iter()
                 .map(|s| s.as_str().to_owned())
                 .collect(),
-            connect_ports: (profile.landlock_net
-                && request.network == NetworkNeed::GatewayOnly
-                && !packet_filter)
-                .then(|| vec![GATEWAY_PORT]),
+            connect_ports: connect_ports(profile.landlock_net, request.network, packet_filter),
         }),
     })
 }
@@ -411,6 +396,18 @@ pub(super) async fn supervise(
         state.finish(id, &dummy_exit(id), false);
         let message = "kill_all reached the spawn before its launcher started".to_owned();
         finish_sink(sink, HelperMessage::SpawnFailed(failed("killed", message))).await;
+        return;
+    }
+    if let Some(why) = refused_network(request.network, basis.packet_filter) {
+        if let Some(dir) = &cgroup {
+            super::cgroup::remove(dir).await;
+        }
+        state.finish(id, &dummy_exit(id), false);
+        finish_sink(
+            sink,
+            HelperMessage::SpawnFailed(failed("network", why.to_owned())),
+        )
+        .await;
         return;
     }
     let Some(resolved) = resolve(&state, &request, &profile, cgroup.clone(), basis) else {
@@ -1057,6 +1054,7 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     /// A stand-in for a launcher that reports `failed`, closes the status

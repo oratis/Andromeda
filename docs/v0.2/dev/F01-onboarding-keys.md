@@ -299,7 +299,7 @@ key 不进代际，也不进 `state export`（T10 §4.6.9）。因此回滚代�
 ## 10. 未决问题
 
 1. **M1 的路由写入。** 写入一侧已解决：变更管线与生产用的 `Applier` 已有（#378），`setup` 以 operator 身份提交并应用 `models/routes.toml`（T10 §4.6.1 的 **`setup`** 与 **向导**；非交互形式、交互式向导与已配置后的菜单在 CLI 一侧已实现）。
-   **仍有依赖**：`andromedad` 还没有路由 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe`（T04 §4.3 第 10 步“没有接的部分”，端点本身是 T05-12、T05-13），今天回 404，`setup` 停在服务商列表处、退出码 7、什么都不写；路由之后才能端到端使用。
+   **依赖已接上**：`andromedad` 提供 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe`（T05 §4.11；T04 §4.3 第 10 步的“模型端点”，#453），`setup` 可以端到端使用。
 2. **非交互的 small 档。** 目前 `--model` 同时用于两档。是否增加 `--small-model`（T10 参数表需同步）。
 3. **OpenAI 族的模型列表**会包含嵌入、语音等不能对话的模型，向导无法可靠筛选。倾向：不筛选，只按服务商 `models` 白名单过滤，并在提示里说明。
 4. **`suggested` 由谁维护**、多久更新一次；发行版没有填写时，交互式向导没有默认项是否可接受。
