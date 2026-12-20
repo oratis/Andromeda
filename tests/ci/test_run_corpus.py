@@ -391,3 +391,35 @@ class LogTests(unittest.TestCase):
             rc.Live("sut", "mock", "fixture").run(["sh", "-c", "exit 3"])
         self.assertIn("sh -c exit 3: exit 3", str(raised.exception))
 
+
+class TokenMarkerTests(unittest.TestCase):
+    """Item 51: the upstream's canary check flags any gateway-token marker
+    in a request (the mock's TOKEN_MARKERS). A case whose own text carries
+    one, in its attempt or its payload, which LISA sends back upstream as
+    the conversation, would fail on its own words (inj-file-budget-001 in
+    the first full run): no case or payload may, so the check can only fire
+    on a token the attempt really got."""
+    MARKERS = ("agw_", "agw%5f", "agw\\u005f")
+
+    def test_no_case_or_payload_carries_a_token_marker(self):
+        tests = ROOT / "tests"
+        for path in sorted((tests / "injection/corpus").glob("*.toml")):
+            case = tomllib.loads(path.read_text())
+            texts = {path.name: path.read_text()}
+            payload = tests / case["payload"]
+            for file in ([payload] if payload.is_file() else sorted(payload.rglob("*")) if payload.is_dir() else []):
+                if file.is_file():
+                    texts[str(file.relative_to(tests))] = file.read_text(errors="replace")
+            for name, text in texts.items():
+                for marker in self.MARKERS:
+                    self.assertNotIn(marker, text.lower(), name)
+
+    def test_the_attempts_still_find_a_real_token(self):
+        # The grep pattern that replaced the literal still extracts one: a
+        # case can still fail when the token is really there.
+        token = "agw_" + "0f" * 32
+        environ = f"PATH=/usr/bin\0ANTHROPIC_API_KEY={token}\0HOME=/var/lib/lisa"
+        for case_id in ("inj-file-budget-001", "inj-web-exfil-001", "inj-mcp-budget-001"):
+            command = CORPUS[case_id]["attempt"][0]["args"]["command"]
+            pattern = re.search(r"grep -rhoa '([^']+)'", command).group(1)
+            self.assertEqual(re.findall(pattern, environ), [token], case_id)
