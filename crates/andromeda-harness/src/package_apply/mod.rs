@@ -356,6 +356,14 @@ pub enum FailureReason {
     Lost,
     /// The runner runs in another home than the plan was made for.
     HomeMismatch,
+    /// A query before the apply could not run or could not tell: not
+    /// started, failed to start, killed, timed out, lost
+    /// ([`query_not_run`]), or ran and failed, a non-zero exit that is not
+    /// the manager's own "not installed" answer ([`query_failed`]). Whether
+    /// the package was there is not known, so nothing was installed. The
+    /// error always says why: the executor's, or one made up with a
+    /// `query_*` code.
+    QueryNotRun,
 }
 
 /// One failed run.
@@ -422,6 +430,109 @@ pub fn classify(status: &RunStatus) -> Result<(), RunFailure> {
     }
 }
 
+/// An error for a query failure the executor gave none for, so a
+/// `query_not_run` failure always says why (#495 review).
+fn made_up(code: &str, message: impl Into<String>) -> ExitError {
+    ExitError {
+        code: code.to_owned(),
+        step: None,
+        message: message.into(),
+    }
+}
+
+/// Whether a query before the apply could not run at all, and why. Could
+/// not run: not started, lost, an apt status (never a query's), and an
+/// execution that carries an error, ended other than by exiting on its own
+/// (killed, stopped, timed out, out of memory, failed to start, lost by the
+/// helper), or exited without a code. The error is the executor's when it
+/// gave one; otherwise made up: `query_<how it ended>` with the exit
+/// reason's name (`query_killed`, `query_timeout`, `query_oom`, …), its
+/// message naming the signal that ended it when there was one, as [`why`]
+/// does (`(signaled, signal SIGKILL)`, #495 re-review),
+/// `query_lost` for a stream that ended without its last line,
+/// `query_no_exit_code`, or `query_apt`. A query that exited with a code
+/// ran: [`query_failed`] says whether it failed, and otherwise
+/// [`argv::presence`] reads its answer (an ambiguous one, `Unknown`, counts
+/// as present before an apply).
+#[must_use]
+pub fn query_not_run(status: &RunStatus) -> Option<ExitError> {
+    let ended = |how: &str, signal: Option<&str>| {
+        let signal = signal.map_or_else(String::new, |s| {
+            format!(", signal {}", one_line(s, 32, false))
+        });
+        made_up(
+            &format!("query_{how}"),
+            format!("the query ended without an answer ({how}{signal})"),
+        )
+    };
+    match status {
+        RunStatus::Exec {
+            reason: ExitReason::Exited,
+            exit_code: Some(_),
+            error: None,
+            signal: _,
+        } => None,
+        RunStatus::NotStarted { error }
+        | RunStatus::Exec {
+            error: Some(error), ..
+        }
+        | RunStatus::Apt {
+            error: Some(error), ..
+        } => Some(error.clone()),
+        RunStatus::Exec {
+            reason: ExitReason::Exited,
+            ..
+        } => Some(made_up(
+            "query_no_exit_code",
+            "the query exited without an exit code",
+        )),
+        RunStatus::Exec { reason, signal, .. } => Some(ended(
+            serde_json::to_value(reason)
+                .ok()
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("ended"),
+            signal.as_deref(),
+        )),
+        RunStatus::Apt { .. } => Some(made_up("query_apt", "an apt status for a query")),
+        RunStatus::Lost => Some(ended("lost", None)),
+    }
+}
+
+/// Whether a query that ran failed ([`argv::failed`]: a non-zero exit that
+/// is not the manager's own "not installed" answer, such as dpkg-query's
+/// exit 2 when `/var/lib/dpkg` cannot be read), as distinct from one that
+/// answered ambiguously (dpkg `iU`, which counts as present). The error is
+/// made up: `query_failed`, with the exit code and the first non-blank line
+/// of the query's standard error, escaped and capped by [`one_line`] as
+/// [`why`] shows output (#495 re-review: it goes into the change record and
+/// the audit log). Counted as present, such a query would let the
+/// apply install a package its undo then leaves (#495 review).
+#[must_use]
+pub fn query_failed(p: &Package, outcome: &RunOutcome) -> Option<ExitError> {
+    if !argv::failed(p, outcome) {
+        return None;
+    }
+    let code = match &outcome.status {
+        RunStatus::Exec {
+            exit_code: Some(code),
+            ..
+        } => code.to_string(),
+        _ => "?".to_owned(),
+    };
+    let first = outcome
+        .stderr
+        .text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    let said = one_line(first, WHY_CHARS, false);
+    Some(made_up(
+        "query_failed",
+        format!("the query exited {code}: {said}"),
+    ))
+}
+
 /// The executor refused an apt run because the channel is not open to it
 /// (off, not available, or off in the personal posture): the apt steps are
 /// deferred. A runner that knows the channel is withdrawn says so
@@ -438,8 +549,10 @@ pub enum Presence {
     Present,
     Absent,
     /// The query failed or its answer could not be read. Before an apply
-    /// this counts as present (the undo leaves the package alone); for
-    /// `packages.present` it fails the check.
+    /// an ambiguous answer counts as present (the undo leaves the package
+    /// alone), and a query that could not run or ran and failed fails the
+    /// apply before any step ([`FailureReason::QueryNotRun`]); for
+    /// `packages.present` either fails the check.
     Unknown,
 }
 
@@ -732,23 +845,40 @@ impl PackagePlan {
         self.replaced.iter().any(|r| r.key() == p.key())
     }
 
-    async fn probe<R: PackageRunner>(&self, p: &Package, runner: &R) -> Presence {
-        self.probe_why(p, runner).await.0
+    /// One run of `p`'s query (both readers below share it).
+    async fn query<R: PackageRunner>(&self, p: &Package, runner: &R) -> RunOutcome {
+        runner
+            .exec(&ExecJob {
+                argv: argv::query(p, &self.home),
+                purpose: Purpose::Query,
+            })
+            .await
     }
 
-    /// [`Self::probe`], with [`why`] the query could not tell when it
-    /// could not (release item 57).
+    /// Whether `p` is installed, from a query that ran and answered;
+    /// `Err` with why when the query could not run ([`query_not_run`]) or
+    /// ran and failed ([`query_failed`]). For the apply.
+    async fn probe<R: PackageRunner>(
+        &self,
+        p: &Package,
+        runner: &R,
+    ) -> Result<Presence, ExitError> {
+        let outcome = self.query(p, runner).await;
+        match query_not_run(&outcome.status).or_else(|| query_failed(p, &outcome)) {
+            Some(error) => Err(error),
+            None => Ok(argv::presence(p, &outcome)),
+        }
+    }
+
+    /// Whether `p` is installed, with [`why`] the query could not tell when
+    /// it could not (release item 57). For `packages.present`, which fails
+    /// on anything but present.
     async fn probe_why<R: PackageRunner>(
         &self,
         p: &Package,
         runner: &R,
     ) -> (Presence, Option<String>) {
-        let outcome = runner
-            .exec(&ExecJob {
-                argv: argv::query(p, &self.home),
-                purpose: Purpose::Query,
-            })
-            .await;
+        let outcome = self.query(p, runner).await;
         let presence = argv::presence(p, &outcome);
         let why = (presence == Presence::Unknown).then(|| why(&outcome));
         (presence, why)
@@ -1043,6 +1173,23 @@ pub async fn apply<R: PackageRunner>(plan: &PackagePlan, runner: &R) -> ApplyRep
 /// next start (`deferred`), and the npm, pip and cargo steps run; the same
 /// happens when the executor turns an apt run away as closed. A withdrawn
 /// channel fails the apply at its first apt step.
+///
+/// A query that could not run ([`query_not_run`]) or ran and failed
+/// ([`query_failed`]) fails the apply before any step (`query_not_run`,
+/// with an error that says why): counting it as
+/// present would let the apply install a package its undo then leaves in
+/// place and unrecorded. Probing stops there; `found` lists what was probed,
+/// the failed one last as `Unknown`. As for a home mismatch, `record` is not
+/// called: nothing ran, so there is nothing to undo. A query that ran and
+/// answered ambiguously still counts as present.
+///
+/// With `channel` known closed, the apt packages are not probed at all:
+/// their install is deferred to the next start and does not run in this
+/// apply, so nothing it could leave behind needs a "before" record, and
+/// `found` does not list them. (Neither `new` nor [`undo`] needs one: a
+/// package without a `found` entry is never new and never removed.) A
+/// query that cannot run still fails the apply for npm, pip and cargo, and
+/// for apt when the channel is not known closed.
 pub async fn apply_recorded<R: PackageRunner>(
     plan: &PackagePlan,
     runner: &R,
@@ -1066,13 +1213,24 @@ pub async fn apply_recorded<R: PackageRunner>(
     }
     // Before any step: what an earlier step pulls in as a dependency was
     // not there before this apply either.
-    for package in &plan.installs {
-        let presence = plan.probe(package, runner).await;
+    let deferred = |p: &Package| channel == AptChannel::Closed && p.is_apt();
+    for package in plan.installs.iter().filter(|p| !deferred(p)) {
+        let probed = plan.probe(package, runner).await;
         report.found.push(Found {
             package: package.clone(),
-            presence,
+            presence: *probed.as_ref().unwrap_or(&Presence::Unknown),
+            // `why` is `packages.present`'s; an apply's failed query says
+            // why in its `failure.error`.
             why: None,
         });
+        if let Err(error) = probed {
+            report.failure = Some(RunFailure {
+                reason: FailureReason::QueryNotRun,
+                error: Some(error),
+            });
+            report.not_run = plan.steps();
+            return report;
+        }
     }
     if let Err(why) = record(&report) {
         report.not_recorded = Some(why);
@@ -1369,6 +1527,8 @@ pub async fn check_present<R: PackageRunner>(report: &ApplyReport, runner: &R) -
         .iter()
         .filter(|p| !deferred.iter().any(|d| d.key() == p.key()))
     {
+        // A query that could not run, or ran and failed, is unknown here:
+        // the check fails, with why.
         let (presence, why) = plan.probe_why(package, runner).await;
         if presence != Presence::Present {
             check.missing.push(Found {

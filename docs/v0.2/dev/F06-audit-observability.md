@@ -73,7 +73,7 @@
   "approvals": {"pending": 2, "oldest_pending_age_seconds": 79},
   "posture": {"kind": "disposable", "boundary": "container", "principal_separation": "full",
               "egress_control": "enforced", "degraded_count": 0, "digest": "a03c…"},
-  "executor": {"open": true},
+  "executor": {"open": true, "tool_home": null},
   "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
             "checked_at": "2026-12-03T15:20:41Z", "interval_seconds": 30,
             "adoption_held": null, "adoption_held_since": null},
@@ -83,6 +83,8 @@
 ```
 
 - `image` 取自 `/usr/lib/andromeda/image.json`（T12 §4.6），启动时读一次；文件不存在（开发环境）时为 `null`。
+- `executor.tool_home`：执行器打开时，工具账户的家目录为什么不能用（`missing`、`not_a_directory`、`wrong_owner`、`insecure_mode`（组或其他人可写）、`unreadable`；发布项 57），能用或执行器没打开时为 `null`。这时要用它的运行都以 503 `tool_home_unavailable` 拒绝（T06 §4.12.2），`andromeda doctor` 的 `tool_home` 检查失败。
+  修复按原因（“重启”指重启容器，VM 里 `systemctl restart andromeda-prepare.service` 或重启机器；只重启 andromedad 不会）：`missing` 重启，`andromeda-init` 在工作区挂上后以 agent、0700 建它，不运行 `andromeda-init` 时以工具账户 `sudo -u agent mkdir -m 0700 <工作区>/.home`；`not_a_directory` 删掉或改名那个路径上的东西再重启；`wrong_owner` 与 `insecure_mode` 检查后把它移开或删掉再重启，init 另建一个新的；`unreadable` 查工作区卷的权限与挂载（只重启没用）。从不 `chown`、`chmod`，消息对这两种明说不要（T04 §4.11，与 `andromeda doctor` 的 `tool_home` 一致）。它不改变 `status`。
 - `status` 取第一个成立的：`stopped`（紧急停止）→ `audit_unwritable`（T03 写者处于失败态）→ `safe_mode`（F07 §5.1 的标记存在）→
   `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、漂移升级（`drift.escalated`：还原失败、扫描截断等，T08 §4.9、T04 §4.6）、当前代际的验证失败（`generation.current_verified == false`）、或任一非关键服务 `failed`）→ `ok`。
 - `generation`：`current` 是当前代际，`good` 是 `good` 指向的代际（没有时为 `null`），`current_tainted` 是当前代际的待复核标记（T08 §4.9），`current_verified` 是当前代际记录的验证结果，不论它的来源（变更、回滚、出厂更新）（`true`、`false`，还没记录时为 `null`；在验证失败的代际（任何来源）上面做的漂移收编不验证，被盖住的失败仍生效，报 `false`）；只有代际编号与标志，没有变更内容与失败详情，所以 viewer 与 tool 得到同一个对象（§3.7）。存储读不了时为 `null`。

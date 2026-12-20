@@ -383,7 +383,7 @@ Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复�
 
 - 另装 `/usr/lib/andromeda/sandbox/profiles/*.toml`（0644，来自 `crates/andromeda-executor/profiles/`，T06 §4.2；00 §3.1 已登记该目录）。
 - `/etc/andromeda` 为 `0750 root:andromeda`（00 §3.1、T06 §10 第 9 条），不是 §4.2 早先草图的 `0755 root:root`；payload 阶段没有账户，属组由 `cli` 的最后一个 `RUN` 设置。
-- 账户的 HOME 按 00 §2.2：`andromeda` 为 `/nonexistent`，`lisa` 为 `$LISA_HOME/.home`（早先草图分别写成状态卷根与 `LISA_HOME`）；三个账户都以 `--no-log-init` 建、口令锁定。
+- 账户的 HOME 按 00 §2.2：`andromeda` 为 `/nonexistent`，`lisa` 为 `$LISA_HOME/.home`（早先草图分别写成状态卷根与 `LISA_HOME`）；三个账户都以 `--no-log-init` 建、口令锁定。镜像不建 `agent` 的家目录 `/workspace/.home`（它在工作区卷里，构建时不存在）：由 `andromeda-init` 第 3 步建（T04 §4.11，发布项 57）。
 - 垫片由脚本按 T11 §4.8.1 生成，名单（`bwrap git gh npm npx pnpm yarn`）写在脚本里：`integrations/lisa/` 还没有单独的名单文件。
 - 还不存在的来源按名报告、跳过，不让构建失败（`--strict` 时失败）；脚本也运行暂存的 `andromeda` 探测它是否已有 `lisa-shim` 与 `completions` 子命令。待办清单见 §7 后的说明。
 - `/usr/bin/lisa` 的源文件 [`config/lisa.sh`](../../../images/linux/config/lisa.sh) 按 §4.2 写死 Linux 路径，因此与 Containerfile 一样列入 `tests/ci/check_layout_paths.py` 的豁免。

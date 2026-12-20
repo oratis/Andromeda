@@ -75,6 +75,12 @@ pub struct ExecConfig {
     /// The `tool` account's name and home.
     pub tool_account: String,
     pub tool_home: PathBuf,
+    /// The tool account's uid: `tool_home` must be its directory before a
+    /// run that uses it starts ([`tool_home_check`], release item 57;
+    /// another owner could have planted files tool runs read, such as
+    /// `.npmrc` or shell rc files). `None` checks only that it is a
+    /// directory (tests that run as one user).
+    pub tool_uid: Option<u32>,
     pub kernel_uid: u32,
     /// The egress proxy's credentials and where it listens; `None` while
     /// no proxy runs (no proxy variables are injected then).
@@ -386,6 +392,82 @@ pub enum ExecError {
     /// The kernel could not set up what the run needs (a tool run's HOME).
     #[error("{0}")]
     Internal(String),
+    /// The tool account's home, where this run's `HOME` (and a package
+    /// query's working directory) would be, is unusable (T06 §4.12.2 step 7,
+    /// release item 57): `missing`, `not_a_directory`, `wrong_owner`,
+    /// `insecure_mode` or `unreadable`.
+    #[error("{}", tool_home_message(reason))]
+    ToolHomeUnavailable { reason: &'static str },
+}
+
+/// The [`tool_home_check`] reason for a tool home its group or others may
+/// write to (release item 57), defined once: init's refusal, the run's
+/// `details.reason`, health's `executor.tool_home` and the tests all use it.
+pub const TOOL_HOME_INSECURE_MODE: &str = "insecure_mode";
+
+/// What an operator does about each [`ExecError::ToolHomeUnavailable`]
+/// reason (coordinator, release item 57; the wording of `andromeda doctor`'s
+/// `tool_home`, #494): "restart" means the container (or, in a VM,
+/// `andromeda-prepare.service` or the machine), where andromeda-init runs;
+/// restarting andromedad alone does nothing. Another owner's or a
+/// group/other-writable home is moved aside, never chown-ed or chmod-ed,
+/// which would keep what another account may have planted.
+fn tool_home_message(reason: &str) -> String {
+    const RESTART: &str = "restart the container (in a VM, `systemctl restart \
+                           andromeda-prepare.service`, or reboot)";
+    const ALONE: &str = "restarting andromedad alone does not";
+    let what = match reason {
+        "missing" => format!(
+            "is missing: {RESTART}, and andromeda-init makes it, owned by agent, mode 0700, once \
+             the workspace is mounted; {ALONE}. Where nothing runs andromeda-init, create it as \
+             the tool account: `sudo -u agent mkdir -m 0700 <workspace>/.home`"
+        ),
+        "not_a_directory" => format!(
+            "is not a directory: remove or rename what is at that path, then {RESTART}; {ALONE}"
+        ),
+        "wrong_owner" => format!(
+            "belongs to another account: inspect it, move it aside or remove it, then {RESTART}: \
+             andromeda-init makes a fresh one ({ALONE}). Do not chown it: that would keep any \
+             files planted inside"
+        ),
+        TOOL_HOME_INSECURE_MODE => format!(
+            "is writable by its group or others: inspect it, move it aside or remove it, then \
+             {RESTART}: andromeda-init makes a fresh one, mode 0700 ({ALONE}). Do not chmod it: \
+             that would keep any files planted inside"
+        ),
+        "unreadable" => "cannot be read: check the permissions and mounts of the workspace \
+                         volume (a restart alone does not fix it)"
+            .to_owned(),
+        other => return format!("the tool account's home is unusable ({other})"),
+    };
+    format!("the tool account's home {what}")
+}
+
+/// Whether `home` can be the tool account's home for a run (T06 §4.12.2
+/// step 7): a directory, not a link, owned by `uid` when one is given, and
+/// not writable by its group or others. The reason otherwise: `missing`,
+/// `not_a_directory` (a link counts), `wrong_owner`, `insecure_mode` (group
+/// or other write: another principal could plant rc files there),
+/// `unreadable`. Read with `lstat`, which needs only search permission on
+/// the workspace (as an `O_PATH|O_NOFOLLOW` open of the 0700 home would:
+/// the kernel account can do either). The check is cooperative
+/// (§4.12.2): the tool account, which owns the workspace, can swap the
+/// home for a link after it and before the launcher's `chdir`, a known
+/// gap; the launcher opening it from the parent's descriptor and checking
+/// that descriptor is recorded for v0.2.x (T06 §4.12.2 step 7).
+///
+/// # Errors
+/// The reason it cannot.
+pub fn tool_home_check(home: &std::path::Path, uid: Option<u32>) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt as _;
+    match std::fs::symlink_metadata(home) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("missing"),
+        Err(_) => Err("unreadable"),
+        Ok(m) if !m.is_dir() => Err("not_a_directory"),
+        Ok(m) if uid.is_some_and(|u| u != m.uid()) => Err("wrong_owner"),
+        Ok(m) if m.mode() & 0o022 != 0 => Err(TOOL_HOME_INSECURE_MODE),
+        Ok(_) => Ok(()),
+    }
 }
 
 impl ExecError {
@@ -396,7 +478,8 @@ impl ExecError {
             Self::Stopped
             | Self::SandboxUnavailable { .. }
             | Self::Storage(_)
-            | Self::PackageManagerUnavailable => 503,
+            | Self::PackageManagerUnavailable
+            | Self::ToolHomeUnavailable { .. } => 503,
             Self::BadRequest(_) => 400,
             Self::NotAuthorized { .. } => 403,
             Self::NotFound => 404,
@@ -434,6 +517,9 @@ impl ExecError {
             Self::NotFound => ("not_found", vec![]),
             Self::PackageManagerUnavailable => ("package_manager_unavailable", vec![]),
             Self::Internal(_) => ("internal_error", vec![]),
+            Self::ToolHomeUnavailable { reason } => {
+                ("tool_home_unavailable", vec![("reason", (*reason).into())])
+            }
         };
         ErrorBody {
             error: code.to_owned(),
@@ -571,6 +657,9 @@ struct Inner {
     calls: Arc<dyn CallStore>,
     audit: Arc<dyn AuditSink>,
     config: ExecConfig,
+    /// The uid the tool account's home must belong to ([`ExecConfig::tool_uid`]
+    /// at open; [`ExecService::set_tool_uid_for_tests`]).
+    tool_uid: std::sync::RwLock<Option<u32>>,
     /// The tool runs' HOME parent, held open (release item 44), or why it
     /// is unusable.
     run_homes: Result<Arc<HomesDir>, String>,
@@ -756,6 +845,7 @@ impl ExecService {
         let service = Self {
             inner: Arc::new(Inner {
                 backend: std::sync::RwLock::new(backend),
+                tool_uid: std::sync::RwLock::new(config.tool_uid),
                 inflight_write: Mutex::new(()),
                 profiles,
                 ctx,
@@ -1301,6 +1391,17 @@ impl ExecService {
                     .map_err(|e| ExecError::Internal(format!("the tool run's home: {e}")))?,
             )
         } else {
+            // Every other run's HOME is the tool account's own, and the
+            // package step runs its commands there (release item 57):
+            // refused with the reason when it is not the tool account's
+            // directory, not left to fail at the launcher's `chdir` as an
+            // opaque `spawn_failed`.
+            let tool_uid = *inner
+                .tool_uid
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            tool_home_check(&inner.config.tool_home, tool_uid)
+                .map_err(|reason| ExecError::ToolHomeUnavailable { reason })?;
             None
         };
         let exec_text = id.to_string();
@@ -1607,6 +1708,20 @@ impl ExecService {
                 .await;
         }
         killed
+    }
+
+    /// Tests only: the uid the tool account's home must belong to from now
+    /// on (release item 57), in place of [`ExecConfig::tool_uid`]. For a
+    /// kernel whose tool account is not the owner it can create directories
+    /// as: an unprivileged test, where only root could hand the home over.
+    /// Production sets `tool_uid` once, at open, to the tool account's uid.
+    #[doc(hidden)]
+    pub fn set_tool_uid_for_tests(&self, uid: Option<u32>) {
+        *self
+            .inner
+            .tool_uid
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = uid;
     }
 
     /// Use another backend from now on: T04 calls this after reconnecting
