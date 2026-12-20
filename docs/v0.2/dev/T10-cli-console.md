@@ -226,12 +226,12 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 
 ### 4.5 命令树与端点对照
 
-这张表同时是验收门 G-F2 的核对清单：[00 §4.3](./00-conventions.md) 里操作员可调用的每个端点都要在这里出现。
+这张表列出 [00 §4.3](./00-conventions.md) 里操作员可调用的每个端点由哪条命令发出；验收门 G-F2 的清单本身不是这张表，而是守护进程的端点表（见表后的说明）。
 
 | 命令 | 端点 | 最低主体 | 里程碑 |
 |---|---|---|---|
 | `setup` | `/v2/posture`、`/v2/models/providers`、`PUT /v2/secrets/{name}`、`/v2/models/probe`、`/v2/changes` | operator | M1 |
-| `keys add\|list\|rm\|test` | `PUT`/`GET`/`DELETE /v2/secrets…`、`POST /v2/models/probe` | operator | M1 |
+| `keys add\|list\|rm\|test` | `PUT`/`GET`/`DELETE /v2/secrets…`、`POST /v2/models/probe`、`GET /v2/models/providers`、`GET /v2/models/routes` | operator | M1 |
 | `doctor` | `/v2/health`、`/v2/whoami`、`/v2/posture`、`/v2/services`、`/v2/models/providers` | 任意（内容随主体缩减） | M1 |
 | `whoami` | `GET /v2/whoami` | 任意 | M1 |
 | `console` | 下列各项的只读端点 + 决定类端点 | operator（`--viewer`：任意） | M2 |
@@ -252,7 +252,15 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | `task …` | `/v1/tasks…` | operator、harness | M1 |
 | `completions <shell>`、`version` | 无 | 任意 | M2 |
 
-`session` 与 `change propose|preview|apply` 不在目标架构 §9.2 的命令表里，是为满足 G-F2 补上的。
+`session` 与 `change propose|preview|apply` 不在目标架构 §9.2 的命令表里，是为满足 G-F2 补上的；`session list` 与 `approvals cancel` 也是（T10-20 的核对测试发现，协调方 2026-12-14）。
+
+**G-F2 的核对测试**（T10-20 的 cli 部分，[`tests/cli_equivalents.rs`](../../../crates/andromeda-cli/tests/cli_equivalents.rs)）：
+- 清单就是守护进程自己的端点表里允许 `operator` 的每一行，不另抄一份：表里新加一行而这里没有命令（也没有豁免）时测试失败，名下的行不存在或不是操作员的也失败。
+- 每条命令都对着一个记录请求的模拟 andromedad 真正运行一次，必须发出它那一行的方法与路径（`{…}` 恰好匹配一段）；命令拿到应答之后怎么做由它自己的测试负责。
+- 豁免各有出处：签名批准与已登记设备的四行（v0.4，随 T16，T10-21）、`GET /v2/events`（v0.2.0 不提供，M3，00 §4.3）。
+- v0.1 的 `/v1/tasks…` 原样保留，按上表作为一组由 `task …` 覆盖：每一行都由一个已有的 `task` 子命令发出并照样运行一次（`list`、`show`、`record-outcome`、`evaluate`、`transition`；`ANY` 不限方法），`/v1/tasks/{task_id}/capabilities` 没有对应的子命令，列为已知缺口。
+- 这些裁定（`session list`、`approvals cancel`、`/v1/tasks…` 作为一组、`capabilities` 的已知缺口、依文档不提供的各行）记在 coordinator-release-blockers.md 第 27 行。
+- 只查“有命令发出”，不查真守护进程是否接上这一行；每组命令走一次真守护进程的路径在后续（T10-20 的 B 部分，随 #464 的 `Booted::mounted()`）。
 
 ### 4.6 命令详解
 
@@ -1716,7 +1724,7 @@ CLI 没有配置文件。影响它的只有 §4.4 的全局参数与 [00 §6](./
 | 对抗 | 非交互批准缺 `--digest` 被拒；`--yes` 不能替代；带 `ANDROMEDA_SESSION` 时 `approve` 拒绝运行；`gate pre` 在各种故障下都以 2 退出 |
 | console | 用 ratatui 的测试后端对每一屏做快照；状态机测试：详情未读到末尾时 `a` 无效；确认码错误即取消 |
 | rescue | 在临时状态卷上：模式判定三条分支；每个步骤的前后状态；`rescue.invoked` 被追加且哈希链仍通过校验；守护进程持锁时直接模式拒绝 |
-| G-F2 | 一条测试持有 00 §4.3 中操作员可调用端点的清单，断言每一项都被某条命令使用 |
+| G-F2 | 一条测试以 andromedad 的端点表（`endpoints::ENDPOINTS`，即 00 §4.3）中操作员可调用的每一行为清单，断言每一行都有一条命令发出它（见 §4.5 后的说明） |
 | 消息目录 | 两种语言对 `Msg` 的覆盖由编译器保证；另有测试断言没有绕过目录的硬编码人读字符串（对 `println!`、`eprintln!` 的调用点做白名单） |
 
 Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差异。这个变量只在测试里读取。
@@ -1744,7 +1752,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-17 | rescue：模式判定、直接模式各步骤、在线模式 | T03 与 T08 的离线接口、F07 | M2 | 5 人日 |
 | T10-18 | `state export|import`（已做，Track A：§4.6.9 现状） | T03、F07 | M2 | 3 人日 |
 | T10-19 | `completions` 与镜像安装钩子。现状见 §4.6.11 | T12 | M2 | 1 人日 |
-| T10-20（cli 部分） | G-F2 核对测试的 cli 部分：§6 的那条测试，只跑 Linux、只用 `cli` profile。现状：方案 A 下留在 v0.2.0（协调者，2026-12-06）：F03-A15（M2）靠它检查。落地时把 `tests/acceptance/gates.toml` 里 G-F2 的 cli 部分单独列出（里程碑 M2），图形界面部分留在 M3 | 全部命令 | M2 | 1 人日 |
+| T10-20（cli 部分） | G-F2 核对测试的 cli 部分：§6 的那条测试，只跑 Linux、只用 `cli` profile。现状：方案 A 下留在 v0.2.0（协调者，2026-12-06）：F03-A15（M2）靠它检查。已做（§4.5 后的说明）：`tests/acceptance/gates.toml` 里 G-F2 分成 `cli`（M2，强制）与 `viewer`（M3）两部分，`ci.yml` 的 `rust` 作业在 Linux amd64 上点名跑它；每组命令的真守护进程路径是后续的 B 部分 | 全部命令 | M2 | 1 人日 |
 | T10-20（viewer 部分） | G-F2 的图形界面与 console `--viewer` 部分（F08-A8、F08-A15）。现状：方案 A 下属 v0.3，不在 v0.2.0 | T10-16 的 `--viewer`、T13、T14 | M3 | 含在 T10-16 与 F08 的验收里 |
 | T10-21 | 已登记设备的管理命令 `approvers add|list|revoke`（取决于 F04 §11 的建议是否被接受）。现状：签名批准不进入 v0.2.0，随 T16 推迟到 v0.4（协调者，2026-12-06），见 F04 §10 第 5 条 | F04 | M5 | 1.5 人日 |
 
