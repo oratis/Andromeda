@@ -468,13 +468,37 @@ async fn the_generations_budgets_and_t03s_ledger_meter_the_gateway() {
             tokens: Tokens::default(),
             source: Source::Body,
             outcome: Outcome::Complete,
+            unpriced: false,
+        })
+        .await
+        .unwrap();
+    // And one booked without a price (T05 §4.11.4's `unpriced_requests`).
+    ledger
+        .record_model(ModelUsageRecord {
+            at: now,
+            request_id: uuid::Uuid::new_v4(),
+            provider: ProviderId::new("anthropic").unwrap(),
+            model: Some("claude-test".into()),
+            attribution: Attribution::Unattributed {
+                label: TokenLabel::Lisa,
+            },
+            origin: None,
+            usage: Usage {
+                requests: 1,
+                tokens_in: 1,
+                ..Usage::default()
+            },
+            tokens: Tokens::default(),
+            source: Source::Body,
+            outcome: Outcome::Complete,
+            unpriced: true,
         })
         .await
         .unwrap();
     let report = kernel.model_gateway.metering.budget_report(now).unwrap();
     let day = report.iter().find(|r| r.scope == "day").unwrap();
     assert_eq!(day.limit["requests"], 1000);
-    assert_eq!(day.used["requests"], 1);
+    assert_eq!(day.used["requests"], 2);
     assert_eq!(day.used["tokens_out"], 5);
 
     let hour = now.duration_trunc(chrono::Duration::hours(1)).unwrap();
@@ -488,8 +512,11 @@ async fn the_generations_budgets_and_t03s_ledger_meter_the_gateway() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].key["provider"], "anthropic");
     assert_eq!(rows[0].key["model"], "claude-test");
-    assert_eq!((rows[0].requests, rows[0].tokens_in), (1, 10));
+    assert_eq!((rows[0].requests, rows[0].tokens_in), (2, 11));
     assert_eq!(rows[0].failed, None, "not kept by T03, never a made-up 0");
+    // T03's buckets count the unpriced one: 1 of 2, the cost the priced one's.
+    assert_eq!(rows[0].unpriced_requests, Some(1));
+    assert_eq!(rows[0].cost_usd_micros, 7);
     let rows = ledger.query(&ask(UsageBy::Day)).unwrap();
     assert_eq!(rows[0].key["day"], hour.date_naive().to_string());
     let earlier = UsageQuery {
@@ -1241,6 +1268,89 @@ async fn an_unwritable_revocation_is_reported_and_holds_in_memory() {
         "in memory"
     );
     kernel.stop("test").await;
+    // The run's end, in the real audit log (#368 review 2): `heartbeat`,
+    // with that token's id.
+    let failed: Vec<serde_json::Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "token.revoke_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["principal"], "kernel", "{}", failed[0]);
+    assert_eq!(failed[0]["data"]["what"], "heartbeat", "{}", failed[0]);
+    assert_eq!(
+        failed[0]["data"]["id"],
+        serde_json::json!(run.token),
+        "{}",
+        failed[0]
+    );
+}
+
+/// The emergency stop's revocation that cannot be written (#368 review
+/// 2): the stop holds (no token live, LISA's next start refused) and the
+/// real audit log has one `token.revoke_failed` with `what: "all"`, no id.
+#[tokio::test]
+async fn an_unwritable_stop_revocation_is_recorded_and_the_stop_holds() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    // The stop reaches the gateway through the kernel's hooks, which the
+    // services' start wires (as in the emergency-stop test above).
+    kernel.lisa_preflight = std::sync::Arc::new(Installed);
+    let launch = std::sync::Arc::new(Recorder::default());
+    kernel.start_services_with(Some(std::sync::Arc::clone(&launch) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    for _ in 0..400 {
+        if !launch.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let run = kernel
+        .gateway_start
+        .runs
+        .for_run(session, None, Duration::from_secs(600))
+        .await
+        .unwrap();
+    let token = run
+        .set
+        .iter()
+        .find(|(k, _)| k == "ANTHROPIC_API_KEY")
+        .unwrap()
+        .1
+        .clone();
+    let secrets = f.kernel().join("secrets");
+    fs::set_permissions(&secrets, fs::Permissions::from_mode(0o500)).unwrap();
+    kernel.emergency.set_hook_timeout(Duration::from_secs(5));
+    let _ = kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), Utc::now())
+        .await;
+    let tokens = &kernel.model_gateway.tokens;
+    let held =
+        tokens.verify(token.as_bytes(), Utc::now()).is_none() && tokens.live(Utc::now()) == 0;
+    let refused = matches!(
+        kernel.gateway_start.lisa.for_next_start().await,
+        Err(LisaEnvError::Unavailable(_))
+    );
+    fs::set_permissions(&secrets, fs::Permissions::from_mode(0o700)).unwrap();
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+    assert!(held, "the stop revoked every token in memory");
+    assert!(refused, "LISA's next start waits for the stop to clear");
+    let failed: Vec<serde_json::Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "token.revoke_failed")
+        .collect();
+    if failed.is_empty() {
+        eprintln!("skipped: this user writes into a read-only directory (root)");
+        return;
+    }
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["data"]["what"], "all", "{}", failed[0]);
+    assert!(failed[0]["data"].get("id").is_none(), "{}", failed[0]);
 }
 
 /// A restart revokes every LISA and run token (nothing holding one survives
@@ -1475,6 +1585,8 @@ async fn model_route_probes_the_default_route() {
     let kernel_parts = kernel.kernel_parts();
     let answers = kernel_parts.for_generation(generation);
     assert!(answers.route_key_stored());
+    // A default route: model.route applies (release item 46).
+    assert_eq!(answers.skipped(&Check::ModelRoute), None);
     let limit = Duration::from_secs(10);
     let listed = answers.run(Check::ModelRoute, limit).await;
     let unlisted = {
@@ -1495,17 +1607,27 @@ async fn model_route_probes_the_default_route() {
             .run(Check::ModelRoute, limit)
             .await
     };
+    let still_applies = kernel_parts
+        .for_generation(generation)
+        .skipped(&Check::ModelRoute);
     kernel.stop("test").await;
     assert_eq!(listed, Ok(()), "the mock lists gpt-mock-smoke");
+    // A default route that does not work still fails (release item 46).
+    assert_eq!(still_applies, None);
     let refused = unlisted.unwrap_err();
     assert!(refused.contains("gpt-not-served"), "{refused}");
 }
 
-/// No default route at all: `model.route` is still planned and fails
-/// saying so, never dropped, so a change that removes `chat` cannot verify
-/// hollow (#383 review, ADR 0007).
+/// Release item 46: a generation that routes no default (`chat`) model,
+/// as the factory state does until a route is set up (a rollback to it,
+/// say), verifies through the kernel's own ports. `model.route` is still
+/// planned, and recorded passed with `skipped: no_default_route` rather
+/// than run or left out (ADR 0007); before, it failed, so such a state
+/// could never verify and any first failed change stranded the system.
 #[tokio::test]
-async fn a_missing_default_route_fails_model_route() {
+async fn a_generation_without_a_default_route_verifies_with_model_route_skipped() {
+    use andromeda_core::HarnessKind;
+    use andromeda_harness::reload::Activation;
     let f = fixture!();
     let models = f.dir.path().join("lib/defaults/harness/models");
     fs::create_dir_all(&models).unwrap();
@@ -1513,25 +1635,43 @@ async fn a_missing_default_route_fails_model_route() {
     let kernel = f.boot().await.unwrap();
     let generation = andromeda_core::GenerationId::new(2).unwrap();
     let kernel_parts = kernel.kernel_parts();
-    next_generation(
-        &f,
-        &f.home(),
-        "schema = 1\n[routes]\n[[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-*\"]\n",
-        None,
-    );
-    kernel_parts
-        .for_generation(generation)
-        .gateway()
-        .await
-        .unwrap();
+    // The factory's routes: no route at all.
+    let factory = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../andromeda-harness/defaults/models/routes.toml"),
+    )
+    .unwrap();
+    next_generation(&f, &f.home(), &factory, None);
     let answers = kernel_parts.for_generation(generation);
+    let activation = Activation {
+        kinds: [HarnessKind::ModelRoute].into_iter().collect(),
+        ..Activation::default()
+    };
+    let verified = andromeda_daemon::reload::reload_and_verify(
+        &activation,
+        &std::collections::BTreeSet::new(),
+        &answers,
+        &answers,
+        andromeda_daemon::reload::Limits {
+            total: Duration::from_secs(30),
+            lisa_health: Duration::from_secs(10),
+        },
+    )
+    .await;
     let planned = answers.route_key_stored();
-    let checked = answers
-        .run(Check::ModelRoute, Duration::from_secs(10))
-        .await;
+    let skipped = answers.skipped(&Check::ModelRoute);
     kernel.stop("test").await;
     assert!(planned, "model.route is planned without a chat route");
-    assert!(checked.is_err(), "{checked:?}");
+    assert_eq!(skipped.as_deref(), Some("no_default_route"));
+    assert!(verified.result.ok, "{:?}", verified.failures);
+    let route = verified
+        .result
+        .checks
+        .iter()
+        .find(|c| c.name == "model.route")
+        .expect("model.route is recorded, not left out");
+    assert!(route.ok);
+    assert_eq!(route.skipped.as_deref(), Some("no_default_route"));
 }
 
 /// A `harness.toml` and model change reloads and verifies through the
@@ -1565,10 +1705,6 @@ async fn a_harness_and_model_change_reloads_and_verifies() {
     .unwrap();
     fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&next, &link).unwrap();
-    let store_dir = tempfile::tempdir().unwrap();
-    let store =
-        andromeda_harness::store::GenerationStore::open(&store_dir.path().join("g")).unwrap();
-    let lock = store.lock().unwrap();
     let activation = Activation {
         kinds: [HarnessKind::HarnessParam, HarnessKind::ModelRoute]
             .into_iter()
@@ -1578,7 +1714,6 @@ async fn a_harness_and_model_change_reloads_and_verifies() {
     let kernel_parts = kernel.kernel_parts();
     let answers = kernel_parts.for_generation(andromeda_core::GenerationId::new(2).unwrap());
     let verified = andromeda_daemon::reload::reload_and_verify(
-        &lock,
         &activation,
         &std::collections::BTreeSet::new(),
         &answers,
@@ -1857,12 +1992,13 @@ async fn lisas_credential_reaches_no_loopback_and_is_void_after_its_end() {
 
 /// LISA's `Live` list (T06 §4.9.3): T02 `harness_egress_hosts` over the
 /// current generation's manifest hosts (its provider upstreams among them)
-/// and the posture, plus the live harness envelopes' approved `Network`
-/// grants on their ports; anything else is `not_granted`, `deny_host`
-/// first. Adversarial: taking LISA's `Live` grant as `full`, or leaving the
-/// approved grants out, would be caught here.
+/// and the posture, plus whatever its `ApprovedNetwork` source adds, on
+/// those entries' ports; anything else is `not_granted`, `deny_host` first.
+/// Production adds nothing (`NoApproved`, release item 56, ADR 0014); a fake
+/// source here checks the plumbing. Adversarial: taking LISA's `Live` grant
+/// as `full`, or dropping what the source adds, would be caught here.
 #[tokio::test]
-async fn lisas_live_list_is_the_generations_hosts_and_the_approved_grants() {
+async fn lisas_live_list_is_the_generations_hosts_and_what_its_source_adds() {
     use andromeda_daemon::gateway::{ApprovedNetwork, HarnessEgress};
     struct Approved;
     impl ApprovedNetwork for Approved {

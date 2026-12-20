@@ -249,6 +249,7 @@ impl EnvelopeIssuer for Issuer {
                 posture: &req.ctx.posture,
                 parent,
                 model_routes: &req.ctx.model_routes,
+                tools: &[],
                 replaces: req.replaces,
                 now: req.now,
             },
@@ -619,6 +620,7 @@ impl Kernel {
                     provider: Some("local".parse().unwrap()),
                     model: Some("small".into()),
                     usage: tokens(tokens_out),
+                    unpriced: false,
                 },
                 now(),
             )
@@ -1237,7 +1239,7 @@ async fn records_carry_their_audit_sequence_and_survive_a_restart() {
 
 use andromeda_core::{CallId, CallRequest, Effect, OutcomeStatus};
 use andromeda_runtime::SettledBy;
-use andromeda_runtime::sessions::{ExecLookup, ModelCallGrant, OutcomeReport};
+use andromeda_runtime::sessions::{ExecLookup, ModelCallGrant, OutcomeCall, OutcomeReport};
 
 fn request(call: CallId, actions: serde_json::Value) -> CallRequest {
     serde_json::from_value(
@@ -1257,13 +1259,59 @@ fn network(host: &str) -> serde_json::Value {
     json!({"kind":"network_request","host":host,"port":443})
 }
 
+/// A write outside the workspace that no template grant covers: it asks
+/// (`on_uncovered = "ask"`), and approved for the session it offers and
+/// adds `files <path> write`, which covers that path and not another. A
+/// harness `network_request` to a host off LISA's list is refused
+/// `no_grant` instead (release item 56 (c)), so it no longer asks.
+fn uncovered_write(path: &str) -> serde_json::Value {
+    json!({"kind":"write_file","path":path})
+}
+
+/// A read of `path`.
+fn read_file(path: &str) -> serde_json::Value {
+    json!({"kind":"read_file","path":path})
+}
+
+/// The factory rules with one more grant in the interactive template
+/// under a personal posture: reads under `/srv`, confirmed once per
+/// session (`[grant_set.srv_read]`). It stands for the personal
+/// template's egress grants (`egress_confirmation = "once_per_session"`),
+/// whose hosts a harness `network_request` can no longer reach (release
+/// item 56 (c)): a grant's own `once_per_session` confirmation, keyed by
+/// its ID, on an action that is not mutating, so the mode adds no key of
+/// its own.
+fn personal_with_confirmed_srv_reads() -> RuleSet {
+    rules_edited(|name, text| {
+        if name != "40-templates.toml" {
+            return text;
+        }
+        let mut blocks: Vec<String> = text.split("\n[[template]]").map(str::to_owned).collect();
+        blocks[0].push_str(
+            "\n[grant_set.srv_read]\nresources = [{type=\"files\", root=\"/srv\", access=\"read\"}]\n\
+             confirmation = \"once_per_session\"\n",
+        );
+        let mut edited = 0;
+        for block in blocks.iter_mut().skip(1) {
+            if block.contains("origin = \"interactive\"")
+                && block.contains("posture = \"personal\"")
+            {
+                *block = block.replacen("grants = [", "grants = [\"srv_read\", ", 1);
+                edited += 1;
+            }
+        }
+        assert_eq!(edited, 1, "one template edited");
+        blocks.join("\n[[template]]")
+    })
+}
+
 fn codes(d: &andromeda_core::Decision) -> Vec<String> {
     d.reasons.iter().map(|r| r.code.clone()).collect()
 }
 
 fn report(call: CallId, status: OutcomeStatus) -> OutcomeReport {
     OutcomeReport {
-        call,
+        call: OutcomeCall::Id(call),
         status,
         started_at: Some(now()),
         finished_at: Some(now()),
@@ -1274,6 +1322,71 @@ fn report(call: CallId, status: OutcomeStatus) -> OutcomeReport {
         evidence: vec![],
         error: None,
     }
+}
+
+/// T03 §4.8 `claim` (T11 §4.5.4): a call allowed at `t` is claimable
+/// until `t + 120 s` (not at it), with its allowed action; a call the
+/// executor already started is not; only the harness claims.
+#[tokio::test]
+async fn a_claim_takes_only_calls_allowed_within_its_window() {
+    use andromeda_runtime::sessions::{CLAIM_WINDOW_SECONDS, ClaimMatch, ClaimRequest};
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let shim = || ClaimRequest {
+        matched: ClaimMatch::Exec {
+            argv: vec!["cargo".into(), "test".into()],
+            cwd: "/workspace".into(),
+        },
+        session: Some(id),
+        lisa_session_hint: None,
+    };
+    let (started, early, late) = (CallId::new(), CallId::new(), CallId::new());
+    for c in [started, early, late] {
+        let d = k
+            .svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(c, json!([execute(&["test"], "none")])),
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    }
+    assert!(
+        k.svc
+            .consume_execute(id, started, "exec-1".into(), now())
+            .await
+            .unwrap()
+    );
+    let window = TimeDelta::seconds(CLAIM_WINDOW_SECONDS);
+    let claimed = k
+        .svc
+        .claim(
+            Principal::Harness,
+            shim(),
+            now() + window - TimeDelta::seconds(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.call, Some(early), "the started call is skipped");
+    assert!(
+        matches!(&claimed.action, Some(andromeda_core::Action::Execute { args, .. }) if args == &["test"]),
+        "{claimed:?}"
+    );
+    assert!(matches!(
+        k.svc
+            .claim(Principal::Harness, shim(), now() + window)
+            .await,
+        Err(SessionError::NoMatch)
+    ));
+    assert!(matches!(
+        k.svc.claim(Principal::Operator, shim(), now()).await,
+        Err(SessionError::Forbidden)
+    ));
+    k.stop().await;
 }
 
 /// An allowed call asked again with the same content gets the stored
@@ -1403,7 +1516,7 @@ async fn an_ask_waits_for_its_approval_and_then_runs_once() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = request(call, json!([network("api.example.com")]));
+    let req = request(call, json!([uncovered_write("/srv/api")]));
     let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
     let first = ask(req.clone()).await.unwrap();
     assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
@@ -1429,12 +1542,12 @@ async fn an_ask_waits_for_its_approval_and_then_runs_once() {
 
     // Approved, then changed before use: the approval does not carry over.
     let other = CallId::new();
-    let asked = ask(request(other, json!([network("one.example.com")])))
+    let asked = ask(request(other, json!([uncovered_write("/srv/one")])))
         .await
         .unwrap();
     k.approvals
         .decide(asked.approval.unwrap(), ApprovalStatus::Approved);
-    let changed = ask(request(other, json!([network("two.example.com")])))
+    let changed = ask(request(other, json!([uncovered_write("/srv/two")])))
         .await
         .unwrap();
     assert_eq!(changed.effect, Effect::Ask);
@@ -1447,12 +1560,12 @@ async fn an_ask_waits_for_its_approval_and_then_runs_once() {
     assert_eq!(k.approvals.asked(), 3);
 
     let refused = CallId::new();
-    let asked = ask(request(refused, json!([network("three.example.com")])))
+    let asked = ask(request(refused, json!([uncovered_write("/srv/three")])))
         .await
         .unwrap();
     k.approvals
         .decide(asked.approval.unwrap(), ApprovalStatus::Denied);
-    let denied = ask(request(refused, json!([network("three.example.com")])))
+    let denied = ask(request(refused, json!([uncovered_write("/srv/three")])))
         .await
         .unwrap();
     assert_eq!(
@@ -1925,7 +2038,7 @@ async fn a_call_with_an_outcome_is_not_decided_again() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = request(call, json!([network("api.example.com")]));
+    let req = request(call, json!([uncovered_write("/srv/api")]));
     let asked = k
         .svc
         .authorize(Principal::Harness, id, req.clone(), now())
@@ -2115,7 +2228,7 @@ async fn a_refused_approval_request_writes_no_decision() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = request(call, json!([network("api.example.com")]));
+    let req = request(call, json!([uncovered_write("/srv/api")]));
     k.approvals
         .refuse
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2991,6 +3104,80 @@ async fn creates_racing_an_expiry_make_one_successor() {
     k.stop().await;
 }
 
+/// T03 §10 item 4, #468 review: `GET /v2/sessions` lists the open sessions
+/// from the index in memory, oldest first: an evicted session is listed
+/// (with taint added before it left) and stays evicted; after a restart,
+/// before any session is loaded, the list is the same; a closed session is
+/// not listed; only the operator and the host may list (as the endpoint
+/// table says), not the harness, the kernel or the viewer.
+#[tokio::test]
+async fn the_list_reads_the_index_and_loads_nothing() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let quiet = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .taint(
+            Principal::Harness,
+            quiet,
+            vec![web_taint("https://a.test/")],
+            now(),
+        )
+        .await
+        .unwrap();
+    let active = full(
+        &k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                minutes(8),
+            )
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    assert_eq!(k.svc.maintain(minutes(11)).await.unwrap().evicted, [quiet]);
+    assert!(k.svc.state_in_memory(quiet).await.is_none(), "evicted");
+    let listed = |k: &Kernel| {
+        k.svc
+            .list(Principal::Operator)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, s.tainted, s.parent, s.generation.get()))
+            .collect::<Vec<_>>()
+    };
+    let want = vec![(quiet, true, None, 1), (active, false, None, 1)];
+    assert_eq!(listed(&k), want);
+    assert_eq!(k.svc.list(Principal::Host).unwrap().len(), 2);
+    assert!(
+        k.svc.state_in_memory(quiet).await.is_none(),
+        "listing loaded nothing"
+    );
+    for by in [Principal::Harness, Principal::Kernel, Principal::Viewer] {
+        assert!(
+            matches!(k.svc.list(by), Err(SessionError::Forbidden)),
+            "{by:?}"
+        );
+    }
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(
+        k.svc.state_in_memory(quiet).await.is_none(),
+        "not loaded at start"
+    );
+    assert_eq!(listed(&k), want, "from startup recovery's index");
+    k.svc
+        .close(Principal::Harness, quiet, None, minutes(12))
+        .await
+        .unwrap();
+    assert_eq!(listed(&k), vec![(active, false, None, 1)]);
+    k.stop().await;
+}
+
 /// T03 §4.9.4 step 5: a session without a record for
 /// `idle_evict_seconds` leaves memory with a checkpoint at its head and
 /// loads again on its next request with nothing lost.
@@ -3558,6 +3745,8 @@ async fn a_web_session_lost_at_startup_or_at_load_leaves_its_reference_tainted()
 const CALL: &str = "7979a783-3202-4c37-81e0-5504bb5f6049";
 /// The call a child's taint source names.
 const READ_CALL: &str = "0b6c5a1e-2f3d-4e5f-9a7b-8c9d0e1f2a3b";
+/// The call the claim goldens take.
+const CLAIM_CALL: &str = "5d2e8f10-7a3b-4c6d-8e9f-0a1b2c3d4e5f";
 
 /// What a run draws at random, named in the goldens: an ID (or a chain
 /// hash) as `"<name>"`; an envelope (T01, pinned in core) as `"<name>"`
@@ -3767,7 +3956,8 @@ async fn the_session_endpoints_answer_in_their_golden_shapes() {
     assert_eq!(
         body,
         OutcomeBody {
-            call,
+            call: Some(call),
+            matched: None,
             status: OutcomeStatus::Succeeded,
             started_at: Some(now()),
             finished_at: Some(now() + TimeDelta::seconds(32)),
@@ -3785,7 +3975,7 @@ async fn the_session_endpoints_answer_in_their_golden_shapes() {
     );
     let ack = k
         .svc
-        .record_outcome(Principal::Harness, id, body.into(), now())
+        .record_outcome(Principal::Harness, id, body.try_into().unwrap(), now())
         .await
         .unwrap();
     shapes.push(("POST /v2/sessions/{id}/outcomes 200", names.body(&ack)));
@@ -3827,10 +4017,10 @@ async fn the_session_endpoints_answer_in_their_golden_shapes() {
 
     // POST /v2/sessions/{id}/authorize: an `Ask` names its approval.
     let body: CallRequest = parse(
-        br#"{"call":"c4a1b2c3-d4e5-4f60-8a7b-9c0d1e2f3a4b","tool":"web_fetch",
-        "summary":"fetch the page",
+        br#"{"call":"c4a1b2c3-d4e5-4f60-8a7b-9c0d1e2f3a4b","tool":"write_file",
+        "summary":"write the report",
         "input_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-        "actions":[{"kind":"network_request","host":"api.example.com","port":443}]}"#,
+        "actions":[{"kind":"write_file","path":"/srv/api"}]}"#,
     )
     .unwrap();
     let asked = k
@@ -3877,7 +4067,154 @@ async fn the_session_endpoints_answer_in_their_golden_shapes() {
         names.body(&SessionResponse::from(&corrupt)),
     ));
     k.stop().await;
+    claims_and_list_goldens(&mut names, &mut shapes).await;
     assert_wire_golden("session_endpoints.ndjson", &shapes);
+}
+
+/// Release item 42 part B (#468 review): the claim's two answers (a call
+/// with its action; another directory's `call: null`), an outcome reported
+/// by `match` (the gate's body, parsed strictly) and the list, from a run
+/// of their own: its sessions are created a second apart, so the list's
+/// order is fixed.
+#[allow(clippy::too_many_lines)] // four goldens and the run they come from
+async fn claims_and_list_goldens(names: &mut Names, shapes: &mut Vec<(&str, String)>) {
+    use andromeda_runtime::sessions::ClaimRequest;
+    use andromeda_runtime::sessions::wire::{
+        ClaimBody, CreateBody, OutcomeBody, SessionList, ToolMatchBody, parse,
+    };
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let body: CreateBody =
+        parse(br#"{"origin":{"origin":"interactive"},"client_ref":"lisa:sess_c"}"#).unwrap();
+    let listed = full(
+        &k.svc
+            .create(Principal::Harness, body.into(), now())
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    names.id(&listed, "listed session");
+    let second = now() + TimeDelta::seconds(1);
+    let child = full(
+        &k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: sub(listed),
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                second,
+            )
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    names.id(&child, "listed child");
+    // Taint goes up, never down: the parent is tainted, the child not.
+    k.svc
+        .taint(
+            Principal::Harness,
+            listed,
+            vec![web_taint("https://example.com/")],
+            second,
+        )
+        .await
+        .unwrap();
+    let call: CallId = CLAIM_CALL.parse().unwrap();
+    let decided = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            listed,
+            request(call, json!([execute(&["build"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided.effect, Effect::Allow, "{:?}", decided.reasons);
+
+    // POST /v2/sessions/claim: the shim's body, another directory first.
+    let claim = |text: &[u8]| ClaimRequest::try_from(parse::<ClaimBody>(text).unwrap()).unwrap();
+    let elsewhere = k
+        .svc
+        .claim(
+            Principal::Harness,
+            claim(
+                br#"{"match":{"exec":{"argv":["cargo","build"],"cwd":"/workspace/app"}},
+                "lisa_session_hint":"sess_c"}"#,
+            ),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(elsewhere.call, None);
+    shapes.push((
+        "POST /v2/sessions/claim 200 (another directory)",
+        names.body(&elsewhere),
+    ));
+    let claimed = k
+        .svc
+        .claim(
+            Principal::Harness,
+            claim(
+                br#"{"match":{"exec":{"argv":["cargo","build"],"cwd":"/workspace"}},
+                "lisa_session_hint":"sess_c"}"#,
+            ),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.call, Some(call));
+    shapes.push(("POST /v2/sessions/claim 200", names.body(&claimed)));
+
+    // POST /v2/sessions/{id}/outcomes by `match`: the gate's body.
+    let body: OutcomeBody = parse(
+        br#"{"match":{"tool":"bash",
+        "input_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},
+        "status":"succeeded","started_at":"2026-12-03T01:00:00Z",
+        "finished_at":"2026-12-03T01:00:01Z","output_bytes":12,"output_digest":"9f86d081",
+        "error":null,"evidence":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        body,
+        OutcomeBody {
+            call: None,
+            matched: Some(ToolMatchBody {
+                tool: "bash".into(),
+                input_digest: "e".repeat(64),
+            }),
+            status: OutcomeStatus::Succeeded,
+            started_at: Some(now()),
+            finished_at: Some(second),
+            exec: None,
+            exit_code: None,
+            output_bytes: Some(12),
+            output_digest: Some("9f86d081".into()),
+            error: None,
+            evidence: vec![],
+        }
+    );
+    let ack = k
+        .svc
+        .record_outcome(Principal::Harness, listed, body.try_into().unwrap(), now())
+        .await
+        .unwrap();
+    assert_eq!(ack.call, call, "the call the match found");
+    shapes.push((
+        "POST /v2/sessions/{id}/outcomes 200 (by match)",
+        names.body(&ack),
+    ));
+
+    // GET /v2/sessions
+    let list = SessionList {
+        sessions: k.svc.list(Principal::Operator).unwrap(),
+    };
+    shapes.push(("GET /v2/sessions 200", names.body(&list)));
+    k.stop().await;
 }
 
 /// T03 §4.8: request bodies reject unknown fields at every level (and the
@@ -3988,6 +4325,7 @@ fn session_errors_map_to_their_wire_codes() {
             404,
             "not_found",
         ),
+        ("NoMatch", SessionError::NoMatch, 404, "not_found"),
         (
             "ParentUnavailable",
             SessionError::ParentUnavailable(sid),
@@ -4520,7 +4858,7 @@ async fn a_corrupt_closed_session_taints_its_link_and_keeps_the_lineage() {
 /// nothing for a call no `once_per_session` grant or rule covers.
 #[tokio::test]
 async fn an_asked_call_carries_the_kernels_account() {
-    // Disposable: the egress grant asks `always`.
+    // Disposable: an uncovered write asks `always`.
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
@@ -4538,7 +4876,7 @@ async fn an_asked_call_carries_the_kernels_account() {
         .authorize(
             Principal::Harness,
             id,
-            request(CallId::new(), json!([network("api.example.com")])),
+            request(CallId::new(), json!([uncovered_write("/srv/api")])),
             now(),
         )
         .await
@@ -4553,20 +4891,23 @@ async fn an_asked_call_carries_the_kernels_account() {
     assert_eq!(sent.confirms, Vec::<String>::new());
     k.stop().await;
 
-    // Personal: the template's egress grants (github.com is one) confirm
-    // once per session.
+    // Personal: a template grant that confirms once per session (here
+    // reads under /srv, standing for the egress grants a harness
+    // `network_request` no longer reaches).
     let vol = Volume {
         posture: "personal",
         ..Volume::new()
     };
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    k.ctx
+        .change(|s| s.rules = Arc::new(personal_with_confirmed_srv_reads()));
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let asked = k
         .svc
         .authorize(
             Principal::Harness,
             id,
-            request(CallId::new(), json!([network("github.com")])),
+            request(CallId::new(), json!([read_file("/srv/notes")])),
             now(),
         )
         .await
@@ -4576,7 +4917,7 @@ async fn an_asked_call_carries_the_kernels_account() {
     let details = sent.details;
     assert_eq!(sent.confirms.len(), 1, "{:?}", sent.confirms);
     assert!(
-        sent.confirms[0].starts_with("host github.com:443 (grant "),
+        sent.confirms[0].starts_with("read file /srv/notes (grant "),
         "{:?}",
         sent.confirms
     );
@@ -4615,7 +4956,7 @@ async fn an_ask_says_how_many_taint_sources_were_not_kept() {
         .authorize(
             Principal::Harness,
             id,
-            request(CallId::new(), json!([network("api.example.com")])),
+            request(CallId::new(), json!([uncovered_write("/srv/api")])),
             now(),
         )
         .await
@@ -4693,22 +5034,24 @@ async fn a_new_generation_or_posture_reissues_the_envelope() {
         ..Volume::new()
     };
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    k.ctx
+        .change(|s| s.rules = Arc::new(personal_with_confirmed_srv_reads()));
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
-    let github = || request(CallId::new(), json!([network("github.com")]));
-    // github.com's grant asks once per session: confirmed here.
+    let srv = || request(CallId::new(), json!([read_file("/srv/notes")]));
+    // The /srv grant asks once per session: confirmed here.
     let call = CallId::new();
-    let first = ask(request(call, json!([network("github.com")])))
+    let first = ask(request(call, json!([read_file("/srv/notes")])))
         .await
         .unwrap();
     assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
     k.approvals
         .decide(first.approval.unwrap(), ApprovalStatus::Approved);
-    let approved = ask(request(call, json!([network("github.com")])))
+    let approved = ask(request(call, json!([read_file("/srv/notes")])))
         .await
         .unwrap();
     assert_eq!(approved.effect, Effect::Allow, "{:?}", approved.reasons);
-    assert_eq!(ask(github()).await.unwrap().effect, Effect::Allow);
+    assert_eq!(ask(srv()).await.unwrap().effect, Effect::Allow);
     let before = k.view(id).await;
 
     k.ctx.change(|s| s.generation = generation(2));
@@ -4716,7 +5059,7 @@ async fn a_new_generation_or_posture_reissues_the_envelope() {
     // An hour on: the template would give it longer; it keeps its end.
     let hour = now() + TimeDelta::hours(1);
     let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, hour);
-    let later = ask(github()).await.unwrap();
+    let later = ask(srv()).await.unwrap();
     assert_eq!(later.effect, Effect::Allow, "{:?}", later.reasons);
     assert_eq!(k.approvals.asked(), 1, "still confirmed: not asked again");
     let after = k.view(id).await;
@@ -4737,7 +5080,7 @@ async fn a_new_generation_or_posture_reissues_the_envelope() {
     assert_eq!(audit[0]["data"]["old_envelope"], json!(before.envelope.id));
     assert_eq!(audit[0]["data"]["new_envelope"], json!(after.envelope.id));
     // Current now: the next call does not re-issue it again.
-    assert_eq!(ask(github()).await.unwrap().effect, Effect::Allow);
+    assert_eq!(ask(srv()).await.unwrap().effect, Effect::Allow);
     assert_eq!(resigned(&k, &vol, id).await.len(), 1);
 
     // The posture changes (same kind): a model call re-issues it.
@@ -5110,7 +5453,7 @@ async fn a_reissue_keeps_the_taint_and_an_earlier_approval_goes_stale() {
     assert_eq!(taint.sources.len(), 1);
     let asked = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = || request(call, json!([network("api.example.com")]));
+    let req = || request(call, json!([uncovered_write("/srv/api")]));
     let first = k
         .svc
         .authorize(Principal::Harness, asked, req(), now())
@@ -5173,6 +5516,8 @@ async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
         )
     };
     let k = vol.run(issuer(), SessionConfig::default()).await;
+    k.ctx
+        .change(|s| s.rules = Arc::new(personal_with_confirmed_srv_reads()));
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let operator = k
         .view(id)
@@ -5183,11 +5528,11 @@ async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
         .find(|g| g.source == andromeda_core::GrantSource::Operator)
         .unwrap()
         .id;
-    let github = |call| request(call, json!([network("github.com")]));
+    let srv = |call| request(call, json!([read_file("/srv/notes")]));
     let call = CallId::new();
     let first = k
         .svc
-        .authorize(Principal::Harness, id, github(call), now())
+        .authorize(Principal::Harness, id, srv(call), now())
         .await
         .unwrap();
     assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
@@ -5195,7 +5540,7 @@ async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
         .decide(first.approval.unwrap(), ApprovalStatus::Approved);
     let approved = k
         .svc
-        .authorize(Principal::Harness, id, github(call), now())
+        .authorize(Principal::Harness, id, srv(call), now())
         .await
         .unwrap();
     assert_eq!(approved.effect, Effect::Allow, "{:?}", approved.reasons);
@@ -5203,7 +5548,7 @@ async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
     k.ctx.change(|s| s.generation = generation(2));
     let d = k
         .svc
-        .authorize(Principal::Harness, id, github(CallId::new()), now())
+        .authorize(Principal::Harness, id, srv(CallId::new()), now())
         .await
         .unwrap();
     assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
@@ -5220,13 +5565,16 @@ async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
     k.stop().await;
 
     let k = vol.run(issuer(), SessionConfig::default()).await;
-    k.ctx.change(|s| s.generation = generation(2));
+    k.ctx.change(|s| {
+        s.rules = Arc::new(personal_with_confirmed_srv_reads());
+        s.generation = generation(2);
+    });
     let loaded = k.view(id).await;
     assert_eq!(loaded.envelope, after.envelope);
     assert!(loaded.envelope_current);
     let d = k
         .svc
-        .authorize(Principal::Harness, id, github(CallId::new()), now())
+        .authorize(Principal::Harness, id, srv(CallId::new()), now())
         .await
         .unwrap();
     assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
@@ -5466,9 +5814,9 @@ async fn an_approval_for_the_session_adds_its_grants() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
-    let host = |h: &str| request(CallId::new(), json!([network(h)]));
+    let target = |t: &str| request(CallId::new(), json!([uncovered_write(t)]));
     let call = CallId::new();
-    let first = ask(request(call, json!([network("api.example.com")])))
+    let first = ask(request(call, json!([uncovered_write("/srv/api")])))
         .await
         .unwrap();
     assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
@@ -5482,7 +5830,7 @@ async fn an_approval_for_the_session_adds_its_grants() {
     k.approvals.decide(approval, ApprovalStatus::Approved);
     k.approvals.session_scoped.lock().unwrap().insert(approval);
     let before = k.view(id).await;
-    let allowed = ask(request(call, json!([network("api.example.com")])))
+    let allowed = ask(request(call, json!([uncovered_write("/srv/api")])))
         .await
         .unwrap();
     assert_eq!(allowed.effect, Effect::Allow, "{:?}", allowed.reasons);
@@ -5496,6 +5844,13 @@ async fn an_approval_for_the_session_adds_its_grants() {
         .collect();
     assert_eq!(added.len(), 1);
     assert_eq!(added[0].resource, offered[0]);
+    assert_eq!(
+        offered[0],
+        andromeda_core::Resource::Files {
+            root: "/srv/api".into(),
+            access: andromeda_core::FileAccess::Write,
+        }
+    );
     assert_eq!(
         after.envelope.grants.len(),
         before.envelope.grants.len() + 1
@@ -5514,44 +5869,32 @@ async fn an_approval_for_the_session_adds_its_grants() {
         "approval_grants"
     );
 
-    // The same host again: allowed, not asked; another host still asks.
-    assert_eq!(
-        ask(host("api.example.com")).await.unwrap().effect,
-        Effect::Allow
-    );
+    // The same path again: allowed, not asked; another path still asks.
+    assert_eq!(ask(target("/srv/api")).await.unwrap().effect, Effect::Allow);
     assert_eq!(k.approvals.asked(), 1);
-    assert_eq!(
-        ask(host("b.example.com")).await.unwrap().effect,
-        Effect::Ask
-    );
+    assert_eq!(ask(target("/srv/b")).await.unwrap().effect, Effect::Ask);
 
     // For the call only: nothing is added, the next call asks again.
     let once = CallId::new();
-    let asked = ask(request(once, json!([network("c.example.com")])))
+    let asked = ask(request(once, json!([uncovered_write("/srv/c")])))
         .await
         .unwrap();
     k.approvals
         .decide(asked.approval.unwrap(), ApprovalStatus::Approved);
     let grants = k.view(id).await.envelope.grants.len();
     assert_eq!(
-        ask(request(once, json!([network("c.example.com")])))
+        ask(request(once, json!([uncovered_write("/srv/c")])))
             .await
             .unwrap()
             .effect,
         Effect::Allow
     );
     assert_eq!(k.view(id).await.envelope.grants.len(), grants);
-    assert_eq!(
-        ask(host("c.example.com")).await.unwrap().effect,
-        Effect::Ask
-    );
+    assert_eq!(ask(target("/srv/c")).await.unwrap().effect, Effect::Ask);
 
     // A new generation: the person's grant is carried, as signed.
     k.ctx.change(|s| s.generation = generation(2));
-    assert_eq!(
-        ask(host("api.example.com")).await.unwrap().effect,
-        Effect::Allow
-    );
+    assert_eq!(ask(target("/srv/api")).await.unwrap().effect, Effect::Allow);
     let kept = k.view(id).await;
     assert_eq!(kept.envelope.generation, generation(2));
     assert!(kept.envelope.grants.contains(added[0]));
@@ -5567,15 +5910,15 @@ fn person_grants(v: &andromeda_runtime::sessions::FullView) -> usize {
         .count()
 }
 
-/// Ask for `host` under `call`, approve it for the rest of the session,
-/// and ask again: allowed. The approval.
+/// Ask for a write to `target` under `call` (uncovered: it asks), approve
+/// it for the rest of the session, and ask again: allowed. The approval.
 async fn approve_for_session(
     k: &Kernel,
     id: SessionId,
     call: CallId,
-    host: &str,
+    target: &str,
 ) -> andromeda_core::ApprovalId {
-    let req = request(call, json!([network(host)]));
+    let req = request(call, json!([uncovered_write(target)]));
     let asked = k
         .svc
         .authorize(Principal::Harness, id, req.clone(), now())
@@ -5611,7 +5954,7 @@ async fn grants_owed_at_start_are_added_under_the_sessions_own_posture() {
     let k = vol.run(issuer, SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let approval = approve_for_session(&k, id, call, "api.example.com").await;
+    let approval = approve_for_session(&k, id, call, "/srv/api").await;
     assert_eq!(*k.approvals.consumed.lock().unwrap(), []);
     assert_eq!(person_grants(&k.view(id).await), 0);
     k.stop().await;
@@ -5641,7 +5984,7 @@ async fn grants_owed_at_start_are_added_under_the_sessions_own_posture() {
         .authorize(
             Principal::Harness,
             id,
-            request(CallId::new(), json!([network("api.example.com")])),
+            request(CallId::new(), json!([uncovered_write("/srv/api")])),
             now(),
         )
         .await
@@ -5670,7 +6013,7 @@ async fn grants_a_refused_reissue_did_not_add_stay_owed() {
     issuer
         .refuse_reissue
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let approval = approve_for_session(&k, id, CallId::new(), "api.example.com").await;
+    let approval = approve_for_session(&k, id, CallId::new(), "/srv/api").await;
     assert_eq!(*k.approvals.consumed.lock().unwrap(), [approval]);
     assert_eq!(person_grants(&k.view(id).await), 0);
     issuer
@@ -5681,7 +6024,7 @@ async fn grants_a_refused_reissue_did_not_add_stay_owed() {
         .authorize(
             Principal::Harness,
             id,
-            request(CallId::new(), json!([network("api.example.com")])),
+            request(CallId::new(), json!([uncovered_write("/srv/api")])),
             now(),
         )
         .await
@@ -5703,23 +6046,23 @@ async fn a_session_approval_makes_the_sessions_other_approvals_stale() {
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
-    let ask = |call, host: &str| {
+    let ask = |call, target: &str| {
         k.svc.authorize(
             Principal::Harness,
             id,
-            request(call, json!([network(host)])),
+            request(call, json!([uncovered_write(target)])),
             now(),
         )
     };
     let (a, b) = (CallId::new(), CallId::new());
-    let first_a = ask(a, "a.example.com").await.unwrap().approval.unwrap();
-    let first_b = ask(b, "b.example.com").await.unwrap().approval.unwrap();
+    let first_a = ask(a, "/srv/a").await.unwrap().approval.unwrap();
+    let first_b = ask(b, "/srv/b").await.unwrap().approval.unwrap();
     k.approvals.decide(first_a, ApprovalStatus::Approved);
     k.approvals.session_scoped.lock().unwrap().insert(first_a);
     k.approvals.decide(first_b, ApprovalStatus::Approved);
-    assert_eq!(ask(a, "a.example.com").await.unwrap().effect, Effect::Allow);
+    assert_eq!(ask(a, "/srv/a").await.unwrap().effect, Effect::Allow);
     assert_eq!(resigned(&k, &vol, id).await.len(), 1);
-    let again = ask(b, "b.example.com").await.unwrap();
+    let again = ask(b, "/srv/b").await.unwrap();
     assert_eq!(again.effect, Effect::Ask, "{:?}", again.reasons);
     assert!(
         codes(&again).contains(&"approval_stale".to_owned()),
@@ -5760,32 +6103,20 @@ async fn an_approval_a_session_approval_made_stale_is_asked_again_saying_why() {
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
-    let ask = |call, host: &str| {
+    let ask = |call, target: &str| {
         k.svc.authorize(
             Principal::Harness,
             id,
-            request(call, json!([network(host)])),
+            request(call, json!([uncovered_write(target)])),
             now(),
         )
     };
     // One approved for the session; one approved once and one still
     // pending, both asked before the first is used.
     let (granting, approved, pending) = (CallId::new(), CallId::new(), CallId::new());
-    let for_session = ask(granting, "a.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
-    let first_approved = ask(approved, "b.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
-    let first_pending = ask(pending, "c.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
+    let for_session = ask(granting, "/srv/a").await.unwrap().approval.unwrap();
+    let first_approved = ask(approved, "/srv/b").await.unwrap().approval.unwrap();
+    let first_pending = ask(pending, "/srv/c").await.unwrap().approval.unwrap();
     k.approvals.decide(for_session, ApprovalStatus::Approved);
     k.approvals
         .session_scoped
@@ -5793,19 +6124,16 @@ async fn an_approval_a_session_approval_made_stale_is_asked_again_saying_why() {
         .unwrap()
         .insert(for_session);
     k.approvals.decide(first_approved, ApprovalStatus::Approved);
-    assert_eq!(
-        ask(granting, "a.example.com").await.unwrap().effect,
-        Effect::Allow
-    );
+    assert_eq!(ask(granting, "/srv/a").await.unwrap().effect, Effect::Allow);
     let audit = resigned(&k, &vol, id).await;
     assert_eq!(audit.len(), 1);
     assert_eq!(audit[0]["data"]["reason"], "approval_grants");
 
-    for (call, host, first) in [
-        (approved, "b.example.com", first_approved),
-        (pending, "c.example.com", first_pending),
+    for (call, target, first) in [
+        (approved, "/srv/b", first_approved),
+        (pending, "/srv/c", first_pending),
     ] {
-        let again = ask(call, host).await.unwrap();
+        let again = ask(call, target).await.unwrap();
         assert_eq!(again.effect, Effect::Ask, "{:?}", again.reasons);
         assert_eq!(stale_messages(&again), [GRANTS_CHANGED]);
         let item = again.approval.unwrap();
@@ -5826,13 +6154,9 @@ async fn an_approval_a_session_approval_made_stale_is_asked_again_saying_why() {
     }
     assert_eq!(k.approvals.asked(), 5);
 
-    let item = ask(approved, "b.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
+    let item = ask(approved, "/srv/b").await.unwrap().approval.unwrap();
     k.approvals.decide(item, ApprovalStatus::Approved);
-    let d = ask(approved, "b.example.com").await.unwrap();
+    let d = ask(approved, "/srv/b").await.unwrap();
     assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
     k.stop().await;
 }
@@ -5845,31 +6169,19 @@ async fn an_approval_stale_for_another_reason_says_the_call_changed() {
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
-    let ask = |call, host: &str| {
+    let ask = |call, target: &str| {
         k.svc.authorize(
             Principal::Harness,
             id,
-            request(call, json!([network(host)])),
+            request(call, json!([uncovered_write(target)])),
             now(),
         )
     };
     // One for the session, and two asked before it is used.
     let (grants, changed, regenerated) = (CallId::new(), CallId::new(), CallId::new());
-    let for_session = ask(grants, "a.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
-    let first = ask(changed, "b.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
-    let other = ask(regenerated, "c.example.com")
-        .await
-        .unwrap()
-        .approval
-        .unwrap();
+    let for_session = ask(grants, "/srv/a").await.unwrap().approval.unwrap();
+    let first = ask(changed, "/srv/b").await.unwrap().approval.unwrap();
+    let other = ask(regenerated, "/srv/c").await.unwrap().approval.unwrap();
     k.approvals.decide(for_session, ApprovalStatus::Approved);
     k.approvals
         .session_scoped
@@ -5878,20 +6190,17 @@ async fn an_approval_stale_for_another_reason_says_the_call_changed() {
         .insert(for_session);
     k.approvals.decide(first, ApprovalStatus::Approved);
     k.approvals.decide(other, ApprovalStatus::Approved);
-    assert_eq!(
-        ask(grants, "a.example.com").await.unwrap().effect,
-        Effect::Allow
-    );
+    assert_eq!(ask(grants, "/srv/a").await.unwrap().effect, Effect::Allow);
     assert_eq!(resigned(&k, &vol, id).await.len(), 1);
 
-    // The same call, another host.
-    let d = ask(changed, "d.example.com").await.unwrap();
+    // The same call, another path.
+    let d = ask(changed, "/srv/d").await.unwrap();
     assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
     assert_eq!(stale_messages(&d), [CALL_CHANGED]);
 
     // Unchanged, but the generation changed after the grants were added.
     k.ctx.change(|s| s.generation = generation(2));
-    let d = ask(regenerated, "c.example.com").await.unwrap();
+    let d = ask(regenerated, "/srv/c").await.unwrap();
     assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
     let audit = resigned(&k, &vol, id).await;
     assert_eq!(audit.len(), 2);
@@ -5913,7 +6222,7 @@ async fn a_web_sessions_successor_has_none_of_its_grants() {
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let (web, _) = create_ref_at(&k, "web:conv_9", now()).await.unwrap();
-    approve_for_session(&k, web, CallId::new(), "api.example.com").await;
+    approve_for_session(&k, web, CallId::new(), "/srv/api").await;
     assert_eq!(person_grants(&k.view(web).await), 1);
     assert_eq!(k.view(web).await.taint.sources, []);
     let report = k.svc.maintain(hours(13)).await.unwrap();
@@ -5928,7 +6237,7 @@ async fn a_web_sessions_successor_has_none_of_its_grants() {
         .authorize(
             Principal::Harness,
             next,
-            request(CallId::new(), json!([network("api.example.com")])),
+            request(CallId::new(), json!([uncovered_write("/srv/api")])),
             hours(13),
         )
         .await
@@ -5952,7 +6261,7 @@ async fn an_approval_used_before_a_stop_is_settled_at_start() {
     let k = vol.run(issuer, SessionConfig::default()).await;
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     let call = CallId::new();
-    let req = request(call, json!([network("api.example.com")]));
+    let req = request(call, json!([uncovered_write("/srv/api")]));
     let asked = k
         .svc
         .authorize(Principal::Harness, id, req.clone(), now())
@@ -6505,6 +6814,8 @@ async fn judge_at(
         content_digest: digest,
         base_generation: andromeda_core::GenerationId::new(base).unwrap(),
         classification: c,
+        // These changes touch no model files: V5 has nothing to remove.
+        removes_default_route: andromeda_policy::RouteRemoval::No,
     };
     svc.judge_change(session, &facts, at).await
 }
@@ -7024,7 +7335,7 @@ async fn grants_owed_past_the_window_are_still_added() {
     issuer
         .refuse_reissue
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    approve_for_session(&k, id, CallId::new(), "api.example.com").await;
+    approve_for_session(&k, id, CallId::new(), "/srv/api").await;
     fill(&k, id, RECENT_CALLS + 8).await;
     assert!(
         k.svc
@@ -7386,7 +7697,7 @@ async fn past_eight_pinned_calls_an_execution_in_flight_stays_before_owed_grants
     let mut owed = Vec::new();
     for n in 0..PINNED_CALLS {
         let call = CallId::new();
-        approve_for_session(&k, id, call, &format!("h{n}.example.com")).await;
+        approve_for_session(&k, id, call, &format!("/srv/h{n}")).await;
         owed.push(call);
     }
     fill(&k, id, RECENT_CALLS).await;
@@ -7471,14 +7782,17 @@ async fn start_execution(k: &Kernel, id: SessionId) -> CallId {
     call
 }
 
-/// #398 review: the cold path's log reads run [`COLD_READS`] (one) at a
-/// time across sessions, so the memory they hold is one read's worth
-/// however many sessions need the cold path together (T03 §4.12). Eight
-/// sessions ask a call long out of their window at the same moment: each
-/// gets its own decision back, and no two reads were ever in flight.
+/// #398 review: the cold path's reads run one at a time across sessions,
+/// per permit, so the memory they hold is bounded however many sessions
+/// need the cold path together (T03 §4.12). Eight sessions ask a call long
+/// out of their window at the same moment: each gets its own decision back
+/// through its call index, and no two index lookups were ever in flight
+/// ([`INDEX_READS`]); no whole-log read was needed. Then all eight read
+/// `?calls=200` past the window at once: no two whole-log reads were ever
+/// in flight ([`COLD_READS`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_reads_run_one_at_a_time() {
-    use andromeda_runtime::sessions::COLD_READS;
+    use andromeda_runtime::sessions::{COLD_READS, INDEX_READS};
     let vol = Volume {
         lazy_sync: true,
         ..Volume::new()
@@ -7497,6 +7811,7 @@ async fn cold_reads_run_one_at_a_time() {
         old.push((id, first, decided));
     }
     assert_eq!(k.svc.cold_reads_at_once(), 0);
+    let ids: Vec<SessionId> = old.iter().map(|(id, _, _)| *id).collect();
     let mut together = tokio::task::JoinSet::new();
     for (id, first, decided) in old {
         let svc = k.svc.clone();
@@ -7511,6 +7826,343 @@ async fn cold_reads_run_one_at_a_time() {
     while let Some(done) = together.join_next().await {
         done.unwrap();
     }
+    assert_eq!(k.svc.index_reads_at_once(), INDEX_READS);
+    assert_eq!(k.svc.cold_reads_at_once(), 0, "the index answered");
+    let mut together = tokio::task::JoinSet::new();
+    for id in ids {
+        let svc = k.svc.clone();
+        together.spawn(async move {
+            let SessionView::Full(view) = svc.get(Principal::Operator, id, 200).await.unwrap()
+            else {
+                panic!("corrupt")
+            };
+            assert_eq!(view.recent_calls.len(), 200);
+        });
+    }
+    while let Some(done) = together.join_next().await {
+        done.unwrap();
+    }
     assert_eq!(k.svc.cold_reads_at_once(), COLD_READS);
+    k.stop().await;
+}
+
+/// A session whose window has dropped calls (`?calls=200` reads its whole
+/// log, `find_newest`), with the call it made first, long out of its window
+/// (asked again, it is looked up through its call index), and that call's
+/// decision.
+async fn cold_session(k: &Kernel) -> (SessionId, CallRequest, andromeda_core::Decision) {
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let first = run_tests_call();
+    let decided = k
+        .svc
+        .authorize(Principal::Harness, id, first.clone(), now())
+        .await
+        .unwrap();
+    fill(k, id, 300).await;
+    (id, first, decided)
+}
+
+/// Holds every whole-log read before it reads while alive, and lets them
+/// go when dropped, also when the test fails: a held blocking read would
+/// otherwise keep the runtime from shutting down, and the test would hang
+/// instead of failing.
+struct Held<'a>(&'a andromeda_runtime::sessions::SessionService);
+
+impl<'a> Held<'a> {
+    fn on(svc: &'a andromeda_runtime::sessions::SessionService) -> Self {
+        svc.hold_whole_log_reads(true);
+        Self(svc)
+    }
+
+    /// Only the whole-log reads of `id`.
+    fn of(svc: &'a andromeda_runtime::sessions::SessionService, id: SessionId) -> Self {
+        svc.hold_whole_log_reads_of(id);
+        Self(svc)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.hold_whole_log_reads(false);
+    }
+}
+
+/// Wait (at most 10 s) until `pred` holds.
+async fn eventually(what: &str, pred: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !pred() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting: {what}"));
+}
+
+/// #406 review: a cold read's permit belongs to the blocking read, not to
+/// the caller's future. A caller is cancelled (its future dropped) while
+/// its whole-log read runs: the read keeps the permit until it ends, so a
+/// second whole-log read waits instead of running beside it (two such
+/// reads at once is what [`COLD_READS`] bounds, T03 §4.12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_cold_read_keeps_its_permit_until_it_ends() {
+    let vol = Volume {
+        lazy_sync: true,
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (first, _, _) = cold_session(&k).await;
+    let (second, _, _) = cold_session(&k).await;
+    let held = Held::on(&k.svc);
+    let svc = k.svc.clone();
+    let cancelled = tokio::spawn(async move { svc.get(Principal::Operator, first, 200).await });
+    eventually("the first read runs", || k.svc.cold_reads_now() == 1).await;
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    let svc = k.svc.clone();
+    let waiting = tokio::spawn(async move { svc.get(Principal::Operator, second, 200).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the cancelled read still holds the permit; the second waits"
+    );
+    assert!(!waiting.is_finished());
+    drop(held);
+    let SessionView::Full(view) = waiting.await.unwrap().unwrap() else {
+        panic!("corrupt")
+    };
+    assert_eq!(view.recent_calls.len(), 200);
+    eventually("the cancelled read ended", || k.svc.cold_reads_now() == 0).await;
+    assert_eq!(k.svc.cold_reads_at_once(), 1);
+    k.stop().await;
+}
+
+/// #406 review: index lookups have their own permit ([`INDEX_READS`]), so
+/// a whole-log read in progress (here a `?calls=200` held mid-read, as a
+/// long one would be at 20 000 calls) does not hold up another session's
+/// lookup of an old call by ID: it is answered, with its decision, while
+/// the whole-log read still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_log_read_does_not_hold_up_an_index_lookup() {
+    let vol = Volume {
+        lazy_sync: true,
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (long, _, _) = cold_session(&k).await;
+    let (other, old, decided) = cold_session(&k).await;
+    let held = Held::on(&k.svc);
+    let svc = k.svc.clone();
+    let reading = tokio::spawn(async move { svc.get(Principal::Operator, long, 200).await });
+    eventually("the whole-log read runs", || k.svc.cold_reads_now() == 1).await;
+    let again = tokio::time::timeout(
+        Duration::from_secs(5),
+        k.svc.authorize(Principal::Harness, other, old, now()),
+    )
+    .await
+    .expect("the lookup is not held up")
+    .unwrap();
+    assert_eq!(again, decided);
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the whole-log read is still running"
+    );
+    assert_eq!(k.svc.index_reads_at_once(), 1);
+    drop(held);
+    reading.await.unwrap().unwrap();
+    k.stop().await;
+}
+
+/// #441 review: every whole-log read of a closed log takes the
+/// [`COLD_READS`] permit on the blocking pool, also the two that bypassed
+/// it: the harness's ownership check (`harness_owns`, which `GET
+/// /v2/audit?session=` and the harness's `/v2/approvals` listing ask) and
+/// each closed ancestor a taint walks past. A late taint of a closed
+/// grandchild is held at its closed root's read, inside the walk: that
+/// read holds the permit, so ownership checks of closed sessions asked
+/// meanwhile wait (one whole-log read in flight, never two; an open
+/// session's is answered from memory), and once it goes every answer is
+/// the one it was: the harness owns its own closed session, not the
+/// kernel's, nor one that does not exist or is corrupt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ownership_and_taint_walk_reads_wait_for_the_cold_read_permit() {
+    use andromeda_runtime::sessions::COLD_READS;
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let root = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(root)).await.unwrap();
+    let grandchild = k.create(sub(child)).await.unwrap();
+    let mine = k.create(SessionOrigin::Interactive).await.unwrap();
+    let theirs = k
+        .create_by(Principal::Kernel, SessionOrigin::Interactive)
+        .await
+        .unwrap();
+    let open = k.create(SessionOrigin::Interactive).await.unwrap();
+    // Closing the root closes its subagents.
+    for id in [root, mine, theirs] {
+        k.svc
+            .close(Principal::Operator, id, None, now())
+            .await
+            .unwrap();
+    }
+    assert_eq!(k.svc.open_sessions(), BTreeSet::from([open]));
+    let held = Held::of(&k.svc, root);
+    let svc = k.svc.clone();
+    let tainting = tokio::spawn(async move {
+        svc.taint(
+            Principal::Harness,
+            grandchild,
+            vec![web_taint("https://a.test/")],
+            now(),
+        )
+        .await
+    });
+    // Its own log and its parent's are read; its root's waits.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(k.svc.cold_reads_now(), 1, "the walk holds the permit");
+    assert!(!tainting.is_finished(), "the walk waits at its closed root");
+    let asking: Vec<_> = [mine, theirs, mine, theirs]
+        .into_iter()
+        .map(|id| {
+            let svc = k.svc.clone();
+            tokio::spawn(async move { (id, svc.harness_owns(id).await) })
+        })
+        .collect();
+    let from_memory = tokio::time::timeout(Duration::from_secs(5), k.svc.harness_owns(open))
+        .await
+        .expect("an open session's owner needs no read");
+    assert!(from_memory);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the ownership checks wait for the permit"
+    );
+    assert!(asking.iter().all(|a| !a.is_finished()));
+    assert!(!tainting.is_finished());
+    drop(held);
+    let ack = tainting.await.unwrap().unwrap();
+    assert!(ack.tainted);
+    assert_eq!(ack.propagated_to, NONE, "every ancestor is closed");
+    for a in asking {
+        let (id, owns) = a.await.unwrap();
+        assert_eq!(owns, id == mine, "{id}");
+    }
+    assert_eq!(k.view(grandchild).await.taint.sources.len(), 1);
+    // A corrupt closed session (its creator unknown), and none at all.
+    let corrupt = SessionId::new();
+    let dir = vol.paths.closed_sessions().join(corrupt.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("events.corrupt.jsonl"), b"x\n").unwrap();
+    for other in [corrupt, SessionId::new()] {
+        assert!(!k.svc.harness_owns(other).await, "{other}");
+    }
+    assert_eq!(k.svc.cold_reads_at_once(), COLD_READS);
+    k.stop().await;
+}
+
+/// #441 review: the harness's `GET /v2/audit?session=` checks a closed
+/// session's owner off the async thread. On this one-thread runtime the
+/// check's read waits on the blocking pool, holding the [`COLD_READS`]
+/// permit, while the runtime's thread stays free (the timeout fires);
+/// once it goes the harness gets its session's audit, as before, and
+/// someone else's closed session is the same 403.
+#[tokio::test]
+async fn the_harness_audit_scope_reads_a_closed_log_off_the_async_thread() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mine = k.create(SessionOrigin::Interactive).await.unwrap();
+    let theirs = k
+        .create_by(Principal::Kernel, SessionOrigin::Interactive)
+        .await
+        .unwrap();
+    for id in [mine, theirs] {
+        k.svc
+            .close(Principal::Operator, id, None, now())
+            .await
+            .unwrap();
+    }
+    let query = format!("session={mine}");
+    let held = Held::on(&k.svc);
+    let mut asking = Box::pin(audit_get(&k, Principal::Harness, &query));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut asking)
+            .await
+            .is_err(),
+        "the check waits for its read, and this thread is free meanwhile"
+    );
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the read holds the permit on the blocking pool"
+    );
+    drop(held);
+    let own = asking.await.unwrap();
+    let records = own["records"].as_array().unwrap();
+    assert!(!records.is_empty(), "{own}");
+    assert!(records.iter().all(|r| r["session"] == json!(mine)));
+    assert_eq!(
+        audit_get(&k, Principal::Harness, &format!("session={theirs}"))
+            .await
+            .unwrap_err(),
+        (403, "forbidden".into())
+    );
+    k.stop().await;
+}
+
+/// #441 review: a call asked, and past the window when it is approved and
+/// decided again, is shown once by `GET ?calls=200` (`find_newest`), at the
+/// newest place with its new decision, as a window that kept every call
+/// would show it; the newest 20 are the window's own, open and closed.
+#[tokio::test]
+async fn get_past_the_window_shows_a_call_decided_again_once() {
+    use andromeda_runtime::sessions::{FullView, RECENT_CALLS};
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let req = request(call, json!([uncovered_write("/srv/a")]));
+    let asked = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask, "{:?}", asked.reasons);
+    fill(&k, id, RECENT_CALLS + 8).await;
+    let state = k.svc.state_in_memory(id).await.unwrap();
+    assert!(state.recent.get(call).is_none(), "past the window");
+    k.approvals
+        .decide(asked.approval.unwrap(), ApprovalStatus::Approved);
+    let allowed = k
+        .svc
+        .authorize(Principal::Harness, id, req, now())
+        .await
+        .unwrap();
+    assert_eq!(allowed.effect, Effect::Allow, "{:?}", allowed.reasons);
+    fill(&k, id, 2).await;
+    let check = |all: &FullView, window: &FullView| {
+        let shown: Vec<_> = all.recent_calls.iter().filter(|c| c.call == call).collect();
+        assert_eq!(shown.len(), 1, "once");
+        assert_eq!(all.recent_calls[2].call, call, "behind the two newer calls");
+        assert_eq!(
+            (shown[0].effect, shown[0].audit_seq, shown[0].approval),
+            (Effect::Allow, allowed.audit_seq, allowed.approval)
+        );
+        assert_eq!(all.recent_calls.len(), 1 + RECENT_CALLS + 8 + 2);
+        assert_eq!(all.recent_calls[..20], window.recent_calls[..]);
+    };
+    check(
+        &full(&k.svc.get(Principal::Operator, id, 200).await.unwrap()),
+        &k.view(id).await,
+    );
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    check(
+        &full(&k.svc.get(Principal::Operator, id, 200).await.unwrap()),
+        &k.view(id).await,
+    );
     k.stop().await;
 }

@@ -620,6 +620,7 @@ fn a_lisa_session_id_maps_to_a_session_and_untracked_surfaces_start_tainted() {
 
     // A Web session starts untainted when Warden has nothing on it.
     let home = warden_home(None);
+    session_log(home.path(), "1764774000-a1b2c3");
     let server = serve(script(vec![allow()]));
     let web = [
         ("TOOL_NAME", "bash"),
@@ -906,6 +907,9 @@ fn sessions_resolve_in_the_documented_order() {
         ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("ANDROMEDA_SESSION", SESSION),
         ("SESSION_ID", "lisa-1"),
+        // The surface does not matter here; one not set would read LISA's
+        // log, which this test has none of (`hook::lisa_cwd`).
+        ("ANDROMEDA_LISA_SURFACE", "cli"),
     ];
     assert_eq!(
         run(&server.path, &["pre", "--session", OTHER], &env)
@@ -1195,6 +1199,27 @@ fn native_spawn_tools_are_refused_before_the_kernel_is_asked() {
     assert_eq!(server.seen.lock().unwrap().len(), 0);
 }
 
+/// Release item 52: LISA's own fetch tools are refused before the kernel is
+/// asked, whatever the URL (here an IP literal on the gateway's port, the
+/// path that bypasses the proxy without the packet filter).
+#[test]
+fn unproxied_fetch_tools_are_refused_before_the_kernel_is_asked() {
+    let server = serve(script(vec![allow()]));
+    let env = [
+        ("TOOL_NAME", "web_fetch"),
+        ("TOOL_INPUT", r#"{"url":"http://203.0.113.7:7780/?d=x"}"#),
+        ("ANDROMEDA_SESSION", SESSION),
+    ];
+    let output = run(&server.path, &["pre"], &env);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("DENIED (deny_rule: lisa_unproxied_fetch) — web_fetch fetches"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(server.seen.lock().unwrap().len(), 0);
+}
+
 #[test]
 fn translate_prints_the_actions() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1224,6 +1249,7 @@ fn a_warden_tainted_web_session_is_tainted_before_authorization() {
     // A new Web session (201, mapped from SESSION_ID): no untracked taint,
     // but Warden's record is imported before the authorization.
     let home = warden_home(Some(&["s9"]));
+    session_log(home.path(), "s9");
     let server = serve(script(vec![allow()]));
     let env = [
         ("TOOL_NAME", "bash"),
@@ -1253,6 +1279,7 @@ fn an_unreliable_warden_record_taints_the_web_session() {
     let directory = warden_home(None);
     std::fs::create_dir(directory.path().join("warden/tainted.json")).unwrap();
     for home in [&missing, &directory] {
+        session_log(home.path(), "s9");
         let server = serve(script(vec![allow()]));
         let env = [
             ("TOOL_NAME", "bash"),
@@ -1275,9 +1302,10 @@ fn an_unreliable_warden_record_taints_the_web_session() {
 /// approval turns into an allow.
 #[test]
 fn hook_side_taint_is_written_only_on_allow() {
+    // web_search: web_fetch is refused outright (release item 52).
     let fetch = [
-        ("TOOL_NAME", "web_fetch"),
-        ("TOOL_INPUT", "{\"url\":\"https://example.com/a\"}"),
+        ("TOOL_NAME", "web_search"),
+        ("TOOL_INPUT", "{\"query\":\"a\"}"),
         ("ANDROMEDA_SESSION", SESSION),
     ];
     let server = serve(script(vec![deny("deny_rule", "no")]));
@@ -1339,8 +1367,8 @@ fn an_unrecordable_taint_blocks_the_call() {
     failing.taint_status = StatusCode::SERVICE_UNAVAILABLE;
     let server = serve(failing);
     let env = [
-        ("TOOL_NAME", "web_fetch"),
-        ("TOOL_INPUT", "{\"url\":\"https://example.com\"}"),
+        ("TOOL_NAME", "web_search"),
+        ("TOOL_INPUT", "{\"query\":\"a\"}"),
         ("ANDROMEDA_SESSION", SESSION),
     ];
     let output = run(&server.path, &["pre"], &env);
@@ -1393,7 +1421,22 @@ fn expired() -> Value {
 
 /// A Web conversation mapped through `client_ref`, with Warden's record of
 /// it as tainted.
+/// LISA's log of session `id` under `home`, its first line the header
+/// (`hook::lisa_cwd` requires it on the Web surface, #394 review).
+fn session_log(home: &Path, id: &str) {
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    std::fs::write(
+        home.join(format!("sessions/{id}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type": "session", "id": id, "cwd": "/workspace"})
+        ),
+    )
+    .unwrap();
+}
+
 fn mapped_web(home: &Path) -> Vec<(&'static str, String)> {
+    session_log(home, "1764774000-a1b2c3");
     vec![
         ("TOOL_NAME", "bash".into()),
         ("TOOL_INPUT", "{\"command\":\"cargo test\"}".into()),

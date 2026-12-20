@@ -53,7 +53,8 @@ pub fn clip(text: &str) -> String {
 /// not have in mode B).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditEntry {
-    /// `model.request` or `budget.exceeded`.
+    /// `model.request` or `budget.exceeded`, or andromedad's
+    /// `token.revoke_failed` (T05 §4.6.2), recorded on the same pipe.
     pub kind: &'static str,
     pub principal: Principal,
     /// The session, in mode A (T03's `AuditEvent.session`).
@@ -116,9 +117,11 @@ impl AuditPipe {
         })
     }
 
-    /// Starts the writer and the minute's aggregate, once. Called from
-    /// async code on the runtime that serves requests (`Gateway::serve`,
-    /// the first metered request).
+    /// Starts the writer and the minute's aggregate, once. andromedad's
+    /// step 10 calls it before the gateway is built, so a start revocation
+    /// that is not written is recorded at once; `Gateway::serve` and the
+    /// first metered request call it again, which does nothing more. Async
+    /// code on the runtime that serves requests.
     pub fn start(self: &Arc<Self>) {
         self.started.call_once(|| {
             let Some(mut receiver) = self

@@ -70,6 +70,27 @@ pub struct ChangeFacts<'a> {
     pub content_digest: &'a str,
     pub base_generation: GenerationId,
     pub classification: &'a ChangeClassification,
+    /// Whether the change removes the base generation's default (`chat`)
+    /// model route, as T08's V5 found (release item 46). Not part of the
+    /// classification, so neither the core type nor the change digest
+    /// changes. Anything but [`RouteRemoval::No`] asks (§4.10 row 8).
+    pub removes_default_route: RouteRemoval,
+}
+
+/// What T08's V5 found about the base generation's default (`chat`) model
+/// route ([`ChangeFacts::removes_default_route`]). A generation without one
+/// skips `model.route`, so LISA could switch off its own chat with no
+/// approval and no rollback: removing it asks (`removes_default_route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteRemoval {
+    /// The change keeps it, leaves the model files alone, or the base has
+    /// none.
+    No,
+    /// The change removes it.
+    Yes,
+    /// V5 could not tell (the base's model files do not compile): asked
+    /// about as if it did, never taken as `No` (ADR 0007).
+    Unknown,
 }
 
 /// Everything the trust kernel knows about this call, none of it from the harness.
@@ -345,6 +366,37 @@ fn offered(unit: &Action, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Option<R
         },
         _ => return None,
     })
+}
+
+/// `no_grant`'s message for LISA's own request to `host` (#492 review M1):
+/// the advice that helps in this case, before the host, so the gate's
+/// 300-character cut (`gate::denied`) never takes it off a long host name.
+fn lisa_off_message(off: crate::egress::LisaOff, host: &str) -> String {
+    use crate::egress::LisaOff;
+    let advice = match off {
+        LisaOff::Personal => {
+            "on a personal posture LISA's own connections reach only the hosts the \
+             generation's harness manifests declare, so no approval is offered and adding \
+             the host to [[egress]] does not help"
+        }
+        LisaOff::EntryConfirms => {
+            "the generation's [[egress]] entry for this host asks for a confirmation, which \
+             LISA's own proxied connection cannot get, so no approval is offered: set the \
+             entry's confirmation to never with an approved change (andromeda change propose)"
+        }
+        LisaOff::TemplateConfirms => {
+            "a session template of this posture asks to confirm @egress, so the generation's \
+             [[egress]] entries are not on LISA's own list and no approval is offered: make \
+             that template's egress_confirmation never with an approved change (andromeda \
+             change propose)"
+        }
+        LisaOff::NotListed => {
+            "allow the host in the generation's egress with an approved change (andromeda \
+             change propose): LISA's own connection reaches only the hosts the generation \
+             allows it, so no approval is offered"
+        }
+    };
+    format!("{advice}; host {host}")
 }
 
 struct Evaluator<'a> {
@@ -696,8 +748,15 @@ impl<'a> Evaluator<'a> {
         c: &andromeda_core::ChangeClassification,
         out: &mut Outcome<'_>,
     ) -> Option<ConfirmationPolicy> {
+        // A change without the store's facts was denied above
+        // (`classification_mismatch`); what it removes is then unknown.
+        let removes_default_route = self
+            .ctx
+            .change
+            .map_or(RouteRemoval::Unknown, |f| f.removes_default_route);
         let rows = change_rows(
             c,
+            removes_default_route,
             self.ctx.principal,
             self.ctx.posture.principal_separation,
             self.ctx.taint.is_tainted(),
@@ -735,8 +794,10 @@ impl<'a> Evaluator<'a> {
         let class = class(request_action);
         let mut need = ConfirmationPolicy::Never;
         // An execution without write roots writes the workspace (§4.7 step 10):
-        // that default is checked like any requested root.
-        let defaulted = with_default_write_root(request_action, &self.rules.paths.workspace);
+        // that default is checked like any requested root. A harness network
+        // request naming no port is evaluated on https's port throughout.
+        let defaulted = with_default_write_root(request_action, &self.rules.paths.workspace)
+            .or_else(|| with_default_port(request_action, self.ctx.principal));
         let action = defaulted.as_ref().unwrap_or(request_action);
 
         // 1. Invariants and policy paths.
@@ -801,12 +862,14 @@ impl<'a> Evaluator<'a> {
             }
         }
         let mut human_only = false;
+        // The port as sent, not the https default: a request naming none may
+        // still reach a port a deny rule names, and that keeps it denied.
+        if let Action::NetworkRequest { host, port } = request_action
+            && let Some(id) = self.deny_host_hit(host, *port)
+        {
+            out.hit(ReasonCode::DenyRule, format!("{host} is denied by {id}"));
+        }
         match action {
-            Action::NetworkRequest { host, port } => {
-                if let Some(id) = self.deny_host_hit(host, *port) {
-                    out.hit(ReasonCode::DenyRule, format!("{host} is denied by {id}"));
-                }
-            }
             Action::Execute { program, args, .. } => match self.exec_rule_hit(program, args) {
                 Some((id, ExecEffect::Deny)) => {
                     out.hit(ReasonCode::DenyRule, format!("{program} is denied by {id}"));
@@ -1079,6 +1142,28 @@ impl<'a> Evaluator<'a> {
                 "this action needs a person's confirmation",
             );
         }
+        // 9b. LISA's own connection (release item 56, ADR 0014): a harness
+        // `NetworkRequest` is LISA fetching through its `harness-*` proxy
+        // credential, which reaches only the generation's part of its list.
+        // To any other host an approval could never let it connect (and a
+        // session-wide one would quietly open the host to that session's
+        // executions), so none is offered and nothing else lets it through:
+        // refused, saying how to allow the host. Only an Ask the list makes
+        // meaningful stays an Ask.
+        if let Action::NetworkRequest { host, port } = action
+            && self.ctx.principal == Principal::Harness
+            && !out.deny
+            && let Some(off) =
+                crate::egress::lisa_off(self.rules, self.ctx.posture.kind, host, *port)
+        {
+            out.ask = false;
+            out.offered.clear();
+            out.once.clear();
+            out.keys.clear();
+            out.reasons
+                .retain(|(code, _)| code.effect() == Effect::Deny);
+            out.hit(ReasonCode::NoGrant, lisa_off_message(off, host));
+        }
         if self.env.mode == PermissionMode::ReadOnly && out.ask && class != Class::Read {
             out.hit(
                 ReasonCode::ModeReadOnly,
@@ -1121,6 +1206,27 @@ fn with_default_write_root(action: &Action, workspace: &Path) -> Option<Action> 
                 write_roots.push(workspace.to_owned());
             }
             Some(action)
+        }
+        _ => None,
+    }
+}
+
+/// A harness `NetworkRequest` that names no port, on https's port (#492
+/// review). The gate fills a URL's scheme port (`default_port`), so a request
+/// naming none is an https fetch: the normalisation the egress proxy and
+/// `egress::lisa_reaches` use. Coverage, step 9b, the offered grant and the
+/// confirm keys all see port 443, so approving such a request adds
+/// `github.com:443`, never every port of the host. Two things keep the
+/// request as sent: step 4's deny rules (a port-less request may still
+/// reach a port a deny rule names) and the approval subject (its digest
+/// binds the request).
+fn with_default_port(action: &Action, principal: Principal) -> Option<Action> {
+    match action {
+        Action::NetworkRequest { host, port: None } if principal == Principal::Harness => {
+            Some(Action::NetworkRequest {
+                host: host.clone(),
+                port: andromeda_core::default_port("https"),
+            })
         }
         _ => None,
     }
@@ -1586,7 +1692,9 @@ pub enum ChangeRule {
 }
 
 /// T02 §4.10 rows 1 and 3–9 for a change proposed by `principal` (row 2,
-/// grant coverage, belongs to `evaluate`'s coverage check). Row 1 comes
+/// grant coverage, belongs to `evaluate`'s coverage check), with what V5
+/// found about the base's default route (row 8 asks unless it is
+/// [`RouteRemoval::No`]). Row 1 comes
 /// first, so nothing this returns allows a Ring 0 change (#277 review:
 /// row 3 used to come first, and only `evaluate`'s risk floor denied the
 /// operator's Ring 0 change). `evaluate` uses it for every
@@ -1595,6 +1703,7 @@ pub enum ChangeRule {
 #[must_use]
 pub fn change_rows(
     c: &andromeda_core::ChangeClassification,
+    removes_default_route: RouteRemoval,
     principal: Principal,
     separation: andromeda_core::PrincipalSeparation,
     tainted: bool,
@@ -1669,6 +1778,16 @@ pub fn change_rows(
                 !c.packages.is_empty(),
                 ReasonCode::AddsPackage,
                 "the change adds packages",
+            ),
+            (
+                removes_default_route == RouteRemoval::Yes,
+                ReasonCode::RemovesDefaultRoute,
+                "the change removes the default (chat) model route",
+            ),
+            (
+                removes_default_route == RouteRemoval::Unknown,
+                ReasonCode::RemovesDefaultRoute,
+                "the change may remove the default (chat) model route: it could not be told",
             ),
         ] {
             if on {

@@ -1520,3 +1520,187 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
     assert!(at.elapsed() < Duration::from_secs(10));
     assert_eq!(leftovers(), Vec::<String>::new());
 }
+
+/// Release item 57: the tool account's home, `<workspace>/.home`, is made
+/// by init (the image creates the account without one), mode 0700, in the
+/// workspace's real directory, in both forms; once, and an existing one of
+/// the tool account is left as it is. Without a workspace directory yet,
+/// nothing is made.
+#[test]
+fn prepare_makes_the_tool_accounts_home_in_the_real_workspace() {
+    // The container form, one volume: `/workspace` links to the state
+    // volume's workspace, where the home goes.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = layout(&root, false, true);
+    std::fs::create_dir(&l.workspace).unwrap();
+    let done = prepare::prepare(&l, &owners(), me()).unwrap();
+    let home = l.home.join("workspace/.home");
+    assert_eq!(mode(&home), 0o700);
+    assert!(done.created.contains(&home), "{done:?}");
+    assert!(l.workspace.join(".home").is_dir(), "seen through the link");
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o750)).unwrap();
+    std::fs::write(home.join(".bashrc"), b"# the tool account's").unwrap();
+    assert_eq!(
+        prepare::prepare(&l, &owners(), me()).unwrap(),
+        prepare::Prepared::default()
+    );
+    assert_eq!(mode(&home), 0o750, "an existing home is left as it is");
+
+    // The VM form: the workspace is not placed by init, but its directory
+    // in the state volume is where `workspace.mount` binds from.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = layout(&root, false, false);
+    std::fs::create_dir_all(l.home.join("workspace")).unwrap();
+    prepare::prepare(&l, &owners(), me()).unwrap();
+    assert_eq!(mode(&l.home.join("workspace/.home")), 0o700);
+
+    // No workspace directory yet: nothing is made (andromedad then refuses
+    // the runs that need it, `tool_home_unavailable`).
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = layout(&root, false, false);
+    let done = prepare::prepare(&l, &owners(), me()).unwrap();
+    assert!(!l.home.join("workspace").exists(), "{done:?}");
+}
+
+/// Release item 57: a tool home that is a link, or not a directory, stops
+/// the start and nothing is followed; one owned by another account with
+/// files in it stops the start too and is not changed.
+#[test]
+fn prepare_refuses_a_tool_home_it_cannot_trust() {
+    let fresh = || {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let l = layout(&root, false, false);
+        std::fs::create_dir_all(l.home.join("workspace")).unwrap();
+        (tmp, root, l)
+    };
+    // A link planted where the home goes.
+    let (_tmp, root, l) = fresh();
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, l.home.join("workspace/.home")).unwrap();
+    let err = prepare::prepare(&l, &owners(), me()).unwrap_err();
+    assert!(err.message.contains("not a directory"), "{err}");
+    assert!(err.fix.contains("remove or rename"), "{err}");
+    assert!(
+        err.fix.contains(RESTART) && err.fix.contains(ALONE),
+        "{err}"
+    );
+    assert!(
+        !err.fix.contains("chown") && !err.fix.contains("chmod"),
+        "{err}"
+    );
+    assert_eq!(
+        mode(&elsewhere),
+        mode(&root),
+        "the link's target is untouched"
+    );
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    // A file in its place.
+    let (_tmp, _root, l) = fresh();
+    std::fs::write(l.home.join("workspace/.home"), b"x").unwrap();
+    assert!(prepare::prepare(&l, &owners(), me()).is_err());
+    // Another account's, with files: refused, left as it is.
+    let (_tmp, _root, l) = fresh();
+    let home = l.home.join("workspace/.home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join(".bashrc"), b"planted").unwrap();
+    let mut o = owners();
+    o.tool.0 += 1;
+    // That account's runtime directory exists already (making it would
+    // need root to hand it over).
+    std::fs::create_dir_all(
+        l.user_runtime_root
+            .as_ref()
+            .unwrap()
+            .join(o.tool.0.to_string()),
+    )
+    .unwrap();
+    let err = prepare::prepare(&l, &o, me()).unwrap_err();
+    assert!(err.message.contains("is not empty"), "{err}");
+    // Moved aside, never chowned: that would keep what was planted. The
+    // restart is the container's (#494's words), not andromedad's.
+    assert!(err.fix.contains("move it aside"), "{err}");
+    assert_only_warns(&err.fix, "Do not chown it");
+    assert!(err.fix.contains(RESTART), "{err}");
+    assert!(err.fix.contains(ALONE), "{err}");
+    assert_eq!(std::fs::read(home.join(".bashrc")).unwrap(), b"planted");
+    // Only a `lost+found` in it: not empty for a home (that exception is a
+    // volume root's), so refused too, not taken over.
+    std::fs::remove_file(home.join(".bashrc")).unwrap();
+    std::fs::create_dir(home.join("lost+found")).unwrap();
+    let err = prepare::prepare(&l, &o, me()).unwrap_err();
+    assert!(err.message.contains("is not empty"), "{err}");
+    assert!(home.join("lost+found").is_dir());
+}
+
+/// Release item 57 (#495 review): the tool account's own home, but
+/// writable by its group or others (as a setgid workspace and umask 002
+/// could make it), stops the start with `insecure_mode` and the move-aside
+/// remedy; it is never chmod-ed, and what is in it is not touched. Only
+/// group or other *write* counts: 0750 passes.
+#[test]
+fn prepare_refuses_a_tool_home_open_to_others() {
+    for open in [0o770, 0o707, 0o2775] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let l = layout(&root, false, false);
+        let home = l.home.join("workspace/.home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".npmrc"), b"registry=x").unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(open)).unwrap();
+        let err = prepare::prepare(&l, &owners(), me()).unwrap_err();
+        assert!(
+            err.message
+                .contains(andromeda_executor::TOOL_HOME_INSECURE_MODE),
+            "{open:o}: {err}"
+        );
+        assert!(err.fix.contains("move it aside"), "{err}");
+        assert_only_warns(&err.fix, "Do not chmod it");
+        assert!(err.fix.contains(RESTART), "{err}");
+        assert_eq!(mode(&home), open, "never chmod-ed");
+        assert_eq!(std::fs::read(home.join(".npmrc")).unwrap(), b"registry=x");
+    }
+    // Empty and the tool account's, but open: refused all the same (#495
+    // re-review). Only another account's empty home is taken over; the
+    // tool's own is never chmod-ed, empty or not.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = layout(&root, false, false);
+    let home = l.home.join("workspace/.home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let err = prepare::prepare(&l, &owners(), me()).unwrap_err();
+    assert!(
+        err.message
+            .contains(andromeda_executor::TOOL_HOME_INSECURE_MODE),
+        "{err}"
+    );
+    assert_eq!(mode(&home), 0o770, "never chmod-ed");
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = layout(&root, false, false);
+    let home = l.home.join("workspace/.home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o750)).unwrap();
+    prepare::prepare(&l, &owners(), me()).unwrap();
+    assert_eq!(mode(&home), 0o750);
+}
+
+/// `andromeda doctor`'s words for starting again (#494): the container's
+/// restart (in a VM, andromeda-prepare.service), never andromedad's alone.
+const RESTART: &str =
+    "restart the container (in a VM, `systemctl restart andromeda-prepare.service`, or reboot)";
+const ALONE: &str = "restarting andromedad alone does not";
+
+/// `fix` mentions chown or chmod only in its `warning` ("Do not chown it"):
+/// it never tells the operator to change the home's owner or mode.
+fn assert_only_warns(fix: &str, warning: &str) {
+    assert!(fix.contains(warning), "{fix}");
+    let rest = fix.replace(warning, "");
+    assert!(!rest.contains("chown") && !rest.contains("chmod"), "{fix}");
+}

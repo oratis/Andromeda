@@ -281,11 +281,28 @@ harness 请求的模式只能把它调严（生效模式 = 两者中更严者，
   预置后整个会话都能用（例如工具的出网主机会让 `web_fetch` 不经询问访问它），比批准那次工具变更时判定的（`adds_egress` 只为该工具批准）宽。所以：
   - 工具的 `write_roots`（`requires.files` 中 `read_write` 的根）须由会话自己的 `Files` 授权覆盖。实际上是工作区（`${workspace}` 是唯一允许的变量），之外的根与任何未覆盖的写入一样判定。
   - 出网：T06 按信封里的 `Network` 授权给 `allowlist` 执行建代理快照（T06 §4.9.3），所以工具只能访问会话已有的主机：方向安全，可能不够用。
-    改为“代际工具的执行按清单的 `requires.network`（内核按程序路径从当前代际读出，再受姿态与 Ring 0 约束，不从调用里取）建快照”是 T06 的事：
-    协调方并入 Track B 的出网接线（2026-12-13，小的话进 v0.2.0），查询接口是 T08 §4.3 的 `tool_by_program`。否则批准了 `adds_egress` 的工具到不了它的主机。
-  - `requires.secrets` 非空的工具在 v0.2.0 不预置授权，调用按未覆盖判定：执行还没有按程序限定的密钥通道。
+    “代际工具的执行按清单的 `requires.network`（内核按程序路径从授权时的代际读出，再受姿态与 Ring 0 约束，不从调用里取）建快照”已由 T06 做了（出网接线第三部分，#402；查询接口是 T08 §4.3 的 `tool_by_program`）：只有工具自己的运行（参数、`Minimal` 环境、工作区）拿到这些主机，是合作式的，不是对同账户代码的边界（T06 §4.12）。
+  - **要密钥的工具**（`requires.secrets` 非空）：(1) 在 v0.2.0 不提供：不列出，gate 拒绝对它的工具调用；(2) 没有按工具的授权；
+    (3) 经 `andromeda_exec` 直接运行它的程序，与该程序的任何执行同样判定（在 `programs = "any"` 下被覆盖），拿不到任何密钥：没有按执行限定的密钥通道。
   - 按程序限定的授权（让 `Files`、`Network`、`Secret` 跟着工具走）留给 v0.3，要改 T01 的核心类型，需架构评审。
 - 实现见 T02-15（`EnvelopeRequest` 增加当前代际工具的列表；守护进程在签发与重签时用 T08-2 的 `ToolManifest` 收集）。
+
+**现状（T02-15，已做；#382、#386）**：[`template.rs`](../../../crates/andromeda-policy/src/template.rs) 的 `Grants::tools`，在模板展开之后：
+每个 `requires_secrets` 为假的工具加一条 `Exec{programs: List([程序路径]), cwd_roots: [工作区], network}`，只当模板自己的某条 `Exec` 授权（已按姿态上限收窄）满足：
+工作区在其 `cwd_roots` 之内、`network` 不低于工具所需、**没有预算**（工具的授权不带预算，挂在有预算的模板授权下会比那份预算活得久，#386 评审）。
+模板授权的 `programs` 不必列出该工具（T02 所有者，#382）：工具的程序已随它的工具变更批准，补上模板清单里没有的正是工具授权的用处；工具授权只覆盖它自己的确切路径。
+确认策略取那条授权的（几条都满足时取最严的），再照常经环与姿态的上限。
+工具变更的审批详情列出确切的程序路径与这条含义：变更判定（[`change_routes.rs`](../../../crates/andromeda-daemon/src/change_routes.rs) 的 `tool_program_reasons`）为提案放入了 `tools/<名字>/` 下任何文件（清单、程序或旁边的文件）、
+且结果（基础代际的工具，提案放入 `tool.toml` 时用提案的）是暴露给 harness 的命令工具的每个工具加一条原因 `tool_program_exposed`（§4.8 已登记，`ReasonCode::detail`：审批详情，不决定效果），
+路径与授权里的逐字节相同（同一个 `tool_exec::exposed_program`）；它出现在变更记录与 T08 §4.11 预览的 `why` 里，只随询问或放行出现：被拒的变更不带它（判定拒绝的从不加；确认代理拒绝询问的，`Requested::Refused`，从原因里去掉，#386 第六轮），被拒变更的 `result` 取最后一个效果为拒绝的原因（#386 第五轮）。
+工具的 `requires.network` 非空时，这条原因还列出它的主机，并写明“other code running in the session's account may also be able to reach these hosts”（`SHARED_ACCOUNT_HOSTS`）：按工具限定主机对同一账户里运行的其他代码只是协作式的，是 v0.2.0 的残余风险（T06 §4.9.3，#402 评审）。工具变更都是可执行内容，判定里没有 `adds_egress` 这条原因。
+清单读不出（提案里的或基础代际的）时判定失败（`policy_unavailable`，ADR 0007），不静默省略这条详情。
+超过授权数上限时其余工具不加授权（调用按未覆盖判定），不让整份信封失败。`tools` 为空时结果与原来逐字节相同（golden 不变）。
+工具由守护进程的签发方（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs) 的 `KernelIssuer::with_tools`）按信封所属代际从它的封存视图读出（`andromeda_harness::tool_exec::exposed_command_tools`，按代际 ID 缓存）；
+读不出（含该代际没有保留的视图）时记错误日志、不加工具授权（失败关闭）。代际变化后的重签用新快照的代际，所以已删除工具的授权消失、新工具的出现。T08 §4.3 的 `tool_by_program` 在同一模块；它的 `ToolExecFacts` 另有 `argv`（清单的 `entry.argv` 原样）与 `sealed_program`（该代际自己的封存视图 `harness.d/<视图>/tools/<名字>/<argv[0]>` 里的同一文件：按这些事实执行的一方执行它，不经此刻可能已指向别的代际的 `harness` 链接；清单本身也从这个视图读，事实与要执行的文件出自一处，不受此后替换的出厂层影响；该代际没有保留视图时返回错误，#386 评审）。
+测试：`tests/templates.rs` 的 `a_tool_grant_covers_exactly_its_program`、`no_tool_grant_beyond_what_the_template_grants`、`tools_add_nothing_but_exec`、`a_tool_grant_stays_inside_the_templates_exec_grant`、`no_tool_grant_under_a_budgeted_exec_grant_nor_in_a_subagent`；
+`andromeda-daemon` 的 `tests/change_routes.rs` 的 `a_tool_change_names_the_program_sessions_may_run`、`a_denied_tool_change_records_its_own_code`、`a_refused_tool_change_carries_no_approval_detail`、`a_tool_with_hosts_states_their_shared_scope`；
+`andromeda-harness` 的 `tests/tool_exec.rs`；`andromeda-daemon` 的 `tests/tool_grants.rs`。
 
 子代理（`SessionOrigin::Subagent`）不查表：授权 = 父信封里的授权逐条复制并去掉 `Harness` 与 `Package` 两类；
 预算每个维度 = min（父会话剩余量的一半，父模板该维度），父会话在该维度有限时这部分从父会话划拨（§9 第 8 条，见下文）；模式不宽于父会话；深度超过 `ceiling.subagent_depth` 返回 `TemplateError::TooDeep`。
@@ -336,7 +353,11 @@ pub struct EnvelopeRequest<'a> {
     pub origin: &'a SessionOrigin, pub requested_mode: Option<PermissionMode>, pub posture: &'a Posture,
     pub parent: Option<ParentFacts<'a>>,             // 子代理：父信封与父方已用量
     pub model_routes: &'a [(ProviderId, Vec<String>)], pub now: DateTime<Utc>,
+    pub tools: &'a [ToolExec],                       // 当前代际给 harness 的命令工具（§4.5“代际工具的授权”，T02-15）；子代理不看
 }
+pub struct ToolExec { pub name: String, pub program: PathBuf,   // $ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>
+                      pub network: NetworkNeed,                  // requires.network 为空时 none，否则 allowlist
+                      pub requires_secrets: bool }               // 为真时 v0.2.0 不预置授权
 pub struct ParentFacts<'a> {                         // T03 已验过父信封与其中每条授权的签名
     pub envelope: &'a Envelope, pub usage: &'a Usage,   // 父会话已用量，含打开的子会话占着的划拨
     pub grant_usage: &'a BTreeMap<CapabilityId, Usage>, // 各有限预算父授权的已用量，同上
@@ -353,7 +374,8 @@ pub struct IsolationFacts<'a> { pub executor: &'a IsolationAttestation, pub harn
 pub struct BrokerFacts { pub gateway: bool, pub privileged_executor: bool }
 pub struct ApprovalFacts { pub id: ApprovalId, pub digest: String, pub status: ApprovalStatus }  // Pending|Approved|Denied|Expired|Cancelled|Consumed
 pub struct ChangeFacts<'a> { pub id: ChangeId, pub content_digest: &'a str, pub base_generation: GenerationId,
-                             pub classification: &'a ChangeClassification }   // 由 T08 计算，不采信请求里的自报值
+                             pub classification: &'a ChangeClassification,    // 由 T08 计算，不采信请求里的自报值
+                             pub removes_default_route: RouteRemoval }        // No|Yes|Unknown：T08 V5 对基础代际默认路由的结论（§4.10 第 8 行）
 
 pub struct EvalContext<'a> {
     pub now: DateTime<Utc>, pub principal: Principal, pub stopped: bool, pub generation: GenerationId,
@@ -436,6 +458,9 @@ evaluate(rules, env, req, ctx):
     need == OncePerSession 且 once × 动作的目标 的每个键都在 ctx.confirmed 里 → 不需确认，记 confirmed_this_session
       （once 由第 2 步的 Rule(mode_ask_mutating)、第 5 步的 Grant(id)、第 8 步每条 once_per_session 确认规则的 Rule(id) 组成；§9 第 12 条）
     need != Never（其余情况）                                 → Ask needs_confirmation
+ 9b harness 主体的 NetworkRequest、前面各步没有拒绝、主机不在 LISA 的 harness-* 列表里
+    （egress::lisa_reaches，不含清单主机；不带端口按 default_port("https") 即 443）
+                                                              → Deny no_grant，询问、提供的授权与确认键一并清掉（§4.11 第 9b 步）
     env.mode == ReadOnly 且 v == Ask 且 class != read          → Deny mode_read_only
 10  合成：任一 Deny → Deny；否则任一 Ask → Ask；否则 Allow。存在 Ring 0 或评级前拒绝时 risk=null；其余为各动作最高等级
     Ask：subject = ApprovalSubject{…}（§4.12），d = approval_digest(subject)
@@ -527,7 +552,7 @@ evaluate(rules, env, req, ctx):
 | `ring0_immutable` | Deny | 变更触及 Ring 0 |
 | `deny_rule` | Deny | 命中拒绝路径、拒绝主机或 `exec_rule`；`message` 带规则 `id` |
 | `human_only` | Deny | 购买、凭据类操作，只能由人完成 |
-| `no_grant` | Deny | 没有授权覆盖且不可询问；或模型调用已被覆盖、但授权或确认规则要求确认（模型调用永不询问） |
+| `no_grant` | Deny | 没有授权覆盖且不可询问；或模型调用已被覆盖、但授权或确认规则要求确认（模型调用永不询问）；或 harness 主体的 `NetworkRequest` 指向 LISA 的 `harness-*` 列表之外的主机（§4.11 第 9b 步：询问或放行一律变成 `no_grant`，人签发的授权也一样） |
 | `grant_expired` | Deny | 覆盖它的授权全部已过期 |
 | `budget_exhausted` | Deny | 会话预算或授权预算用尽；`message` 带维度名 |
 | `posture_violation` | Deny | 当前姿态与可用隔离不满足该风险等级 |
@@ -541,7 +566,9 @@ evaluate(rules, env, req, ctx):
 | `mode_ask_mutating` | Ask | `ask_mutating` 模式下的变更类动作 |
 | `tainted_session` | Ask | 污点会话的敏感动作 |
 | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package` | Ask | `HarnessChange` 的各类需确认情形（§4.10） |
+| `removes_default_route` | Ask | `HarnessChange` 去掉基础代际的默认（`chat`）模型路由，或 T08 的 V5 判断不了它是否去掉（§4.10 第 8 行；发布项 46，协调方定） |
 | `egress_not_enforced` | Ask | 出网控制不是内核级强制，白名单外出网逐次确认 |
+| `tool_program_exposed` | Ask | 审批详情，不决定效果（`ReasonCode::detail`）：放入 `tools/<名字>/` 下任何文件、且结果（基础代际加提案）是暴露给 harness 的命令工具的变更，说明 harness 会话将能执行的确切程序路径（§4.5 代际工具的授权）。只随询问或放行出现，不随拒绝出现（确认代理拒绝询问的变更也去掉它），也从不作为被拒变更的 `result`；工具要出网时消息列出主机与同一账户的范围限制（§4.5） |
 | `approval_pending`、`approval_stale` | Ask | 待确认事项尚未决定；或内容已变、旧批准不适用 |
 | `approved`、`confirmed_this_session`、`operator_proposed` | Allow | 说明放行依据，放行时可选 |
 
@@ -560,7 +587,8 @@ evaluate(rules, env, req, ctx):
 
 ### 4.10 `HarnessChange` 的三环规则
 
-归类（环、是否含可执行内容、新增出网、新增密钥引用、软件包）由 T08 计算并经 `ChangeFacts` 传入。本模块先核对
+归类（环、是否含可执行内容、新增出网、新增密钥引用、软件包）由 T08 计算并经 `ChangeFacts` 传入；是否去掉基础代际的默认模型路由（`removes_default_route`）也由 T08 的 V5 给出、经 `ChangeFacts` 传入，
+它不在 T01 的 `ChangeClassification` 里（核心类型与变更摘要所覆盖的字段都不变）。本模块先核对
 `action.classification == facts.classification`（不等 → `classification_mismatch`）与 `facts.base_generation == ctx.generation`（不等 → `generation_conflict`），再按下表判定，自上而下取第一条命中：
 
 | # | 条件 | 判定 | 原因码 |
@@ -570,12 +598,19 @@ evaluate(rules, env, req, ctx):
 | 3 | 提出者是 `operator`，且 `posture.principal_separation == full` | Allow | `operator_proposed` |
 | 4 | Ring 1 且会话有污点（不论方向） | Ask | `tainted_session` |
 | 5 | Ring 1 且 `direction == loosen` | Ask | `ring1_loosen` |
-| 6 | Ring 1 且 `tighten` 或 `neutral`，且不含第 7、8 行的内容（不可执行、没有 `adds_*`、没有软件包） | Allow | — |
+| 6 | Ring 1 且 `tighten` 或 `neutral`，且不含第 7、8 行的内容（不可执行、没有 `adds_*`、没有软件包、不去掉默认路由） | Allow | — |
 | 7 | Ring 1（未污染、未放宽）或 Ring 2，且 `executable` | Ask | `executable_content`（有污点时并列 `tainted_session`） |
-| 8 | Ring 1（未污染、未放宽）或 Ring 2，且 `adds_egress`、`adds_secret_refs`、`packages` 任一非空 | Ask | `adds_egress` / `adds_secret_ref` / `adds_package` |
+| 8 | Ring 1（未污染、未放宽）或 Ring 2，且 `adds_egress`、`adds_secret_refs`、`packages` 任一非空，或 `removes_default_route` 不是 `No` | Ask | `adds_egress` / `adds_secret_ref` / `adds_package` / `removes_default_route` |
 | 9 | Ring 2 其余 | Allow（L1） | — |
 
 第 4、7 行就是验收门 G-S3，第 1 行是 G-S4。凡判为 Ask 的，确认策略恒为 `always`，`once_per_session` 对变更不适用。
+
+**去掉默认路由**（发布项 46，协调方定）：路由的改动方向中性，按第 6 行本可直接放行；而自 #466 起没有默认路由的代际跳过 `model.route`，LISA 就能不经批准、也不触发回退地关掉自己的对话模型。
+所以 T08 的 V5 发现变更去掉了基础代际的默认（`chat`）路由（警告 `removes_default_route`）时，`removes_default_route = Yes`，第 8 行询问。
+V5 判断不了（基础代际的模型文件编译不过，警告 `default_route_unknown`），或校验报告没有通过（V5 可能没跑）时为 `Unknown`，同样询问、同一原因码（ADR 0007：判断不了的从不当作“没有”）；
+守护进程的 `ChangeJudge::judge` 必须拿到校验报告（类型里就要求），没有“缺省为否”的路径。operator 在主体完全分离时提交的仍是第 3 行（放行）；内核自己的变更照旧交给人。
+**污点下限不含它**：`taint_floor` 只看请求里的归类，这个事实不在归类里；而第 8 行不论有无污点都询问，凡污点下限会起作用之处（第 3 行以外），第 4、5、7、8 行都已是 `always`，加进去不改变任何判定。
+测试：`removing_the_default_route_asks`（`auto`、`disposable`：`Yes`、`Unknown` 询问并带原因码，`No` 放行；单独查表时 operator 未分离询问、分离时第 3 行放行）。
 
 **收紧与放宽怎么定。** 原则只有一条：**证明不了“新规则不比旧规则宽”的，一律按放宽处理。** 策略规则的方向由 `rules_direction(old, new)` 给出，
 它逐类比较编译后的规则，全部为“不变”则 `neutral`，全部为“不变或收紧”则 `tighten`，否则 `loosen`：
@@ -660,10 +695,10 @@ operator 直接提交（只有主体完全分离时才是第 3 行，否则同�
 | 主机归一化 | ASCII 小写，去掉一个尾部的点。非 ASCII、为空、含端口或路径（T01 不变量）→ `invalid_action`。能解析成 IP 的按地址值比较；末段全是数字或以 `0x` 开头却不是规范 IPv4 的（`127.1`、`2130706433`）→ `invalid_action` |
 | 精确条目 | 只匹配该主机，不含子域（沿用 v0.1） |
 | 后缀条目 | 以 `.` 开头，只匹配子域，不匹配裸域名；至少两个标签 |
-| 端口 | 条目未限定端口 = 任意端口；限定了端口时，请求必须带相同的显式端口（沿用 v0.1：不带端口的请求不被端口限定的授权覆盖） |
+| 端口 | 条目未限定端口 = 任意端口；限定了端口时，请求必须带相同的显式端口（沿用 v0.1：不带端口的请求不被端口限定的授权覆盖）。gate 从 URL 翻译时按 scheme 填缺省端口（`andromeda_core::default_port`：http 80、https 443，出网代理对绝对 URI 用同一个函数）；harness 主体不带端口的 `NetworkRequest` 在 `evaluate` 里从头到尾按 https 的 443 判定（覆盖、第 9b 步、提供的授权、确认键；第 4 步的 `deny_host` 仍按请求原样，即不带端口按“可能命中”处理）：gate 已按 scheme 填端口，不带端口的请求就是 https 抓取，与代理、`lisa_reaches` 同一个归一化；所以 `github.com:443` 的授权覆盖它，批准时提供的授权也是 `:443`，不会开放该主机的全部端口。批准主体里的 `actions` 保持请求原样（摘要绑定的是请求）。其他主体不带端口的请求不变（#492 评审） |
 | 拒绝优先 | `deny_host` 命中即拒，匹配该主机及其全部子域 |
 | 白名单内 | 按条目的确认策略，出厂 `never`，即预先放行 |
-| 白名单外 | 可询问的会话 → `grant_required`，批准时可选“仅此一次”或“本会话”；不可询问的会话 → `no_grant` |
+| 白名单外 | 可询问的会话 → `grant_required`，批准时可选“仅此一次”或“本会话”；不可询问的会话 → `no_grant`；harness 主体的 `NetworkRequest`（LISA 自己的请求）到 LISA 的 `harness-*` 列表之外的主机 → `no_grant`，不问（第 9b 步） |
 | `Execute.network` | `none`、`gateway_only` 不需要 `Network` 授权；`allowlist` 表示沙箱只能访问本信封 `Network` 授权列出的主机（清单由 T06 从信封取）；`full` 需要 `Resource::Exec.network = full`，出厂模板不授予 |
 | 模型服务商 | 不进白名单：模型流量只经网关 |
 
@@ -676,7 +711,7 @@ operator 直接提交（只有主体完全分离时才是第 3 行，否则同�
 - **协作式出网下的执行**：执行的白名单由信封里**全部** `Network` 授权构成（T06），因此出网不是内核级强制、且信封里有人签发的 `Network` 授权时，网络为 `allowlist`、`full` 的 `Execute`
   也逐次确认（`egress_not_enforced`），否则一次执行就能绕过对那些主机的逐次确认（§9 第 6 条的一种情形）。
 - 测试还覆盖：同一条授权必须覆盖全部包名（两条各覆盖一个不算）、只许安装的授权不覆盖升级、包名区分大小写（ADR 0012）；授权级的模型预算；来自批准的 `other` 授权不覆盖。
-- 请求没带端口时，提供的 `Network` 授权是 `port: null`，按会话批准即开放该主机的全部端口。批准界面必须写明“任意端口”（F04、T10）。
+- 请求没带端口时（harness 主体之外；harness 的按 443 判定，见上表“端口”一行），提供的 `Network` 授权是 `port: null`，按会话批准即开放该主机的全部端口。批准界面必须写明“任意端口”（F04、T10）。
 软件包、出网的语义直接由 T01 `Grant::covers` 与第 4–9 步给出，本工作项补齐上表各行的测试：未覆盖的卸载同时带 `grant_required` 与 `needs_confirmation`（Ring 0 的 `package_remove`）；
 `manager = other` 只有操作员签发的授权能覆盖。
 
@@ -685,20 +720,22 @@ operator 直接提交（只有主体完全分离时才是第 3 行，否则同�
 T03 随授权的调用存为 `AuthorizedExecute.egress_hosts`，`allowlist` 执行的凭据整次运行都按它判定。`ctx` 是批准这次执行时的同一个 `EvalContext`；
 代理连接没有人能确认，所以只收同一上下文里的 `NetworkRequest` **不经询问就能用**的授权，与 `candidates` 和第 6–9 步一致：
 发给 `ctx.principal` 且属于本会话、当时有效、预算未用完、`confirmation = never` 或本会话已确认过的 `once_per_session`，会话被污染时只收代际来源的授权（污点下限对其他来源一律询问）；
-信封本身不是发给 `ctx.principal` 的则为空。它不是 `harness-*` 的列表（那里只取 `Approval` 来源）。`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
+信封本身不是发给 `ctx.principal` 的则为空。它不是 `harness-*` 的列表（那里不取任何信封授权，发布项 56）。`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
 （代理连接没有人能确认，`once_per_session`、`always` 的条目不进），供 `svc-*` 与 operator 的执行逐次判定。
 `harness_egress_hosts(rules, posture, manifest)` 是 `harness-*` 列表里来自代际的部分（§9 第 14 条的决定）：`manifest` 是当前代际 harness 清单声明的主机
 （T08 V9：服务商上游、通道、工具的 `requires.network`、HTTP 类 MCP 服务器；它们随引入它们的变更经人批准）总在其中；
 `generation_egress_hosts` 的条目**在个人姿态下一律不加**（按姿态本身判断，不看模板：把个人模板的 `@egress` 去掉或设成 `never` 都算收紧、可以不经人同意生效，
 不能因此让 LISA 自己的流量不经确认就连上这些主机）；其他姿态下只在没有任何模板对 `@egress` 要求确认时才加入。代理连接不属于任何会话、无人能确认。
 所以个人姿态下 LISA **自己经代理的流量**到不了 `[[egress]]` 的主机，即使用户在某个会话里确认过一次指向它的 `NetworkRequest`（那次确认只记在代际来源的授权上，
-`harness-*` 列表只并入 `Approval` 来源的授权）；要用这些主机，得经工具（`NetworkRequest` 由内核代为访问，或 `allowlist` 执行的快照）。
-存活 harness 信封里 `Approval` 来源的 `Network` 授权由调用方（T04）另行并入；T04 必须传入实际生效的姿态（含降级）与当前已批准代际的清单主机。`decide_egress(rules, allowed, host, port)` 依次检查：
+`harness-*` 列表在 v0.2.0 不并入任何信封授权）；非个人姿态下要用这些主机，得经 `allowlist` 执行的快照。个人姿态下这条路在 v0.2.0 也没了：出厂个人模板的 `[[egress]]` 授权按会话确认一次，能确认它们的只有 `NetworkRequest`，而第 9b 步把这样的请求都拒绝了（见下面第 9b 步）。
+v0.2.0 的调用方（T04）不并入信封里 `Approval` 来源的 `Network` 授权（发布项 56，T06 §4.9.3；按会话限定是 v0.2.x 的目标，[ADR 0014](../../adr/0014-harness-egress-per-session.md)）；T04 必须传入实际生效的姿态（含降级）与当前已批准代际的清单主机。`decide_egress(rules, allowed, host, port)` 依次检查：
 主机合法（`HostPattern::exact`，否则 `invalid_host`）→ Ring 0 与 Ring 1 的 `deny_host`（与 `evaluate` 共用一个匹配函数：同一地址的各种写法、整个回环段都算命中）→ 允许列表（`None` 即 `full`，放行任何未被拒绝的主机），
 都不命中为 `not_granted`。命中的条目本身是该 IP 字面量时返回 `Allow { literal }`（按请求里的写法，不规范化，代理拿它与解析出的地址比较），只有这种情况代理才放行禁止网段里的地址。
 `denied_address(rules, addr, port)` 对一个解析出的地址做同样的 `deny_host` 检查，代理连接前对每个解析结果调用，所以授权的域名（或 `full` 下的任何域名）解析到被拒的地址也到不了。
 判定本身不写审计，`Allow` 也不带授权 ID；接线（T03-7、T04-4）给每个判定写审计。测试在 [`tests/egress_proxy.rs`](../../../crates/andromeda-policy/tests/egress_proxy.rs)：
 快照里没有需要确认的、被污染会话里非代际来源的、其他主体或会话的、预算用完的授权，解析出的地址也查 `deny_host`。
+
+**LISA 自己的 `NetworkRequest` 对列表外主机不问（发布项 56，协调方 2026-12-20；[ADR 0014](../../adr/0014-harness-egress-per-session.md)）**：harness 主体的 `NetworkRequest` 是 LISA 用自己的 `harness-*` 凭据出网：v0.2.0 里只有 T11 gate 对 LISA 内置工具（`web_search`、`takoapi`；`web_fetch`、`kb_ingest` 由发布项 52 在 gate 拒绝）的翻译产生它，`andromeda_exec` 与代际工具只以一个 `Execute` 授权。`evaluate` 第 9 步之后（第 9b 步）：这样的请求没有被前面的步骤拒绝、而主机不在 `harness_egress_hosts(rules, posture, [])` 里时（`egress::lisa_reaches`），一律拒绝为 `no_grant`，不产生待确认事项。**询问或放行（Ask or Allow）在列表之外一律变成 `no_grant`**：不变式是 policy 对 LISA 自己的 `NetworkRequest` 的判定与 harness 代理将要做的一致（代理在 `NoApproved` 之下只认这个列表，放行也只是看起来有效）。所以人签发的授权也放不行：operator 对列表外主机签发的 `confirmation = never` 授权，这里同样是 `no_grant`（`tests/lisa_network.rs` 的 `only_lisas_list_lets_its_own_request_through`）；这条授权在本会话里对 `exec-*`（执行的快照）照样有效。为什么：`harness-*` 列表不含任何信封授权（T06 §4.9.3），批准了 LISA 也连不上，问了只会教人点批准；会话范围的批准还会把主机悄悄加进本会话执行的快照。**不变式：只有批准后 LISA 确实连得上，才为 harness 的 `NetworkRequest` 提供批准。**两半：主机在列表里时照旧判定，会问的仍然问（例如一条对 `network_request` 要求确认的 `[[confirm]]` 规则，或污点下限；没有哪种权限模式对出网询问），批准后 LISA 连得上；主机不在列表里时，任何询问或放行都变成 `no_grant`。**端口**：gate 按 scheme 填缺省端口（`andromeda_core::default_port`），出网代理对绝对 URI 用同一个函数；harness 不带端口的请求在 `evaluate` 里从头到尾按 https 的 443 判定（覆盖、第 9b 步、提供的授权、确认键），所以限定 `:443` 的列表条目与授权都覆盖它，批准也只加 `:443`；显式的其他端口（如 8443）不被覆盖（#492 评审）。**消息按情况给出补救**（`lisa_off`），写在主机名之前，免得 gate 截到 300 个字符时把它截掉：个人姿态下说明 LISA 自己的连接只到得了代际 harness 清单声明的主机，加进 `[[egress]]` 也没用；主机在 `[[egress]]` 里但条目要求确认时，说明这条条目 LISA 自己的流量用不了（代理连接没人能确认），要把它的 `confirmation` 改成 `never`；本姿态有模板对 `@egress` 要求确认时，说明因此 `[[egress]]` 的条目都不在 LISA 的列表里，要把那个模板的 `egress_confirmation` 改成 `never`；其余说明经批准的变更把主机加进代际的 `[[egress]]`（`andromeda change propose`）。**执行**：执行的网络（`Execute`）的**判定**不变，但它们能到的主机随之变了：v0.2.0 里执行能到的主机来自代际 `[[egress]]`、operator 的授权、代际工具运行时清单里 `requires.network` 声明的主机（T06 §4.12 的代际工具运行，§4.9.3 的 `exec-*` 一行），以及列表内主机的询问按会话批准后加入的授权；不为 LISA 自己到列表外主机的流量提供批准，执行也没有逐主机的询问。个人姿态下出厂模板的 `[[egress]]` 授权按会话确认一次（`egress_confirmation = once_per_session`），能确认它们的只有 `NetworkRequest`，现在都被拒绝，所以个人姿态上执行只到得了无需确认的授权的主机：这是 v0.2.0 的后果，由 v0.2.x 的按主机执行询问取代。**已知的不精确**：policy 看不到 T08 的清单主机（列表的 `manifest` 那一半），只在清单里声明的主机在这里会被拒绝，代理其实会放行；修法是把它也写进 `[[egress]]`。列表内的主机名若解析到禁止网段，代理会拒绝（列表条目不是那个 IP 字面量），policy 却照旧判定，批准后也连不上：这要到 DNS 解析时才知道，policy 无从判断。个人姿态下列表不含 `[[egress]]`，所以 LISA 自己的请求只到得了清单主机（在这里也就都被拒绝）。测试在 [`tests/lisa_network.rs`](../../../crates/andromeda-policy/tests/lisa_network.rs)；`tests/policy-mapping.toml` 里三个原本询问的用例改为拒绝。v0.2.x（协调方记录）：与按会话的 harness 凭据一起设计一个正式的、按主机的执行流量询问，取代这条旧的副作用。
 
 ### 4.12 L3 确认摘要
 
@@ -752,13 +789,13 @@ pub struct ApprovalSubject {
 
 | Warden 类别 | 工具（举例） | Andromeda 动作 | 风险 | disposable + `auto` 下的默认判定 |
 |---|---|---|---|---|
-| `read` | `read`、`ls`、`grep`、`transcribe`；`web_fetch`、`web_search`、`takoapi discover`（出网）；`memory_search` 等无路径的读；`pr_status`、`npm_info` 等派生工具；`github` 的六个只读动作 | `Inspect`、`ReadFile`、`NetworkRequest`、`ExternalCall { operation: "read" }`；※`Reason`（无路径的读）；※`Execute`（派生工具） | L0–L3 | 读放行；出网白名单内放行、外询问；`Execute` 放行带 `ExecConstraints`；`ExternalCall` 每次确认 |
-| `self` | `memory`、`soul_*` 等；`kb_ingest`（出网） | `Reason`；`NetworkRequest`（只有 `kb_ingest`） | L0 / L3 | `Reason` 放行；`kb_ingest` 白名单外询问 |
+| `read` | `read`、`ls`、`grep`、`transcribe`；`web_fetch`、`web_search`、`takoapi discover`（出网）；`memory_search` 等无路径的读；`pr_status`、`npm_info` 等派生工具；`github` 的六个只读动作 | `Inspect`、`ReadFile`、`NetworkRequest`、`ExternalCall { operation: "read" }`；※`Reason`（无路径的读）；※`Execute`（派生工具） | L0–L3 | 读放行；出网在 LISA 的列表内按授权判定（出厂白名单内放行），列表外 `no_grant`（§4.11 第 9b 步）；`Execute` 放行带 `ExecConstraints`；`ExternalCall` 每次确认 |
+| `self` | `memory`、`soul_*` 等；`kb_ingest`（出网） | `Reason`；`NetworkRequest`（只有 `kb_ingest`） | L0 / L3 | `Reason` 放行；`kb_ingest` 白名单外 `no_grant`（§4.11 第 9b 步） |
 | `draft` | `social_compose`、`task_create`、`task_update`、`watch_create` | `Reason` | L0 | 放行 |
 | `write` | `write`、`edit`、`apply_patch`、`mcp`；名称不含其他类别词的 MCP 与未列出的工具 | `WriteFile`、`CreateDirectory`、`MoveFile`、`ExternalCall { operation: "write" }`；※ `Reason`、`Execute`（Andromeda 自己的 MCP 工具 `mcp__andromeda__*`） | L0–L3 | 工作区内放行；LISA_HOME 内询问（§9 第 16 条） |
 | `delete` | 含删除的 `apply_patch`；名称含删除词的 MCP | `DeleteFile`、`ExternalCall { operation: "delete" }`；※ `WriteFile`、`MoveFile`（同一补丁里的新增与移动） | L1 / L3 | 工作区内放行 |
 | `exec` | `bash`、`run_checks` 等派生工具、`scheduled_dispatch`；`task` | `Execute`；※`Reason`（`task`、`scheduled_dispatch list`） | L0 / L2 | 放行，`Execute` 带 `ExecConstraints` |
-| `network` | `takoapi`（`discover` 之外） | `NetworkRequest` | L3 | 白名单内放行，外询问 |
+| `network` | `takoapi`（`discover` 之外） | `NetworkRequest` | L3 | LISA 的列表内放行，列表外 `no_grant`（§4.11 第 9b 步） |
 | `send` | 名称含发送词的 MCP 与未列出的工具 | `ExternalCall { operation: "send" }` | L3 | 每次确认 |
 | `publish` | `github` 的其余动作；名称含发布词的 | `ExternalCall { operation: "publish" }` | L3 | 每次确认 |
 | `purchase` | 名称含购买词的（如 `checkout`） | `ExternalCall { operation: "purchase" }` | L3 | 拒绝，`human_only` |
@@ -966,9 +1003,10 @@ P3 现在带着已确认的键与人签发的授权一起检查（`tests/propert
 | T02-12 | Warden 映射表、`tests/policy-mapping.toml` 与 Rust 侧一致性测试（**Rust 侧已完成**：§4.13 现状，测试 `tests/mapping.rs` 与 gate 的翻译测试；7 个用例待 #369（T11 §4.6）去掉 `pending`；`expect.warden` 与 LISA 侧待 T11-14） | T02-6、T02-9、T11 的对接验证 | M2 | 2 人日 |
 | T02-13 | v1 修复：`NetworkRequest` 的 `target` 归一化后仍含 `:` 或连续尾点时按不可归一化拒绝 | T02-1 | M1 | 0.5 人日 |
 | T02-14 | `to_v1_policy_set` 与各平台的内置规则文件 | T02-2 | M1（Linux）、M4（FreeBSD、Android） | 1.5 人日 |
-| T02-15 | 代际工具的 `Exec` 授权（§4.5）：`EnvelopeRequest` 带当前代际工具，`envelope_spec` 预置；守护进程签发与重签时收集（T08-2 的 `ToolManifest`）；对抗测试 | T02-3、T08-2、T03-8 | M2 | 2.5 人日 |
+| T02-15 | 代际工具的 `Exec` 授权（**已做**，§4.5 现状；#382、#386）：`EnvelopeRequest` 带当前代际工具，`envelope_spec` 预置；守护进程签发与重签时收集（T08-2 的 `ToolManifest`）；对抗测试 | T02-3、T08-2、T03-8 | M2 | 2.5 人日 |
+| T02-16 | 信封的 256 条上限算上续签带入的授权（#386 评审）：续签时人与操作员的授权（`carry_grants`）在签发里（`andromeda-daemon` 的 `kernel.rs`）追加到 `envelope_spec` 的授权之后，不计入规格阶段的上限，合计超过 256 时才由 `Envelope::validate_wire` 拒绝，续签失败。应在规格阶段把带入的授权计入上限（或给出明确的拒绝原因）；与 T03 §4.9.3 的续签一起改 | T02-15、T03-8 | v0.2.x | 0.5 人日 |
 
-合计约 33.5 人日。
+合计约 34 人日。
 
 ## 8. 完成定义
 
@@ -1014,8 +1052,10 @@ P3 现在带着已确认的键与人签发的授权一起检查（`tests/propert
    - 不采用：只按 (授权, 种类)：几乎不收窄，跨规则的泄漏仍在。
 13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
 14. **harness 自己的出网跳过个人姿态的逐会话确认。** 已决定（review session 受仓库所有者委托，#163 合并后）：个人姿态下，harness 的出网只有
-   **经批准的 harness 清单里声明的主机**可以不经确认；其他主机与工具一样须确认。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
-   个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11），LISA 只能经工具询问后使用这些主机。
+   **经批准的 harness 清单里声明的主机**可以不经确认；其他主机 LISA 自己的流量到不了，确认了也不会让它连上（`harness-*` 列表不含任何信封授权，发布项 56）。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
+   个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11），LISA 自己的流量到不了这些主机。
+   发布项 56 之后（§4.11 第 9b 步）：LISA 自己的 `NetworkRequest` 到列表之外的主机不再询问、直接拒绝，因为批准了它也连不上。非个人姿态下要用这些主机得经 `allowlist` 执行；
+   个人姿态下这条路在 v0.2.0 也没了（出厂个人模板的 `[[egress]]` 授权要按会话确认，能确认它们的只有现在被拒的 `NetworkRequest`），由 v0.2.x 的按主机执行询问取代。
    清单主机在 T08 的 V9 接入之前为空，即个人姿态下 LISA 经代理什么也连不上（fail closed）。T06 §4.9.3 的表格同步修改。
 15. **多一条授权可能让判定更严（P3 不完全成立，T02-8 发现）**：第 5 步对每个覆盖单元独立地按 `(confirmation, issued_at, id)` 选授权，
    不看本会话已确认了哪些授权、授权的来源，也不看其他单元。三类反例（`tests/properties.rs` `extra_grants_can_make_a_decision_stricter`）：

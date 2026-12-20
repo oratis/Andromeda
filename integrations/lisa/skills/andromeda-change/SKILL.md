@@ -59,9 +59,10 @@ reserved), `mcp.json`, `channels.json`, `heartbeat.json`, `plugins/…` (not
 
 - A skill is its `SKILL.md` and plain files. `tool.js` and `approved.json`
   (executable skills) are refused: make a tool instead.
-- In `mcp.json`, a stdio server's command must start with
-  `/usr/bin/andromeda mcp wrap --`, so the server runs through Andromeda's
-  executor like any other command.
+- A new MCP server, in `mcp.json` or in a plugin's `.mcp.json`, always
+  needs the user's approval. Tell the user plainly that in this version a
+  third-party server is not sandboxed: a local (stdio) server runs as your
+  own child process, with your privileges, network and environment.
 
 ## Manifest templates
 

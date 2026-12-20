@@ -18,7 +18,7 @@ use andromeda_daemon::start::LisaPreflight;
 use andromeda_daemon::supervisor::{BoxFut, RequestError};
 use andromeda_harness::change::WireOp;
 use andromeda_harness::store::GenerationStore;
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::Fixture;
 
 const PLUGIN: &str = concat!(
@@ -515,19 +515,34 @@ fn drift_golden(case: &str) -> Value {
     golden[case].clone()
 }
 
-/// The `drift` object with its timestamp checked and replaced by the
-/// golden's placeholder; no other value may be a string (no paths, skill
-/// names or digests: health is readable more widely than audit).
+/// The `drift` object with its timestamps checked and replaced by the
+/// golden's placeholder; no other value may be a string but the hold's
+/// code, one of `drift::adoption_held`'s (no paths, skill names or
+/// digests: health is readable more widely than audit).
 fn pinned(drift: &Value) -> Value {
+    use andromeda_daemon::drift::{CURRENT_UNVERIFIED, VERIFY_PENDING};
     let mut drift = drift.clone();
     for (key, value) in drift.as_object().unwrap() {
         assert!(
-            key == "since" || key == "checked_at" || !value.is_string(),
+            [
+                "since",
+                "checked_at",
+                "adoption_held",
+                "adoption_held_since"
+            ]
+            .contains(&key.as_str())
+                || !value.is_string(),
             "{key}: {value}"
         );
     }
+    assert!(
+        drift["adoption_held"].is_null()
+            || [VERIFY_PENDING, CURRENT_UNVERIFIED]
+                .contains(&drift["adoption_held"].as_str().unwrap()),
+        "{drift}"
+    );
     assert!(drift["interval_seconds"].is_u64(), "{drift}");
-    for key in ["since", "checked_at"] {
+    for key in ["since", "checked_at", "adoption_held_since"] {
         if let Some(time) = drift[key].as_str() {
             chrono::DateTime::parse_from_rfc3339(time).unwrap();
             drift[key] = Value::from("<rfc3339>");
@@ -744,8 +759,9 @@ async fn reverted_drift_becomes_a_change_awaiting_a_person() {
 
 /// T08 §4.12's pending cap: with the queue full, what a revert found is
 /// not proposed, which is logged and audited (`drift.reverted` with
-/// `proposed: false`); the scan is not held up, and the file is put back
-/// all the same.
+/// `proposed: false`, and the proposal's own `change.refused`: two
+/// records); the scan is not held up, and the file is put back all the
+/// same.
 #[tokio::test]
 async fn a_full_queue_never_holds_the_scan_and_is_audited() {
     use andromeda_daemon::changes::MAX_PENDING;
@@ -787,6 +803,22 @@ async fn a_full_queue_never_holds_the_scan_and_is_audited() {
         kernel.changes.service.list(None).len(),
         MAX_PENDING,
         "nothing added"
+    );
+    // Release item 53 (#484 review): the refused drift proposal is also a
+    // `change.refused`, the kernel's, counted as tainted (T02 §4.10).
+    let refused: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "change.refused")
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["principal"], "kernel");
+    assert_eq!(
+        refused[0]["data"],
+        json!({"proposer": "system", "session": null, "tainted": true,
+               "code": "limit_exceeded", "paths_count": 1, "ring": null,
+               "paths": ["lisa:heartbeat.json"]}),
+        "{refused:?}"
     );
     kernel.stop("test").await;
 }
@@ -929,6 +961,7 @@ fn failed_change(kernel: &Booted) -> GenerationId {
             name: "policy.load".into(),
             ok: false,
             ms: 3,
+            skipped: None,
         }],
     });
     store.update_meta(&lock, &meta).unwrap();
@@ -1016,6 +1049,7 @@ fn failed_generation(kernel: &Booted, source: andromeda_harness::store::Source) 
                 name: "lisa.health".into(),
                 ok: false,
                 ms: 3,
+                skipped: None,
             }],
         }),
         factory_conflicts: Vec::new(),
@@ -1105,6 +1139,27 @@ async fn a_pass_never_adopts_over_a_failed_change_and_records_the_hold_once() {
     assert_eq!(current(&s.kernel), failed);
     assert_eq!(held_records(&f).len(), 1, "{:?}", held_records(&f));
     assert_eq!(guard.escalation(), None, "a hold is not an escalation");
+    s.kernel.stop("test").await;
+}
+
+/// Release item 37: the hold shows in `GET /v2/health`'s `drift` (F06
+/// §3.2's shape, pinned): the code (`current_unverified` over a failed
+/// change in force) and since when, as the kernel's drift handling
+/// decided it; not an escalation.
+#[tokio::test]
+async fn a_hold_shows_in_health_as_its_code_and_since_when() {
+    let f = fixture!();
+    let s = setup(&f).await;
+    s.kernel.drift.before_lisa().await.unwrap();
+    let failed = failed_change(&s.kernel);
+    fs::create_dir_all(lisa(&s.kernel, "skills/notes")).unwrap();
+    fs::write(lisa(&s.kernel, "skills/notes/SKILL.md"), "# notes\n").unwrap();
+    s.kernel.drift.pass().await;
+    assert!(adopted(&f).is_empty(), "never adopted over {failed}");
+    let router = s.kernel.control_router();
+    let (status, body) = support::call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(pinned(&body["drift"]), drift_golden("held"), "{body}");
     s.kernel.stop("test").await;
 }
 
