@@ -177,6 +177,7 @@ fn exited(code: i32, stdout: &str, stderr: &str) -> RunOutcome {
             reason: ExitReason::Exited,
             exit_code: Some(code),
             error: None,
+            signal: None,
         })
     }
 }
@@ -806,6 +807,7 @@ fn execution_endings_map_to_failures() {
         reason,
         exit_code: code,
         error: None,
+        signal: None,
     };
     assert!(classify(&exec(ExitReason::Exited, Some(0))).is_ok());
     for (status, reason) in [
@@ -837,6 +839,7 @@ fn execution_endings_map_to_failures() {
                     step: None,
                     message: String::new(),
                 }),
+                signal: None,
             },
             FailureReason::Failed,
         ),
@@ -1021,6 +1024,7 @@ async fn an_undo_after_a_failed_apply_removes_what_went_in_before_it() {
                 reason: ExitReason::Timeout,
                 exit_code: None,
                 error: None,
+                signal: None,
             }))
         }
         _ => None,

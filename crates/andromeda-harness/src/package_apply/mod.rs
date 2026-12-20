@@ -272,6 +272,9 @@ pub enum RunStatus {
     Exec {
         reason: ExitReason,
         exit_code: Option<i32>,
+        /// The signal that ended it (`SIGKILL`, …), when one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<String>,
         error: Option<ExitError>,
     },
     /// The stream ended without its last line.
@@ -398,6 +401,7 @@ pub fn classify(status: &RunStatus) -> Result<(), RunFailure> {
             reason,
             exit_code,
             error,
+            signal: _,
         } => match reason {
             ExitReason::Exited if *exit_code == Some(0) && error.is_none() => Ok(()),
             // `OutputLimit` ends only a terminal's session, and package
@@ -751,31 +755,69 @@ impl PackagePlan {
     }
 }
 
-/// The longest end of a query's output [`why`] keeps.
-const WHY_BYTES: usize = 240;
+/// The most characters, as shown, [`why`] keeps of each output and of an
+/// error message.
+const WHY_CHARS: usize = 160;
 
-/// The longest error message [`failed`] keeps.
-const ERROR_BYTES: usize = 160;
+/// One character as [`why`] shows it, as item 53's refused paths do
+/// (`andromeda-daemon`'s `changes.rs`, `listed_char`): a backslash doubled;
+/// a control character escaped (`\n`, `\u{1b}`); a bidi embedding,
+/// override or isolate, or a line or paragraph separator, as `\u{…}`.
+fn shown_char(c: char) -> String {
+    match c {
+        '\\' => "\\\\".to_owned(),
+        c if c.is_control() => c.escape_default().collect(),
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' => {
+            c.escape_unicode().collect()
+        }
+        c => c.to_string(),
+    }
+}
+
+/// `text` on one line: its lines trimmed and joined with " / ", each
+/// character as [`shown_char`] shows it. The cap counts what is shown, so
+/// it holds after the joining and the escaping, and a cut falls between
+/// escapes, never inside one or inside a character.
+fn one_line(text: &str, cap: usize, keep_end: bool) -> String {
+    let joined = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let units: Vec<String> = joined.chars().map(shown_char).collect();
+    if units.iter().map(|u| u.chars().count()).sum::<usize>() <= cap {
+        return units.concat();
+    }
+    let mut kept = Vec::new();
+    let mut used = 1; // the "…"
+    let ordered: Box<dyn Iterator<Item = &String>> = if keep_end {
+        Box::new(units.iter().rev())
+    } else {
+        Box::new(units.iter())
+    };
+    for unit in ordered {
+        let n = unit.chars().count();
+        if used + n > cap {
+            break;
+        }
+        used += n;
+        kept.push(unit.as_str());
+    }
+    if keep_end {
+        kept.reverse();
+        format!("…{}", kept.concat())
+    } else {
+        format!("{}…", kept.concat())
+    }
+}
 
 /// An executor error as `code (step: message)`: the step (`chdir`,
 /// `landlock`, …) and message are what tells one failed spawn from another
-/// (release item 57's `spawn_failed`). The message is clipped and has no
-/// control character.
+/// (release item 57's `spawn_failed`). The message is shown by
+/// [`one_line`], its start kept.
 fn failed(error: &ExitError) -> String {
-    let mut message: String = error
-        .message
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if message.len() > ERROR_BYTES {
-        let mut end = ERROR_BYTES;
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.truncate(end);
-        message.push('…');
-    }
-    let message = message.trim();
+    let message = one_line(&error.message, WHY_CHARS, false);
     match (error.step.as_deref(), message.is_empty()) {
         (Some(step), false) => format!("{} ({step}: {message})", error.code),
         (Some(step), true) => format!("{} ({step})", error.code),
@@ -785,15 +827,19 @@ fn failed(error: &ExitError) -> String {
 }
 
 /// How a query that could not tell ended, on one line (release item 57):
-/// the executor's refusal code, or the exit reason, code and error code,
-/// then the end of stderr (of stdout when stderr is empty: a clean exit
-/// with an answer that could not be read).
+/// the executor's refusal, or the exit reason, code, signal and error;
+/// then the end of stderr and of stdout, each escaped and capped (#493
+/// review); which output was cut short (a cut answer is itself unknown
+/// for npm and cargo); and the `exec.finished` record that has the rest.
 fn why(outcome: &RunOutcome) -> String {
     let name = |value: serde_json::Value| value.as_str().map(str::to_owned).unwrap_or_default();
-    let ended = |code: Option<i32>, error: &Option<ExitError>| {
+    let ended = |code: Option<i32>, signal: Option<&str>, error: &Option<ExitError>| {
         let mut said = String::new();
         if let Some(code) = code {
             let _ = write!(said, ", exit {code}");
+        }
+        if let Some(signal) = signal {
+            let _ = write!(said, ", signal {}", one_line(signal, 32, false));
         }
         if let Some(error) = error {
             let _ = write!(said, ", error {}", failed(error));
@@ -805,11 +851,12 @@ fn why(outcome: &RunOutcome) -> String {
         RunStatus::Exec {
             reason,
             exit_code,
+            signal,
             error,
         } => format!(
             "{}{}",
             name(serde_json::to_value(reason).unwrap_or_default()),
-            ended(*exit_code, error)
+            ended(*exit_code, signal.as_deref(), error)
         ),
         RunStatus::Apt {
             outcome: apt,
@@ -818,35 +865,28 @@ fn why(outcome: &RunOutcome) -> String {
         } => format!(
             "apt {}{}",
             name(serde_json::to_value(apt).unwrap_or_default()),
-            ended(*exit_code, error)
+            ended(*exit_code, None, error)
         ),
         RunStatus::Lost => "the run ended without its last line".to_owned(),
     };
-    let (label, text) = if outcome.stderr.text.trim().is_empty() {
-        ("stdout", outcome.stdout.text.as_str())
-    } else {
-        ("stderr", outcome.stderr.text.as_str())
-    };
-    let text = text.trim();
-    if !text.is_empty() {
-        let mut start = text.len().saturating_sub(WHY_BYTES);
-        while !text.is_char_boundary(start) {
-            start += 1;
+    for (label, tail) in [("stderr", &outcome.stderr), ("stdout", &outcome.stdout)] {
+        let shown = one_line(&tail.text, WHY_CHARS, true);
+        if !shown.is_empty() {
+            let _ = write!(line, "; {label}: {shown}");
         }
-        let tail: String = text[start..]
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" / ")
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        let _ = write!(
-            line,
-            "; {label}: {}{tail}",
-            if start > 0 { "…" } else { "" }
-        );
+    }
+    let cut: Vec<&str> = [
+        ("stdout", outcome.stdout.truncated),
+        ("stderr", outcome.stderr.truncated),
+    ]
+    .into_iter()
+    .filter_map(|(label, cut)| cut.then_some(label))
+    .collect();
+    if !cut.is_empty() {
+        let _ = write!(line, "; {} cut short", cut.join(" and "));
+    }
+    if let Some(seq) = outcome.audit_seq {
+        let _ = write!(line, "; exec.finished #{seq}");
     }
     line
 }
@@ -1350,19 +1390,35 @@ mod tests {
         outcome
     }
 
-    /// Release item 57: a query that could not tell says how it ended and
-    /// what it printed last, on one short line.
-    #[test]
-    fn why_a_query_could_not_tell_names_its_end_and_its_stderr() {
-        let error = |code: &str| ExitError {
+    fn exec(code: Option<i32>, signal: Option<&str>, error: Option<ExitError>) -> RunStatus {
+        RunStatus::Exec {
+            reason: if signal.is_some() {
+                ExitReason::Signaled
+            } else {
+                ExitReason::Exited
+            },
+            exit_code: code,
+            signal: signal.map(str::to_owned),
+            error,
+        }
+    }
+
+    fn error(code: &str, step: Option<&str>, message: &str) -> ExitError {
+        ExitError {
             code: code.to_owned(),
-            step: None,
-            message: String::new(),
-        };
+            step: step.map(str::to_owned),
+            message: message.to_owned(),
+        }
+    }
+
+    /// Release item 57: a query that could not tell says how it ended,
+    /// whichever way: not started, an exit, a signal, a lost stream.
+    #[test]
+    fn why_names_how_the_query_ended() {
         assert_eq!(
             why(&outcome(
                 RunStatus::NotStarted {
-                    error: error("profile_unavailable")
+                    error: error("profile_unavailable", None, "")
                 },
                 "",
                 ""
@@ -1371,83 +1427,55 @@ mod tests {
         );
         assert_eq!(
             why(&outcome(
-                RunStatus::Exec {
-                    reason: ExitReason::Exited,
-                    exit_code: Some(2),
-                    error: None
-                },
+                exec(Some(2), None, None),
                 "",
                 "dpkg-query: error: cannot open\n/var/lib/dpkg/status: Permission denied\n"
             )),
             "exited, exit 2; stderr: dpkg-query: error: cannot open / /var/lib/dpkg/status: \
              Permission denied"
         );
+        // A killed query names its signal (#493 review).
         assert_eq!(
             why(&outcome(
-                RunStatus::Exec {
-                    reason: ExitReason::Signaled,
-                    exit_code: None,
-                    error: Some(error("cpu_limit"))
-                },
+                exec(None, Some("SIGKILL"), Some(error("cpu_limit", None, ""))),
                 "",
                 ""
             )),
-            "signaled, error cpu_limit"
-        );
-        // A clean exit whose answer could not be read: stdout's end.
-        assert_eq!(
-            why(&outcome(
-                RunStatus::Exec {
-                    reason: ExitReason::Exited,
-                    exit_code: Some(0),
-                    error: None
-                },
-                "??? hello\n",
-                ""
-            )),
-            "exited, exit 0; stdout: ??? hello"
+            "signaled, signal SIGKILL, error cpu_limit"
         );
         assert_eq!(
             why(&outcome(RunStatus::Lost, "", "")),
             "the run ended without its last line"
         );
-        // Long and noisy: the end only, marked, with no control character.
-        let long = format!("{}\u{1b}[2Jend\n", "x".repeat(500));
-        let said = why(&outcome(
-            RunStatus::Exec {
-                reason: ExitReason::Exited,
-                exit_code: Some(1),
-                error: None,
+        let mut apt = outcome(
+            RunStatus::Apt {
+                outcome: AptOutcome::Failed,
+                exit_code: Some(100),
+                error: Some(error("apt_failed", Some("install"), "E: x")),
             },
             "",
-            &long,
-        ));
-        assert!(said.starts_with("exited, exit 1; stderr: …"), "{said}");
-        assert!(said.ends_with("[2Jend"), "{said}");
-        assert!(!said.contains('\u{1b}'), "{said}");
-        assert!(said.len() < WHY_BYTES + 40, "{said}");
+            "",
+        );
+        apt.audit_seq = Some(42);
+        let said = why(&apt);
+        assert!(said.starts_with("apt "), "{said}");
+        assert!(
+            said.ends_with(", exit 100, error apt_failed (install: E: x); exec.finished #42"),
+            "{said}"
+        );
     }
 
     /// A spawn that failed says at which step and why (release item 57's
-    /// `spawn_failed`, exit 125): the message clipped, with no control
-    /// character.
+    /// `spawn_failed`, exit 125), as an exec error and as not started.
     #[test]
     fn a_failed_spawn_says_its_step_and_message() {
-        let spawn = ExitError {
-            code: "spawn_failed".to_owned(),
-            step: Some("chdir".to_owned()),
-            message: "/workspace/.home: No such file or directory\n".to_owned(),
-        };
+        let spawn = error(
+            "spawn_failed",
+            Some("chdir"),
+            "/workspace/.home: No such file or directory\n",
+        );
         assert_eq!(
-            why(&outcome(
-                RunStatus::Exec {
-                    reason: ExitReason::Exited,
-                    exit_code: Some(125),
-                    error: Some(spawn.clone())
-                },
-                "",
-                ""
-            )),
+            why(&outcome(exec(Some(125), None, Some(spawn.clone())), "", "")),
             "exited, exit 125, error spawn_failed (chdir: /workspace/.home: No such file or \
              directory)"
         );
@@ -1455,15 +1483,60 @@ mod tests {
             why(&outcome(RunStatus::NotStarted { error: spawn }, "", "")),
             "not started: spawn_failed (chdir: /workspace/.home: No such file or directory)"
         );
-        let long = failed(&ExitError {
-            code: "c".to_owned(),
-            step: None,
-            message: format!("{}\u{1b}", "y".repeat(400)),
-        });
+        let long = failed(&error("c", None, &format!("{}\u{1b}", "y".repeat(400))));
         assert!(long.starts_with("c (yyy") && long.ends_with("…)"), "{long}");
         assert!(
-            long.len() < ERROR_BYTES + 12 && !long.contains('\u{1b}'),
+            !long.contains('\u{1b}') && long.chars().count() <= WHY_CHARS + 4,
             "{long}"
+        );
+    }
+
+    /// Both outputs, escaped as item 53 escapes (controls and bidi), capped
+    /// after the joining, cut between characters; which was cut short; and
+    /// the record that has the rest (#493 review).
+    #[test]
+    fn why_shows_both_outputs_escaped_capped_and_cut() {
+        // stdout too, not only when stderr is empty.
+        assert_eq!(
+            why(&outcome(
+                exec(Some(0), None, None),
+                "??? hello\n",
+                "warning: x\n"
+            )),
+            "exited, exit 0; stderr: warning: x; stdout: ??? hello"
+        );
+        // Escaped, never deleted: ESC, a bidi override, a backslash.
+        assert_eq!(
+            why(&outcome(
+                exec(Some(1), None, None),
+                "",
+                "a\u{1b}[2Jb \u{202e}c \\d\n"
+            )),
+            "exited, exit 1; stderr: a\\u{1b}[2Jb \\u{202e}c \\\\d"
+        );
+        // Many short lines: the cap holds after " / " joins them.
+        let lines = "ab\n".repeat(200);
+        let said = why(&outcome(exec(Some(1), None, None), "", &lines));
+        let shown = said.split("stderr: ").nth(1).unwrap();
+        assert!(
+            shown.starts_with('…') && shown.chars().count() <= WHY_CHARS,
+            "{said}"
+        );
+        // A multi-byte cut stays whole.
+        let said = why(&outcome(exec(Some(1), None, None), "", &"é".repeat(300)));
+        let shown = said.split("stderr: ").nth(1).unwrap();
+        assert!(
+            shown.starts_with('…') && shown.chars().skip(1).all(|c| c == 'é'),
+            "{said}"
+        );
+        assert_eq!(shown.chars().count(), WHY_CHARS);
+        // A cut answer is said: for npm and cargo it is unknown by itself.
+        let mut cut = outcome(exec(Some(0), None, None), "{\"dependencies\":", "");
+        cut.stdout.truncated = true;
+        cut.audit_seq = Some(7);
+        assert_eq!(
+            why(&cut),
+            "exited, exit 0; stdout: {\"dependencies\":; stdout cut short; exec.finished #7"
         );
     }
 
