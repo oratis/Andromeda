@@ -319,14 +319,15 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 
 | 档位 | 正则 | 用途 |
 |---|---|---|
-| `minimal`（M1 缺省） | `^(bash\|web_fetch\|kb_ingest\|watch_create\|task\|mcp\|run_checks\|redeploy\|dispatch_agent\|run_on_plan\|compare_agents\|signal_agent\|scheduled_dispatch\|github\|github_link\|pr_status\|repo_digest\|review_diff\|npm_info\|mcp__.+)$` | 只挂 LISA Web 对话里本来就要逐次批准的工具（F8），不新增点击；`web_fetch`、`kb_ingest`、`watch_create` 挂上只为拒绝它们（发布清单第 52 项，§4.4.3），也不新增点击 |
+| `minimal`（M1 缺省） | `^(bash\|web_fetch\|kb_ingest\|watch_create\|task\|mcp\|run_checks\|redeploy\|dispatch_agent\|run_on_plan\|compare_agents\|signal_agent\|scheduled_dispatch\|github\|github_link\|pr_status\|repo_digest\|review_diff\|npm_info\|mcp__.+)$` | 只挂 LISA Web 对话里本来就要逐次批准的工具（F8），不新增点击；`web_fetch`、`kb_ingest`、`watch_create` 挂上只为拒绝它们（发布清单第 52 项，§4.4.3）；代价是 Web 对话里每次调用先弹 LISA 的批准（F8），允许后才被拒绝 |
 | `full` | `.*` | L1 落地后（宿主钩子不再触发对话保护）或只用 CLI 的部署 |
 
 #### 4.4.3 为什么 M1 不挂写文件；`web_fetch` 挂上只为拒绝
 
 挂上写文件会让 Web 对话里每次写文件都弹 LISA 界面的批准（F8）。M1 的代价与兜底：写文件由 LISA 沙箱（进程内）与 DAC 约束（§4.9），
 不逐次审计，污点从 Warden 的 `tainted.json` 导入（§4.10）。`web_fetch` 原本也因此不挂；v0.2.0 起它与同一条抓取路径上的工具
-挂上只为拒绝（下面的已知限制），拒绝不弹批准，所以也不新增点击。
+挂上只为拒绝（下面的已知限制）。代价：Web 对话里挂了钩子的工具都先弹 LISA 界面的批准（F8；`hostHookTools`，批准在钩子之前），
+所以每次调用都先要人点一次；允许后 gate 拒绝并提示改用 `curl`，拒绝批准时模型只看到 LISA 的拒绝，看不到这句提示（`andromeda_exec` 描述末尾的提示仍在）。
 
 **已知限制（v0.2.0，发布清单第 52 项，协调方 2026-12-20）：gate 拒绝 LISA 自己的抓取工具**：`web_fetch`、`kb_ingest`（`src/kb/ingest/index.ts:83`）
 与 `watch_create`（建的 web/RSS watcher 在后台抓取，`src/tasks/watchers.ts:95`；邮件一类的 watcher 也一并没有了）。
@@ -355,7 +356,10 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
     （`andromeda-daemon` 的 `scheduler.rs`），出厂没有这样的定时项。idle 的 dream 不运行：Andromeda 以 `--no-idle` 启动 LISA
     （`integrations/lisa/src/launch.rs`；`src/web/server.ts:1860` 只在 `idleMinutes` 大于 0 时起它）；
   - 任务引擎的运行：`task_create`、`task_update` 不挂钩子，任务运行时的调用不触发钩子；
-  - 连接器（GitHub、Google、飞书、workspace）：按 #489 评审对发布包的阅读，直接用同一套钉住地址的传输与解析；
+  - 子代理里的 `watch_create`：子代理不触发钩子，它起草的 watcher 经人启用后在后台抓取，同样不经代理；
+  - KB 订阅源的每日简报（`feeds.json`）：后台抓取，不是工具调用（#489 复审对发布包的阅读）；
+  - 连接器：GitHub、Google、飞书、workspace、Notion、Slack、Linear、Drive，以及远程 HTTP MCP，按 #489 评审与复审对发布包的阅读，
+    直接用同一套钉住地址的传输与解析；所以 v0.2.0 里 manifest 配置的 HTTP MCP 服务器按名字同样连不上；
   - gate 的失败放行一例：被 SIGKILL 或 OOM 杀死时 LISA 记为 0，即放行（§4.8.3）；
   - 定时反思（`serve --web` 在 `policy.reflection = "scheduled"` 时的定时器，`src/web/server.ts:1987` 起）**尚未核对**：
     它若调用工具，那些调用同样不经钩子。核对它要读 LISA 的 `src/reflect.ts` 与 `src/runtime-policy.ts`，等用户同意（协调方 2026-12-20）；
@@ -373,7 +377,8 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
   所以另在 `andromeda_exec` 描述的末尾提一句（LISA 加上 `[mcp:andromeda]` 前缀原样转给模型，T09 §3；描述见 T09 §4.5.3），不写版本号；
   不改 LISA 的提示词。发布说明的“Known limitations”同样写明。
 - **之后（v0.2.x，协调方记录）**：L2（`LISA_DISABLED_TOOLS`）落地后在全局关掉 `web_fetch`，子代理与自主运行也一并覆盖，直到 L13；
-  上游 L13（底稿，**未发布**，[addenda.md](../../../integrations/lisa/upstream/addenda.md)）落地后改为按出网规则判定，
+  上游 L13（底稿，**未发布**，[addenda.md](../../../integrations/lisa/upstream/addenda.md)）落地后改为按出网规则判定；
+  L13 的开关只在 Andromeda 签发 harness-* 凭据时设置（与 `HTTPS_PROXY` 一起，T05 §4.5.4），它断言代理在解析后检查地址；
   先补验收用例再解除此限制：允许的主机经 harness 代理成功；`deny_host` 目标被拒；解析到私有或元数据地址的名字被拒。
 
 #### 4.4.4 `.mcp.json`

@@ -813,6 +813,37 @@ mod tests {
 
     const BIN: &str = "/usr/bin/andromeda";
 
+    /// The minimal profile hooks exactly the tool map's `hook = true` rows,
+    /// plus every MCP tool (#489 re-review M3): leaving out `web_fetch`,
+    /// `kb_ingest` or `watch_create`, which are hooked only to be refused
+    /// (release item 52), would let them run unasked.
+    #[test]
+    fn the_minimal_matcher_hooks_the_tool_maps_rows() {
+        let map: toml::Value = toml::from_str(include_str!("../tool-map.toml")).unwrap();
+        let mut hooked: Vec<String> = map["tool"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.get("hook").and_then(toml::Value::as_bool) == Some(true))
+            .flat_map(|row| row["names"].as_array().unwrap().iter())
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect();
+        hooked.push("mcp__.+".to_owned());
+        hooked.sort_unstable();
+        let mut matched: Vec<String> = MINIMAL_MATCHER
+            .strip_prefix("^(")
+            .and_then(|m| m.strip_suffix(")$"))
+            .unwrap()
+            .split('|')
+            .map(str::to_owned)
+            .collect();
+        matched.sort_unstable();
+        assert_eq!(matched, hooked);
+        for tool in ["web_fetch", "kb_ingest", "watch_create"] {
+            assert!(matched.iter().any(|m| m == tool), "{tool}");
+        }
+    }
+
     fn linux() -> Paths {
         Paths::for_layout(&InstallLayout::LinuxFhs).unwrap()
     }

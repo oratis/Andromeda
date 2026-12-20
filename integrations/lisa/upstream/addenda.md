@@ -216,10 +216,11 @@ Proposal:
 - **Fail closed.** If the proxy refuses the request or fails (`403`, `407`,
   `502`, `504`, a connect error), return that error. Never fall back to
   local resolution or a direct connection.
-- **With L12.** If L12's `EnvHttpProxyAgent` sends a `NO_PROXY` host
-  directly, that host must keep the guarded path (local resolution,
-  `isBlockedIp`, pinning). Any URL the dispatcher would not send through
-  the proxy keeps it.
+- **With L12.** Under the opt-in the guarded path does not consult
+  `NO_PROXY`: every hop of every URL goes through the proxy, a `NO_PROXY`
+  host included, so nothing on this path is fetched directly. L12's
+  `NO_PROXY` handling applies to LISA's other traffic (a loopback model
+  endpoint), not to this path.
 
 Why the opt-in: with it, the resolved-address check (`isBlockedIp`) moves
 from LISA to the proxy, so it is only safe with a proxy that does that
@@ -249,7 +250,8 @@ Acceptance, with a proxy installed and the opt-in set:
   attempted;
 - `assertAllowedUrl` still rejects a disallowed redirect target before it is
   requested;
-- without the opt-in, or for a `NO_PROXY` host, behaviour is unchanged.
+- with the opt-in, a `NO_PROXY` host is still fetched through the proxy;
+- without the opt-in, behaviour is unchanged.
 
 Until a LISA release with this is pinned, Andromeda v0.2.0's gate refuses
 `web_fetch`, `kb_ingest` and `watch_create` outright: its hook sees only
