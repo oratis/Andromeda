@@ -198,31 +198,26 @@ fn max_list_bytes(block: u64) -> u64 {
     block.saturating_mul(16)
 }
 
-/// A sidecar file's bytes, read only up to what a block's list can be:
-/// `None` when it is larger (a mismatch, never read whole).
+/// A sidecar file's bytes, read only up to what a block's list can be, for
+/// every reader (the lookup, the writer's skip check, the offline check).
+/// Opened without following a link and non-blocking, and read only when it
+/// is a regular file: a FIFO planted there would otherwise hang the open,
+/// and a link would read (or, for the writer, compare) another file.
+/// `None` when it is a link, not a regular file, or larger than a block's
+/// list can be: a mismatch, never read whole; `NotFound` when it is absent.
 fn read_capped(path: &Path, block: u64) -> std::io::Result<Option<Vec<u8>>> {
-    use std::io::Read as _;
-    let limit = max_list_bytes(block);
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= limit).then_some(bytes))
-}
-
-/// A sidecar's bytes for the offline check, as [`read_capped`] but never
-/// following a link and never blocking: opened without following a link
-/// and non-blocking (a FIFO planted there would otherwise hang the open),
-/// and read only when it is a regular file. `None` when it is not one, or
-/// is larger than a block's list can be.
-fn read_sidecar(path: &Path, block: u64) -> std::io::Result<Option<Vec<u8>>> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Read as _;
-    let fd = rustix::fs::open(
+    let fd = match rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    )?;
+    ) {
+        Ok(fd) => fd,
+        // A symbolic link, refused by `O_NOFOLLOW`.
+        Err(rustix::io::Errno::LOOP) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     let file = File::from(fd);
     if !file.metadata()?.is_file() {
         return Ok(None);
@@ -724,7 +719,7 @@ impl Builder {
                 expected: ids.len() as u64,
                 found,
             };
-            match read_sidecar(&block_file(dir, n), self.block) {
+            match read_capped(&block_file(dir, n), self.block) {
                 Ok(Some(have)) if have == want => {}
                 Ok(Some(have)) => compared.mismatched.push(mismatch(found(&have))),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => compared.missing += 1,
@@ -740,7 +735,7 @@ impl Builder {
                 .collect();
             beyond.sort_unstable();
             for n in beyond {
-                let found = read_sidecar(&block_file(dir, n), self.block)
+                let found = read_capped(&block_file(dir, n), self.block)
                     .ok()
                     .flatten()
                     .and_then(|have| found(&have));

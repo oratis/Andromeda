@@ -201,6 +201,55 @@ async fn a_missing_sidecar_is_rebuilt_from_the_verified_log_silently() {
     k.stop().await;
 }
 
+/// A sidecar that is not a regular file never hangs or misleads a lookup
+/// (#454 review follow-up): a FIFO planted at a block's path is opened
+/// non-blocking and counted as a mismatch, a symbolic link is not followed,
+/// and the verified full scan answers and writes both blocks back as
+/// regular files, leaving the link's target untouched.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sidecar_that_is_not_a_regular_file_is_a_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = start(dir.path()).await;
+    let (id, calls) = session(&k, CALLS).await;
+    let fifo = block_file(&k, id, 0);
+    std::fs::remove_file(&fifo).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo");
+    // A link to a copy of block 1's own list: followed, it would look right.
+    let link = block_file(&k, id, 1);
+    let target = dir.path().join("elsewhere.idx");
+    std::fs::copy(&link, &target).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let before = std::fs::read(&target).unwrap();
+    let looked_up = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        replays(&k, id, &calls[0]).await;
+        replays(&k, id, &calls[20]).await;
+    })
+    .await;
+    if looked_up.is_err() {
+        // A reader stuck opening the FIFO would keep the runtime from
+        // shutting down: open the writing end to release it, so a
+        // regression fails here instead of hanging the test.
+        let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        panic!("a lookup hung on a non-regular sidecar");
+    }
+    for n in [0, 1] {
+        let meta = std::fs::symlink_metadata(block_file(&k, id, n)).unwrap();
+        assert!(meta.is_file(), "block {n} written back as a regular file");
+    }
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        before,
+        "the link's target is untouched"
+    );
+    k.stop().await;
+}
+
 /// A sidecar block that does not hash to the kernel's value never decides,
 /// least of all "unknown": the verified full scan answers (found here; at
 /// the index, an ID never issued gets no answer from it, and the scan says
