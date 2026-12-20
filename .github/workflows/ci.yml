@@ -71,6 +71,33 @@ jobs:
         if: runner.os == 'Linux'
         run: tests/ci/run-root-tests.sh
 
+  cli-musl:
+    # The static CLI's Linux targets, which release.yml builds (release item
+    # 54): a break only one target has (libc lacked SYS_kexec_file_load for
+    # aarch64 musl) shows on every pull request, not first at a release
+    # (crate-only pull requests do not run the Release dry run).
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked --package andromeda-cli --target "$TARGET"
+
   executor-docker:
     # T06 §6: the root-only executor tests also run in a default Docker
     # container (no NET_ADMIN, read-only cgroups, the runtime's seccomp).
@@ -157,6 +184,21 @@ jobs:
         if: ${{ !cancelled() }}
         run: >-
           "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/mcp.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6, T11-11: the gateway's LisaModelEnv against this LISA's own
+      # router and providers (F24's two tiers, F25's aliases).
+      - name: Model variables (T11 §6)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/models.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6.1 (LD4): this LISA's real web server, started as L1/L4 would
+      # be switched on, against LD1–LD3; the answer must be lisa.lock.toml's
+      # desktop_view.
+      - name: LD checks (T11 §6.1)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/ld/check.mjs
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
       - name: Upgrade checks (T11 §6)
         # Every check reports, whichever failed first.

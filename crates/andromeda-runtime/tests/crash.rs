@@ -58,6 +58,16 @@ fn boot(scenario: &str) -> Boot {
             at: a_day_on(),
             ..Boot::default()
         },
+        // Every audit append crosses both thresholds (T03-18): the segment's
+        // size and `head_every_records`.
+        "H1" | "H2" | "R1" | "R2" => Boot {
+            audit: AuditSettings {
+                segment_max_bytes: 1,
+                head_every_records: 1,
+                ..AuditSettings::default()
+            },
+            ..Boot::default()
+        },
         // `Batched` records wait for a `Sync` one: a power cut finds them
         // unsynced.
         "U3" | "U4" => Boot {
@@ -89,6 +99,10 @@ fn name(point: CrashPoint) -> &'static str {
         CrashPoint::P1 => "P1",
         CrashPoint::U2 => "U2",
         CrashPoint::G1 => "G1",
+        CrashPoint::H1 => "H1",
+        CrashPoint::H2 => "H2",
+        CrashPoint::R1 => "R1",
+        CrashPoint::R2 => "R2",
     }
 }
 
@@ -106,6 +120,10 @@ fn crash_point(scenario: &str) -> CrashPoint {
         CrashPoint::P1,
         CrashPoint::U2,
         CrashPoint::G1,
+        CrashPoint::H1,
+        CrashPoint::H2,
+        CrashPoint::R1,
+        CrashPoint::R2,
     ]
     .into_iter()
     .find(|point| name(*point) == scenario)
@@ -258,7 +276,8 @@ async fn child_process() {
             fault::arm(CrashPoint::S1);
             let _ = k.svc.close(Principal::Harness, child, None, now()).await;
         }
-        "A1" | "A2" => {
+        // A rotation (A1, A2 by age at a day on; H1–R2 by the thresholds).
+        "A1" | "A2" | "H1" | "H2" | "R1" | "R2" => {
             save(&expect);
             fault::arm(crash_point(&scenario));
             let event = AuditEvent::new("daemon.stopping", Principal::Kernel, "stopping");
@@ -536,6 +555,47 @@ async fn a1_a2_a_rotation_cut_short_continues_the_chain() {
             assert_eq!(segments.len(), 2);
             assert!(newest > 0, "the empty segment takes the next records");
         }
+        k.stop().await;
+    }
+}
+
+/// H1, H2, R1, R2 (T03-18): killed around the `head.json` save and the
+/// rotation an append's thresholds started (here every append crosses
+/// both), after that append was acknowledged: before and after the head
+/// save, before the rotation and after it (A1 and A2 are within it). The
+/// restart keeps the append exactly once, the chain verifies across the
+/// segments, I1–I7 hold, and the next append rotates and saves again.
+#[tokio::test]
+async fn h1_h2_r1_r2_a_head_save_or_rotation_cut_short_loses_nothing() {
+    use andromeda_runtime::AuditQuery;
+    for (scenario, point) in [
+        ("H1", CrashPoint::H1),
+        ("H2", CrashPoint::H2),
+        ("R1", CrashPoint::R1),
+        ("R2", CrashPoint::R2),
+    ] {
+        let (dir, mut expect) = crash(scenario, point);
+        let audit_dir = dir.path().join("home/kernel/audit");
+        let left = list_segments(&audit_dir).unwrap().len();
+        let k = recover(scenario, &dir, &mut expect).await;
+        let stopping = k
+            .audit
+            .query(&AuditQuery {
+                kinds: vec!["daemon.stopping".into()],
+                limit: 10,
+                ..AuditQuery::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stopping.records.len(),
+            1,
+            "{scenario}: the acknowledged append, once"
+        );
+        assert!(
+            list_segments(&audit_dir).unwrap().len() > left,
+            "{scenario}: the appends after the restart rotate"
+        );
         k.stop().await;
     }
 }

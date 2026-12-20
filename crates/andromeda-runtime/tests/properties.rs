@@ -457,7 +457,7 @@ impl World {
     async fn outcome(&mut self, made: usize) -> Result<(), TestCaseError> {
         let (session, call) = (self.calls[made].session, self.calls[made].req.call);
         let report = OutcomeReport {
-            call,
+            call: andromeda_runtime::sessions::OutcomeCall::Id(call),
             status: andromeda_core::OutcomeStatus::Succeeded,
             started_at: None,
             finished_at: None,
@@ -1210,6 +1210,8 @@ fn whitelist(kind: &str) -> &'static [&'static str] {
         ("call.outcome", _) => &["status", "duration_ms"],
         ("model.request", _) => &["provider", "model", "status", "tokens_in", "tokens_out"],
         ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
+        // Which generation, and whether it is now pinned; nothing else.
+        ("generation.pinned", _) => &["generation", "pinned"],
         // The family's keys, the update's source and overlay, and the
         // conflict counts; never `conflict_paths` or `overlay_dropped`.
         ("generation.activated", _) => &[
@@ -1269,6 +1271,8 @@ const KEYS: &[&str] = &[
     "overlay_dropped",
     "previous",
     "rederived",
+    "pinned",
+    "pinned ",
     "name",
     "uid",
     "peer_pid",
@@ -1387,6 +1391,7 @@ const OWN_KEYS: &[&str] = &[
     "model.request",
     "session.index_rebuilt",
     "generation.activated",
+    "generation.pinned",
 ];
 
 /// What a record shows a viewer at most.

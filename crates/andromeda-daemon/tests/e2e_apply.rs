@@ -523,6 +523,15 @@ async fn an_approved_harness_toml_change_applies_and_verifies() {
 /// The mock lists `gpt-mock-<scenario>` for each of its scenarios, so
 /// `gpt-mock-smoke` and `gpt-mock-usage_omitted` both answer `model.route`.
 async fn mock_provider(f: &Fixture) -> Arc<andromeda_mock_upstream::Mock> {
+    mock_provider_with(f, &routes("gpt-mock-smoke")).await
+}
+
+/// [`mock_provider`] with `factory_routes` as the factory's
+/// `models/routes.toml` (so generation 1's).
+async fn mock_provider_with(
+    f: &Fixture,
+    factory_routes: &str,
+) -> Arc<andromeda_mock_upstream::Mock> {
     use andromeda_gateway::{FileBackend, SecretSource, SecretStore, SecretValue};
     use andromeda_mock_upstream::{Mock, scenario, serve, tls, upstream};
     let key = "sk-openai-provider-key-for-item-10";
@@ -559,7 +568,7 @@ async fn mock_provider(f: &Fixture) -> Arc<andromeda_mock_upstream::Mock> {
     .unwrap();
     let models = f.dir.path().join("lib/defaults/harness/models");
     std::fs::create_dir_all(&models).unwrap();
-    std::fs::write(models.join("routes.toml"), routes("gpt-mock-smoke")).unwrap();
+    std::fs::write(models.join("routes.toml"), factory_routes).unwrap();
     // A first start lays out the volume (generation 1 on these routes);
     // then the key, as `andromeda keys add` stores it, while no kernel runs.
     f.boot().await.unwrap().stop("test").await;
@@ -1045,6 +1054,120 @@ async fn an_online_reset_routes_puts_the_factory_routes_back() {
     k.booted.stop("test").await;
 }
 
+/// Release item 46 end to end (#466 review): case 4 with the factory as it
+/// ships, which routes no default (`chat`) model until a user sets one. A
+/// change first gives the generation a default route on the mock provider;
+/// the reset then puts the factory's routeless `models/routes.toml` back.
+/// - The change carries V5's `removes_default_route` warning.
+/// - Its activation verifies: `model.route` is recorded passed with
+///   `skipped: "no_default_route"`, and the provider is not asked.
+/// - The gateway serves no default model, the view's file is the factory's
+///   bytes, and the stored key is untouched.
+/// Before item 46, `model.route` failed here, and the reset was rolled back.
+#[tokio::test]
+async fn an_online_reset_routes_to_the_routeless_factory_skips_model_route() {
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let shipped = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../andromeda-harness/defaults/models/routes.toml"),
+    )
+    .unwrap();
+    let mock = mock_provider_with(&f, &shipped).await;
+    let mut k = kernel(f).await;
+    k.serve_parts();
+    k.lisa_up().await;
+    assert_eq!(
+        served(&k),
+        None,
+        "the shipped factory routes no default model"
+    );
+    let routed = k
+        .submit(
+            "a default model",
+            vec![put("models/routes.toml", &routes("gpt-mock-smoke"), "0644")],
+        )
+        .await;
+    if routed["state"] == "awaiting_approval" {
+        k.approve(&routed).await;
+    }
+    let (status, answer) = k.apply(&routed).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(served(&k).as_deref(), Some("gpt-mock-smoke"));
+    let key_before = stored_key(&k).await;
+
+    let factory =
+        std::fs::read(k.booted.paths.defaults_harness().join("models/routes.toml")).unwrap();
+    assert_eq!(factory, shipped.as_bytes());
+    let before = k.generation();
+    let reset = k
+        .submit(
+            "rescue reset-routes: the factory's models/routes.toml",
+            vec![
+                json!({"op": "put", "domain": "andromeda", "path": "models/routes.toml",
+                        "mode": "0644", "content_b64": b64(&factory)}),
+            ],
+        )
+        .await;
+    let findings = reset["validation"]["findings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        findings.iter().any(
+            |f| f["code"] == andromeda_harness::change::REMOVES_DEFAULT_ROUTE
+                && f["severity"] == "warning"
+        ),
+        "{reset}"
+    );
+    // Release item 47 makes such a change ask a person (the online CLI then
+    // withdraws it); approved here, the daemon's path is the same.
+    if reset["state"] == "awaiting_approval" {
+        k.approve(&reset).await;
+    }
+    let asked = mock.requests().len();
+    let (status, answer) = k.apply(&reset).await;
+    assert_eq!(status, 200, "{answer}");
+    settled(&k, &reset, &answer, before + 1, &["model.route"]).await;
+    let meta: Meta = k
+        .store()
+        .meta(GenerationId::new(before + 1).unwrap())
+        .unwrap();
+    let route = meta
+        .verify
+        .expect("a verification result")
+        .checks
+        .into_iter()
+        .find(|c| c.name == "model.route")
+        .expect("model.route is recorded, not left out");
+    assert!(route.ok);
+    assert_eq!(route.skipped.as_deref(), Some("no_default_route"));
+    assert_eq!(
+        mock.requests().len(),
+        asked,
+        "nothing to probe: the provider is not asked"
+    );
+    assert_eq!(
+        std::fs::read(k.booted.paths.harness_view().join("models/routes.toml")).unwrap(),
+        factory,
+        "the factory's bytes"
+    );
+    assert_eq!(
+        served(&k),
+        None,
+        "no default model until a route is set again"
+    );
+    let key_after = stored_key(&k).await;
+    assert_eq!(
+        (&key_after["created_at"], &key_after["updated_at"]),
+        (&key_before["created_at"], &key_before["updated_at"]),
+        "the key is untouched"
+    );
+    k.booted.stop("test").await;
+}
+
 /// `GET /v2/secrets`'s entry for the provider's key (never its value).
 async fn stored_key(k: &Kernel) -> Value {
     let (status, listed) = call(&k.router, k.operator(), "GET", "/v2/secrets", "").await;
@@ -1463,5 +1586,213 @@ async fn a_tool_change_whose_selftest_fails_rolls_back() {
             .join("tools/repo_digest/tool.toml")
             .exists()
     );
+    k.booted.stop("test").await;
+}
+
+/// A serving kernel (`lisa` really `Ready`) whose current generation is a
+/// change, approved, applied and verified, that sets the good-mark window
+/// to a minute in its own `harness.toml`: the kernel and that generation.
+async fn verified_with_a_one_minute_window(f: Fixture) -> (Kernel, u64) {
+    let mut k = kernel(f).await;
+    k.serve_parts();
+    k.lisa_up().await;
+    let before = k.generation();
+    let change = k
+        .submit(
+            "mark good after a minute",
+            vec![put(
+                "harness.toml",
+                "schema = 1\n[generations]\nauto_mark_good_after_minutes = 1\n",
+                "0644",
+            )],
+        )
+        .await;
+    // A shorter window loosens (T02 §4.10 V12): T02 asks.
+    if change["state"] == "awaiting_approval" {
+        k.approve(&change).await;
+    }
+    let (status, answer) = k.apply(&change).await;
+    assert_eq!(status, 200, "{answer}");
+    let made = before + 1;
+    settled(&k, &change, &answer, made, &["policy.load"]).await;
+    (k, made)
+}
+
+/// Release item 50 through a serving kernel: the window comes from the
+/// current generation's own `harness.toml` (a minute here). The kernel's
+/// looks watch, then mark the generation good once a minute of monotonic
+/// time has passed: `good` moves to it, and `generation.marked_good` says
+/// `by: "system"` and the one-minute window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verified_generation_running_healthy_is_marked_good_after_its_window() {
+    use andromeda_daemon::good_mark::Tick;
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let (k, made) = Box::pin(verified_with_a_one_minute_window(f)).await;
+    let facts = k.booted.good_facts().await.unwrap();
+    assert_eq!(facts.current, GenerationId::new(made).unwrap(), "{facts:?}");
+    assert_eq!(facts.current_verified, Some(true), "{facts:?}");
+    assert_eq!(facts.status, "ok", "{facts:?}");
+    assert!(facts.services_started && facts.critical_ready, "{facts:?}");
+    assert_eq!(facts.interrupted(), None, "{facts:?}");
+    let (wall, mono) = (chrono::Utc::now(), tokio::time::Instant::now());
+    let minute = Duration::from_secs(60);
+    assert!(matches!(
+        k.booted.observe_good((wall, mono)).await.unwrap(),
+        Tick::Watching { .. }
+    ));
+    let good = k.store().pointers().unwrap().good;
+    assert_ne!(good, GenerationId::new(made).ok(), "not yet");
+    assert_eq!(
+        k.booted
+            .observe_good((wall + chrono::Duration::minutes(1), mono + minute))
+            .await
+            .unwrap(),
+        Tick::Due {
+            generation: GenerationId::new(made).unwrap(),
+            since: wall,
+        }
+    );
+    assert_eq!(
+        k.store().pointers().unwrap().good,
+        GenerationId::new(made).ok()
+    );
+    let marks = records(&k.f, "generation.marked_good");
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(marks[0]["data"]["by"], "system");
+    assert_eq!(marks[0]["data"]["window_minutes"], 1);
+    k.booted.stop("test").await;
+}
+
+/// #475 review, B1, with a real T08-11 rollback (the start's
+/// `rollback_unverified`) landing between the record and the mark: the
+/// generation the look decided on is no longer current when the mark is
+/// made, so `mark_observed_if_current` makes none. It gets no
+/// `marked_good_at`, `good` stays, the record stands for a mark that was
+/// not made (audit first), and the look answers `Skipped` with
+/// `audited: true` (the warning path).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_between_the_record_and_the_mark_leaves_the_generation_unmarked() {
+    use andromeda_daemon::good_mark::Tick;
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let (k, made) = Box::pin(verified_with_a_one_minute_window(f)).await;
+    let facts = k.booted.good_facts().await.unwrap();
+    assert_eq!(facts.interrupted(), None, "{facts:?}");
+    let window = andromeda_daemon::good_mark::window(&k.booted.paths);
+    assert_eq!(window, chrono::Duration::minutes(1));
+    let store = k.store();
+    let good = store.pointers().unwrap().good;
+    let (wall, mono) = (chrono::Utc::now(), tokio::time::Instant::now());
+    let mark = &k.booted.good_mark;
+    mark.observe(facts, (wall, mono), window, &store, &k.booted.audit)
+        .await
+        .unwrap();
+    let (rolling, layout) = (store.clone(), apply_layout(&k.booted.paths));
+    let back_to = GenerationId::new(made - 1).unwrap();
+    let tick = mark
+        .observe_with(
+            facts,
+            (wall + window, mono + Duration::from_secs(60)),
+            window,
+            &store,
+            &k.booted.audit,
+            move || {
+                andromeda_harness::apply::rollback_unverified(
+                    &rolling,
+                    &layout,
+                    back_to,
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            },
+        )
+        .await
+        .unwrap();
+    let made_id = GenerationId::new(made).unwrap();
+    assert_eq!(
+        tick,
+        Tick::Skipped {
+            generation: made_id,
+            current: GenerationId::new(made + 1).ok(),
+            audited: true,
+        }
+    );
+    assert_eq!(store.meta(made_id).unwrap().marked_good_at, None);
+    assert_eq!(store.pointers().unwrap().good, good, "good unmoved");
+    assert_eq!(
+        records(&k.f, "generation.marked_good").len(),
+        1,
+        "the record was written first"
+    );
+    k.booted.stop("test").await;
+}
+
+/// #475 re-review: a restart of `lisa` between two looks (it comes back
+/// `Ready` within a moment, well under the crash-loop limit) is seen: the
+/// critical services' `ready_at` changed, so the next look is
+/// `Interrupted("critical_restarted")`, and the window starts again from
+/// there: not due at the old `since + window`, nothing marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lisa_restart_between_looks_starts_the_window_again() {
+    use andromeda_daemon::good_mark::Tick;
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let (k, made) = Box::pin(verified_with_a_one_minute_window(f)).await;
+    let (wall, mono) = (chrono::Utc::now(), tokio::time::Instant::now());
+    let at = |secs: u64| {
+        (
+            wall + chrono::Duration::seconds(i64::try_from(secs).unwrap()),
+            mono + Duration::from_secs(secs),
+        )
+    };
+    assert!(matches!(
+        k.booted.observe_good(at(0)).await.unwrap(),
+        Tick::Watching { .. }
+    ));
+    let supervisor = k.booted.supervisor.clone().expect("services started");
+    let ready_at = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "lisa")
+            .and_then(|s| s.ready_at)
+    };
+    let before = ready_at();
+    supervisor
+        .restart_and_wait("lisa", "operator")
+        .await
+        .unwrap();
+    k.lisa_up().await;
+    for _ in 0..1000 {
+        if ready_at() != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_ne!(ready_at(), before, "lisa was Ready again");
+    assert_eq!(
+        k.booted.observe_good(at(30)).await.unwrap(),
+        Tick::Interrupted("critical_restarted")
+    );
+    assert!(
+        matches!(
+            k.booted.observe_good(at(60)).await.unwrap(),
+            Tick::Watching { since, .. } if since == at(60).0
+        ),
+        "not due at the old since + window"
+    );
+    assert_ne!(
+        k.store().pointers().unwrap().good,
+        GenerationId::new(made).ok(),
+        "not marked"
+    );
+    assert_eq!(records(&k.f, "generation.marked_good").len(), 0);
     k.booted.stop("test").await;
 }

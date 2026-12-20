@@ -111,7 +111,8 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
         "stopped": {"active": false}, "safe_mode": {"active": false},
         "generation": {"current": 3, "good": 3, "current_tainted": false},
         "approvals": {"pending": 0, "oldest_pending_age_seconds": null},
-        "audit": {"writable": true}, "disk": {"home_free_bytes": 44_236_001_280u64}});
+        "audit": {"writable": true}, "disk": {"home_free_bytes": 44_236_001_280u64},
+        "drift": {"escalated": false, "adoption_held": null, "adoption_held_since": null}});
     routes.extend([
         ("/v2/posture", StatusCode::OK, posture()),
         (
@@ -201,6 +202,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "stopped",
             "audit",
             "disk",
+            "drift.adoption",
             "cli_path",
             "approval_provenance",
             "approval_no_new_privs",

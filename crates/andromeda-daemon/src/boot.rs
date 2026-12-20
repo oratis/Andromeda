@@ -224,6 +224,9 @@ pub struct Booted {
     pub drift_interval: Duration,
     /// `GET /v2/health`'s `generation` (F06 §3.2, T04-12).
     generation_view: Arc<crate::health_generation::GenerationView>,
+    /// The automatic good mark's observer for this run (release item 50):
+    /// every start of andromedad starts its window again.
+    pub good_mark: Arc<crate::good_mark::GoodMark>,
     /// What each of step 13's spawns hid (T06 §4.14).
     pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
@@ -436,20 +439,22 @@ async fn boot_locked(
             routes: generation_file(paths, active, "models/routes.toml")?,
             invalid: &invalid,
         };
-        crate::secrets::open(paths, &config, now, &layer).map(|(store, models, tokens)| {
-            (
-                active,
-                safe_mode,
-                held,
-                rules,
-                budgets,
-                store,
-                models,
-                tokens,
-                recovered_changes,
-                activated,
-            )
-        })
+        crate::secrets::open(paths, &config, now, &layer).map(
+            |(store, models, findings, tokens)| {
+                (
+                    active,
+                    safe_mode,
+                    held,
+                    rules,
+                    budgets,
+                    store,
+                    (models, findings),
+                    tokens,
+                    recovered_changes,
+                    activated,
+                )
+            },
+        )
     }
     .await;
     let (
@@ -459,7 +464,7 @@ async fn boot_locked(
         rules,
         budgets,
         secrets,
-        models,
+        (models, findings),
         tokens,
         recovered_changes,
         activated,
@@ -528,6 +533,7 @@ async fn boot_locked(
         config: &config,
         secrets: &secrets,
         models: &models,
+        findings,
         tokens,
         budgets,
         context: &context,
@@ -735,6 +741,7 @@ async fn boot_locked(
         drift_interval: crate::drift::interval(paths),
         drift,
         generation_view,
+        good_mark: Arc::default(),
         hidden_at_spawn: Arc::default(),
         supervisor: None,
         scheduler: None,
@@ -1131,6 +1138,39 @@ fn change_route(
     })
 }
 
+/// The `/v2/generations` rows (T08 §4.10–§4.11, release item 41): the
+/// reads, rollback, pin, unpin and mark-good, split out of
+/// `Booted::routes` as `approvals_route` is.
+fn generations_route(
+    path: &str,
+    state: &crate::generations_api::GenerationsState,
+) -> Option<MethodRouter> {
+    use crate::generations_api::{diff, list, mark_good, pin, rollback, show, unpin};
+    use axum::routing::post;
+    Some(match path {
+        "/v2/generations" => get(list).with_state(state.clone()),
+        "/v2/generations/{n}" => get(show).with_state(state.clone()),
+        "/v2/generations/{a}/diff/{b}" => get(diff).with_state(state.clone()),
+        "/v2/generations/rollback" => post(rollback).with_state(state.clone()),
+        "/v2/generations/{n}/pin" => post(pin).with_state(state.clone()),
+        "/v2/generations/{n}/unpin" => post(unpin).with_state(state.clone()),
+        "/v2/generations/{n}/mark-good" => post(mark_good).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
+/// The T05-12/13 `/v2/models/*` rows (T05 §4.11), split out of
+/// `Booted::routes` as `approvals_route` is.
+fn models_route(path: &str, state: &crate::models_api::ModelsState) -> Option<MethodRouter> {
+    use crate::models_api::{probe, providers, routes};
+    Some(match path {
+        "/v2/models/providers" => get(providers).with_state(state.clone()),
+        "/v2/models/routes" => get(routes).with_state(state.clone()),
+        "/v2/models/probe" => axum::routing::post(probe).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
 fn approvals_route(
     path: &str,
     state: &crate::approvals_api::ApprovalsState,
@@ -1145,19 +1185,21 @@ fn approvals_route(
     })
 }
 
-/// The session rows T03 §4.8 specifies (release item 42, PR A). `GET
-/// /v2/sessions` (the list) and `POST /v2/sessions/claim` are not mounted
-/// yet (PR B): they answer 404 as before.
+/// The session rows T03 §4.8 specifies (release item 42): the six of PR
+/// A, and `POST /v2/sessions/claim` and `GET /v2/sessions` (the list) of PR
+/// B.
 fn sessions_route(
     method: Option<&axum::http::Method>,
     path: &str,
     state: &crate::session_routes::SessionsState,
 ) -> Option<MethodRouter> {
-    use crate::session_routes::{authorize, close, create, outcomes, taint};
+    use crate::session_routes::{authorize, claim, close, create, list, outcomes, taint};
     use axum::routing::post;
     let post_row = method == Some(&axum::http::Method::POST);
     Some(match path {
         "/v2/sessions" if post_row => post(create).with_state(state.clone()),
+        "/v2/sessions" => get(list).with_state(state.clone()),
+        "/v2/sessions/claim" => post(claim).with_state(state.clone()),
         "/v2/sessions/{id}" => get(crate::session_routes::get).with_state(state.clone()),
         "/v2/sessions/{id}/authorize" => post(authorize).with_state(state.clone()),
         "/v2/sessions/{id}/outcomes" => post(outcomes).with_state(state.clone()),
@@ -2291,6 +2333,182 @@ fn posture_summary(context: &crate::kernel::BootContext) -> Value {
     })
 }
 
+/// What `GET /v2/health` reads for one answer, and the automatic good mark
+/// for one look (release item 50): the same inputs, so the same status.
+struct HealthRead {
+    stop: crate::stop::StopView,
+    writable: bool,
+    safe_mode: crate::safe_mode::HealthView,
+    drift: Option<crate::drift::Escalation>,
+    /// Release item 37: why skill text is not adopted now, and since when.
+    held: Option<crate::drift::AdoptionHold>,
+    /// Numbers and flags only: the same for every principal (F06 §3.7).
+    generation: Option<crate::health_generation::GenerationHealth>,
+}
+
+impl HealthState {
+    async fn read(&self) -> HealthRead {
+        use andromeda_runtime::sessions::KernelContext as _;
+        HealthRead {
+            stop: self.stop.view(),
+            writable: self.writer.failure().is_none(),
+            safe_mode: self
+                .safe_mode
+                .health()
+                .as_of(self.context.snapshot().generation),
+            drift: self.drift.escalation(),
+            held: self.drift.adoption_hold(),
+            generation: self.generation.get().await,
+        }
+    }
+}
+
+impl HealthRead {
+    /// F06 §3.2: the first that holds. At most `degraded` while a startup
+    /// step is not run (`PENDING_STEPS`, also listed in `daemon.started`),
+    /// the executor service did not open (#349 review), drift is escalated
+    /// (T08 §4.9), or the current generation failed its verification
+    /// (T04-12: a person rolls back or fixes it).
+    fn status(&self, executor_open: bool) -> &'static str {
+        #[allow(clippy::const_is_empty)] // empty once every step runs
+        crate::health_generation::status(&crate::health_generation::StatusFacts {
+            stopped: self.stop.stopped,
+            audit_writable: self.writable,
+            safe_mode: self.safe_mode.active,
+            steps_pending: !PENDING_STEPS.is_empty(),
+            executor_open,
+            drift_escalated: self.drift.is_some(),
+            current_verified: self.generation.and_then(|g| g.current_verified),
+        })
+    }
+}
+
+/// What the automatic good mark reads and writes (release item 50): the
+/// health inputs, the store, the supervisor's critical services, the
+/// audit log, and the observer of this run.
+#[derive(Clone)]
+struct GoodSources {
+    health: HealthState,
+    paths: Paths,
+    audit: AuditLog,
+    supervisor: Option<Arc<crate::supervisor::Supervisor>>,
+    mark: Arc<crate::good_mark::GoodMark>,
+}
+
+impl GoodSources {
+    async fn facts(&self) -> Result<crate::good_mark::Facts, String> {
+        let read = self.health.read().await;
+        let status = read.status(self.health.executor_open);
+        let paths = self.paths.clone();
+        let (current, marked_good, tainted, journal_pending) =
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let store =
+                    andromeda_harness::store::GenerationStore::open(&paths.generations_dir())
+                        .map_err(|e| e.to_string())?;
+                let current = store
+                    .pointers()
+                    .map_err(|e| e.to_string())?
+                    .current
+                    .ok_or("no current generation")?;
+                let meta = store.meta(current).map_err(|e| e.to_string())?;
+                Ok((
+                    current,
+                    meta.marked_good_at.is_some(),
+                    meta.tainted,
+                    crate::good_mark::journal_pending(&paths),
+                ))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        // Healthy means every critical service reported `Ready` (the
+        // coordinator, 2026-12-20): no supervisor (services not started)
+        // and any other state count as not healthy.
+        let (services_started, critical_failed, critical_ready, critical_starts) =
+            match &self.supervisor {
+                None => (false, false, false, crate::good_mark::critical_starts([])),
+                Some(supervisor) => {
+                    use crate::supervisor::ServiceState;
+                    let status = supervisor.status();
+                    let critical = || status.iter().filter(|service| service.critical);
+                    (
+                        true,
+                        critical().any(|service| service.state == ServiceState::Failed),
+                        critical().all(|service| service.state == ServiceState::Ready),
+                        crate::good_mark::critical_starts(
+                            critical().map(|service| (service.name.as_str(), service.ready_at)),
+                        ),
+                    )
+                }
+            };
+        // The health object may still name the generation before (it is
+        // kept for its TTL): only one that names this current counts.
+        let current_verified = read
+            .generation
+            .filter(|g| g.current == current)
+            .and_then(|g| g.current_verified);
+        Ok(crate::good_mark::Facts {
+            current,
+            marked_good,
+            tainted,
+            current_verified,
+            status,
+            journal_pending,
+            services_started,
+            critical_failed,
+            critical_ready,
+            critical_starts,
+        })
+    }
+
+    async fn observe(
+        &self,
+        clock: (DateTime<Utc>, tokio::time::Instant),
+    ) -> Result<crate::good_mark::Tick, String> {
+        // A look that cannot be made interrupts the window: unknown is not
+        // healthy (ADR 0007).
+        let facts = match self.facts().await {
+            Ok(facts) => facts,
+            Err(e) => {
+                self.mark.interrupt();
+                return Err(e);
+            }
+        };
+        let store =
+            match andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir()) {
+                Ok(store) => store,
+                Err(e) => {
+                    self.mark.interrupt();
+                    return Err(e.to_string());
+                }
+            };
+        self.mark
+            .observe(
+                facts,
+                clock,
+                crate::good_mark::window(&self.paths),
+                &store,
+                &self.audit,
+            )
+            .await
+    }
+
+    /// Look every [`crate::good_mark::TICK`] until `stop`.
+    async fn watch(self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(crate::good_mark::TICK) => {}
+                _ = stop.wait_for(|s| *s) => return,
+            }
+            if let Err(e) = self
+                .observe((Utc::now(), tokio::time::Instant::now()))
+                .await
+            {
+                tracing::warn!(error = %e, "the automatic good mark could not look");
+            }
+        }
+    }
+}
+
 /// `GET /v2/health` (F06 §3.2), with what this build knows; the parts that
 /// come with later steps are `null`.
 async fn health(
@@ -2298,14 +2516,17 @@ async fn health(
     axum::Extension(caller): axum::Extension<crate::listen::Caller>,
 ) -> Json<Value> {
     let now = Utc::now();
-    let stop = s.stop.view();
+    let read = s.read().await;
+    let status = read.status(s.executor_open);
+    let HealthRead {
+        stop,
+        writable,
+        safe_mode,
+        drift,
+        held,
+        generation,
+    } = read;
     let stopped = stop.stopped;
-    let writable = s.writer.failure().is_none();
-    let safe_mode = {
-        use andromeda_runtime::sessions::KernelContext as _;
-        s.safe_mode.health().as_of(s.context.snapshot().generation)
-    };
-    let in_safe_mode = safe_mode.active;
     // The pending item's `why` is free text: an allowlist for `viewer`
     // and `tool` (F06 §3.7).
     let safe_mode = if matches!(caller.principal, Principal::Viewer | Principal::Tool) {
@@ -2313,24 +2534,6 @@ async fn health(
     } else {
         json!(safe_mode)
     };
-    let drift = s.drift.escalation();
-    // Numbers and flags only: the same for every principal (F06 §3.7).
-    let generation = s.generation.get().await;
-    // F06 §3.2: the first that holds. At most `degraded` while a startup
-    // step is not run (`PENDING_STEPS`, also listed in `daemon.started`),
-    // the executor service did not open (#349 review), drift is escalated
-    // (T08 §4.9), or the current generation failed its verification
-    // (T04-12: a person rolls back or fixes it).
-    #[allow(clippy::const_is_empty)] // empty once every step runs
-    let status = crate::health_generation::status(&crate::health_generation::StatusFacts {
-        stopped,
-        audit_writable: writable,
-        safe_mode: in_safe_mode,
-        steps_pending: !PENDING_STEPS.is_empty(),
-        executor_open: s.executor_open,
-        drift_escalated: drift.is_some(),
-        current_verified: generation.and_then(|g| g.current_verified),
-    });
     let tail = s
         .writer
         .heads()
@@ -2363,6 +2566,12 @@ async fn health(
             "checked_at": s.drift.checked_at(),
             // The effective `drift.scan_interval_seconds` (T08 §4.9).
             "interval_seconds": s.drift_interval.as_secs(),
+            // Release item 37: why skill text is not adopted now
+            // (`verify_pending`, `current_unverified`), as the drift
+            // handling last decided, and since when; `null` when it is not
+            // held. A code, not a path: the same for every principal.
+            "adoption_held": held.map(|h| h.code),
+            "adoption_held_since": held.map(|h| h.since),
         },
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},
@@ -2454,8 +2663,70 @@ impl Booted {
         }
     }
 
-    fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
-        let health_state = HealthState {
+    /// What `GET /v2/harness` reads: the store and layout `/v2/changes`
+    /// uses.
+    fn harness_state(&self) -> crate::harness_route::HarnessState {
+        crate::harness_route::HarnessState {
+            store: self.changes.store.clone(),
+            layout: self.changes.layout.clone(),
+        }
+    }
+
+    /// What `/v2/generations` reads, and the applier its rollback uses.
+    fn generations_state(&self) -> crate::generations_api::GenerationsState {
+        crate::generations_api::GenerationsState {
+            store: self.changes.store.clone(),
+            layout: self.changes.layout.clone(),
+            applier: self.applier.clone(),
+            audit: self.audit.clone(),
+            changes: self.paths.changes_dir(),
+            parts: self.parts_cell.clone(),
+        }
+    }
+
+    /// What `GET /v2/usage` reads (T05 §4.11.4).
+    fn usage_state(&self) -> crate::usage_api::UsageState {
+        crate::usage_api::UsageState {
+            metering: Arc::clone(&self.model_gateway.metering),
+            gateway: Arc::clone(&self.model_gateway.gateway),
+        }
+    }
+
+    /// The automatic good mark's inputs and observer (release item 50).
+    fn good_sources(&self) -> GoodSources {
+        GoodSources {
+            health: self.health_state(),
+            paths: self.paths.clone(),
+            audit: self.audit.clone(),
+            supervisor: self.supervisor.clone(),
+            mark: Arc::clone(&self.good_mark),
+        }
+    }
+
+    /// What the automatic good mark finds now (release item 50).
+    ///
+    /// # Errors
+    /// The store cannot be read.
+    pub async fn good_facts(&self) -> Result<crate::good_mark::Facts, String> {
+        self.good_sources().facts().await
+    }
+
+    /// One look of the automatic good mark at `clock`, the wall clock and
+    /// the monotonic one (release item 50): `serve` makes one every
+    /// [`crate::good_mark::TICK`]. A look that cannot be made starts the
+    /// window again.
+    ///
+    /// # Errors
+    /// The store cannot be read, or a due mark not audited or recorded.
+    pub async fn observe_good(
+        &self,
+        clock: (DateTime<Utc>, tokio::time::Instant),
+    ) -> Result<crate::good_mark::Tick, String> {
+        self.good_sources().observe(clock).await
+    }
+
+    fn health_state(&self) -> HealthState {
+        HealthState {
             started_at: self.started_at,
             context: Arc::clone(&self.context),
             stop: Arc::clone(&self.emergency),
@@ -2471,7 +2742,11 @@ impl Booted {
                 }
                 VolumeStatus::Migrated { to, .. } => *to,
             },
-        };
+        }
+    }
+
+    fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
+        let health_state = self.health_state();
         let tasks = crate::task_routes(Arc::new(self.tasks.clone()));
         let secrets = crate::secrets::SecretsState {
             store: Arc::clone(&self.secrets),
@@ -2490,11 +2765,10 @@ impl Booted {
             exec: self.exec.clone(),
         };
         let approvals = self.approvals_state();
-        let changes = self.changes.clone();
-        let harness = crate::harness_route::HarnessState {
-            store: changes.store.clone(),
-            layout: changes.layout.clone(),
+        let models = crate::models_api::ModelsState {
+            ports: self.model_gateway.ports(),
         };
+        let changes = self.changes.clone();
         let sessions = crate::session_routes::SessionsState {
             sessions: self.session_service.clone(),
         };
@@ -2522,6 +2796,7 @@ impl Booted {
                     (_, path) if path.starts_with("/v2/approvals") => {
                         approvals_route(path, &approvals)?
                     }
+                    (_, path) if path.starts_with("/v2/models/") => models_route(path, &models)?,
                     (_, "/v2/audit") => get(crate::audit_api::query).with_state(audit.clone()),
                     (_, "/v2/audit/export") => {
                         axum::routing::post(crate::audit_api::export).with_state(audit.clone())
@@ -2537,8 +2812,12 @@ impl Booted {
                         sessions_route(method.as_ref(), path, &sessions)?
                     }
                     (_, "/v2/harness") => {
-                        get(crate::harness_route::get).with_state(harness.clone())
+                        get(crate::harness_route::get).with_state(self.harness_state())
                     }
+                    (_, path) if path.starts_with("/v2/generations") => {
+                        generations_route(path, &self.generations_state())?
+                    }
+                    (_, "/v2/usage") => get(crate::usage_api::get).with_state(self.usage_state()),
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
                         axum::routing::put(crate::secrets::put).with_state(secrets.clone())
                     }
@@ -2678,6 +2957,8 @@ impl Booted {
         let (tx, rx) = tokio::sync::watch::channel(false);
         // T04-11: the drift scan while serving (T08 §4.9).
         let drift = Arc::clone(&self.drift).watch(self.drift_interval, rx.clone());
+        // Release item 50: the automatic good mark (T08 §4.10).
+        let good_mark = tokio::spawn(self.good_sources().watch(rx.clone()));
         let mut servers = tokio::task::JoinSet::new();
         // Maintenance every minute until the stop (T03 §4.9.4, F04 §5.2).
         servers.spawn(self.maintainer().every_minute(rx.clone()));
@@ -2722,6 +3003,11 @@ impl Booted {
             verifying.abort();
         }
         let _ = tx.send(true);
+        if let Err(err) = good_mark.await
+            && err.is_panic()
+        {
+            tracing::error!("the automatic good mark's task panicked");
+        }
         // A panic would have stopped the posture from being kept current
         // without a word (#313 review).
         if let Err(err) = maintain.await

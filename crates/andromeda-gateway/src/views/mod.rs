@@ -356,7 +356,10 @@ fn total(mut values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
 /// 400 `bad_request` for an unknown, repeated or unreadable parameter or
 /// an empty window; 403 `forbidden` for a session question by anyone but
 /// the operator and the host (an allowlist: every other principal, the
-/// tool and the kernel included, #212 review); 500 `internal_error`
+/// tool and the kernel included, #212 review); 400 `bad_request` with
+/// `details.reason: "per_session_usage_not_recorded"` for the operator's
+/// or the host's when the ledger does not record sessions
+/// ([`UsageLedger::records_sessions`]); 500 `internal_error`
 /// (`ledger_totals`) when the ledger answers fewer totals than asked; 503
 /// `storage_unavailable` when the ledger cannot be read.
 pub fn usage(
@@ -374,6 +377,14 @@ pub fn usage(
             code: "forbidden",
             message: "usage by session is for the operator and the host".to_owned(),
             details: None,
+        });
+    }
+    if sessions && !metering.records_sessions() {
+        return Err(ApiError {
+            status: 400,
+            code: "bad_request",
+            message: "per-session usage is not recorded in this version".to_owned(),
+            details: Some(json!({"reason": "per_session_usage_not_recorded"})),
         });
     }
     let hour = Duration::hours(1);

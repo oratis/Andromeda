@@ -645,6 +645,14 @@ fn children_are_grouped_by_parent() {
         active_at: now(),
         calls: None,
         rewritten: andromeda_runtime::sessions::callindex::Rewritten::default(),
+        summary: andromeda_runtime::sessions::SessionSummary {
+            origin: andromeda_core::SessionOrigin::Subagent { parent },
+            created_at: now(),
+            mode: andromeda_core::PermissionMode::Auto,
+            tainted: false,
+            generation: andromeda_core::GenerationId::new(1).unwrap(),
+            closed: false,
+        },
     }];
     assert_eq!(
         children_of(&index)[&parent],
@@ -2165,7 +2173,15 @@ async fn verifying_names_each_broken_log_with_its_code() {
     let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(
         keys(&wire),
-        ["broken", "intact", "records", "sessions", "torn_tails"]
+        [
+            "broken",
+            "index_mismatches",
+            "intact",
+            "records",
+            "sessions",
+            "sidecars_missing",
+            "torn_tails"
+        ]
     );
     assert_eq!(keys(&wire["broken"][0]), ["code", "session"]);
     assert_eq!(wire["broken"][1]["code"], "seq_gap");
