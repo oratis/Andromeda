@@ -12,6 +12,13 @@ use andromeda_policy::{
 use common::*;
 use serde_json::{Value, json};
 
+/// The shared fixture with `example.org` on LISA's list
+/// ([`LISA_REACHES_EXAMPLE`]): the network requests here stand for calls
+/// that ask (release item 56).
+fn fixture() -> Fixture {
+    common::fixture().lisa_reaches_example()
+}
+
 const GIT_HOOKS: &str = "schema = 1\n[[confirm]]\nid = \"git_hooks\"\nactions = [\"write_file\"]\npath_roots = [\"${workspace}/.git/hooks\"]\npolicy = \"once_per_session\"\n";
 
 /// The trusted resolver of these tests.
