@@ -22,6 +22,7 @@ pub mod principal;
 
 pub mod signing;
 pub mod taint;
+pub mod text;
 pub mod v1;
 
 pub use action::{

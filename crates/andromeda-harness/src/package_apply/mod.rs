@@ -760,24 +760,18 @@ impl PackagePlan {
 const WHY_CHARS: usize = 160;
 
 /// One character as [`why`] shows it, as item 53's refused paths do
-/// (`andromeda-daemon`'s `changes.rs`, `listed_char`), and a little more:
-/// a backslash doubled; a control character escaped (`\n`, `\u{1b}`,
-/// `\u{9b}`); a bidi embedding, override or isolate, a line or paragraph
-/// separator, and also (#493 re-review) the bidi marks U+200E, U+200F and
-/// U+061C and the zero-width U+200B–U+200D and U+FEFF, as `\u{…}`: the
-/// raw `/v2/changes` body and the audit log carry this text unescaped by
-/// any terminal-side filter.
+/// (`andromeda-daemon`'s `changes.rs`, `listed_char`): a backslash
+/// doubled; a control character escaped (`\n`, `\u{1b}`, `\u{9b}`); a
+/// character that hides or reorders text
+/// ([`andromeda_core::text::is_invisible`], the CLI's set: bidi controls
+/// and marks, zero-width characters, separators, variation selectors, tag
+/// characters) as `\u{…}`: the raw `/v2/changes` body and the audit log
+/// carry this text unescaped by any terminal-side filter.
 fn shown_char(c: char) -> String {
     match c {
         '\\' => "\\\\".to_owned(),
         c if c.is_control() => c.escape_default().collect(),
-        '\u{202a}'..='\u{202e}'
-        | '\u{2066}'..='\u{2069}'
-        | '\u{2028}'
-        | '\u{2029}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{061c}'
-        | '\u{feff}' => c.escape_unicode().collect(),
+        c if andromeda_core::text::is_invisible(c) => c.escape_unicode().collect(),
         c => c.to_string(),
     }
 }
@@ -1390,6 +1384,28 @@ pub async fn check_present<R: PackageRunner>(report: &ApplyReport, runner: &R) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `shown_char` escapes `andromeda_core`'s shared set, including what the
+    /// CLI escaped and this list did not (a word joiner, a variation
+    /// selector, a tag character, a soft hyphen), and leaves ordinary text.
+    #[test]
+    fn shown_char_escapes_the_shared_invisible_set() {
+        for c in [
+            '\u{2060}',
+            '\u{fe0f}',
+            '\u{e0041}',
+            '\u{ad}',
+            '\u{200e}',
+            '\u{202e}',
+        ] {
+            assert_eq!(shown_char(c), c.escape_unicode().to_string());
+        }
+        for c in ['a', 'é', '中', '😀', ' '] {
+            assert_eq!(shown_char(c), c.to_string());
+        }
+        assert_eq!(shown_char('\\'), "\\\\");
+        assert_eq!(shown_char('\u{1b}'), "\\u{1b}");
+    }
 
     fn outcome(status: RunStatus, stdout: &str, stderr: &str) -> RunOutcome {
         let mut outcome = RunOutcome::new(status);
