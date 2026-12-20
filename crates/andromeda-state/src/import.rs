@@ -1747,7 +1747,7 @@ fn place(
 /// to start with (`import_pending`). `state import --resume` finishes from
 /// either name, and andromedad refuses to start until it has run.
 fn unsynced(lock: &VolumeLock, error: &StateError) -> StateError {
-    StateError::Refused(format!(
+    StateError::Unfinished(format!(
         "the import is in place, but {} could not be synced after it ({error}), so its last step \
          may not survive a crash; check the disk, then run `sudo andromeda state import --resume` \
          (it finishes the import from either state; andromedad refuses to start until then)",
@@ -1760,7 +1760,7 @@ fn unsynced(lock: &VolumeLock, error: &StateError) -> StateError {
 /// while it is there; `state import --resume` removes it once the cause is
 /// gone.
 fn leftover(lock: &VolumeLock, done: &str, error: &StateError) -> StateError {
-    StateError::Refused(format!(
+    StateError::Unfinished(format!(
         "the import is in place, but its leftovers in {} could not be removed ({error}); \
          clear the cause (a mount inside it, for one), then run `sudo andromeda state import --resume`",
         lock.paths().home().join(done).display()

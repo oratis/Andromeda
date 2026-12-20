@@ -11,7 +11,13 @@
 //!
 //! `--json` prints the report (T10 §4.6.2's shape) even when the exit
 //! status is 8 or 3: the report is the answer, not an error.
+//!
+//! `--footprint` (T10-14, F06 §3.10) adds the footprint check of
+//! [`super::footprint`]: a table after the checks, `footprint` in
+//! `--json`, and every item over its budget as a failed `footprint.<name>`
+//! check.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -22,17 +28,26 @@ use andromeda_core::paths::{Executable, InstallLayout, Paths, install_layout};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::footprint::{self, Footprint};
 use super::{COMMIT, Context, VERSION};
 use crate::client::{API_VERSION, Client, ClientError, Method};
 use crate::failure::{CliError, exit, local_message};
 use crate::messages::{BasisSignal, DoctorMsg, Membership, Msg};
-use crate::output::{Output, sanitize_line};
+use crate::output::{Output, sanitize_line, table};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
     /// Count warnings as failures (exit 8).
     #[arg(long)]
     strict: bool,
+    /// Also measure memory, CPU, authorization latency and startup against
+    /// the image's footprint budgets (PSS needs root).
+    #[arg(long)]
+    footprint: bool,
+    /// Budgets to judge against instead of the image's (with --footprint;
+    /// for tests and development).
+    #[arg(long, value_name = "PATH", requires = "footprint")]
+    budgets: Option<PathBuf>,
     /// Print T07's environment report as andromedad collected it (operator
     /// and host only) instead of the checks; replaces `hardware probe`.
     #[arg(long, conflicts_with = "strict")]
@@ -51,14 +66,14 @@ pub(crate) enum Status {
 /// One check: its F06 §3.1 name, status and message.
 #[derive(Debug, Clone)]
 struct Check {
-    name: &'static str,
+    name: Cow<'static, str>,
     status: Status,
     message: DoctorMsg,
 }
 
 fn check(name: &'static str, status: Status, message: DoctorMsg) -> Check {
     Check {
-        name,
+        name: Cow::Borrowed(name),
         status,
         message,
     }
@@ -69,6 +84,10 @@ const DISK_WARN_BYTES: u64 = 2 << 30;
 const DISK_FAIL_BYTES: u64 = 256 << 20;
 /// An approval older than half its default 10 minutes warns (F04 §6.1).
 const APPROVAL_WARN_SECONDS: u64 = 300;
+/// How long `drift.adoption_held: "verify_pending"` may last before doctor
+/// warns (release item 37): a start verifies within minutes, so a hold
+/// older than this is T04 §4.6's stuck case, which never ends on its own.
+const ADOPTION_HELD_WARN_SECONDS: i64 = 600;
 /// How long `andromedad --check` may take in the offline branch.
 const CHECK_SECONDS: u64 = 10;
 
@@ -352,7 +371,15 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
     } else {
         check("posture.harness", Status::Warn, DoctorMsg::HarnessUnknown)
     });
-    // T11 §4.11: tools can reach LISA's loopback-trusting web server.
+    // T11 §4.11, Q3 (release item 36): can tools reach LISA's
+    // loopback-trusting web server? T07 raises `lisa_web_loopback_trusted`
+    // when nothing closes the owner port, and says what does in
+    // `explain.owner_isolation`: the packet filter (`nft`) or Landlock's
+    // connect rule (`landlock_port`, which binds only the tools the
+    // executor starts; the message says so). Only a named mechanism passes; an
+    // answer without the field (an older andromedad), or `none` or an
+    // unknown value without the reason, confirms nothing (ADR 0007).
+    let isolation = body["explain"]["owner_isolation"].as_str();
     checks.push(if !listed {
         check("posture.lisa_web", Status::Fail, DoctorMsg::DegradedMissing)
     } else if reason("lisa_web_loopback_trusted").is_some() {
@@ -361,9 +388,15 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
             Status::Fail,
             DoctorMsg::LisaWebReachable,
         )
+    } else if let Some(mechanism @ ("nft" | "landlock_port")) = isolation {
+        check(
+            "posture.lisa_web",
+            Status::Pass,
+            DoctorMsg::LisaWebClosed {
+                mechanism: mechanism.to_owned(),
+            },
+        )
     } else {
-        // Nothing reports the code yet (T07 gains it with T11-10): its
-        // absence proves nothing, so this is not a pass (#245 review).
         check(
             "posture.lisa_web",
             Status::Skip,
@@ -646,6 +679,57 @@ fn from_health(health: &Value) -> Vec<Check> {
     vec![generation, approvals, stopped, audit, disk]
 }
 
+/// `drift.adoption` (release item 37, T04 §4.6's adoption gate): why
+/// skill-text drift is not adopted now, from `GET /v2/health`'s
+/// `drift.adoption_held` (the hold's code, or `null`) and
+/// `adoption_held_since`. Held while the start verifies the generation in
+/// force (`verify_pending`) passes for [`ADOPTION_HELD_WARN_SECONDS`], then
+/// warns with T04's way out: a drift generation on top of the one awaiting
+/// its verification means that verification never comes. A failed
+/// generation in force (`current_unverified`), or a code this CLI does not
+/// know, warns too. An andromedad without the field is skipped; a hold
+/// whose start cannot be read is taken as stuck (ADR 0007).
+fn drift_adoption(health: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
+    let drift = &health["drift"];
+    let Some(held) = drift.get("adoption_held") else {
+        return check("drift.adoption", Status::Skip, DoctorMsg::NotReported);
+    };
+    let since = drift["adoption_held_since"]
+        .as_str()
+        .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
+        .map(|since| since.with_timezone(&chrono::Utc));
+    let shown = since.map(|since| since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    match held {
+        Value::Null => check("drift.adoption", Status::Pass, DoctorMsg::AdoptionNotHeld),
+        Value::String(code) if code == "verify_pending" => match since {
+            Some(since) if (now - since).num_seconds() < ADOPTION_HELD_WARN_SECONDS => check(
+                "drift.adoption",
+                Status::Pass,
+                DoctorMsg::AdoptionVerifying {
+                    since: shown.unwrap_or_default(),
+                },
+            ),
+            _ => check(
+                "drift.adoption",
+                Status::Warn,
+                DoctorMsg::AdoptionStuck { since: shown },
+            ),
+        },
+        Value::String(code) if code == "current_unverified" => check(
+            "drift.adoption",
+            Status::Warn,
+            DoctorMsg::AdoptionFailedInForce,
+        ),
+        other => check(
+            "drift.adoption",
+            Status::Warn,
+            DoctorMsg::AdoptionUnknown {
+                code: text(other).unwrap_or_else(|| sanitize_line(&other.to_string())),
+            },
+        ),
+    }
+}
+
 /// `cli_path`: where `andromeda` resolves on `PATH`, against the install
 /// layout's `expected` (T10 §4.12).
 fn cli_path(path: Option<&std::ffi::OsStr>, expected: &Path) -> Check {
@@ -926,7 +1010,7 @@ fn render_checks(output: Output, checks: &[Check]) -> Vec<Value> {
 fn print_checks(output: Output, checks: &[Check]) -> Result<(), CliError> {
     let width = checks
         .iter()
-        .map(|check| check.name.len())
+        .map(|check| check.name.chars().count())
         .max()
         .unwrap_or(0);
     let mut text = String::new();
@@ -1141,7 +1225,9 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     let client = context.client();
     let health = match client.send(Method::Get, "/v2/health", None) {
         Ok(health) => health,
-        Err(error) => return without_health(context, &client, error, args.strict),
+        Err(error) => {
+            return without_health(context, &client, error, args.strict, args.footprint);
+        }
     };
     let whoami = ask(&client, output, "/v2/whoami");
     let posture_answer = ask(&client, output, "/v2/posture");
@@ -1170,6 +1256,7 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
     checks.extend(from_health(&health));
+    checks.push(drift_adoption(&health, chrono::Utc::now()));
     checks.extend(local_checks());
     let mut bodies = Map::new();
     for (key, answer) in [
@@ -1192,7 +1279,134 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
             _ => Value::Null,
         },
     );
-    report(output, &health, &bodies, &checks, args.strict)
+    let footprint = args
+        .footprint
+        .then(|| {
+            footprint_checks(
+                context,
+                &client,
+                args,
+                &health,
+                &services_answer,
+                &mut checks,
+            )
+        })
+        .flatten();
+    report(
+        output,
+        &health,
+        &bodies,
+        &checks,
+        args.strict,
+        match (&footprint, args.footprint) {
+            (_, false) => Part::NotAsked,
+            (Some(footprint), true) => Part::Measured(footprint),
+            (None, true) => Part::Unread,
+        },
+    )
+}
+
+/// `--footprint`: the check, and a failed `footprint.<name>` check for
+/// every item over its budget; unreadable budgets are a warning.
+fn footprint_checks(
+    context: &Context,
+    client: &Client,
+    args: &DoctorArgs,
+    health: &Value,
+    services: &Answer,
+    checks: &mut Vec<Check>,
+) -> Option<Footprint> {
+    let services = match services {
+        Answer::Body(body) => Some(body),
+        _ => None,
+    };
+    let path = args
+        .budgets
+        .clone()
+        .unwrap_or_else(|| paths().footprint_budgets());
+    match footprint::run(context.output, client, health, services, &path) {
+        Ok(result) => {
+            // A failed item fails; a skipped one is a skip, which
+            // `--strict` counts as a failure (#245; #285 review).
+            for item in &result.items {
+                let message = match item.status {
+                    Status::Fail => DoctorMsg::FootprintOver {
+                        item: item.what.clone(),
+                        measured: item.shown_measured(),
+                        budget: item.shown_budget(),
+                    },
+                    Status::Skip => DoctorMsg::FootprintSkipped {
+                        item: item.what.clone(),
+                        note: item.note.clone(),
+                    },
+                    Status::Pass | Status::Warn => continue,
+                };
+                checks.push(Check {
+                    name: Cow::Owned(format!("footprint.{}", item.what.name())),
+                    status: item.status,
+                    message,
+                });
+            }
+            Some(result)
+        }
+        Err(error) => {
+            checks.push(check(
+                "footprint",
+                Status::Warn,
+                DoctorMsg::FootprintBudgets {
+                    error: sanitize_line(&error),
+                },
+            ));
+            None
+        }
+    }
+}
+
+/// The footprint part of a report.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    NotAsked,
+    /// `--footprint`, but its budgets could not be read.
+    Unread,
+    Measured(&'a Footprint),
+}
+
+/// The footprint section: its header and table (F06 §3.10).
+fn print_footprint(output: Output, footprint: &Footprint) -> Result<(), CliError> {
+    let render = |message: DoctorMsg| output.render(&Msg::Doctor(message));
+    let mut rows = vec![
+        render(DoctorMsg::FootprintColumns)
+            .split('\t')
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    ];
+    for item in &footprint.items {
+        let mark = match item.status {
+            Status::Pass => "✔",
+            Status::Warn => "!",
+            Status::Fail => "✘",
+            Status::Skip => "-",
+        };
+        let result = match &item.note {
+            Some(note) => format!(
+                "{mark} ({})",
+                render(DoctorMsg::FootprintNoteText { note: note.clone() })
+            ),
+            None => mark.to_owned(),
+        };
+        rows.push(vec![
+            render(DoctorMsg::FootprintItemName {
+                item: item.what.clone(),
+            }),
+            item.shown_measured(),
+            item.shown_budget(),
+            result,
+        ]);
+    }
+    let mut text = format!("\n{}\n", render(footprint.header()));
+    text.push_str(&table(&rows).join("\n"));
+    text.push('\n');
+    Output::raw(text.as_bytes())
 }
 
 /// The endpoint bodies of a report none of which could be read: every key
@@ -1218,8 +1432,16 @@ fn without_health(
     client: &Client,
     error: ClientError,
     strict: bool,
+    footprint: bool,
 ) -> Result<(), CliError> {
     let output = context.output;
+    // Asked for and not measured: `footprint: null`, never a missing key
+    // (#285 review).
+    let part = if footprint {
+        Part::Unread
+    } else {
+        Part::NotAsked
+    };
     match error {
         error if error.may_be_restart() => offline(context, &error),
         ClientError::VersionMismatch { found, .. } => {
@@ -1241,7 +1463,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
         // It answered, but not to this caller: the daemon is up (F06 §3.1)
         // and the identity is the problem, explained as for any command
@@ -1266,7 +1488,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
         error => {
             let mut checks = vec![check(
@@ -1277,7 +1499,7 @@ fn without_health(
                 },
             )];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
     }
 }
@@ -1289,6 +1511,7 @@ fn report(
     bodies: &Map<String, Value>,
     checks: &[Check],
     strict: bool,
+    footprint: Part<'_>,
 ) -> Result<(), CliError> {
     let status = exit_status(checks, strict);
     if output.json {
@@ -1301,6 +1524,12 @@ fn report(
             document[key] = value.clone();
         }
         document["checks"] = Value::Array(render_checks(output, checks));
+        match footprint {
+            Part::NotAsked => {}
+            // Asked for but unread: `null`, every key kept (T10 §4.6.2).
+            Part::Unread => document["footprint"] = Value::Null,
+            Part::Measured(footprint) => document["footprint"] = footprint.json(),
+        }
         Output::data(&document)?;
         return finish(status, output);
     }
@@ -1314,6 +1543,9 @@ fn report(
         output.line(&Msg::Doctor(line))?;
     }
     print_checks(output, checks)?;
+    if let Part::Measured(footprint) = footprint {
+        print_footprint(output, footprint)?;
+    }
     finish(status, output)
 }
 
@@ -1711,7 +1943,10 @@ mod tests {
     fn statuses(checks: &[Check]) -> Vec<(&'static str, Status)> {
         checks
             .iter()
-            .map(|check| (check.name, check.status))
+            .map(|check| match check.name {
+                Cow::Borrowed(name) => (name, check.status),
+                Cow::Owned(ref name) => panic!("a footprint check here: {name}"),
+            })
             .collect()
     }
 
@@ -1761,6 +1996,77 @@ mod tests {
         );
         let low = json!({"disk": {"home_free_bytes": 1u64 << 30}});
         assert_eq!(from_health(&low)[4].status, Status::Warn);
+    }
+
+    /// Release item 37: `drift.adoption` passes with no hold, and while the
+    /// start verifies for less than the threshold; warns past it (or with
+    /// an unreadable start), for a failed generation in force, and for an
+    /// unknown code; an andromedad without the field is skipped.
+    #[test]
+    fn a_drift_adoption_hold_that_does_not_end_warns() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-14T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let of = |drift: Value| {
+            let found = drift_adoption(&json!({"drift": drift}), now);
+            assert_eq!(found.name, "drift.adoption");
+            (found.status, found.message)
+        };
+        assert_eq!(
+            of(json!({"escalated": false})),
+            (Status::Skip, DoctorMsg::NotReported)
+        );
+        assert_eq!(
+            drift_adoption(&json!({"drift": null}), now).status,
+            Status::Skip
+        );
+        assert_eq!(
+            of(json!({"adoption_held": null, "adoption_held_since": null})),
+            (Status::Pass, DoctorMsg::AdoptionNotHeld)
+        );
+        let pending = |since: Value| {
+            of(json!({"adoption_held": "verify_pending", "adoption_held_since": since}))
+        };
+        assert_eq!(
+            pending(json!("2026-12-14T09:51:00Z")),
+            (
+                Status::Pass,
+                DoctorMsg::AdoptionVerifying {
+                    since: "2026-12-14T09:51:00Z".to_owned()
+                }
+            )
+        );
+        assert_eq!(
+            pending(json!("2026-12-14T09:50:00+00:00")),
+            (
+                Status::Warn,
+                DoctorMsg::AdoptionStuck {
+                    since: Some("2026-12-14T09:50:00Z".to_owned())
+                }
+            )
+        );
+        for unreadable in [Value::Null, json!("yesterday"), json!(5)] {
+            assert_eq!(
+                pending(unreadable.clone()),
+                (Status::Warn, DoctorMsg::AdoptionStuck { since: None }),
+                "{unreadable}"
+            );
+        }
+        assert_eq!(
+            of(
+                json!({"adoption_held": "current_unverified", "adoption_held_since": "2026-12-14T09:59:00Z"})
+            ),
+            (Status::Warn, DoctorMsg::AdoptionFailedInForce)
+        );
+        assert_eq!(
+            of(json!({"adoption_held": "checks_pending"})),
+            (
+                Status::Warn,
+                DoctorMsg::AdoptionUnknown {
+                    code: "checks_pending".to_owned()
+                }
+            )
+        );
     }
 
     /// `doctor --probe`'s human form: indented, keys in the order sent,
@@ -2148,9 +2454,52 @@ mod tests {
         assert!(unknown(with("integrity"), report("integrity_unknown")));
     }
 
-    /// #245 re-review: nothing produces `lisa_web_loopback_trusted` yet,
-    /// so its absence is a skip, not a pass; a posture without a
-    /// `degraded` list fails the checks that read it.
+    /// Q3 (release item 36): LISA's owner port passes only when T07 names
+    /// what closes it (`explain.owner_isolation`: `nft` or `landlock_port`)
+    /// and does not raise `lisa_web_loopback_trusted`; the reason fails
+    /// whatever the field says; without the field, or with `none` or an
+    /// unknown value and no reason, nothing is confirmed (skip).
+    #[test]
+    fn the_owner_port_passes_only_when_a_mechanism_closes_it() {
+        let with = |isolation: Value, degraded: Value| {
+            let mut body = healthy();
+            body["explain"] = json!({"owner_isolation": isolation});
+            body["posture"]["degraded"] = degraded;
+            let checks = posture(&Answer::Body(body), "operator", "/x-sandbox/withdrawn.json");
+            let found = checks
+                .into_iter()
+                .find(|c| c.name == "posture.lisa_web")
+                .expect("the check");
+            (found.status, found.message)
+        };
+        let reason = json!([{"code": "lisa_web_loopback_trusted", "message": "x"}]);
+        for mechanism in ["nft", "landlock_port"] {
+            assert_eq!(
+                with(json!(mechanism), json!([])),
+                (
+                    Status::Pass,
+                    DoctorMsg::LisaWebClosed {
+                        mechanism: mechanism.to_owned()
+                    }
+                ),
+                "{mechanism}"
+            );
+            assert_eq!(with(json!(mechanism), reason.clone()).0, Status::Fail);
+        }
+        assert_eq!(with(json!("none"), reason.clone()).0, Status::Fail);
+        for unconfirmed in [json!("none"), json!("smoke"), Value::Null, json!(4)] {
+            assert_eq!(
+                with(unconfirmed.clone(), json!([])),
+                (Status::Skip, DoctorMsg::LisaWebNotReported),
+                "{unconfirmed}"
+            );
+        }
+    }
+
+    /// #245 re-review: without T07's `explain.owner_isolation` the absence of
+    /// `lisa_web_loopback_trusted` proves nothing, so it is a skip, not a
+    /// pass; a posture without a `degraded` list fails the checks that read
+    /// it.
     #[test]
     fn unobserved_and_unlisted_degradations_do_not_pass() {
         let checks = posture_of(&healthy());

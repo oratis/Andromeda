@@ -198,15 +198,33 @@ fn max_list_bytes(block: u64) -> u64 {
     block.saturating_mul(16)
 }
 
-/// A sidecar file's bytes, read only up to what a block's list can be:
-/// `None` when it is larger (a mismatch, never read whole).
+/// A sidecar file's bytes, read only up to what a block's list can be, for
+/// every reader (the lookup, the writer's skip check, the offline check).
+/// Opened without following a link and non-blocking, and read only when it
+/// is a regular file: a FIFO planted there would otherwise hang the open,
+/// and a link would read (or, for the writer, compare) another file.
+/// `None` when it is a link, not a regular file, or larger than a block's
+/// list can be: a mismatch, never read whole; `NotFound` when it is absent.
 fn read_capped(path: &Path, block: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use rustix::fs::{Mode, OFlags};
     use std::io::Read as _;
+    let fd = match rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        // A symbolic link, refused by `O_NOFOLLOW`.
+        Err(rustix::io::Errno::LOOP) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
     let limit = max_list_bytes(block);
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
@@ -670,6 +688,67 @@ impl Builder {
         Ok(rewritten)
     }
 
+    /// Each sealed block's sidecar in `dir` against the ID list this pass
+    /// built, read only (T03 §4.3.5, the offline check: no anchors in
+    /// memory, so the verified log is the reference). A missing file is
+    /// counted; one that holds anything else (changed, truncated, not a
+    /// whole number of IDs, over a block's size, not a regular file, or
+    /// unreadable) is a mismatch. Block files for no sealed block are
+    /// listed apart (`beyond`): the caller judges them only if the log has
+    /// not grown since this pass (a block may have sealed meanwhile).
+    /// Temporaries a crash left (`.tmp`) and other names are not sidecars.
+    /// A session with no `calls/` at all never had sidecars (closed before
+    /// the call index, release item 18): nothing is counted for it.
+    #[must_use]
+    pub fn compare(&self, dir: &Path) -> Compared {
+        let mut compared = Compared::default();
+        let calls = dir.join(CALLS_DIR);
+        if self.broken || !fs::symlink_metadata(&calls).is_ok_and(|m| m.is_dir()) {
+            return compared;
+        }
+        let found = |bytes: &[u8]| {
+            bytes
+                .len()
+                .is_multiple_of(16)
+                .then_some(bytes.len() as u64 / 16)
+        };
+        for (n, (_, ids)) in self.sealed.iter().enumerate() {
+            let want: Vec<u8> = ids.iter().flatten().copied().collect();
+            let mismatch = |found| SidecarMismatch {
+                block: n as u64,
+                expected: ids.len() as u64,
+                found,
+            };
+            match read_capped(&block_file(dir, n), self.block) {
+                Ok(Some(have)) if have == want => {}
+                Ok(Some(have)) => compared.mismatched.push(mismatch(found(&have))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => compared.missing += 1,
+                // Over a block's size, not a regular file, or unreadable.
+                Ok(None) | Err(_) => compared.mismatched.push(mismatch(None)),
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&calls) {
+            let mut beyond: Vec<usize> = entries
+                .filter_map(Result::ok)
+                .filter_map(|e| block_number(&e.file_name().to_string_lossy()))
+                .filter(|n| *n >= self.sealed.len())
+                .collect();
+            beyond.sort_unstable();
+            for n in beyond {
+                let found = read_capped(&block_file(dir, n), self.block)
+                    .ok()
+                    .flatten()
+                    .and_then(|have| found(&have));
+                compared.beyond.push(SidecarMismatch {
+                    block: n as u64,
+                    expected: 0,
+                    found,
+                });
+            }
+        }
+        compared
+    }
+
     /// [`Self::write`], then [`Self::index`].
     ///
     /// # Errors
@@ -684,6 +763,41 @@ impl Builder {
         };
         Ok((Some(index), rewritten))
     }
+}
+
+/// The block number of a sidecar file's name (`NNNNNN.idx`), if it is one.
+fn block_number(name: &str) -> Option<usize> {
+    let digits = name.strip_suffix(".idx")?;
+    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+/// What [`Builder::compare`] found in a session's sidecars.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compared {
+    /// Sealed blocks with no sidecar.
+    pub missing: u64,
+    pub mismatched: Vec<SidecarMismatch>,
+    /// Block files for no sealed block of this pass: a mismatch only if the
+    /// log has not grown since (judged by the caller).
+    pub beyond: Vec<SidecarMismatch>,
+}
+
+/// A sidecar that does not hold what the verified log yields for its
+/// block: counts only, never the IDs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SidecarMismatch {
+    /// The block (0-based; the file `calls/<block>.idx`).
+    pub block: u64,
+    /// Call IDs the log yields for the block (0 for a file of no sealed
+    /// block).
+    pub expected: u64,
+    /// Call IDs the file holds; `None` when they cannot be counted: the
+    /// file is not a whole number of 16-byte IDs, is larger than a block's
+    /// list can be, is not a regular file (a link, a FIFO), or cannot be
+    /// read.
+    pub found: Option<u64>,
 }
 
 /// What [`Builder::write`] rewrote: sidecar blocks that were missing (a

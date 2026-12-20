@@ -1124,6 +1124,11 @@ impl UsageLedger for Kept {
     {
         Ok(Vec::new())
     }
+
+    /// It keeps no rows at all, sessions included.
+    fn records_sessions(&self) -> bool {
+        false
+    }
 }
 
 /// T05-10 end to end: the metering layer around the real forwarder records
