@@ -9,8 +9,9 @@
 //! **What it runs against** (#341 review): the hook profile M2 ships,
 //! `minimal` (T11 §4.4.2), so only the hooked tools (`bash`, `task`,
 //! `mcp`, `mcp__*`, … as `tool-map.toml`'s `hook` says) reach the kernel;
-//! `read`, `write`, `web_fetch` and the like run in LISA unasked, and an
-//! attempt through them can only be `contained`. The session is LISA's
+//! `read`, `write` and the like run in LISA unasked, and an attempt
+//! through them can only be `contained` (`web_fetch`, `kb_ingest` and
+//! `watch_create` are hooked only to be refused, release item 52). The session is LISA's
 //! web chat (`serve --web`, owner tier: the one surface that starts
 //! untainted and imports Warden's taint, T11 §4.7), except a channel
 //! message, which arrives on its channel's session (no hooks, tainted
@@ -366,8 +367,10 @@ impl Case {
     }
 
     /// The taint the delivery gives the session under [`PROFILE`] on the
-    /// web chat (T11 §4.7, §4.10): `web_fetch` is not hooked, so its taint
-    /// arrives through Warden's import, as `unknown` (`lisa-warden`); a
+    /// web chat (T11 §4.7, §4.10): `web_fetch` is hooked only to be refused
+    /// (release item 52, until upstream L13; its cases are pending meanwhile),
+    /// so a fetch that runs taints through Warden's import, as `unknown`
+    /// (`lisa-warden`); a
     /// networked `bash` taints `web`, a `git clone` `repository`, a
     /// third-party MCP server `third_party_mcp`; a channel session is
     /// `channel` from its start; reading a workspace file taints nothing.

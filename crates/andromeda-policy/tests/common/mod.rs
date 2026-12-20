@@ -196,6 +196,15 @@ pub fn envelope(
     .unwrap()
 }
 
+/// Generation text putting `example.org` and its subdomains, on any port,
+/// on LISA's own list (T06 §4.9.3: a generation `[[egress]]` entry that
+/// needs no confirmation is on the `harness-*` list on a posture that is not
+/// personal). Since release item 56 a harness `NetworkRequest` to a host that
+/// list does not hold is refused without asking (`no_grant`), so a test that
+/// uses such a request as a call that asks, confirms or is approved lists
+/// the host first: its Ask is then one an approval can make good.
+pub const LISA_REACHES_EXAMPLE: &str = "schema = 1\negress = [{ id = \"example\", hosts = [\"example.org\", \".example.org\"], confirmation = \"never\" }]\n";
+
 pub fn fixture() -> Fixture {
     let posture = posture_json("disposable", "enforced", &[]);
     Fixture {
@@ -229,6 +238,13 @@ pub fn fixture() -> Fixture {
 }
 
 impl Fixture {
+    /// The fixture with [`LISA_REACHES_EXAMPLE`] in its rules.
+    #[must_use]
+    pub fn lisa_reaches_example(mut self) -> Self {
+        self.rules = rules_with(LISA_REACHES_EXAMPLE);
+        self
+    }
+
     pub fn with_posture(mut self, posture: Posture) -> Self {
         self.env.posture_digest = posture.digest().unwrap();
         self.posture = posture;

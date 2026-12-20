@@ -533,6 +533,8 @@
 [Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
 [Exec::Ended] 命令已结束：rebooted（SIGTERM）
 [Exec::Ended] 命令被信号终止
+[Doctor::SafeModeNeedsPerson] 处于安全模式（因为 lisa）：从第 17 代回到第 15 代需要人来决定：generation 17 was proposed by the operator。在线：`andromeda gen rollback 15`；停掉 andromedad 时：`sudo andromeda rescue rollback --to 15`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart lisa`
+[Doctor::SafeModeNeedsPerson] 处于安全模式：从第 ? 代回到第 ? 代需要人来决定。在线：`andromeda gen rollback ?`；停掉 andromedad 时：`sudo andromeda rescue rollback --to ?`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart 它扣住的服务`
 [Doctor::ProbeUnreachable] andromedad 不应答（cannot connect to /srv/andromeda/andromedad.sock）。环境报告由 andromedad 采集，带着特权助手的沙箱事实与部署姿态；不经它能查的内容请用 `andromeda doctor`。
 [Doctor::ProbeNotServed] 这个 andromedad 还不提供 GET /v2/posture，没有环境报告可显示
 [Doctor::ProbeHidden] 环境报告只给 operator 与 host 看（挂载的根路径里可能有宿主的用户名）；你是 agent 主体
@@ -581,7 +583,7 @@
 [Doctor::NoSandbox] 没有沙箱后端：命令无法被约束
 [Doctor::Sandbox] linux-landlock，特性：uid_separation、landlock、seccomp
 [Doctor::Egress] 出网控制 enforced
-[Doctor::Egress] 出网控制 cooperative：允许清单不由内核强制
+[Doctor::Egress] 出网控制 cooperative：允许清单不由内核强制，LISA 的子代理、任务引擎运行与定时心跳可以绕过代理直连 IP 字面量的 URL（处理不可信内容之前请给容器加 CAP_NET_ADMIN）
 [Doctor::Egress] 出网控制 none：出站流量不受控制
 [Doctor::LimitsDelegated] cgroup 限额已委派
 [Doctor::LimitsNotDelegated] cgroup 未委派：每次执行的 cgroup 限额与批准来源检查第 2 条都不可用（限额退回 rlimit）。默认的 Docker 容器无法委派；请改用 VM 单元（Delegate=yes），或把 [spawner] cgroup_base 设为一个属 root、cpu、memory 与 pids 控制器可用的子树
@@ -622,8 +624,31 @@
 [Doctor::Generation] 17（已标记良好）
 [Doctor::Generation] 17（最近已知良好 15），待复核
 [Doctor::Generation] 1（还没有标记良好的代际）
+[Doctor::GenerationUnverified] 代际 18（或它所基于的某个失败代际）没通过验证：需要人处理。`andromeda gen show 18` 显示它的来源与没通过的检查项，`andromeda gen list` 标出哪一代没通过验证。变更或回滚产生的代际：`andromeda gen rollback --last-good`，或批准一个修好它的变更。出厂层（镜像）更新失败时回滚没用：在当前代际上批准修正，或按 F07 §4.1 处理（`sudo andromeda rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）
+[Doctor::GenerationUnreported] 代际 18：andromedad 没有报告它的验证状态（可能是较旧的 andromedad）
+[Doctor::DriftUnreverted] 漂移处理已升级（自 2026-12-13T10:00:00Z 起）：2 处受保护的内容没能还原或检查不了；最近记录到的失败：mcp.json、plugins/x/.mcp.json。需要人处理：`andromeda audit query --kind drift.reverted --since 2026-12-13T09:59:30Z` 列出它们（带 `failed` 的记录与原因；记录的是错误码而不是路径时，是一次没能运行的扫描，需要什么见 andromedad 的日志）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准
+[Doctor::DriftUnreverted] 漂移处理已升级（自 2026-12-13T10:00:00Z 起）：7 处受保护的内容没能还原或检查不了；最近记录到的失败：a、b、c、d、e 等 7 处（审计里可能还有更多）。需要人处理：`andromeda audit query --kind drift.reverted --since 2026-12-13T09:59:30Z` 列出它们（带 `failed` 的记录与原因；记录的是错误码而不是路径时，是一次没能运行的扫描，需要什么见 andromedad 的日志）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准
+[Doctor::DriftUnreverted] 漂移处理已升级：1 处受保护的内容没能还原或检查不了。需要人处理：`andromeda audit query --kind drift.reverted` 列出它们（带 `failed` 的记录与原因；记录的是错误码而不是路径时，是一次没能运行的扫描，需要什么见 andromedad 的日志）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准
+[Doctor::DriftEscalated] 漂移处理已升级（自 2026-12-13T10:00:00Z 起）：0 处没能还原或检查不了，上一次扫描在 1 处停下。还原失败的路径见 drift.reverted 记录，原因见 andromedad 的日志
+[Doctor::DriftEscalated] 漂移处理已升级：数目未知的处没能还原或检查不了，上一次扫描在数目未知的处停下。还原失败的路径见 drift.reverted 记录，原因见 andromedad 的日志
+[Doctor::DriftNotVerified] andromedad 启动以来还没有完成过一次漂移扫描：它刚启动，或扫描一直失败（查看它的日志）
+[Doctor::DriftUnreadable] andromedad 没有以本 CLI 读得懂的形式报告最近一次漂移扫描的时间
+[Doctor::DriftPeriodUnknown] 最近一次扫描 2026-12-13T10:00:00Z，但 andromedad 没有报告扫描周期，判断不了它是否够新
+[Doctor::DriftStale] 漂移扫描自 2026-12-13T10:00:00Z 起就没有更新：超过两个扫描周期（30 秒）没有完成过扫描；查看 andromedad 的日志
+[Doctor::DriftChecked] 最近一次扫描 2026-12-13T10:00:00Z
 [Doctor::Approvals] 没有待确认事项
 [Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
+[Doctor::FactoryPinned] 镜像更新到代际 7 时，34 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml、lisa:skills/demo/SKILL.md 等，另有 2 个；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
+[Doctor::FactoryPinned] 镜像更新到代际 7 时，1 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
+[Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本；operator 的 `andromeda doctor` 会列出它们
+[Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；operator 的 `andromeda doctor` 会列出它们
+[Doctor::FactoryOverlayDropped] 镜像更新（代际 7）丢弃了覆盖，它在新的出厂层上没有通过检查：harness.toml: unknown key `loop.max`；覆盖的文件现在都是出厂的内容。覆盖仍在代际 6里：修好失败的原因后可以回滚过去
+[Doctor::FactoryOverlayDropped] 镜像更新（代际 7）丢弃了覆盖，它在新的出厂层上没有通过检查；覆盖的文件现在都是出厂的内容。覆盖仍在更早的代际里：修好失败的原因后可以回滚过去
+[Doctor::FactoryKept] 最近的出厂层（代际 7）没有在它改过的文件上保留覆盖
+[Doctor::FactoryNoUpdate] 没有记录到镜像更新
+[Doctor::FactoryPruned] 审计日志现存的记录里既没有镜像更新，也没有首次启动：更早的记录已被清理，镜像更新保留了什么无从知道
+[Doctor::FactoryNotRecent] 最近 5000 次代际激活里没有镜像更新；更早的没有读
+[Doctor::FactoryNotRecorded] 这个 andromedad 不记录镜像更新保留了什么
 [Doctor::NotStopped] 未处于紧急停止
 [Doctor::Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
 [Doctor::Stopped] 系统处于紧急停止状态。恢复：`andromeda resume`
@@ -634,7 +659,7 @@
 [Doctor::AdoptionVerifying] 启动时正在验证生效的代际，漂移收编暂时扣住（自 2026-12-14T09:30:00Z 起）
 [Doctor::AdoptionStuck] 漂移收编自 2026-12-14T09:30:00Z 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 "adoption" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good
 [Doctor::AdoptionStuck] 漂移收编自 某个不知道的时间 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 "adoption" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good
-[Doctor::AdoptionFailedInForce] 漂移收编被扣住：验证失败的代际在生效（回滚它，或批准修正）
+[Doctor::AdoptionFailedInForce] 漂移收编被扣住：验证失败的代际在生效（出路见 generation 一项）
 [Doctor::AdoptionUnknown] 漂移收编因这个 CLI 不认识的原因被扣住：checks_pending
 [Doctor::CliPath] /opt/andromeda/bin/andromeda（已安装的位置）
 [Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda，不是 /opt/andromeda/bin/andromeda：请确认它是已安装的版本
@@ -659,6 +684,33 @@
 [Doctor::OfflineStartupFailure] 启动     最近一次启动失败：config_invalid：bad toml。
 [Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
 [Doctor::OfflineCheck] 自检     andromedad --check 未结束
+[Doctor::FootprintSampling] 正在测量足迹，需要 120 秒……
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 预算限额 2 核 / 6.0 GiB · 本机 2.0 GiB · 空闲 ✔ · 窗口 120 s · 预算未校准（目标值，02 §10）
+[Doctor::FootprintHeader] 足迹自检 · profile cli · vm · 预算限额 1.5 核 / 4.0 GiB · 当前不空闲，结果仅供参考 · 单次采样 · 预算已校准
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 预算限额 2 核 / 6.0 GiB · 本机 6.0 GiB · 空闲 ? · 窗口 120 s · 预算已校准
+[Doctor::FootprintColumns] 项	实测	预算	结果
+[Doctor::FootprintOver] harness 组 PSS 实测 402.0 MiB，超出预算（≤ 350.0 MiB）
+[Doctor::FootprintBudgets] 无法读取足迹预算，未做测量：No such file or directory (os error 2)
+[Doctor::FootprintSkipped] kernel 组 PSS 未判定（需要 root）
+[Doctor::FootprintSkipped] 启动到可对话 未判定
+[Doctor::FootprintItemName] kernel 组 PSS
+[Doctor::FootprintItemName] 工作集
+[Doctor::FootprintItemName] 空闲 CPU
+[Doctor::FootprintItemName] 授权判定 p99
+[Doctor::FootprintItemName] 启动到可对话
+[Doctor::FootprintNoteText] 需要 root
+[Doctor::FootprintNoteText] 虚拟机形态暂不测量
+[Doctor::FootprintNoteText] 当前不空闲
+[Doctor::FootprintNoteText] 启动后尚未稳定
+[Doctor::FootprintNoteText] andromedad 没有给出
+[Doctor::FootprintNoteText] budgets.toml 里没有预算
+[Doctor::FootprintNoteText] 只有 12 次
+[Doctor::FootprintNoteText] 9,822 次
+[Doctor::FootprintNoteText] 余量 5.7 GiB
+[Doctor::FootprintNoteText] 不含容器运行时
+[Doctor::FootprintNoteText] 无法判断是否空闲
+[Doctor::FootprintNoteText] lisa 之后重启过
+[Doctor::FootprintNoteText] 无法读取：/sys/fs/cgroup/memory.peak: No such file or directory
 [Console::NotOperator] console 只给 operator 用；这个账户是 viewer 主体（见 `andromeda whoami`）
 [Console::NotTerminal] console 需要 stdin 与 stdout 都是终端
 [Console::DumbTerminal] TERM=dumb 时 console 无法绘制
@@ -878,6 +930,17 @@
 [Rescue::AuditUnreadable] 读不了审计日志：No such file or directory (os error 2)
 [Rescue::AuditIntact] 审计哈希链完整：记录 1–48231，3 个分段，0 处隔离桥接
 [Rescue::AuditBroken] 审计哈希链校验不通过：hash mismatch at seq 812。什么都没有改动。
+[Rescue::SessionsChecked] 会话日志：校验了 14 个会话、9412 条记录，完好。
+[Rescue::SessionsChecked] 会话日志：校验了 14 个会话、9412 条记录；2 个日志损坏：
+[Rescue::SessionBroken]   会话 7979a783-3202-4c37-81e0-5504bb5f0001：chain_break（有记录的 prev 不是前一条的哈希）
+[Rescue::SessionBroken]   会话 7979a783-3202-4c37-81e0-5504bb5f0002：signature_invalid（有信封或授权不带本内核的签名）
+[Rescue::SessionsTorn] 1 个日志以不完整的记录结尾（正在写入，或启动恢复会截掉的残尾；不算损坏，也不校验）：7979a783-3202-4c37-81e0-5504bb5f0003
+[Rescue::SidecarsMissing] 缺少 3 个调用索引文件（仅供参考）：打开的会话在下次启动或查找回退到整条扫描时重写；已关闭的会话不会重写。调用索引出现之前就关闭的会话从来没有这些文件，不计在内。
+[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 2 块的调用索引与日志不符（应有 4096 个 ID，实有 4090 个）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。
+[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 3 块的调用索引与日志不符（应有 120 个 ID，文件不是整数个 ID 或读不了）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。
+[Rescue::SessionsKeyUnreadable] 读不了内核的验证密钥（kernel/keys/signing.key）：not a regular file。没有校验任何会话日志。
+[Rescue::SessionsUnreadable] 列不出会话日志：permission denied。没有校验任何会话日志。
+[Rescue::SessionsNotIntact] 14 个会话日志中有 2 个校验不通过。什么都没有改动。
 [Rescue::NothingToClear] 没有需要清除的紧急停止。
 [Rescue::NothingToClear] 没有需要清除的安全模式标记。
 [Rescue::Cleared] 紧急停止已清除（删除了 kernel/stopped 与 kernel/stopped.resuming）。
