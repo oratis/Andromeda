@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use super::{
     ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, ChangeMsg, Code, ConsoleMsg, ConsoleState,
     DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg, OpsMsg, RescueMsg,
-    RescueTarget, StateMsg, StateResumed, Step, ViewMsg, Who, grouped,
+    RescueTarget, SessionMsg, StateMsg, StateResumed, Step, ViewMsg, Who, grouped,
 };
 
 fn who(who: &Who) -> String {
@@ -279,6 +279,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Keys(message) => keys(message),
         Msg::Gen(message) => generation(message),
         Msg::Change(message) => change(message),
+        Msg::Session(message) => session(message),
         Msg::Console(message) => console(message),
         Msg::Ops(message) => ops(message),
         Msg::Approvals(message) => approvals(message),
@@ -2097,6 +2098,144 @@ fn change(message: &ChangeMsg) -> String {
         ChangeMsg::BadPath { path } => format!("{path}：路径不是 UTF-8，或长于 512 字节"),
         ChangeMsg::BadTitle => "标题须为 1–120 个字符".to_owned(),
         ChangeMsg::Unreadable { path, error } => format!("无法读取 {path}：{error}"),
+    }
+}
+
+/// `andromeda session`（T10-13）。
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn session(message: &SessionMsg) -> String {
+    match message {
+        SessionMsg::Head {
+            id,
+            state,
+            created_by,
+            origin,
+            mode,
+        } => {
+            let mut line = format!("会话 {id} · {state}");
+            for (label, value) in [("创建者", created_by), ("来源", origin), ("模式", mode)]
+            {
+                if let Some(value) = value {
+                    let _ = write!(line, " · {label} {value}");
+                }
+            }
+            line
+        }
+        SessionMsg::Times {
+            created,
+            expires,
+            client_ref,
+        } => {
+            let mut line = format!("创建于 {created}");
+            if let Some(expires) = expires {
+                let _ = write!(line, " · 到期 {expires}");
+            }
+            if let Some(client_ref) = client_ref {
+                let _ = write!(line, " · 客户端引用 {client_ref}");
+            }
+            line
+        }
+        SessionMsg::Lineage {
+            parent,
+            children,
+            predecessor,
+            successor,
+        } => {
+            let shown = |value: &Option<String>| match value.as_deref() {
+                None => "?".to_owned(),
+                Some("") => "无".to_owned(),
+                Some(value) => value.to_owned(),
+            };
+            format!(
+                "父会话 {} · 子会话 {} · 接续自 {} · 被接续为 {}",
+                shown(parent),
+                shown(children),
+                shown(predecessor),
+                shown(successor)
+            )
+        }
+        SessionMsg::Envelope {
+            current: Some(true),
+        } => "信封：最新".to_owned(),
+        SessionMsg::Envelope {
+            current: Some(false),
+        } => "信封：已过时（生成之后代际或态势有变）".to_owned(),
+        SessionMsg::Envelope { current: None } => "信封：是否最新未知".to_owned(),
+        SessionMsg::Taint { sources, dropped } => {
+            let mut line = match sources.as_deref() {
+                None => "污点：?".to_owned(),
+                Some("") => "污点：无".to_owned(),
+                Some(sources) => format!("污点：{sources}"),
+            };
+            match dropped {
+                Some(0) => {}
+                Some(dropped) => {
+                    let _ = write!(line, "（另有 {dropped} 个来源未保留）");
+                }
+                None => line.push_str("（丢弃数：?）"),
+            }
+            line
+        }
+        SessionMsg::Usage { line } => format!("用量/预算：{line}"),
+        SessionMsg::Closed {
+            at,
+            by,
+            reason,
+            message,
+        } => match message {
+            Some(message) => format!("已于 {at} 由 {by} 关闭（{reason}）：{message}"),
+            None => format!("已于 {at} 由 {by} 关闭（{reason}）"),
+        },
+        SessionMsg::Calls {
+            shown,
+            total: Some(total),
+        } => format!("最近 {shown} 次调用（共 {total} 次）："),
+        SessionMsg::Calls { shown, total: None } => format!("最近 {shown} 次调用："),
+        SessionMsg::Call {
+            at,
+            tool,
+            effect,
+            outcome,
+            call,
+            risk,
+            approval,
+        } => {
+            let mut line = match outcome {
+                Some(outcome) => format!("  {at}  {call}  {tool}  {effect} → {outcome}"),
+                None => format!("  {at}  {call}  {tool}  {effect}"),
+            };
+            if let Some(risk) = risk {
+                let _ = write!(line, " · 风险 {risk}");
+            }
+            if let Some(approval) = approval {
+                let _ = write!(line, " · 批准 {approval}");
+            }
+            line
+        }
+        SessionMsg::ClosedNow {
+            id,
+            again: Some(true),
+            at,
+            by,
+            reason,
+            ..
+        } => format!(
+            "会话 {id} 之前已关闭：{} 由 {} 关闭（{}）。",
+            at.as_deref().unwrap_or("?"),
+            by.as_deref().unwrap_or("?"),
+            reason.as_deref().unwrap_or("?")
+        ),
+        SessionMsg::ClosedNow {
+            id, again: None, ..
+        } => {
+            format!("会话 {id} 已关闭；andromedad 没有说明是否由这次请求关闭。")
+        }
+        SessionMsg::ClosedNow { id, cascade: 0, .. } => format!("已关闭会话 {id}。"),
+        SessionMsg::ClosedNow { id, cascade, .. } => {
+            format!("已关闭会话 {id}，连同 {cascade} 个子代理会话。")
+        }
+        SessionMsg::MessageTooLong => "说明最多 200 个字符".to_owned(),
+        SessionMsg::NoSession => "无法读取 andromedad 的应答：其中没有 `session` 对象".to_owned(),
     }
 }
 

@@ -13,6 +13,7 @@ pub(crate) mod generation;
 pub(crate) mod keys;
 pub(crate) mod opchange;
 pub(crate) mod rescue;
+pub(crate) mod session;
 pub(crate) mod setup;
 pub(crate) mod state;
 pub(crate) mod usage;

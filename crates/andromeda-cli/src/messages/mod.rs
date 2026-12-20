@@ -301,6 +301,8 @@ pub(crate) enum Msg {
     Gen(GenMsg),
     /// `andromeda change` (T10 §4.6.4).
     Change(ChangeMsg),
+    /// `andromeda session` (T10 §4.6.6).
+    Session(SessionMsg),
     /// `andromeda console` (T10 §4.7).
     Console(ConsoleMsg),
     /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
@@ -1080,6 +1082,80 @@ pub(crate) enum ChangeMsg {
         path: String,
         error: String,
     },
+}
+
+/// The lines of `andromeda session` (T10 §4.6.6). Text from the daemon is
+/// sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionMsg {
+    /// The first line.
+    Head {
+        id: String,
+        state: String,
+        created_by: Option<String>,
+        origin: Option<String>,
+        mode: Option<String>,
+    },
+    Times {
+        created: String,
+        expires: Option<String>,
+        client_ref: Option<String>,
+    },
+    /// Parent, children, predecessor, successor: `Some("")` for none,
+    /// `None` when the answer does not give it.
+    Lineage {
+        parent: Option<String>,
+        children: Option<String>,
+        predecessor: Option<String>,
+        successor: Option<String>,
+    },
+    /// Whether the envelope's generation and posture are the current ones.
+    Envelope {
+        current: Option<bool>,
+    },
+    /// Taint sources, joined (empty for none, `None` when not given), and
+    /// how many were dropped past the cap.
+    Taint {
+        sources: Option<String>,
+        dropped: Option<u64>,
+    },
+    /// Use against budget, preformatted per dimension.
+    Usage {
+        line: String,
+    },
+    Closed {
+        at: String,
+        by: String,
+        reason: String,
+        message: Option<String>,
+    },
+    /// Before the calls.
+    Calls {
+        shown: usize,
+        total: Option<u64>,
+    },
+    Call {
+        at: String,
+        tool: String,
+        effect: String,
+        outcome: Option<String>,
+        call: String,
+        risk: Option<String>,
+        approval: Option<String>,
+    },
+    /// `close`: done; `again` when it was closed already (`None`: not
+    /// said), with when, by whom and why.
+    ClosedNow {
+        id: String,
+        cascade: usize,
+        again: Option<bool>,
+        at: Option<String>,
+        by: Option<String>,
+        reason: Option<String>,
+    },
+    MessageTooLong,
+    /// The answer has no `session` object.
+    NoSession,
 }
 
 /// Where a generation came from (T08 §4.4 `meta.json`).
@@ -2599,6 +2675,20 @@ mod tests {
             Msg::UnreadableResponse { .. } => "UnreadableResponse",
             Msg::InvalidRequest { .. } => "InvalidRequest",
             Msg::Keys(keys) => keys_variant(keys),
+            Msg::Session(message) => match message {
+                SessionMsg::Head { .. } => "Session::Head",
+                SessionMsg::Times { .. } => "Session::Times",
+                SessionMsg::Lineage { .. } => "Session::Lineage",
+                SessionMsg::Envelope { .. } => "Session::Envelope",
+                SessionMsg::Taint { .. } => "Session::Taint",
+                SessionMsg::Usage { .. } => "Session::Usage",
+                SessionMsg::Closed { .. } => "Session::Closed",
+                SessionMsg::Calls { .. } => "Session::Calls",
+                SessionMsg::Call { .. } => "Session::Call",
+                SessionMsg::ClosedNow { .. } => "Session::ClosedNow",
+                SessionMsg::MessageTooLong => "Session::MessageTooLong",
+                SessionMsg::NoSession => "Session::NoSession",
+            },
             Msg::Change(message) => match message {
                 ChangeMsg::ListColumns => "Change::ListColumns",
                 ChangeMsg::NoChanges => "Change::NoChanges",
@@ -3492,6 +3582,18 @@ mod tests {
         "Refused",
         "Rescue",
         "Ring0Immutable",
+        "Session::Call",
+        "Session::Calls",
+        "Session::Closed",
+        "Session::ClosedNow",
+        "Session::Envelope",
+        "Session::Head",
+        "Session::Lineage",
+        "Session::MessageTooLong",
+        "Session::NoSession",
+        "Session::Taint",
+        "Session::Times",
+        "Session::Usage",
         "SocketMissing",
         "State",
         "Stopped",
@@ -3720,6 +3822,146 @@ mod tests {
         samples.extend(keys_samples().into_iter().map(Msg::Keys));
         samples.extend(gen_samples().into_iter().map(Msg::Gen));
         samples.extend(change_samples().into_iter().map(Msg::Change));
+        samples.extend(
+            [
+                SessionMsg::Head {
+                    id: "7c3e0000-0000-4000-8000-000000000000".into(),
+                    state: "open".into(),
+                    created_by: Some("harness".into()),
+                    origin: Some("interactive".into()),
+                    mode: Some("auto".into()),
+                },
+                SessionMsg::Head {
+                    id: "7c3e0000".into(),
+                    state: "corrupt".into(),
+                    created_by: None,
+                    origin: None,
+                    mode: None,
+                },
+                SessionMsg::Times {
+                    created: "2026-12-03T15:04:05Z".into(),
+                    expires: Some("2026-12-04T03:04:05Z".into()),
+                    client_ref: Some("lisa:sess_8f2a".into()),
+                },
+                SessionMsg::Times {
+                    created: "2026-12-03T15:04:05Z".into(),
+                    expires: None,
+                    client_ref: None,
+                },
+                SessionMsg::Lineage {
+                    parent: Some("7c3e0000".into()),
+                    children: Some("9d210000, 9d220000".into()),
+                    predecessor: Some(String::new()),
+                    successor: None,
+                },
+                SessionMsg::Lineage {
+                    parent: Some(String::new()),
+                    children: Some(String::new()),
+                    predecessor: Some(String::new()),
+                    successor: Some(String::new()),
+                },
+                SessionMsg::Envelope {
+                    current: Some(true),
+                },
+                SessionMsg::Envelope {
+                    current: Some(false),
+                },
+                SessionMsg::Envelope { current: None },
+                SessionMsg::Taint {
+                    sources: Some("web https://example.com".into()),
+                    dropped: Some(0),
+                },
+                SessionMsg::Taint {
+                    sources: Some("web https://example.com".into()),
+                    dropped: Some(3),
+                },
+                SessionMsg::Taint {
+                    sources: Some(String::new()),
+                    dropped: Some(0),
+                },
+                SessionMsg::Taint {
+                    sources: None,
+                    dropped: None,
+                },
+                SessionMsg::Usage {
+                    line: "uses 3/20000 · requests 12/5000".into(),
+                },
+                SessionMsg::Closed {
+                    at: "2026-12-03T16:00:00Z".into(),
+                    by: "operator".into(),
+                    reason: "operator".into(),
+                    message: Some("done".into()),
+                },
+                SessionMsg::Closed {
+                    at: "2026-12-03T16:00:00Z".into(),
+                    by: "harness".into(),
+                    reason: "harness".into(),
+                    message: None,
+                },
+                SessionMsg::Calls {
+                    shown: 2,
+                    total: Some(14),
+                },
+                SessionMsg::Calls {
+                    shown: 1,
+                    total: None,
+                },
+                SessionMsg::Call {
+                    at: "2026-12-03T15:21:07Z".into(),
+                    tool: "bash".into(),
+                    effect: "allow".into(),
+                    outcome: Some("succeeded".into()),
+                    call: "7979a783".into(),
+                    risk: Some("high".into()),
+                    approval: Some("ap_01J".into()),
+                },
+                SessionMsg::Call {
+                    at: "2026-12-03T15:21:07Z".into(),
+                    tool: "web_fetch".into(),
+                    effect: "ask".into(),
+                    outcome: None,
+                    call: "8a8b0000".into(),
+                    risk: None,
+                    approval: None,
+                },
+                SessionMsg::ClosedNow {
+                    id: "7c3e0000".into(),
+                    cascade: 2,
+                    again: Some(false),
+                    at: None,
+                    by: None,
+                    reason: None,
+                },
+                SessionMsg::ClosedNow {
+                    id: "7c3e0000".into(),
+                    cascade: 1,
+                    again: Some(false),
+                    at: None,
+                    by: None,
+                    reason: None,
+                },
+                SessionMsg::ClosedNow {
+                    id: "7c3e0000".into(),
+                    cascade: 0,
+                    again: Some(true),
+                    at: Some("2026-12-03T16:00:00Z".into()),
+                    by: Some("operator".into()),
+                    reason: Some("operator".into()),
+                },
+                SessionMsg::ClosedNow {
+                    id: "7c3e0000".into(),
+                    cascade: 0,
+                    again: None,
+                    at: None,
+                    by: None,
+                    reason: None,
+                },
+                SessionMsg::MessageTooLong,
+                SessionMsg::NoSession,
+            ]
+            .into_iter()
+            .map(Msg::Session),
+        );
         samples.extend(
             [
                 OpsMsg::ServicesHeader,
@@ -6802,6 +7044,7 @@ mod tests {
                             | GenMsg::Source(GenSource::Other { .. })
                     )
                     | Msg::Change(ChangeMsg::Operation { .. } | ChangeMsg::Digest { .. })
+                    | Msg::Session(SessionMsg::Call { .. })
                     // andromedad's own wording of a key, under a translated title.
                     | Msg::Approvals(ApprovalsMsg::ConfirmsForSessionKey { .. })
                     // A file's operation, path and mode, above its diff;
