@@ -4162,6 +4162,10 @@ async fn a_run_refuses_a_tool_home_of_another_owner() {
         ),
         "{refused:?}"
     );
+    // What to do, and never chown (release item 57).
+    let message = refused.to_string();
+    assert!(message.contains("move it aside"), "{message}");
+    assert!(!message.contains("chown"), "{message}");
     assert!(w.backend.spawned.lock().unwrap().is_empty());
     w.service.set_tool_uid(Some(me));
     w.service

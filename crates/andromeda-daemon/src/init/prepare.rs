@@ -564,7 +564,10 @@ fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
                 "the tool account's home {} exists but is not a directory",
                 path.display()
             ),
-            format!("remove {} and start again", path.display()),
+            format!(
+                "remove or rename what is at {} (a file or a link), then start again",
+                path.display()
+            ),
         )),
         Ok(m) if m.uid() == uid => Ok(()),
         Ok(m) => {
@@ -579,8 +582,11 @@ fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
                         path.display(),
                         m.uid()
                     ),
+                    // Not chown: that would turn the checks green and keep
+                    // what another account may have planted (coordinator,
+                    // release item 57). A fresh one is made at the next start.
                     format!(
-                        "chown -R {uid}:{gid} {} if its files are the tool account's (or move them away), then start again",
+                        "inspect {0}, move it aside (or remove it), then start again: andromeda-init makes a fresh one",
                         path.display()
                     ),
                 ))

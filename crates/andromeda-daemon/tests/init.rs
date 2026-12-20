@@ -1612,5 +1612,8 @@ fn prepare_refuses_a_tool_home_it_cannot_trust() {
     .unwrap();
     let err = prepare::prepare(&l, &o, me()).unwrap_err();
     assert!(err.message.contains("is not empty"), "{err}");
+    // Moved aside, never chowned: that would keep what was planted.
+    assert!(err.fix.contains("move it aside"), "{err}");
+    assert!(!err.fix.contains("chown"), "{err}");
     assert_eq!(std::fs::read(home.join(".bashrc")).unwrap(), b"planted");
 }

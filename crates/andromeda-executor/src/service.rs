@@ -396,10 +396,31 @@ pub enum ExecError {
     /// query's working directory) would be, is unusable (T06 §4.12.2 step 7,
     /// release item 57): `missing`, `not_a_directory`, `wrong_owner` or
     /// `unreadable`.
-    #[error(
-        "the tool account's home is unusable ({reason}): andromeda-init creates it at start (T04 §4.11)"
-    )]
+    #[error("{}", tool_home_message(reason))]
     ToolHomeUnavailable { reason: &'static str },
+}
+
+/// What an operator does about each [`ExecError::ToolHomeUnavailable`]
+/// reason (coordinator, release item 57): never chown, which would keep
+/// what another account may have planted; retrying alone fixes none of
+/// them.
+fn tool_home_message(reason: &str) -> String {
+    let what = match reason {
+        "missing" => {
+            "is missing: restart, and andromeda-init makes it once the workspace is mounted"
+        }
+        "not_a_directory" => {
+            "is not a directory: remove or rename what is at that path, then restart"
+        }
+        "wrong_owner" => {
+            "belongs to another account: inspect it, move it aside or remove it, then restart (andromeda-init makes a fresh one)"
+        }
+        "unreadable" => {
+            "cannot be read: check the permissions and mounts of the workspace volume (a restart alone does not fix it)"
+        }
+        other => return format!("the tool account's home is unusable ({other})"),
+    };
+    format!("the tool account's home {what}")
 }
 
 /// Whether `home` can be the tool account's home for a run (T06 §4.12.2

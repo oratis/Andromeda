@@ -609,7 +609,7 @@ async fn boot_locked(
                 tracing::warn!(
                     reason,
                     home = %home.display(),
-                    "the tool account's home is unusable: executions and package steps are refused (tool_home_unavailable) until andromeda-init makes it"
+                    "the tool account's home is unusable: executions and package steps are refused (tool_home_unavailable); GET /v2/health's executor.tool_home says why"
                 );
             }
             // Runs as long as the posture does (the daemon's life).
