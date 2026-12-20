@@ -1308,6 +1308,11 @@ fn chain_problem(problem: ChainProblem) -> &'static str {
 
 fn view(message: &ViewMsg) -> String {
     match message {
+        ViewMsg::CostUnknown { unpriced } => format!("花费未知（{unpriced} 次未定价）"),
+        ViewMsg::CostAtLeast { cost, unpriced } => match unpriced {
+            Some(n) => format!("≥ {cost}（{n} 次未定价）"),
+            None => format!("≥ {cost}（未定价次数未记录）"),
+        },
         ViewMsg::UsagePerSessionUnrecorded => {
             "这个版本的 andromedad 不记录按会话的用量历史，所以 --by session 与 --session 无法回答；请看 andromeda usage 的合计（按服务商、模型或天）".to_owned()
         }
