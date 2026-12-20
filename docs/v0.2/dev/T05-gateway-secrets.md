@@ -910,6 +910,9 @@ pub enum LookupError { Refused(String), Unavailable(String) }
 预检：对本请求适用的每个作用域取 `used`（账本内存快照）+ 在途请求数（网关内存计数，只加 `requests`），
 `Budget::exhausted_by` 非空即拒绝，`details = {"scope":"day","key":"2026-12-03","dimension":"tokens_out","limit":…,"used":…,"resets_at":"2026-12-04T00:00:00Z"}`。
 设有 `cost_usd_micros` 上限、模型没有价格行且 `unpriced = "deny"` → 同样 429，`details.reason = "unpriced_model"`。
+`unpriced` 两种取值的含义（发布项 48，只在这里说）：`deny`（缺省）时网关作用域（日、月、未归属日、来源日）的金额上限对没有价格的模型失败即关闭，价格表关着时这些作用域里的一切调用都被拒绝；
+会话自己的金额预算（模式 A，T05-16 接上之后由 T02 计入）不在此列：没有价格的请求在那里按 0 计入，挡不住它的花费（#480 审查，已报协调方）；`allow` 时放行，**这个模型的花费不受金额维度约束**，只受 token 与请求数约束，
+它的请求按 0 记花费，并计入用量里的 `unpriced_requests`（§4.11.4），显示为“花费未知”而不是 $0。从 `deny` 改为 `allow` 是放宽（§4.4.4 的方向表），T02 照放宽处理。
 
 token 与金额是事后计量（T02 §4.11）。代价是可能超支，界限：**并发在途请求数 × 单次请求的最大输出**，加上估算误差。
 `requests` 维度因计入在途数而是精确的。被拦截的请求、在 G14 之前失败的请求不记账；发出后失败的请求记 `requests = 1` 与已知 token。
@@ -1204,11 +1207,19 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
    {"scope":"session","key":"7979a783-3202-4c37-81e0-5504bb5f6049","limit":{"requests":5000,"tokens_in":100000000,"tokens_out":5000000},
     "used":{"requests":41,"tokens_in":402000,"tokens_out":18000,"cost_usd_micros":0},"exhausted":null,"resets_at":null}],
  "rows":[{"key":{"provider":"anthropic"},"requests":198,"failed":0,"tokens_in":1800000,"tokens_out":92000,
-          "cache_read_tokens":1500000,"cache_write_tokens":40000,"estimated_requests":0,"cost_usd_micros":null}],
- "totals":{"requests":212,"failed":14,"tokens_in":1840000,"tokens_out":96000,"cost_usd_micros":null}}
+          "cache_read_tokens":1500000,"cache_write_tokens":40000,"estimated_requests":0,"cost_usd_micros":null,
+          "unpriced_requests":198,"partial":true}],
+ "totals":{"requests":212,"failed":14,"tokens_in":1840000,"tokens_out":96000,"cost_usd_micros":null,
+           "unpriced_requests":212,"partial":true}}
 ```
 
-`limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
+`limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`。
+
+**花费与未定价的请求**（发布项 48，ADR 0007）：没有价格的请求（没有 `[[price]]` 行，或价格表关着）记账时花费为 0，那是“不知道”，不是“没花钱”，所以行与 `totals` 各带：
+- `unpriced_requests`：其中没有价格的请求数（全部有价格时为 0；账本不记录这一项时为 `null`）；
+- `cost_usd_micros`：价格表关着，或所有请求都没有价格时为 `null`，否则是有价格的那些请求的花费之和；
+- `partial`：花费没有覆盖全部请求时为 `true`，即 `unpriced_requests > 0`（`cost_usd_micros` 是数字时它只是下限，为 `null` 时一个也没覆盖），或账本不记录 `unpriced_requests`（无法确认）；只在 `unpriced_requests` 为 0 时为 `false`。
+`budgets[].used` 不变。`unpriced = "allow"` 的含义见 §4.8.3。
 
 **现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
 `andromedad` 路由了前两个（T04 §4.3 第 10 步的“模型端点”：注册表、路由与 `Finding` 是网关最后装上的，代际号是内核上下文的生效代际，每次激活结算都前进；`degraded` 恒为 `null`，`viewer` 因没有脱敏器得到 403）。
@@ -1223,6 +1234,9 @@ operator、host 按会话问（`by=session` 或 `session=`）答 400 `bad_reques
   - `warnings` 用代际编译时的 `Finding`；其中的 `secret_missing` 按此刻存着的 key 重新算，因为编译之后录入或删除了 key，旧结论就不对了。
   - `lisa_env` 是 `LisaModelEnv::model_vars()`，只有模型名类变量。
 - **`/v2/usage`**：
+  - 未定价的请求（发布项 48）：网关在 `ModelUsageRecord::unpriced` 里告诉账本（`exchange.priced` 为假时），内核的 `KernelLedger` 把它写进 T03 账本记录的 `unpriced`，T03 按小时桶计数（`DayTotals::unpriced`），
+    `usage_rows` 给出每行的 `unpriced_requests`；`views::usage` 按上面的规则给出 `cost_usd_micros` 与 `partial`。测试：`views::tests` 的 `the_usage_view_reports_rows_totals_and_budgets`（全部有价、全部无价、合计为下限、账本不记录）、
+    `meter::tests` 的 `unpriced_models_are_refused_under_a_cost_budget`（有价的记录不带、`allow` 的带）、守护进程 `tests/gateway.rs` 的 `the_generations_budgets_and_t03s_ledger_meter_the_gateway`（两次中一次未定价）。
   - 行由 `Metering::usage_rows`（即 `UsageLedger::query`，§4.8.4，T03 的按小时桶，`andromedad` 的适配器负责）给出；`Metering` 只暴露读这一面。`UsageRow` 的 `failed`、`estimated_requests` 与缓存 token 是 `Option`：账本不记的为 `null`，不写成 0（T03 的小时桶只存 `Usage`）。合计（`totals.failed`）只要有一行为 `null` 就为 `null`（ADR 0007，#212 复审后）：只加有值的行，读起来会像是全部请求里的失败数；没有行时为 0。
   - `budgets` 来自 `Metering::budget_report`：日、月、未归属日，以及部署配置里每个来源的日预算，只列有上限的作用域；`used` 含在途请求，列出 `Usage` 的全部维度（`exhausted` 指的维度一定在其中）。来源日预算的在途数只算网关认得出的 `heartbeat`。
     先锁在途计数再读账本总数（与 `precheck` 相同），刚结算的请求不会两边都漏掉；账本给的总数少于所问时 500 `internal_error`，`details.reason = "ledger_totals"`（#201 的失败即关闭，不说成“没用过”）。

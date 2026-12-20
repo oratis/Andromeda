@@ -951,10 +951,10 @@ if command == "exec":
                         "status": "fail" if doctor == "egress_uncontrolled" else "warn", "message": ""},
                        # Q3 (release item 36): fails while nothing closes
                        # LISA's owner port; with a mechanism, T07 raises no
-                       # reason and this doctor skips (until T10-6, #458,
-                       # passes it: FAKE_DOCTOR=lisa_web_closed).
+                       # reason and doctor passes it, naming the mechanism
+                       # (T10-6, #458).
                        {"name": "posture.lisa_web",
-                        "status": ("pass" if doctor == "lisa_web_closed" else "skip")
+                        "status": "pass"
                         if ISOLATION in ("nft", "landlock_port") and doctor != "lisa_web_reachable"
                         else "fail", "message": ""},
                        {"name": "posture.harness", "status": "warn", "message": ""}]
@@ -1227,10 +1227,12 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("ANDROMEDA_TEST_DOCTOR_POSTURE_LISA_WEB_PENDING reason=T11-10:lisa-web-loopback-trusted",
                       result.stdout)
 
-    def test_a_closed_owner_port_moves_lisa_web_to_a_pending_skip(self):
+    def test_a_closed_owner_port_clears_lisa_web(self):
         # Q3 (release item 36): with the packet filter or Landlock's connect
-        # rule, T07 raises no lisa_web_loopback_trusted and doctor skips
-        # posture.lisa_web until T10-6 (#458) reads explain.owner_isolation.
+        # rule, T07 raises no lisa_web_loopback_trusted and doctor passes
+        # posture.lisa_web from explain.owner_isolation (T10-6, #458):
+        # nothing about it is pending.
+        cleared = ",".join("DOCTOR_" + name for name in ["APPROVALS", "DISK", "SANDBOX"])
         for mechanism in ("nft", "landlock_port"):
             with self.subTest(mechanism=mechanism):
                 self.forget()
@@ -1238,9 +1240,8 @@ class ScriptTests(unittest.TestCase):
                                          FAKE_OWNER_ISOLATION=mechanism, **self.complete)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending="
-                              + DOCTOR_PENDING, result.stdout)
-                self.assertIn("ANDROMEDA_TEST_DOCTOR_POSTURE_LISA_WEB_PENDING"
-                              " reason=T10-6:doctor-reads-owner-isolation", result.stdout)
+                              + cleared + "\n", result.stdout)
+                self.assertNotIn("DOCTOR_POSTURE_LISA_WEB", result.stdout)
                 self.assertIn("/v2/posture", "\n".join(c for c in self.calls() if "curl" in c))
 
     def test_the_generation_check_waits_for_the_generations_route(self):
@@ -1378,11 +1379,8 @@ class ScriptTests(unittest.TestCase):
              "skipped without a pending step: posture"),
             ({"FAKE_DOCTOR": "egress_uncontrolled"}, "complete", complete,
              "failed: posture.egress"),
-            # Q3: with a mechanism, a doctor that passes posture.lisa_web
-            # (T10-6, #458) clears the pending skip, and one that still
-            # fails it (the reason raised) fails.
-            ({"FAKE_DOCTOR": "lisa_web_closed", "FAKE_OWNER_ISOLATION": "landlock_port"}, "complete", complete,
-             "no longer skipped, clear PENDING_SKIPS: posture.lisa_web"),
+            # Q3: with a mechanism, a doctor that still fails
+            # posture.lisa_web (the reason raised) fails the run.
             ({"FAKE_DOCTOR": "lisa_web_reachable", "FAKE_OWNER_ISOLATION": "landlock_port"}, "complete", complete,
              "failed: posture.lisa_web"),
         ]

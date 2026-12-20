@@ -1234,13 +1234,13 @@ fn first_start(v: &Vol) {
     // system skills), with the daemon's inputs.
     let lisa = v.paths.lisa_home();
     andromeda_lisa::prepare_lisa_home(&lisa, &owners).unwrap();
-    let timing =
-        andromeda_lisa::HookTiming::from_call_ttl(target_settings().call_ttl_seconds).unwrap();
+    let inputs =
+        andromeda_lisa::P3Inputs::from_deployment(target_settings().call_ttl_seconds).unwrap();
     andromeda_lisa::p3(
         &lisa,
         &v.paths,
-        andromeda_lisa::HookProfile::default(),
-        timing,
+        inputs.profile,
+        inputs.timing,
         &target_settings().andromeda_version,
         &owners,
     )
@@ -1543,7 +1543,8 @@ fn an_unsynced_done_is_the_import_in_place_with_resume_to_run() {
         )
         .unwrap_err()
     };
-    let StateError::Refused(message) = &error else {
+    // In place, so not a refusal (#450 review): its own variant.
+    let StateError::Unfinished(message) = &error else {
         panic!("{error:?}");
     };
     assert!(message.contains("the import is in place"), "{message}");
