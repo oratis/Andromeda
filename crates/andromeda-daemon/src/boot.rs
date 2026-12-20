@@ -603,6 +603,15 @@ async fn boot_locked(
     {
         Ok(service) => {
             let service = Arc::new(service);
+            // Release item 57: said at start, not first at a failed run.
+            let home = crate::executor::tool_home(paths);
+            if let Err(reason) = andromeda_executor::tool_home_check(&home, Some(resolved.tool)) {
+                tracing::warn!(
+                    reason,
+                    home = %home.display(),
+                    "the tool account's home is unusable: executions and package steps are refused (tool_home_unavailable) until andromeda-init makes it"
+                );
+            }
             // Runs as long as the posture does (the daemon's life).
             let watch =
                 crate::executor::kill_on_new_mounts(posture.changes(), Arc::clone(&service));
@@ -2312,6 +2321,10 @@ struct HealthState {
     /// Whether the executor service opened (T06-10): one that did not is
     /// its own reason in the health body (#349 review).
     executor_open: bool,
+    /// The tool account's home and uid, when the executor opened: the
+    /// health body says why runs would be refused (`executor.tool_home`,
+    /// release item 57).
+    tool_home: Option<(PathBuf, u32)>,
     /// A drift escalation (T08 §4.9) makes the status at most `degraded`.
     drift: Arc<crate::drift::DriftGuard>,
     /// The drift scan's effective interval (`drift.interval_seconds`).
@@ -2554,7 +2567,17 @@ async fn health(
         "generation": generation,
         "approvals": null,
         "posture": posture_summary(&s.context),
-        "executor": {"open": s.executor_open},
+        // `tool_home`: why runs that need the tool account's home are
+        // refused (`missing`, `not_a_directory`, `wrong_owner`,
+        // `unreadable`; T06 §4.12.2 step 7), `null` when it is fine or the executor
+        // did not open (release item 57).
+        "executor": {
+            "open": s.executor_open,
+            "tool_home": s
+                .tool_home
+                .as_ref()
+                .and_then(|(home, uid)| andromeda_executor::tool_home_check(home, Some(*uid)).err()),
+        },
         // Counts only: the body is the same for every principal (F06 §3.2).
         "drift": {
             "escalated": drift.is_some(),
@@ -2733,6 +2756,10 @@ impl Booted {
             writer: self.writer.clone(),
             safe_mode: self.safe_mode.clone(),
             executor_open: self.executor.is_some(),
+            tool_home: self
+                .executor
+                .as_ref()
+                .map(|_| (crate::executor::tool_home(&self.paths), self.accounts.tool)),
             drift: Arc::clone(&self.drift),
             drift_interval: self.drift_interval,
             generation: Arc::clone(&self.generation_view),

@@ -110,6 +110,11 @@ impl Fixture {
             let path = entry.unwrap().path();
             fs::copy(&path, defaults.join(path.file_name().unwrap())).unwrap();
         }
+        // The tool account's home, as andromeda-init makes it (release item
+        // 57). Here it is the test user's, not the fixture's tool account's
+        // (`me + 2`): the health body reports `wrong_owner`; runs only need
+        // it to be a directory.
+        fs::create_dir_all(dir.path().join("workspace/.home")).unwrap();
         let config = dir.path().join("andromedad.toml");
         let root = dir.path().display();
         fs::write(

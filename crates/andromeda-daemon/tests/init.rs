@@ -1520,3 +1520,97 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
     assert!(at.elapsed() < Duration::from_secs(10));
     assert_eq!(leftovers(), Vec::<String>::new());
 }
+
+/// Release item 57: the tool account's home, `<workspace>/.home`, is made
+/// by init (the image creates the account without one), mode 0700, in the
+/// workspace's real directory, in both forms; once, and an existing one of
+/// the tool account is left as it is. Without a workspace directory yet,
+/// nothing is made.
+#[test]
+fn prepare_makes_the_tool_accounts_home_in_the_real_workspace() {
+    // The container form, one volume: `/workspace` links to the state
+    // volume's workspace, where the home goes.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = layout(&root, false, true);
+    std::fs::create_dir(&l.workspace).unwrap();
+    let done = prepare::prepare(&l, &owners(), me()).unwrap();
+    let home = l.home.join("workspace/.home");
+    assert_eq!(mode(&home), 0o700);
+    assert!(done.created.contains(&home), "{done:?}");
+    assert!(l.workspace.join(".home").is_dir(), "seen through the link");
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o750)).unwrap();
+    std::fs::write(home.join(".bashrc"), b"# the tool account's").unwrap();
+    assert_eq!(
+        prepare::prepare(&l, &owners(), me()).unwrap(),
+        prepare::Prepared::default()
+    );
+    assert_eq!(mode(&home), 0o750, "an existing home is left as it is");
+
+    // The VM form: the workspace is not placed by init, but its directory
+    // in the state volume is where `workspace.mount` binds from.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = layout(&root, false, false);
+    std::fs::create_dir_all(l.home.join("workspace")).unwrap();
+    prepare::prepare(&l, &owners(), me()).unwrap();
+    assert_eq!(mode(&l.home.join("workspace/.home")), 0o700);
+
+    // No workspace directory yet: nothing is made (andromedad then refuses
+    // the runs that need it, `tool_home_unavailable`).
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = layout(&root, false, false);
+    let done = prepare::prepare(&l, &owners(), me()).unwrap();
+    assert!(!l.home.join("workspace").exists(), "{done:?}");
+}
+
+/// Release item 57: a tool home that is a link, or not a directory, stops
+/// the start and nothing is followed; one owned by another account with
+/// files in it stops the start too and is not changed.
+#[test]
+fn prepare_refuses_a_tool_home_it_cannot_trust() {
+    let fresh = || {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let l = layout(&root, false, false);
+        std::fs::create_dir_all(l.home.join("workspace")).unwrap();
+        (tmp, root, l)
+    };
+    // A link planted where the home goes.
+    let (_tmp, root, l) = fresh();
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, l.home.join("workspace/.home")).unwrap();
+    let err = prepare::prepare(&l, &owners(), me()).unwrap_err();
+    assert!(err.message.contains("not a directory"), "{err}");
+    assert_eq!(
+        mode(&elsewhere),
+        mode(&root),
+        "the link's target is untouched"
+    );
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    // A file in its place.
+    let (_tmp, _root, l) = fresh();
+    std::fs::write(l.home.join("workspace/.home"), b"x").unwrap();
+    assert!(prepare::prepare(&l, &owners(), me()).is_err());
+    // Another account's, with files: refused, left as it is.
+    let (_tmp, _root, l) = fresh();
+    let home = l.home.join("workspace/.home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join(".bashrc"), b"planted").unwrap();
+    let mut o = owners();
+    o.tool.0 += 1;
+    // That account's runtime directory exists already (making it would
+    // need root to hand it over).
+    std::fs::create_dir_all(
+        l.user_runtime_root
+            .as_ref()
+            .unwrap()
+            .join(o.tool.0.to_string()),
+    )
+    .unwrap();
+    let err = prepare::prepare(&l, &o, me()).unwrap_err();
+    assert!(err.message.contains("is not empty"), "{err}");
+    assert_eq!(std::fs::read(home.join(".bashrc")).unwrap(), b"planted");
+}

@@ -1246,3 +1246,26 @@ async fn the_kernels_run_home_parent_is_its_own_and_swept_at_the_next_start() {
     // Nothing of this test stays in the temp directory.
     let _ = std::fs::remove_dir(&parent);
 }
+
+/// Release item 57: the health body says why runs that need the tool
+/// account's home would be refused (`executor.tool_home`, T06 §4.12.2 step 7): the
+/// fixture's home belongs to the test user, not the fixture's tool account,
+/// so `wrong_owner`; once it is gone, `missing`. `null` needs the tool
+/// account's own home (the boot test in the image checks that).
+#[tokio::test]
+async fn the_tool_accounts_home_is_named_in_health() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.executor.is_some());
+    let router = kernel.control_router();
+    let (status, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(health["executor"]["tool_home"], "wrong_owner", "{health}");
+    std::fs::remove_dir(kernel.paths.workspace().join(".home")).unwrap();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["executor"]["tool_home"], "missing", "{health}");
+    assert_eq!(health["executor"]["open"], true, "{health}");
+    kernel.stop("test").await;
+}

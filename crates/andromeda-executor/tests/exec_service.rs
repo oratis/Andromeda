@@ -583,6 +583,8 @@ async fn world_custom(
         tool_run_homes: root.join("homes"),
     };
     std::fs::create_dir_all(root.join("homes")).unwrap();
+    // The tool account's home: andromeda-init makes it (release item 57).
+    std::fs::create_dir_all(root.join("ws/.home")).unwrap();
     let mut config = config;
     edit(&mut config);
     let service = ExecService::open(
@@ -4049,4 +4051,84 @@ async fn full_network_needs_the_packet_filter() {
     assert!(!kinds.contains(&"exec.started"), "{kinds:?}");
     assert!(run(false, NetworkNeed::Full).await.0.is_ok());
     assert!(run(true, NetworkNeed::Allowlist).await.0.is_ok());
+}
+
+/// Release item 57 (T06 §4.12.2 step 7): a run whose `HOME` is the tool account's own
+/// starts only when that home is a directory, not a link: a missing one or
+/// a link is refused with 503 `tool_home_unavailable` and its reason before
+/// anything is spawned, instead of failing at the launcher's `chdir` as an
+/// opaque `spawn_failed`. Once it is there, the same run starts.
+#[tokio::test]
+async fn a_run_needs_the_tool_accounts_home() {
+    let w = world().await;
+    let home = w.root.join("ws/.home");
+    let start = || async {
+        w.service
+            .start(
+                ExecOrigin::Operator,
+                request(execute(&w, "echo", &["x"]), None),
+            )
+            .await
+            .map(|_| ())
+    };
+    std::fs::remove_dir(&home).unwrap();
+    let refused = start().await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable { reason: "missing" }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(refused.status(), 503);
+    let body = refused.body();
+    assert_eq!(body.error, "tool_home_unavailable");
+    assert_eq!(
+        body.details.get("reason"),
+        Some(&serde_json::json!("missing"))
+    );
+    // A link in its place (to a real directory) is not a home either.
+    let elsewhere = w.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &home).unwrap();
+    let refused = start().await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ExecError::ToolHomeUnavailable {
+                reason: "not_a_directory"
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+    std::fs::remove_file(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    start().await.unwrap();
+}
+
+/// The owner check `tool_home_check` also makes (for the health body;
+/// runs only need a directory, T06 §4.12.2 step 7): with the tool
+/// account's uid given, a home owned by anyone else is `wrong_owner`.
+#[tokio::test]
+async fn the_tool_home_must_be_the_tool_accounts() {
+    let w = world().await;
+    let home = w.root.join("ws/.home");
+    let me = rustix::process::geteuid().as_raw();
+    assert_eq!(andromeda_executor::tool_home_check(&home, Some(me)), Ok(()));
+    assert_eq!(andromeda_executor::tool_home_check(&home, None), Ok(()));
+    assert_eq!(
+        andromeda_executor::tool_home_check(&home, Some(me + 1)),
+        Err("wrong_owner")
+    );
+    assert_eq!(
+        andromeda_executor::tool_home_check(&w.root.join("gone"), None),
+        Err("missing")
+    );
+    let file = w.root.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    assert_eq!(
+        andromeda_executor::tool_home_check(&file, None),
+        Err("not_a_directory")
+    );
 }

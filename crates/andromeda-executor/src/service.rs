@@ -386,6 +386,31 @@ pub enum ExecError {
     /// The kernel could not set up what the run needs (a tool run's HOME).
     #[error("{0}")]
     Internal(String),
+    /// The tool account's home, where this run's `HOME` (and a package
+    /// query's working directory) would be, is unusable (T06 §4.12.2 step 7,
+    /// release item 57): `missing`, `not_a_directory` or `unreadable`.
+    #[error(
+        "the tool account's home is unusable ({reason}): andromeda-init creates it at start (T04 §4.11)"
+    )]
+    ToolHomeUnavailable { reason: &'static str },
+}
+
+/// Whether `home` can be the tool account's home for a run (T06 §4.12.2 step 7): a
+/// directory, not a link, owned by `uid` when one is given. The reason
+/// otherwise: `missing`, `not_a_directory` (a link counts), `wrong_owner`,
+/// `unreadable`.
+///
+/// # Errors
+/// The reason it cannot.
+pub fn tool_home_check(home: &std::path::Path, uid: Option<u32>) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt as _;
+    match std::fs::symlink_metadata(home) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("missing"),
+        Err(_) => Err("unreadable"),
+        Ok(m) if !m.is_dir() => Err("not_a_directory"),
+        Ok(m) if uid.is_some_and(|u| u != m.uid()) => Err("wrong_owner"),
+        Ok(_) => Ok(()),
+    }
 }
 
 impl ExecError {
@@ -396,7 +421,8 @@ impl ExecError {
             Self::Stopped
             | Self::SandboxUnavailable { .. }
             | Self::Storage(_)
-            | Self::PackageManagerUnavailable => 503,
+            | Self::PackageManagerUnavailable
+            | Self::ToolHomeUnavailable { .. } => 503,
             Self::BadRequest(_) => 400,
             Self::NotAuthorized { .. } => 403,
             Self::NotFound => 404,
@@ -434,6 +460,9 @@ impl ExecError {
             Self::NotFound => ("not_found", vec![]),
             Self::PackageManagerUnavailable => ("package_manager_unavailable", vec![]),
             Self::Internal(_) => ("internal_error", vec![]),
+            Self::ToolHomeUnavailable { reason } => {
+                ("tool_home_unavailable", vec![("reason", (*reason).into())])
+            }
         };
         ErrorBody {
             error: code.to_owned(),
@@ -1301,6 +1330,14 @@ impl ExecService {
                     .map_err(|e| ExecError::Internal(format!("the tool run's home: {e}")))?,
             )
         } else {
+            // Every other run's HOME is the tool account's own, and the
+            // package step runs its commands there (release item 57):
+            // refused with the reason when it is not a directory, not left
+            // to fail at the launcher's `chdir` as an opaque `spawn_failed`.
+            // Its owner is andromeda-init's to make right (it runs as root,
+            // T04 §4.11); the health body reports a wrong one.
+            tool_home_check(&inner.config.tool_home, None)
+                .map_err(|reason| ExecError::ToolHomeUnavailable { reason })?;
             None
         };
         let exec_text = id.to_string();

@@ -232,6 +232,7 @@ pub fn prepare(
     if layout.place_workspace {
         workspace(layout, owners, &mut done)?;
     }
+    tool_home(layout, owners, &mut done)?;
     Ok(done)
 }
 
@@ -529,6 +530,80 @@ fn workspace(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
         Err(e) => return Err(io_fail(ws, "inspect", &e)),
     }
     link(ws, &in_home, done)
+}
+
+/// The tool account's home, `<workspace>/.home` (`${agent_home}`, 00 §2.2,
+/// T06 §10 #6; release item 57). The image creates the account without it
+/// (`--no-create-home`, T12) and a fresh workspace is empty, so without this
+/// every execution and package query that runs there fails at the
+/// launcher's `chdir`. Created owned by the tool account, mode 0700, in the
+/// workspace's real directory opened without following a link (the
+/// workspace is group-writable, so another principal could plant a link
+/// there); `None` from [`real_workspace`] (a VM whose workspace is not on
+/// the state volume yet) creates nothing, and andromedad then refuses the
+/// runs that need it (`tool_home_unavailable`, T06). An existing one owned
+/// by the tool account is left as it is; one owned by someone else is taken
+/// over only when empty, like a volume root, and otherwise stops the start
+/// (its files would become the tool account's, or stay someone else's in
+/// the tool account's home); anything but a directory stops the start.
+fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<(), PrepareError> {
+    let Some(real) = real_workspace(layout)? else {
+        return Ok(());
+    };
+    let path = real.join(".home");
+    let (uid, gid) = owners.tool;
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            create(&path, uid, gid, 0o700)?;
+            done.created.push(path);
+            Ok(())
+        }
+        Err(e) => Err(io_fail(&path, "inspect", &e)),
+        Ok(m) if !m.is_dir() => Err(fail(
+            format!(
+                "the tool account's home {} exists but is not a directory",
+                path.display()
+            ),
+            format!("remove {} and start again", path.display()),
+        )),
+        Ok(m) if m.uid() == uid => Ok(()),
+        Ok(m) => {
+            if is_empty(&path)? {
+                own(&path, uid, gid, 0o700)?;
+                done.adopted.push(path);
+                Ok(())
+            } else {
+                Err(fail(
+                    format!(
+                        "the tool account's home {} belongs to uid {}, not {uid}, and is not empty",
+                        path.display(),
+                        m.uid()
+                    ),
+                    format!(
+                        "chown -R {uid}:{gid} {} if its files are the tool account's (or move them away), then start again",
+                        path.display()
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+/// The workspace's real directory (T12 §4.5): `/workspace` when it is a
+/// volume of its own, otherwise `$ANDROMEDA_HOME/workspace` (in the VM, the
+/// directory `workspace.mount` binds after this step). `None` when that is
+/// not a directory (not there yet): never a link.
+fn real_workspace(layout: &Layout) -> Result<Option<PathBuf>, PrepareError> {
+    if is_mount(&layout.workspace)? {
+        return Ok(Some(layout.workspace.clone()));
+    }
+    let in_home = layout.home.join("workspace");
+    match fs::symlink_metadata(&in_home) {
+        Ok(m) if m.is_dir() => Ok(Some(in_home)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_fail(&in_home, "inspect", &e)),
+    }
 }
 
 /// `at` is a symbolic link to `to`: created when missing, accepted when it
