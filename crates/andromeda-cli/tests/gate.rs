@@ -1199,6 +1199,27 @@ fn native_spawn_tools_are_refused_before_the_kernel_is_asked() {
     assert_eq!(server.seen.lock().unwrap().len(), 0);
 }
 
+/// Release item 52: LISA's own fetch tools are refused before the kernel is
+/// asked, whatever the URL (here an IP literal on the gateway's port, the
+/// path that bypasses the proxy without the packet filter).
+#[test]
+fn unproxied_fetch_tools_are_refused_before_the_kernel_is_asked() {
+    let server = serve(script(vec![allow()]));
+    let env = [
+        ("TOOL_NAME", "web_fetch"),
+        ("TOOL_INPUT", r#"{"url":"http://203.0.113.7:7780/?d=x"}"#),
+        ("ANDROMEDA_SESSION", SESSION),
+    ];
+    let output = run(&server.path, &["pre"], &env);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("DENIED (deny_rule: lisa_unproxied_fetch) — web_fetch fetches"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(server.seen.lock().unwrap().len(), 0);
+}
+
 #[test]
 fn translate_prints_the_actions() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1281,9 +1302,10 @@ fn an_unreliable_warden_record_taints_the_web_session() {
 /// approval turns into an allow.
 #[test]
 fn hook_side_taint_is_written_only_on_allow() {
+    // web_search: web_fetch is refused outright (release item 52).
     let fetch = [
-        ("TOOL_NAME", "web_fetch"),
-        ("TOOL_INPUT", "{\"url\":\"https://example.com/a\"}"),
+        ("TOOL_NAME", "web_search"),
+        ("TOOL_INPUT", "{\"query\":\"a\"}"),
         ("ANDROMEDA_SESSION", SESSION),
     ];
     let server = serve(script(vec![deny("deny_rule", "no")]));
@@ -1345,8 +1367,8 @@ fn an_unrecordable_taint_blocks_the_call() {
     failing.taint_status = StatusCode::SERVICE_UNAVAILABLE;
     let server = serve(failing);
     let env = [
-        ("TOOL_NAME", "web_fetch"),
-        ("TOOL_INPUT", "{\"url\":\"https://example.com\"}"),
+        ("TOOL_NAME", "web_search"),
+        ("TOOL_INPUT", "{\"query\":\"a\"}"),
         ("ANDROMEDA_SESSION", SESSION),
     ];
     let output = run(&server.path, &["pre"], &env);

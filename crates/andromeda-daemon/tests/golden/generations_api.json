@@ -150,9 +150,11 @@
     "totals": {
       "cost_usd_micros": null,
       "failed": 0,
+      "partial": false,
       "requests": 0,
       "tokens_in": 0,
-      "tokens_out": 0
+      "tokens_out": 0,
+      "unpriced_requests": 0
     },
     "window": {
       "since": "<time>",

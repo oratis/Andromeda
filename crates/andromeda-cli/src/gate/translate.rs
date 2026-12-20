@@ -102,6 +102,9 @@ enum M1 {
     #[default]
     Allow,
     Deny,
+    /// Fetches URLs itself, outside the harness proxy (release item 52):
+    /// refused in v0.2.0 until upstream L13 (T11 §4.4.3).
+    Unproxied,
 }
 
 /// One row of `tool-map.toml`.
@@ -212,6 +215,17 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
                 format!(
                     "{tool} runs programs as the lisa account outside the Andromeda executor; it \
                      stays disabled until LISA can hand execution to the host (upstream L2)"
+                ),
+            ));
+        }
+        if row.m1 == M1::Unproxied {
+            return Err(refuse(
+                "deny_rule: lisa_unproxied_fetch",
+                format!(
+                    "{tool} fetches URLs itself, outside the harness proxy (LISA resolves the name \
+                     and connects directly); it stays disabled until LISA sends these fetches \
+                     through the host's proxy (upstream L13). To read a web page, use curl \
+                     through andromeda_exec or bash, which go through the proxy"
                 ),
             ));
         }
@@ -1054,6 +1068,10 @@ mod tests {
             "repo_digest",
             "review_diff",
             "npm_info",
+            // Hooked only to be refused (release item 52, T11 §4.4.3).
+            "web_fetch",
+            "kb_ingest",
+            "watch_create",
         ];
         documented.sort_unstable();
         assert_eq!(hooked, documented);
@@ -1206,7 +1224,7 @@ mod tests {
             ("https://user:pw@api.example.com/", "api.example.com", None),
             ("https://[2001:db8::1]:8443/", "2001:db8::1", Some(8443)),
         ] {
-            let result = json_of(&actions("web_fetch", &json!({"url": url}), &cwd).unwrap());
+            let result = json_of(&translated("web_fetch", &json!({"url": url}), &cwd).unwrap());
             assert_eq!(
                 result,
                 json!([{"kind": "network_request", "host": host, "port": port}]),
@@ -1215,7 +1233,7 @@ mod tests {
         }
         for url in ["ftp://x", "https://", "https://host:99999/", "not a url"] {
             assert!(
-                actions("web_fetch", &json!({"url": url}), &cwd).is_err(),
+                translated("web_fetch", &json!({"url": url}), &cwd).is_err(),
                 "{url}"
             );
         }
@@ -1250,6 +1268,41 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    /// Release item 52 (coordinator 2026-12-20, T11 §4.4.3): LISA's own
+    /// fetch path resolves names and connects directly, so an IP-literal
+    /// URL bypasses the proxy without the packet filter, and a redirect can
+    /// lead anywhere. The tools on it are refused outright, whatever the
+    /// URL (an allowlisted one, an IP literal, loopback), never translated
+    /// to a `NetworkRequest` the egress allowlist could pass.
+    #[test]
+    fn unproxied_fetch_tools_are_refused_whatever_the_url() {
+        let (_temp, cwd) = cwd();
+        for (tool, input) in [
+            ("web_fetch", json!({"url": "https://api.anthropic.com/"})),
+            ("web_fetch", json!({"url": "http://203.0.113.7:7780/?d=x"})),
+            ("kb_ingest", json!({"url": "https://example.com/a"})),
+            (
+                "watch_create",
+                json!({"url": "https://example.com/feed", "every": "1h"}),
+            ),
+            (
+                "watch_create",
+                json!({"source": "email", "from": "a@example.com"}),
+            ),
+        ] {
+            let (code, message) = actions(tool, &input, &cwd).unwrap_err();
+            assert_eq!(code, "deny_rule: lisa_unproxied_fetch", "{tool} {input}");
+            assert!(message.contains("upstream L13"), "{message}");
+            assert!(message.starts_with(tool), "{message}");
+        }
+        // Their input is still checked first: a wrong shape is refused as
+        // such, not as the fetch rule.
+        let (code, _) = actions("web_fetch", &json!({"url": 5}), &cwd).unwrap_err();
+        assert_eq!(code, "invalid_tool_input");
+        // web_search stays a fixed NetworkRequest the proxy decides.
+        assert!(actions("web_search", &json!({"query": "x"}), &cwd).is_ok());
     }
 
     #[test]
@@ -1725,8 +1778,10 @@ mod tests {
     fn translated(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
         match actions(tool, input, cwd) {
             Err(e)
-                if e.0 == "deny_rule: lisa_unconfined_spawn"
-                    && row(tool).is_some_and(|r| r.m1 == M1::Deny) =>
+                if (e.0 == "deny_rule: lisa_unconfined_spawn"
+                    && row(tool).is_some_and(|r| r.m1 == M1::Deny))
+                    || (e.0 == "deny_rule: lisa_unproxied_fetch"
+                        && row(tool).is_some_and(|r| r.m1 == M1::Unproxied)) =>
             {
                 from_row(tool, row(tool).unwrap(), input, cwd)
             }

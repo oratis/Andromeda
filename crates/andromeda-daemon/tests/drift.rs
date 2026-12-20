@@ -18,7 +18,7 @@ use andromeda_daemon::start::LisaPreflight;
 use andromeda_daemon::supervisor::{BoxFut, RequestError};
 use andromeda_harness::change::WireOp;
 use andromeda_harness::store::GenerationStore;
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::Fixture;
 
 const PLUGIN: &str = concat!(
@@ -759,8 +759,9 @@ async fn reverted_drift_becomes_a_change_awaiting_a_person() {
 
 /// T08 §4.12's pending cap: with the queue full, what a revert found is
 /// not proposed, which is logged and audited (`drift.reverted` with
-/// `proposed: false`); the scan is not held up, and the file is put back
-/// all the same.
+/// `proposed: false`, and the proposal's own `change.refused`: two
+/// records); the scan is not held up, and the file is put back all the
+/// same.
 #[tokio::test]
 async fn a_full_queue_never_holds_the_scan_and_is_audited() {
     use andromeda_daemon::changes::MAX_PENDING;
@@ -802,6 +803,22 @@ async fn a_full_queue_never_holds_the_scan_and_is_audited() {
         kernel.changes.service.list(None).len(),
         MAX_PENDING,
         "nothing added"
+    );
+    // Release item 53 (#484 review): the refused drift proposal is also a
+    // `change.refused`, the kernel's, counted as tainted (T02 §4.10).
+    let refused: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "change.refused")
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["principal"], "kernel");
+    assert_eq!(
+        refused[0]["data"],
+        json!({"proposer": "system", "session": null, "tainted": true,
+               "code": "limit_exceeded", "paths_count": 1, "ring": null,
+               "paths": ["lisa:heartbeat.json"]}),
+        "{refused:?}"
     );
     kernel.stop("test").await;
 }
