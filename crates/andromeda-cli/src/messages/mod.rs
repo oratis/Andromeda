@@ -5987,6 +5987,7 @@ mod tests {
     }
 
     /// The doctor variant's name, for the coverage test.
+    #[allow(clippy::too_many_lines)] // One arm per variant.
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
             DoctorMsg::ProbeUnreachable { .. } => "ProbeUnreachable",
