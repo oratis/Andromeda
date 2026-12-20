@@ -1336,7 +1336,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 |---|---|---|---|
 | `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped` 与 `kernel/stopped.resuming`（任一存在即为紧急停止）、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
 | `rescue rollback (--last-good \| --to <N>)` | T08 离线回滚：生成来源为 `rollback` 的新代际、物化、对齐 LISA 域、切换指针。**不跑验证，不动软件包**，留待下次启动 | `POST /v2/generations/rollback` | 是 |
-| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更，T02 允许时应用，由守护进程验证（T02 要求批准时变更留着待批准，打印 `andromeda approvals approve <审批 id>` 与 `andromeda change apply <变更 id>`、退出 6，并指出直接模式；发布事项 35 之前曾暂时撤回）；与直接模式不同，两处覆盖条目留着、等于今天的出厂内容（见第三部分现状）。出厂层没有默认路由时，换回出厂路由就是去掉默认路由（`removes_default_route`，T02 §4.10 第 8 行一律要批准，#472），主体分离降级时 operator 批准不了它，只能用直接模式 | 是 |
+| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更，T02 允许时应用，由守护进程验证（T02 要求批准时变更留着待批准，打印 `andromeda approvals approve <审批 id>` 与 `andromeda change apply <变更 id>`、退出 6，并指出直接模式；发布事项 35 之前曾暂时撤回）；与直接模式不同，两处覆盖条目留着、等于今天的出厂内容（见第三部分现状）。出厂层没有默认路由时，换回出厂路由就是去掉默认路由（`removes_default_route`，T02 §4.10 第 8 行一律要批准，#472）：变更像其他待批准的变更一样留着，批准后 `change apply`，或改用直接模式 | 是 |
 | `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对 `kernel/` 的属主与权限，先列出将要做的修改，确认后执行（现状见下） | 不适用（守护进程在跑说明权限没问题） | 是 |
 | `rescue audit-verify` | 直接读 `kernel/audit/` 校验（F06 §3.5） | 等同 `audit verify` | 否 |
 | `rescue clear-stop` | 删除 `kernel/stopped` 与 `kernel/stopped.resuming`（两者都在或只剩一个都删；中途断开时重跑即可） | `POST /v2/resume` | 是 |
@@ -1518,7 +1518,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
     - `approved`：接着应用；
     - `awaiting_approval`（主体分离降级，或放宽了什么）：批准走 §4.6.3 的流程（协调方 2026-12-13）；发布事项 35 之后 `approvals approve` 能批准变更（与 console 同样核对），没有自动应用，所以变更**留着等待批准**，不撤回、不决定、不应用（#409 的后续）：
       说出变更 id、T02 的原因码、要批准的审批项（`andromeda approvals approve <审批 id>`，取自决定的 `approval`；没有或不像一个 id 时指向 `andromeda approvals list`）与之后的 `andromeda change apply <变更 id>`，并指出直接模式：停掉 andromedad，再 `sudo andromeda rescue reset-routes`；
-      什么都还没有应用，退出 6（`--json` 的错误码 `awaiting_approval`；被取代仍是 6，错误码 `generation_conflict`），不等待也不轮询。已有同样的变更在等待时撤回这次的副本、说出先前那个（同 `setup`）。`--yes` 不批准任何东西。（发布事项 35 之前的过渡做法是撤回变更、退出 5。）出厂层没有默认路由、主体分离又降级时，变更带 `removes_default_route`，T02 第 8 行要求批准（#472），而 operator 批准不了它，只能用直接模式。
+      什么都还没有应用，退出 6（`--json` 的错误码 `awaiting_approval`；被取代仍是 6，错误码 `generation_conflict`），不等待也不轮询。已有同样的变更在等待时撤回这次的副本、说出先前那个（同 `setup`）。`--yes` 不批准任何东西。（发布事项 35 之前的过渡做法是撤回变更、退出 5。）出厂层没有默认路由时，变更带 `removes_default_route`，T02 第 8 行总是要求批准（#472）：它像其他待批准的变更一样留着，批准后 `change apply`，或改用直接模式。
     - `rejected`：原因码为 `generation_conflict`（提交时基准代际已过期，#434 评审）时与应用时的 409 相同，没有应用、退出 6、重新运行；否则 `decision.effect` 为 `deny` 或原因码是策略码（`failure.rs`）时退出 5；否则（`decision` 为空，如校验失败）退出 1，与 422 `invalid_change` 相同；原因码取 `decision.reasons`，没有时取 `result.code`；不应用；
     - 其他状态说结果不知道、点名变更、退出 1。
     应答缺 `current`、`id` 或 `digest` 时说出缺了哪项（有变更 id 时点名它）、退出 1；缺 `current` 时什么都没有提交，提交的应答缺 `id` 或 `digest` 时说不知道变更是否已提交、什么都没有应用。
