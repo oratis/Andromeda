@@ -6,7 +6,7 @@
 
 ## Context
 
-LISA's own process traffic leaves through the egress proxy under one `harness-<spawn_id>` credential, issued when Andromeda starts LISA (T06 §4.9.3). LISA serves every session through that single credential: its global undici `ProxyAgent` (T11 §9 #13) cannot tell sessions apart, so the proxy cannot tie a connection to a session.
+LISA's own process traffic leaves through the egress proxy under one `harness-<spawn_id>` credential, issued when Andromeda starts LISA (T06 §4.9.3). LISA serves every session through that single credential: its global undici `ProxyAgent` (T05 §4.6.3, T06 §4.9.3) cannot tell sessions apart, so the proxy cannot tie a connection to a session.
 
 The design table in T06 §4.9.3 used to add to LISA's list the union of the `Approval`-origin `Network` grants of every live harness envelope, and #401 implemented that union. Under it, a host a person approved in session S would be open to all of LISA's traffic, in every session, for as long as S's grant lasts. That includes a host approved for an executor `curl` in S, and a session that is reading injected content. That is wider than what the person approved.
 
@@ -14,7 +14,7 @@ The design table in T06 §4.9.3 used to add to LISA's list the union of the `App
 
 The target design is per-session scoping, never the union. The kernel issues each harness session its own proxy credential, and LISA picks the credential of the session it is acting for. A credential's list is the generation's part plus that session's own live `Approval` grants. This needs a T11/LISA-side change and is a v0.2.x item.
 
-Until it ships, LISA's `harness-*` list contains no envelope grants. In v0.2.0 the daemon wires `NoApproved`. An approved `Network` grant applies to executor traffic (`exec-*`, through the envelope snapshot) and never to LISA's own traffic.
+Until it ships, LISA's `harness-*` list contains no envelope grants. In v0.2.0 the daemon wires `NoApproved`. An approved `Network` grant applies to executor traffic (`exec-*`, through the envelope snapshot, and only in an untainted session: a tainted session's executions take generation grants alone, `egress_hosts` in T02's `egress.rs`) and never to LISA's own traffic.
 
 ## Consequences
 

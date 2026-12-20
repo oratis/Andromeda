@@ -1047,8 +1047,8 @@ P3 现在带着已确认的键与人签发的授权一起检查（`tests/propert
    - 不采用：只按 (授权, 种类)：几乎不收窄，跨规则的泄漏仍在。
 13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
 14. **harness 自己的出网跳过个人姿态的逐会话确认。** 已决定（review session 受仓库所有者委托，#163 合并后）：个人姿态下，harness 的出网只有
-   **经批准的 harness 清单里声明的主机**可以不经确认；其他主机与工具一样须确认。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
-   个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11），LISA 只能经工具询问后使用这些主机。
+   **经批准的 harness 清单里声明的主机**可以不经确认；其他主机 LISA 自己的流量到不了，确认了也不会让它连上（`harness-*` 列表不含任何信封授权，发布项 56），要用得经 `allowlist` 执行。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
+   个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11），LISA 自己的流量到不了这些主机。
    清单主机在 T08 的 V9 接入之前为空，即个人姿态下 LISA 经代理什么也连不上（fail closed）。T06 §4.9.3 的表格同步修改。
 15. **多一条授权可能让判定更严（P3 不完全成立，T02-8 发现）**：第 5 步对每个覆盖单元独立地按 `(confirmation, issued_at, id)` 选授权，
    不看本会话已确认了哪些授权、授权的来源，也不看其他单元。三类反例（`tests/properties.rs` `extra_grants_can_make_a_decision_stricter`）：
