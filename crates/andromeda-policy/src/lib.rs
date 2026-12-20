@@ -21,7 +21,7 @@ pub use egress::{
 };
 pub use evaluate::{
     ApprovalFacts, ApprovalStatus, BrokerFacts, ChangeFacts, ChangeRows, ChangeRule, Charge,
-    EvalContext, IsolationFacts, ProgramResolver, Verdict, change_rows, evaluate,
+    EvalContext, IsolationFacts, ProgramResolver, RouteRemoval, Verdict, change_rows, evaluate,
     evaluate_model_call,
 };
 pub use mapping::{WardenMapping, warden_mapping};

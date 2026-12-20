@@ -694,11 +694,14 @@ class SbomTests(unittest.TestCase):
 #   FAKE_STAT='{"<path>": "<type>|<mode>|<owner>|<group>"}'  stat answers
 #   FAKE_DOCTOR=crash|garbage|audit|identity  how `andromeda --json doctor`
 #       goes wrong (it answers its T10-6 report otherwise)
+#   FAKE_OWNER_ISOLATION=nft|landlock_port|none  explain.owner_isolation in
+#       GET /v2/posture (absent: an andromedad before Q3, release item 36)
+#   FAKE_GEN_ROUTE=absent|broken  andromedad does not serve /v2/generations
+#       yet: `gen` exits 7 (404); or the CLI fails (exit 1)
 # The doctor checks a running container still skips, in the order the run
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
-                          ["APPROVALS", "DISK", "POSTURE_LISA_WEB",
-                           "PROVIDERS", "SANDBOX"])
+                          ["APPROVALS", "DISK", "POSTURE_LISA_WEB", "SANDBOX"])
 
 FAKE_DOCKER = r'''#!PYTHON
 import io, json, os, sys, tarfile
@@ -867,6 +870,7 @@ if command == "diff":
     say("C /run\nA /run/andromeda\nC /tmp\nA /tmp/x\nC /var\nC /var/lib\n" + probe + env("FAKE_DIFF_EXTRA", ""))
 if command == "exec":
     name, cmd = args[1], args[2:]
+    ISOLATION = env("FAKE_OWNER_ISOLATION", "")
     m2 = env("FAKE_M2") == "1"
     if cmd[:3] == ["andromeda", "--quiet", "whoami"]:
         say("", 0 if DAEMON else 1)
@@ -884,7 +888,13 @@ if command == "exec":
         if not known:
             sys.stderr.write(f"error: unrecognized subcommand '{cmd[1]}'\n")
         say("", 0 if known else 2)
-    if cmd == ["andromeda", "--json", "gen", "list"]:
+    if cmd[:3] == ["andromeda", "--json", "gen"] and env("FAKE_GEN_ROUTE") == "absent":
+        sys.stderr.write("error: andromedad does not serve this yet (404 not_found)\n")
+        sys.exit(7)
+    if cmd[:3] == ["andromeda", "--json", "gen"] and env("FAKE_GEN_ROUTE") == "broken":
+        sys.stderr.write("error: cannot read andromedad's answer\n")
+        sys.exit(1)
+    if cmd[:4] == ["andromeda", "--json", "gen", "list"]:
         say('{"current":1,"good":1,"pinned":[]}\n')
     if cmd == ["andromeda", "audit", "verify"]:
         say()
@@ -916,11 +926,14 @@ if command == "exec":
         pending = ["sandbox", "approvals", "disk", "operator_tty"]
         if doctor == "posture_not_served":
             pending.append("posture")
-        if doctor == "providers_served":
-            # Served: a fresh container has no key, so it fails.
-            checks.append({"name": "providers", "status": "fail", "message": ""})
-        else:
+        # GET /v2/models/providers is served (#453): a fresh container has
+        # no key, so it fails; a skip or a pass is not what the image gives.
+        if doctor == "providers_skipped":
             pending.append("providers")
+        else:
+            checks.append({"name": "providers",
+                           "status": "pass" if doctor == "providers_passed" else "fail",
+                           "message": ""})
         checks += [{"name": name, "status": "skip", "message": ""} for name in pending]
         if doctor == "audit":
             checks[3]["status"] = "fail"
@@ -936,9 +949,20 @@ if command == "exec":
                        # CAP_NET_ADMIN, a warning (T07 §4.2).
                        {"name": "posture.egress",
                         "status": "fail" if doctor == "egress_uncontrolled" else "warn", "message": ""},
-                       {"name": "posture.lisa_web", "status": "fail", "message": ""},
+                       # Q3 (release item 36): fails while nothing closes
+                       # LISA's owner port; with a mechanism, T07 raises no
+                       # reason and this doctor skips (until T10-6, #458,
+                       # passes it: FAKE_DOCTOR=lisa_web_closed).
+                       {"name": "posture.lisa_web",
+                        "status": ("pass" if doctor == "lisa_web_closed" else "skip")
+                        if ISOLATION in ("nft", "landlock_port") and doctor != "lisa_web_reachable"
+                        else "fail", "message": ""},
                        {"name": "posture.harness", "status": "warn", "message": ""}]
         say(json.dumps({"health": {}, "checks": checks}) + "\n", 8)
+    if cmd[0] == "curl" and cmd[-1] == "http://localhost/v2/posture":
+        # T07's posture: explain.owner_isolation when FAKE_OWNER_ISOLATION
+        # names one (an older andromedad has no such field).
+        say(json.dumps({"explain": {"owner_isolation": ISOLATION} if ISOLATION else {}}) + "\n")
     if cmd[:2] == ["andromeda", "--json"]:
         say("{}\n")
     if cmd == ["id", "-u", "andromeda"]:
@@ -1199,6 +1223,59 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("DOCTOR_POSTURE_PENDING", result.stdout)
         self.assertNotIn("OPERATOR_TTY", result.stdout + result.stderr)
         self.assertIn("exec unit-boot-", "\n".join(c for c in self.calls() if "audit verify" in c))
+        # Nothing closes LISA's owner port: its check fails until T11-10.
+        self.assertIn("ANDROMEDA_TEST_DOCTOR_POSTURE_LISA_WEB_PENDING reason=T11-10:lisa-web-loopback-trusted",
+                      result.stdout)
+
+    def test_a_closed_owner_port_moves_lisa_web_to_a_pending_skip(self):
+        # Q3 (release item 36): with the packet filter or Landlock's connect
+        # rule, T07 raises no lisa_web_loopback_trusted and doctor skips
+        # posture.lisa_web until T10-6 (#458) reads explain.owner_isolation.
+        for mechanism in ("nft", "landlock_port"):
+            with self.subTest(mechanism=mechanism):
+                self.forget()
+                result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1",
+                                         FAKE_OWNER_ISOLATION=mechanism, **self.complete)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending="
+                              + DOCTOR_PENDING, result.stdout)
+                self.assertIn("ANDROMEDA_TEST_DOCTOR_POSTURE_LISA_WEB_PENDING"
+                              " reason=T10-6:doctor-reads-owner-isolation", result.stdout)
+                self.assertIn("/v2/posture", "\n".join(c for c in self.calls() if "curl" in c))
+
+    def test_the_generation_check_waits_for_the_generations_route(self):
+        """The CLI had `gen list` (#299) before andromedad served
+        /v2/generations; WAITING_GENERATIONS_ROUTE held the restart's
+        generation check pending while the route answered 404. The route
+        has landed (#464), so the entry is cleared and the check is a hard
+        one; the tripwire stays tested on a copy that restores the entry:
+        an answer fails the run, as does any other failure; cleared, a 404
+        fails too."""
+        landed = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1")
+        self.assertEqual(landed.returncode, 0, landed.stdout + landed.stderr)
+        self.assertNotIn("RESTART_GENERATION_PENDING", landed.stdout)
+        self.assertTrue([c for c in self.calls() if c.endswith("andromeda --json gen list")])
+        self.forget()
+        result = self.run_with_waiting({"GENERATIONS_ROUTE": "T08-11"}, "andromeda:cli-amd64",
+                                       FAKE_M2="1", FAKE_GEN_ROUTE="absent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout,
+                         r"(?m)^ANDROMEDA_TEST_RESTART_GENERATION_PENDING reason=T08-11:no-generations-route$")
+        self.assertFalse([c for c in self.calls() if c.endswith("andromeda --json gen list")])
+        waiting = lambda **env: self.run_with_waiting({"GENERATIONS_ROUTE": "T08-11"},
+                                                      "andromeda:cli-amd64", FAKE_M2="1", **env)
+        landed = lambda **env: self.run_script("test-container-boot.sh", "andromeda:cli-amd64",
+                                               FAKE_M2="1", **env)
+        for env, run, said in [
+            ({}, waiting, "andromedad serves /v2/generations, yet WAITING_GENERATIONS_ROUTE is set (T08-11)"),
+            ({"FAKE_GEN_ROUTE": "broken"}, waiting, "andromeda --json gen list --limit 1 failed with status 1"),
+            ({"FAKE_GEN_ROUTE": "absent"}, landed, "andromeda --json gen list failed"),
+        ]:
+            with self.subTest(env=env):
+                self.forget()
+                result = run(**env)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(said, result.stderr)
 
     def test_boot_failures_name_the_item(self):
         both = [
@@ -1291,14 +1368,23 @@ class ScriptTests(unittest.TestCase):
             ({"FAKE_DOCTOR": "check_failed"}, "waiting", waiting, "andromedad --check did not pass"),
             ({"FAKE_DOCTOR": "started_and_failed"}, "waiting", waiting, "a start failed"),
             ({"FAKE_DOCTOR": "unexplained_skip"}, "landed", landed, "skipped without a pending step: stopped"),
-            ({"FAKE_DOCTOR": "providers_served"}, "complete", complete,
-             "no longer skipped, clear PENDING_SKIPS: providers"),
+            ({"FAKE_DOCTOR": "providers_skipped"}, "complete", complete,
+             "providers: a new container has no key, so expected fail; got skip"),
+            ({"FAKE_DOCTOR": "providers_passed"}, "complete", complete,
+             "providers: a new container has no key, so expected fail; got pass"),
             # Step 7 has landed: a posture that is not served fails, and so
             # does a pending failure that no longer fails.
             ({"FAKE_DOCTOR": "posture_not_served"}, "complete", complete,
              "skipped without a pending step: posture"),
             ({"FAKE_DOCTOR": "egress_uncontrolled"}, "complete", complete,
              "failed: posture.egress"),
+            # Q3: with a mechanism, a doctor that passes posture.lisa_web
+            # (T10-6, #458) clears the pending skip, and one that still
+            # fails it (the reason raised) fails.
+            ({"FAKE_DOCTOR": "lisa_web_closed", "FAKE_OWNER_ISOLATION": "landlock_port"}, "complete", complete,
+             "no longer skipped, clear PENDING_SKIPS: posture.lisa_web"),
+            ({"FAKE_DOCTOR": "lisa_web_reachable", "FAKE_OWNER_ISOLATION": "landlock_port"}, "complete", complete,
+             "failed: posture.lisa_web"),
         ]
         for env, name, run, message in cases:
             with self.subTest(env=env, run=name):

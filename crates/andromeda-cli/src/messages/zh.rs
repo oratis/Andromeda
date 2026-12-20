@@ -4,9 +4,9 @@
 use std::fmt::Write as _;
 
 use super::{
-    ApprovalsMsg, AuditMsg, BasisSignal, Code, ConsoleMsg, ConsoleState, DoctorMsg, ExecEnd,
-    ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, StateMsg, StateResumed,
-    Step, Who,
+    ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, Code, ConsoleMsg, ConsoleState, DoctorMsg,
+    ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget,
+    StateMsg, StateResumed, Step, ViewMsg, Who, grouped,
 };
 
 fn who(who: &Who) -> String {
@@ -72,11 +72,19 @@ fn code(code: Code) -> &'static str {
             "本平台的密钥由宿主应用管理：请在宿主应用里添加或删除，不能在 guest 内操作。"
         }
         Code::NotFound => "对象不存在：请核对 ID。",
+        Code::GenerationUnknown => "没有这个代际：它不存在，或已被清理。什么都没有改。",
         Code::AlreadyExists => "已经存在。",
         Code::RevisionConflict => "对象在此期间已被修改（或已不在待定状态）：重新获取后再试。",
         Code::GenerationConflict => "系统在此期间已切换到别的代际：先查看当前代际，再重新提议。",
         Code::ApprovalDigestMismatch => {
             "该事项在你查看之后已被修改或替换：请重新打开，按它现在的内容确认。"
+        }
+        Code::NothingToRollBack => "没有可回滚的：目标代际就是当前代际，或内容相同。",
+        Code::DriftPending => {
+            "有管线之外的修改尚未收编：andromedad 会先收编或还原它们。等漂移扫描跑过、或启动时的验证结束后再试；参见 `andromeda doctor`。"
+        }
+        Code::RecoveryPending => {
+            "另一次生效正在结算，或上一次生效中断了：稍后再试。一直如此时，andromedad 下次启动时会恢复它。"
         }
         Code::InvalidTask => "任务不合法。",
         Code::InvalidChange => "变更未通过校验。",
@@ -90,6 +98,9 @@ fn code(code: Code) -> &'static str {
         Code::AuthorizationStale => "放行判定已超过执行时限：请重新授权该调用。",
         Code::BudgetExhausted => "预算已用尽：参见 `andromeda usage`。",
         Code::LimitExceeded => "达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。",
+        Code::PackageFailed => {
+            "软件包步骤失败，没有生效；消息里写明是哪一步。参见 `andromeda doctor`。"
+        }
         Code::SandboxUnavailable => "没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。",
         Code::ApplyUnavailable => "已批准的变更暂时无法生效，变更保持已批准。",
         Code::StorageUnavailable => {
@@ -266,10 +277,12 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } => format!("andromedad 的应答无法读取：{detail}"),
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
+        Msg::Gen(message) => generation(message),
         Msg::Console(message) => console(message),
         Msg::Ops(message) => ops(message),
         Msg::Approvals(message) => approvals(message),
         Msg::Audit(message) => audit(message),
+        Msg::View(message) => view(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
@@ -1075,6 +1088,235 @@ fn audit(message: &AuditMsg) -> String {
         }
         AuditMsg::ScanLimitHit => "andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录".to_owned(),
         AuditMsg::Reconnecting { seconds } => format!("andromedad 没有应答；{seconds} 秒后重试"),
+        _ => audit_check(message),
+    }
+}
+
+fn mark(passed: bool) -> char {
+    if passed { '✔' } else { '✘' }
+}
+
+fn span(first_seq: Option<u64>, last_seq: Option<u64>) -> String {
+    match (first_seq, last_seq) {
+        (Some(first), Some(last)) => format!("（seq {first} → {last}）"),
+        _ => String::new(),
+    }
+}
+
+/// `audit verify` 与 `audit export`（T10-14）。
+#[allow(clippy::too_many_lines)]
+fn audit_check(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::VerifyRecords { records: 0, .. } => "审计链：没有记录".to_owned(),
+        AuditMsg::VerifyRecords {
+            records,
+            first_seq,
+            last_seq,
+            anchored,
+            confirmed_by,
+        } => {
+            let before = first_seq.map_or(0, |seq| seq.saturating_sub(1));
+            let anchor = match (anchored, confirmed_by) {
+                (false, _) => String::new(),
+                (true, Some(by)) => {
+                    format!(
+                        "，起点在 seq {before} 之后（已清理；seq {by} 的 audit.pruned 确认了锚点）"
+                    )
+                }
+                (true, None) => {
+                    format!("，起点在 seq {before} 之后，这里没有 audit.pruned 记录确认它")
+                }
+            };
+            format!(
+                "审计链：{} 条{}{anchor}",
+                grouped(*records),
+                span(*first_seq, *last_seq)
+            )
+        }
+        AuditMsg::VerifyChecks {
+            seq_continuous,
+            chain_intact,
+            tail,
+        } => {
+            let tail = match tail {
+                Some(matches) => format!("{} 链尾与守护进程一致", mark(*matches)),
+                None => "– 未核对链尾".to_owned(),
+            };
+            let seq = match seq_continuous {
+                Some(continuous) => format!("{} 序号连续", mark(*continuous)),
+                None => "– 未检查序号".to_owned(),
+            };
+            let chain = match chain_intact {
+                Some(intact) => format!("{} 哈希链完整", mark(*intact)),
+                None => "– 未检查哈希链".to_owned(),
+            };
+            format!("  {seq}   {chain}   {tail}")
+        }
+        AuditMsg::VerifyProblem {
+            problem,
+            seq,
+            line,
+            expected,
+            actual,
+        } => {
+            let at = match (seq, line) {
+                (Some(seq), Some(line)) => format!("seq {seq}（第 {line} 行）："),
+                (Some(seq), None) => format!("seq {seq}："),
+                (None, Some(line)) => format!("第 {line} 行："),
+                (None, None) => String::new(),
+            };
+            let diff = match (expected, actual) {
+                (Some(expected), Some(actual)) => format!("；应为 {expected}，实为 {actual}"),
+                _ => String::new(),
+            };
+            format!("  ✘ {at}{}{diff}", chain_problem(*problem))
+        }
+        AuditMsg::VerifyMore { count } => format!("  ……另有 {} 个未列出", grouped(*count)),
+        AuditMsg::TimeWentBack { count } => {
+            format!(
+                "  ! {} 条记录的时间早于前一条（时钟被回拨）",
+                grouped(*count)
+            )
+        }
+        AuditMsg::UnknownKinds { count } => format!(
+            "  ! {} 条记录的事件类型本版本不认识（较新版本写入）",
+            grouped(*count)
+        ),
+        AuditMsg::VerifyTail { seq, hash } => format!(
+            "链尾：seq {seq}，哈希 {hash}。把两者存到这台机器之外，之后可以核对它们仍在链上。"
+        ),
+        AuditMsg::VerifyPassed => "通过".to_owned(),
+        AuditMsg::VerifyNothing => "什么都没有检查：这个范围里没有记录".to_owned(),
+        AuditMsg::QuarantineHint {
+            after_seq: Some(after),
+            resume_seq: Some(resume),
+            first_from,
+        } => {
+            let first = first_from.map_or_else(String::new, |from| format!("--from-seq {from} "));
+            format!(
+                "日志从 seq {after} 跳到 seq {resume}（导出首行说范围内有一次隔离）。请分别校验两侧：`andromeda audit verify {first}--to-seq {after}` 与 `andromeda audit verify --from-seq {}`。跨过跳号的那一步两边都不检查：两侧都通过不等于整份日志通过。",
+                resume + 1
+            )
+        }
+        AuditMsg::QuarantineHint { .. } => {
+            "导出首行说范围内有一次隔离。请用 --to-seq 与 --from-seq 分别校验两侧；跨过隔离的那一步两边都不检查。".to_owned()
+        }
+        AuditMsg::TailMoving => {
+            "核对链尾时 andromedad 的日志一直在增长，所以没有核对链尾".to_owned()
+        }
+        AuditMsg::VerifyFailed { problems } => {
+            format!("审计链未通过校验：{} 个问题", grouped(*problems))
+        }
+        AuditMsg::TailUnknown => "andromedad 没有给出审计链尾，未核对链尾".to_owned(),
+        AuditMsg::FromAfterTo => "--from-seq 在 --to-seq 之后".to_owned(),
+        AuditMsg::FileUnreadable { error } => format!("无法读取导出文件：{error}"),
+        AuditMsg::ExportedRecords {
+            records: 0, path, ..
+        } => format!("没有记录可导出；已写入 {path}。"),
+        AuditMsg::ExportedRecords {
+            records,
+            first_seq,
+            last_seq,
+            path,
+        } => format!(
+            "已导出 {} 条记录{}到 {path}。",
+            grouped(*records),
+            span(*first_seq, *last_seq)
+        ),
+        AuditMsg::ExportedBytes { bytes, path } => {
+            format!("已导出 CSV（{} 字节）到 {path}。", grouped(*bytes))
+        }
+        AuditMsg::ExportSelection => "带 --kind 的导出只是部分记录，无法校验它的链。".to_owned(),
+        AuditMsg::ExportExists { path } => format!("{path} 已存在；请导出到一个新文件"),
+        AuditMsg::ExportWriteFailed { error } => format!("无法写入导出：{error}"),
+        AuditMsg::ExportIncomplete { problem } => {
+            format!(
+                "andromedad 给出的导出不完整或被改动：{}",
+                chain_problem(*problem)
+            )
+        }
+        AuditMsg::ExportToTerminal => {
+            "不会把审计日志写到终端：其中有 harness 与模型的原话。请给一个文件，或者用管道。"
+                .to_owned()
+        }
+        AuditMsg::PartialRemoved => "已删除不完整的文件。".to_owned(),
+        AuditMsg::NoRecords
+        | AuditMsg::More { .. }
+        | AuditMsg::ScanLimitHit
+        | AuditMsg::Reconnecting { .. } => audit(message),
+    }
+}
+
+fn chain_problem(problem: ChainProblem) -> &'static str {
+    match problem {
+        ChainProblem::BadHeader => "不是审计导出（没有版本 1 的导出首行）",
+        ChainProblem::NotVerifiable => "导出只含部分记录（--kind），无法校验链",
+        ChainProblem::HeaderMismatch => "导出首行说的第一条记录与实际不符",
+        ChainProblem::ParseError => "不是审计记录",
+        ChainProblem::SeqDuplicate => "序号重复",
+        ChainProblem::SeqGap => "序号有缺口",
+        ChainProblem::ChainBroken => "哈希链断裂",
+        ChainProblem::Incomplete => "导出在末行之前就结束了",
+        ChainProblem::EndMismatch => "末行与读到的内容不符",
+        ChainProblem::TrailingData => "末行之后还有内容",
+        ChainProblem::TailMismatch => "链的末端与 andromedad 的日志末端不一致",
+        ChainProblem::AnchorUnconfirmed => {
+            "链从已清理的记录之后开始，但没有 audit.pruned 记录确认这个锚点"
+        }
+        ChainProblem::QuarantineCrossed => "导出跨越了一次隔离：序号在那里跳过，之后的链没有检查",
+    }
+}
+
+fn view(message: &ViewMsg) -> String {
+    match message {
+        ViewMsg::UsageHeader {
+            since,
+            attribution,
+            pricing,
+        } => {
+            let attribution = match attribution.as_str() {
+                "unattributed" => "未归属（LISA 尚未声明会话）".to_owned(),
+                "session" => "按会话".to_owned(),
+                other => other.to_owned(),
+            };
+            format!(
+                "用量 · {since} 起 · 会话归属：{attribution} · 价格表：{}",
+                if *pricing { "已启用" } else { "未启用" }
+            )
+        }
+        ViewMsg::BudgetsHeader => "预算\t请求\t输入 token\t输出 token\t花费".to_owned(),
+        ViewMsg::BudgetToday => "今日".to_owned(),
+        ViewMsg::BudgetMonth => "本月".to_owned(),
+        ViewMsg::BudgetUnattributedToday => "未归属 今日".to_owned(),
+        ViewMsg::BudgetOriginToday { origin } => format!("{origin} 今日"),
+        ViewMsg::BudgetSession { id } => format!("会话 {id}"),
+        ViewMsg::BudgetOther { scope, key } => format!("{scope} {key}（预算）"),
+        ViewMsg::Exhausted { dimension } => format!("已用尽：{dimension}"),
+        ViewMsg::RowsTitle { by } => match by.as_str() {
+            "provider" => "按服务商".to_owned(),
+            "model" => "按模型".to_owned(),
+            "session" => "按会话".to_owned(),
+            "day" => "按日期".to_owned(),
+            other => format!("按 {other}"),
+        },
+        ViewMsg::RowsHeader { by } => format!(
+            "{}\t请求\t失败\t输入 token\t其中缓存\t输出 token\t估算\t花费",
+            match by.as_str() {
+                "provider" => "服务商".to_owned(),
+                "model" => "模型".to_owned(),
+                "session" => "会话".to_owned(),
+                "day" => "日期".to_owned(),
+                other => other.to_owned(),
+            }
+        ),
+        ViewMsg::Total => "合计".to_owned(),
+        ViewMsg::NoRows => "这段时间没有模型请求".to_owned(),
+        ViewMsg::Resets { list } => format!("重置：{list}"),
+        ViewMsg::HarnessHeader => "部件\t名称\t环\t域\t自代际\t来源\t说明".to_owned(),
+        ViewMsg::NoComponent { name, known } => {
+            format!("这个代际没有部件 {name}；现有：{known}")
+        }
+        ViewMsg::Generation { generation } => format!("当前代际 {generation}"),
     }
 }
 
@@ -1389,6 +1631,20 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::AuditWritable => "审计日志可写".to_owned(),
         DoctorMsg::AuditUnwritable => "审计日志不可写：需要审计的操作都无法进行".to_owned(),
         DoctorMsg::Disk { free_bytes } => format!("剩余 {}", super::bytes(*free_bytes)),
+        DoctorMsg::AdoptionNotHeld => "技能正文的漂移没有被扣住，照常收编".to_owned(),
+        DoctorMsg::AdoptionVerifying { since } => {
+            format!("启动时正在验证生效的代际，漂移收编暂时扣住（自 {since} 起）")
+        }
+        DoctorMsg::AdoptionStuck { since } => format!(
+            "漂移收编自 {} 起一直扣住，等的启动时验证不会自己到来（等验证的那一代上面已有漂移代际）：停掉 andromedad，再运行 sudo andromeda rescue rollback --to <G>，G 是最近一条 held 为 \"adoption\" 的 drift.reverted 记录里的 generation（andromeda audit query --kind drift.reverted），或用 --last-good",
+            since.as_deref().unwrap_or("某个不知道的时间")
+        ),
+        DoctorMsg::AdoptionFailedInForce => {
+            "漂移收编被扣住：验证失败的代际在生效（回滚它，或批准修正）".to_owned()
+        }
+        DoctorMsg::AdoptionUnknown { code } => {
+            format!("漂移收编因这个 CLI 不认识的原因被扣住：{code}")
+        }
         DoctorMsg::CliPath { path } => format!("{path}（已安装的位置）"),
         DoctorMsg::CliPathOther { path, expected } => {
             format!("{path}，不是 {expected}：请确认它是已安装的版本")
@@ -1457,6 +1713,210 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("自检     andromedad --check {status}：{output}")
             }
         }
+    }
+}
+
+/// `andromeda gen`（T10-13）。
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn generation(message: &GenMsg) -> String {
+    match message {
+        GenMsg::ListColumns => "\t代际\t时间\t来源\t验证\t标记".to_owned(),
+        GenMsg::Source(source) => gen_source(source),
+        GenMsg::Verified { ok: Some(true) } => "通过".to_owned(),
+        GenMsg::Verified { ok: Some(false) } => "失败".to_owned(),
+        GenMsg::Verified { ok: None } => "未验证".to_owned(),
+        GenMsg::Marks {
+            tainted,
+            pinned,
+            good,
+        } => {
+            let mut marks = Vec::new();
+            match tainted {
+                Some(true) => marks.push("待复核"),
+                Some(false) => {}
+                None => marks.push("待复核：?"),
+            }
+            if *pinned {
+                marks.push("已固定");
+            }
+            if *good {
+                marks.push("良好");
+            }
+            // No mark is "-", as for other empty cells: a message never
+            // renders empty (`no_message_renders_empty`).
+            if marks.is_empty() {
+                return "-".to_owned();
+            }
+            marks.join("、")
+        }
+        GenMsg::NoGenerations => "andromedad 没有列出任何代际".to_owned(),
+        GenMsg::Unreadable { key } => format!("无法读取 andromedad 的应答：其中没有 `{key}` 列表"),
+        GenMsg::ShowTitle { generation, title } => match title {
+            Some(title) if !title.is_empty() => format!("代际 {generation}：{title}"),
+            _ => format!("代际 {generation}"),
+        },
+        GenMsg::ShowFacts {
+            parent,
+            created,
+            source,
+            tainted,
+            good_since,
+        } => {
+            let parent = parent.map_or_else(|| "无".to_owned(), |parent| parent.to_string());
+            let mut line = format!("上一代 {parent} · 创建于 {created} · 来源 {source}");
+            match tainted {
+                Some(true) => line.push_str(" · 待复核"),
+                Some(false) => {}
+                None => line.push_str(" · 待复核：?"),
+            }
+            if let Some(since) = good_since {
+                let _ = write!(line, " · 自 {since} 起良好");
+            }
+            line
+        }
+        GenMsg::Classification {
+            ring,
+            kinds,
+            executable,
+            egress,
+        } => {
+            let executable = if *executable {
+                "含可执行内容"
+            } else {
+                "不含可执行内容"
+            };
+            let kinds = if kinds.is_empty() { "无" } else { kinds };
+            let egress = if egress.is_empty() { "无" } else { egress };
+            format!("{ring} · {kinds} · {executable} · 新增出网：{egress}")
+        }
+        GenMsg::FactoryConflicts { paths } => {
+            format!("出厂层在这一覆盖层之下有变化的文件：{paths}")
+        }
+        GenMsg::Check { name, ok, ms } => {
+            let mark = if *ok { '✔' } else { '✘' };
+            match ms {
+                Some(ms) => format!("  {mark} {name}（{ms} 毫秒）"),
+                None => format!("  {mark} {name}"),
+            }
+        }
+        GenMsg::EntryColumns => "域\t路径\t操作\t权限\tSHA256".to_owned(),
+        GenMsg::File { domain, path, op } => format!("=== {domain}/{path}（{op}）"),
+        GenMsg::DiffCut => "……（差异在 64 KiB 处截断）".to_owned(),
+        GenMsg::Binary { size, sha256 } => {
+            let size = size.map_or_else(|| "大小未知".to_owned(), |size| format!("{size} 字节"));
+            match sha256 {
+                Some(sha) => format!("二进制，{size}，sha256 {sha}…"),
+                None => format!("二进制，{size}"),
+            }
+        }
+        GenMsg::BinaryDeleted => "二进制，已删除".to_owned(),
+        GenMsg::NoDifference { from, to } => format!("代际 {from} 与 {to} 的内容相同"),
+        GenMsg::NoCurrent => "andromedad 没有给出当前代际".to_owned(),
+        GenMsg::NoPrevious => "当前代际没有上一代可以回到".to_owned(),
+        GenMsg::NoGood => "没有标记为良好的代际".to_owned(),
+        GenMsg::AlreadyCurrent { generation } => {
+            format!("代际 {generation} 就是当前代际，无需回滚")
+        }
+        GenMsg::RollbackPlan { from, to, files } => {
+            let files = if *files == 0 {
+                "没有文件内容变化。".to_owned()
+            } else {
+                format!("{files} 个文件有变化：")
+            };
+            format!(
+                "将生成一个新代际，内容等于代际 {to}；代际号不回退，历史保留。相对当前代际 {from}，{files}"
+            )
+        }
+        GenMsg::PlanFile { domain, path, op } => format!("  {domain}/{path}（{op}）"),
+        GenMsg::RollbackPackages => "packages.toml 有变化：回滚会安装或卸载软件包。".to_owned(),
+        GenMsg::RollbackTarget {
+            generation,
+            tainted,
+            verified,
+        } => {
+            let review = match tainted {
+                Some(true) => format!("代际 {generation} 待复核，新代际也会待复核。"),
+                Some(false) => format!("代际 {generation} 不在待复核状态。"),
+                None => {
+                    format!("andromedad 没有说明代际 {generation} 是否待复核；新代际沿用它的标记。")
+                }
+            };
+            let verified = match verified {
+                Some(true) => "它当时的验证通过。",
+                Some(false) => "它当时的验证失败。",
+                None => "它没有验证过。",
+            };
+            format!("{review}{verified}")
+        }
+        GenMsg::RollbackUnassessed { from, to } => {
+            format!("这里不评估策略是否变宽松：确认之前请看 `andromeda gen diff {from} {to}`。")
+        }
+        GenMsg::CurrentMoved { was, now } => {
+            format!("显示计划之后当前代际从 {was} 变成了 {now}，没有发送回滚：请重新运行")
+        }
+        GenMsg::Prompt => "继续？[y/N] ".to_owned(),
+        GenMsg::RollbackNeedsYes => "回滚需要确认：没有终端可确认时请加 --yes".to_owned(),
+        GenMsg::Cancelled => "已取消，没有任何改动".to_owned(),
+        GenMsg::RolledBack {
+            generation,
+            to,
+            verified,
+        } => {
+            let made = generation.map_or_else(
+                || "新代际".to_owned(),
+                |generation| format!("代际 {generation}"),
+            );
+            let verified = match verified {
+                Some(true) => "验证通过。",
+                Some(false) => "验证失败：见 `andromeda gen show`。",
+                None => "",
+            };
+            format!("已激活{made}，内容等于代际 {to}。{verified}")
+        }
+        GenMsg::Pinned { generation } => format!("已固定代际 {generation}。"),
+        GenMsg::Unpinned { generation } => format!("已取消固定代际 {generation}。"),
+        GenMsg::MarkGoodTarget {
+            generation,
+            tainted,
+        } => match tainted {
+            Some(true) => format!(
+                "这会把当前代际 {generation} 标记为良好，并清除它的“待复核”标记：请先看 `andromeda gen show {generation}`。"
+            ),
+            Some(false) => format!("这会把当前代际 {generation} 标记为良好。"),
+            None => format!(
+                "这会把当前代际 {generation} 标记为良好，并清除可能存在的“待复核”标记（andromedad 没有说明它是否待复核）。"
+            ),
+        },
+        GenMsg::MarkGoodNeedsYes => {
+            "把可能待复核的代际标记为良好需要确认：没有终端可确认时请加 --yes".to_owned()
+        }
+        GenMsg::MarkedGood { generation, good } => {
+            let mut line = format!("已把代际 {generation} 标记为良好，它不再待复核。");
+            if let Some(good) = good {
+                let _ = write!(
+                    line,
+                    "良好指针仍指向代际 {good}，`rollback --last-good` 会回到那里。"
+                );
+            }
+            line
+        }
+    }
+}
+
+fn gen_source(source: &GenSource) -> String {
+    match source {
+        GenSource::Change {
+            change,
+            proposer: Some(proposer),
+        } => format!("变更 {change}（{proposer}）"),
+        GenSource::Change { change, .. } => format!("变更 {change}"),
+        GenSource::Rollback { to: Some(to) } => format!("回滚 → {to}"),
+        GenSource::Rollback { to: None } => "回滚".to_owned(),
+        GenSource::Factory => "出厂".to_owned(),
+        GenSource::Drift => "采纳漂移".to_owned(),
+        GenSource::FactoryUpdate => "出厂层更新".to_owned(),
+        GenSource::Other { kind: Some(kind) } => kind.clone(),
+        GenSource::Other { kind: None } => "未知".to_owned(),
     }
 }
 
@@ -2016,6 +2476,9 @@ fn state(message: &StateMsg) -> String {
         ),
         StateMsg::UnknownGroup { group } => {
             format!("[accounts] workspace_group 指定的 {group} 在本机不是一个组")
+        }
+        StateMsg::CallTtl { error } => {
+            format!("部署配置被拒绝：{error}（andromedad 同样拒绝它）；什么都没有读取或改动")
         }
         StateMsg::NothingToResume => "没有中断的导入：无需继续".to_owned(),
         StateMsg::FinishedEarlier { staging } => {

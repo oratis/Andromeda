@@ -13,8 +13,9 @@
 //!   fails, saying what is missing, so a change that needs one is rolled
 //!   back rather than taken as verified.
 //! - [`settle`] runs steps 8 and 9 for what T08-8's `apply` (or T08-11's
-//!   `rollback`) made current, under the store's lock, records the result
-//!   in `meta.json`, and only then calls T08-8's `acknowledge` (#282
+//!   `rollback`) made current (the store's lock held to read and to
+//!   record, released for the reloads and the checks: [`verify_with`]),
+//!   records the result in `meta.json`, and only then calls T08-8's `acknowledge` (#282
 //!   review): a crash before that leaves the journal and no result, so the
 //!   next start sees an activation that was never verified. A failed
 //!   verification, once recorded, rolls back to the previous generation's
@@ -511,6 +512,10 @@ impl ReloadPorts for KernelPorts<'_> {
     }
 }
 
+/// [`CheckPorts::skipped`]'s reason for `model.route` on a generation that
+/// routes no default (`chat`) model (release item 46, T08 §4.8).
+pub const NO_DEFAULT_ROUTE: &str = "no_default_route";
+
 impl KernelPorts<'_> {
     /// Record `check` as passed without running when its service was
     /// kept parked.
@@ -541,6 +546,22 @@ impl CheckPorts for KernelPorts<'_> {
             .gateway
             .as_ref()
             .is_none_or(|gateway| gateway.route_key_stored())
+    }
+
+    /// `model.route` does not apply to a generation that routes no default
+    /// (`chat`) model (release item 46): recorded `no_default_route`. Read
+    /// after step 8 reloaded the gateway, so it is the new generation's
+    /// routes. Without a gateway it runs, and fails saying so.
+    fn skipped(&self, check: &Check) -> Option<String> {
+        match check {
+            Check::ModelRoute => self
+                .parts
+                .gateway
+                .as_ref()
+                .filter(|gateway| !gateway.routes_a_default_model())
+                .map(|_| NO_DEFAULT_ROUTE.to_owned()),
+            _ => None,
+        }
     }
 
     fn run(&self, check: Check, limit: Duration) -> PortFuture<'_, Result<(), String>> {
@@ -615,9 +636,10 @@ pub enum Settled {
         generation: GenerationId,
         again: Verification,
     },
-    /// Not verified (recorded), but another activation made `current`
-    /// current after this one's journal went: nothing is rolled back, which
-    /// would undo it (#340 review).
+    /// Not verified, and another activation made `current` current: after
+    /// this one's journal went (its failed result recorded, #340 review), or
+    /// while it was verified (item 45: nothing recorded). Nothing is rolled
+    /// back, which would undo it.
     Superseded {
         failed: Verification,
         current: GenerationId,
@@ -635,6 +657,7 @@ fn not_verified(mut v: Verification, name: &str, why: String) -> Verification {
         name: name.to_owned(),
         ok: false,
         ms: 0,
+        skipped: None,
     });
     v.failures.push((name.to_owned(), why));
     v
@@ -736,11 +759,14 @@ fn facts(
 struct Verified {
     v: Verification,
     recorded: bool,
+    /// [`record`]'s re-check found `current` moved while the lock was
+    /// free (item 45): what it names now. Nothing was recorded.
+    moved: Option<GenerationId>,
 }
 
-/// Steps 8 and 9 for `applied` under the store's lock, the result kept in
-/// its `meta.json` (a failure to read what they need too). A result that
-/// cannot be kept is a failure.
+/// Steps 8 and 9 for `applied`, the result kept in its `meta.json` (a
+/// failure to read what they need too). A result that cannot be kept is a
+/// failure. See [`verify_with`] for when the store's lock is held.
 async fn verify(s: &Settle, parts: &dyn Parts, applied: &Applied) -> Verified {
     let store = s.store.clone();
     // It may wait for another holder: off the async threads.
@@ -749,16 +775,36 @@ async fn verify(s: &Settle, parts: &dyn Parts, applied: &Applied) -> Verified {
         Ok(Err(e)) => Verified {
             v: not_verified(nothing(), "verify.lock", e.to_string()),
             recorded: false,
+            moved: None,
         },
         Err(e) => Verified {
             v: not_verified(nothing(), "verify.lock", e.to_string()),
             recorded: false,
+            moved: None,
         },
     }
 }
 
-/// [`verify`] with the store's lock already held (`lock`), kept until the
-/// result is recorded.
+/// [`verify`] from the store's lock (`lock`), taken by the caller.
+///
+/// The lock is held to read what the verification needs and where the
+/// store stands, released for the reloads and the checks, and taken
+/// again to record the result (item 45, coordinator 2026-12-14; T08
+/// §4.8): a restarted `lisa`'s preflight (P4's drift scan) takes the lock
+/// itself, so holding it through `restart_lisa` and `lisa.health` left
+/// LISA's start waiting on it until the health check timed out.
+///
+/// After an activation (runtime settle) nothing else can activate
+/// meanwhile: its journal stays until the result is recorded, and T08-8's
+/// `apply`, T08-11's `rollback` and drift adoption all refuse while one is
+/// pending; P4 may put protected drift back, which makes no generation.
+/// The start's verification has no journal (step 8 acknowledged it; a
+/// factory update never had one): the kernel's applier refuses applies and
+/// rollbacks while it runs instead (`start_verification_pending`,
+/// `PartsCell::start_verifying`; coordinator, 2026-12-14, #467). Either
+/// way the result is recorded only after [`record`]'s re-check, the
+/// backstop, and a run the store moved under anyway comes back as moved
+/// ([`Verified::moved`]): superseded, not failed.
 async fn verify_with(
     s: &Settle,
     parts: &dyn Parts,
@@ -767,12 +813,19 @@ async fn verify_with(
 ) -> Verified {
     let (store, layout, of) = (s.store.clone(), s.layout.clone(), applied.clone());
     let apt_deferred = s.apt_deferred;
-    let read = tokio::task::spawn_blocking(move || facts(&store, &layout, &of, apt_deferred)).await;
-    let v = match read {
-        Ok(Ok(facts)) => {
+    let read = tokio::task::spawn_blocking(move || {
+        (facts(&store, &layout, &of, apt_deferred), Mark::of(&store))
+    })
+    .await;
+    drop(lock);
+    let (facts, before) = match read {
+        Ok((facts, mark)) => (facts, mark),
+        Err(e) => (Err(e.to_string()), Err(e.to_string())),
+    };
+    let v = match facts {
+        Ok(facts) => {
             let answers = parts.ports(applied.generation);
             reload_and_verify(
-                &lock,
                 &facts.activation,
                 &facts.selftests,
                 &*answers,
@@ -781,27 +834,140 @@ async fn verify_with(
             )
             .await
         }
-        Ok(Err(why)) => not_verified(nothing(), "verify.read", why),
-        Err(e) => not_verified(nothing(), "verify.read", e.to_string()),
+        Err(why) => not_verified(nothing(), "verify.read", why),
+    };
+    record(s, applied, v, before).await
+}
+
+/// Where the store stands: what `current` names and the newest
+/// generation (`None` when there is none). [`record`] compares it before
+/// and after the reloads and the checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mark {
+    current: Option<GenerationId>,
+    newest: Option<GenerationId>,
+}
+
+impl Mark {
+    fn of(store: &GenerationStore) -> Result<Self, String> {
+        Ok(Self {
+            current: store.pointers().map_err(|e| e.to_string())?.current,
+            newest: store.list().map_err(|e| e.to_string())?.into_iter().max(),
+        })
+    }
+}
+
+/// A generation number, or `none`.
+fn shown(generation: Option<GenerationId>) -> String {
+    generation.map_or_else(|| "none".to_owned(), |g| g.to_string())
+}
+
+/// `v` recorded in `applied`'s `meta.json`, under the store's lock taken
+/// again, once nothing moved while it was free: `current` names what it
+/// named when the verification started, no generation was written since
+/// (`before`; when it could not be read, nothing is recorded: ADR 0007),
+/// and `applied` still has no result. Otherwise nothing new is recorded: the failure says why
+/// (`verify.superseded`, logged, and in the change's result), the journal
+/// stays, and the next start verifies whatever is current then, through
+/// the usual path. (A generation already superseded when the verification
+/// started is recorded as before, #340 review.)
+async fn record(
+    s: &Settle,
+    applied: &Applied,
+    v: Verification,
+    before: Result<Mark, String>,
+) -> Verified {
+    // ADR 0007: where the store stood could not be read, so whether it
+    // moved is unknown: nothing is recorded.
+    let before = match before {
+        Ok(before) => before,
+        Err(why) => {
+            return Verified {
+                v: not_verified(v, "verify.read", why),
+                recorded: false,
+                moved: None,
+            };
+        }
     };
     let store = s.store.clone();
     let result = v.result.clone();
     let generation = applied.generation;
-    let kept = tokio::task::spawn_blocking(move || {
-        let mut meta = store.meta(generation)?;
+    // It may wait for another holder: off the async threads.
+    let kept = tokio::task::spawn_blocking(move || -> Result<Kept, String> {
+        let lock = store.lock().map_err(|e| e.to_string())?;
+        let now = Mark::of(&store)?;
+        if now.current != before.current {
+            return Ok(Kept::Moved {
+                current: now.current,
+                why: format!(
+                    "current moved from {} to {} while generation {generation} was verified",
+                    shown(before.current),
+                    shown(now.current)
+                ),
+            });
+        }
+        if now.newest != before.newest {
+            return Ok(Kept::Not(format!(
+                "a generation was written while generation {generation} was verified (newest {})",
+                shown(now.newest)
+            )));
+        }
+        let mut meta = store.meta(generation).map_err(|e| e.to_string())?;
+        if meta.verify.is_some() {
+            return Ok(Kept::Not(format!(
+                "generation {generation} already has a verification result"
+            )));
+        }
         meta.verify = Some(result);
-        store.update_meta(&lock, &meta)
+        store.update_meta(&lock, &meta).map_err(|e| e.to_string())?;
+        Ok(Kept::Recorded)
     })
     .await;
-    let why = match kept {
-        Ok(Ok(())) => return Verified { v, recorded: true },
-        Ok(Err(e)) => e.to_string(),
-        Err(e) => e.to_string(),
-    };
-    Verified {
-        v: not_verified(v, "verify.record", why),
-        recorded: false,
+    match kept {
+        Ok(Ok(Kept::Recorded)) => Verified {
+            v,
+            recorded: true,
+            moved: None,
+        },
+        Ok(Ok(Kept::Moved { current, why })) => {
+            tracing::warn!(%generation, why = %why, "the store moved while the generation was verified: superseded, nothing recorded");
+            Verified {
+                v: not_verified(v, "verify.superseded", why),
+                recorded: false,
+                moved: current,
+            }
+        }
+        Ok(Ok(Kept::Not(why))) => {
+            tracing::error!(%generation, why = %why, "the verification's result was not recorded: the store moved while it ran");
+            Verified {
+                v: not_verified(v, "verify.superseded", why),
+                recorded: false,
+                moved: None,
+            }
+        }
+        Ok(Err(why)) => Verified {
+            v: not_verified(v, "verify.record", why),
+            recorded: false,
+            moved: None,
+        },
+        Err(e) => Verified {
+            v: not_verified(v, "verify.record", e.to_string()),
+            recorded: false,
+            moved: None,
+        },
     }
+}
+
+/// What [`record`] did with a result.
+enum Kept {
+    Recorded,
+    /// `current` moved meanwhile (to `current`): superseded.
+    Moved {
+        current: Option<GenerationId>,
+        why: String,
+    },
+    /// Not recorded otherwise (`why`).
+    Not(String),
 }
 
 /// T08-8's `acknowledge`, off the async threads; a failure is logged (the
@@ -856,7 +1022,14 @@ async fn settle_after(
     let Verified {
         v: failed,
         recorded,
+        moved,
     } = first;
+    if let Some(current) = moved {
+        // The store moved while it was verified (item 45): another
+        // activation made `current` current. Nothing was recorded and
+        // nothing is rolled back, which would undo it.
+        return Settled::Superseded { failed, current };
+    }
     if failed.result.ok {
         acknowledge_logged(&s.layout, applied).await;
         parts.settled(applied.generation);
@@ -871,7 +1044,8 @@ async fn settle_after(
         return unrecovered(
             failed,
             applied,
-            "the failed verification could not be recorded: its journal stays".into(),
+            "the verification's result could not be recorded (an activation's journal stays)"
+                .into(),
         );
     }
     if !acknowledge_logged(&s.layout, applied).await {
@@ -926,6 +1100,7 @@ async fn settle_after(
     let Verified {
         v: again,
         recorded: kept,
+        ..
     } = verify(s, parts, &back).await;
     if !again.result.ok {
         tracing::error!(
@@ -969,6 +1144,14 @@ pub enum AtStart {
     /// the failed verification is the person's item (T04-12), the kernel
     /// context naming the generation.
     FactoryUpdateFailed(Verification),
+    /// A factory update whose start verification the store moved under
+    /// (item 45: an operator's apply or rollback during its checks): not
+    /// recorded, and not a failure; `current` names the generation now
+    /// current, whose own activation settles it.
+    FactoryUpdateSuperseded {
+        generation: GenerationId,
+        current: GenerationId,
+    },
 }
 
 /// The kinds a start's verification runs the checks of when the generation
@@ -1071,9 +1254,14 @@ pub async fn verify_at_start(
         parts,
         generation: meta.generation,
     };
-    // Under the store's lock, held until the result is recorded: still
-    // current and still unverified (#395 review), so a concurrent
-    // activation never gets this start's result on its generation.
+    // Under the store's lock: still current and still unverified (#395
+    // review). [`verify_with`] releases it for the reloads and the checks
+    // (no journal here: the applier refuses applies and rollbacks meanwhile,
+    // `start_verification_pending`)
+    // and records the result only after its re-check, so a concurrent
+    // activation never gets this start's result on its generation; a
+    // superseded run says so ([`AtStart::FactoryUpdateSuperseded`],
+    // [`Settled::Superseded`]).
     let generation = meta.generation;
     let lock = still_unverified(s, generation).await?;
     tracing::info!(%generation, "verifying the current generation at the start");
@@ -1082,7 +1270,14 @@ pub async fn verify_at_start(
         let settled = settle_after(s, &fresh, &applied, first, now).await;
         return Some(AtStart::Change { change, settled });
     }
-    let Verified { v, .. } = first;
+    let Verified { v, moved, .. } = first;
+    if let Some(current) = moved {
+        tracing::info!(generation = %meta.generation, %current, "the factory update was superseded during the start's verification: nothing recorded");
+        return Some(AtStart::FactoryUpdateSuperseded {
+            generation: meta.generation,
+            current,
+        });
+    }
     parts.settled(meta.generation);
     if v.result.ok {
         return Some(AtStart::FactoryUpdate(v));
@@ -1203,6 +1398,9 @@ impl ReloadPorts for Started<'_> {
 impl CheckPorts for Started<'_> {
     fn route_key_stored(&self) -> bool {
         self.0.route_key_stored()
+    }
+    fn skipped(&self, check: &Check) -> Option<String> {
+        self.0.skipped(check)
     }
     fn run(&self, check: Check, limit: Duration) -> PortFuture<'_, Result<(), String>> {
         self.0.run(check, limit)

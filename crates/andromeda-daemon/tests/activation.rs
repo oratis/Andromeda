@@ -764,6 +764,7 @@ fn a_parked_lisa_is_never_counted_healthy() {
                 name: Check::LisaHealth.name(),
                 ok: true,
                 ms: 0,
+                skipped: None,
             }],
         },
         failures: Vec::new(),
