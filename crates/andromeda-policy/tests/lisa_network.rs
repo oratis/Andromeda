@@ -418,3 +418,61 @@ fn no_grant_says_what_would_help() {
         assert!(kept.contains("andromeda change propose"), "{m}");
     }
 }
+
+/// A request that names no port is never a way around a deny rule (the
+/// coordinator's check on #492): deny rules see the port as sent, and a
+/// request naming none "may reach a listed port", so a deny on `host:443`
+/// refuses it and a deny without ports refuses every port. The gate's
+/// translation of an https URL names 443 (andromeda-cli's
+/// `a_port_less_url_to_a_denied_host_names_443`), which the same rule
+/// refuses, and the proxy decides the connection on 443 the same way. Both
+/// hosts are on LISA's list and covered by the envelope, so only the deny
+/// decides.
+#[test]
+fn a_port_less_request_never_escapes_a_deny_rule() {
+    let text = "schema = 1\negress = [{ id = \"listed\", hosts = [\"evil.example\", \"evil2.example\"], confirmation = \"never\" }]\n[[deny_host]]\nid = \"evil_tls\"\nhosts = [\"evil.example\"]\nports = [443]\n[[deny_host]]\nid = \"evil_any\"\nhosts = [\"evil2.example\"]\n";
+    let mut f = fixture();
+    f.rules = rules_with(text);
+    for (n, host) in [(97, "evil.example"), (98, "evil2.example")] {
+        f.env.grants.push(grant(
+            n,
+            json!({"type":"network","host":{"match":"exact","host":host},"port":null}),
+        ));
+    }
+    for (host, port, rule) in [
+        // Straight to /authorize, naming no port.
+        ("evil.example", None, "evil_tls"),
+        // As the gate translates `https://evil.example/…`.
+        ("evil.example", Some(443), "evil_tls"),
+        ("evil2.example", None, "evil_any"),
+        ("evil2.example", Some(443), "evil_any"),
+        ("evil2.example", Some(8443), "evil_any"),
+    ] {
+        let v = f.one(net(host, port));
+        assert_eq!(
+            (v.effect, codes(&v).first().copied()),
+            (Effect::Deny, Some("deny_rule")),
+            "{host} {port:?}: {v:?}"
+        );
+        assert!(v.reasons[0].message.contains(rule), "{v:?}");
+    }
+    // The :443 rule is that port's alone.
+    let v = f.one(net("evil.example", Some(8443)));
+    assert!(!codes(&v).contains(&"deny_rule"), "{v:?}");
+    // The proxy decides the connection, always on an explicit port, by the
+    // same rules.
+    let rules = rules_with(text);
+    for (host, port) in [
+        ("evil.example", 443),
+        ("evil2.example", 443),
+        ("evil2.example", 8443),
+    ] {
+        assert!(
+            matches!(
+                andromeda_policy::decide_egress(&rules, None, host, port),
+                andromeda_policy::EgressDecision::Deny { .. }
+            ),
+            "{host}:{port}"
+        );
+    }
+}

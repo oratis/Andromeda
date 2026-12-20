@@ -1216,6 +1216,25 @@ mod tests {
         );
     }
 
+    /// The gate's half of the coordinator's check on #492: an https URL that
+    /// names no port is translated with 443, so a deny on `host:443`
+    /// refuses it at policy (andromeda-policy's
+    /// `a_port_less_request_never_escapes_a_deny_rule`) exactly as the proxy
+    /// would on the connection; it never reaches policy port-less.
+    #[test]
+    fn a_port_less_url_to_a_denied_host_names_443() {
+        let (_temp, cwd) = cwd();
+        for tool in ["web_fetch", "kb_ingest"] {
+            assert_eq!(
+                json_of(
+                    &translated(tool, &json!({"url": "https://evil.example/x"}), &cwd).unwrap()
+                ),
+                json!([{"kind": "network_request", "host": "evil.example", "port": 443}]),
+                "{tool}"
+            );
+        }
+    }
+
     #[test]
     fn network_tools_name_host_and_port() {
         let (_temp, cwd) = cwd();
