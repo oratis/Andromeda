@@ -2055,6 +2055,97 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::FactoryNotRecorded => {
             "this andromedad does not record what an image update kept".to_owned()
         }
+        DoctorMsg::GenerationUnverified { current } => format!(
+            "generation {current}, or a failed generation it was built on, did not pass \
+             verification: a person must act. `andromeda gen show {current}` shows its source and \
+             the failed checks, and `andromeda gen list` marks which generation failed \
+             verification. After a change or a rollback: `andromeda gen rollback \
+             --last-good`, or approve a change that fixes it. After a factory (image) update a \
+             rollback does not help: approve a fix on the current generation, or follow F07 \
+             §4.1 (`sudo andromeda rescue factory-reset --level harness` and reapply the fix, or \
+             go back to the previous image)"
+        ),
+        DoctorMsg::GenerationUnreported { current } => format!(
+            "generation {current}: andromedad did not report its verification state (possibly an \
+             older andromedad)"
+        ),
+        DoctorMsg::DriftUnreverted {
+            since,
+            from,
+            count,
+            recorded,
+            more,
+        } => {
+            let mut shown = match recorded.len() {
+                0 => String::new(),
+                n if n <= 5 => format!(
+                    "; the most recent recorded failures: {}",
+                    recorded.join(", ")
+                ),
+                n => format!(
+                    "; the most recent recorded failures: {} and {} more",
+                    recorded[..5].join(", "),
+                    n - 5
+                ),
+            };
+            if *more && !recorded.is_empty() {
+                shown.push_str(" (the audit may hold more)");
+            }
+            format!(
+                "drift handling escalated{}: {count} protected place(s) could not be put back or \
+                 checked{shown}. A person must act. `andromeda audit query --kind \
+                 drift.reverted{}` lists them (the records with `failed`, and why; a code rather \
+                 than a path is a scan that could not run, and andromedad's log says what it \
+                 needs). Put them back by hand (a tree the kernel cannot walk: `sudo andromeda \
+                 rescue fix-perms`) and the next drift scan clears this, or adopt the change \
+                 through `andromeda change propose --from <DIR> --title <TEXT>` and its approval",
+                since
+                    .as_deref()
+                    .map(|since| format!(" since {since}"))
+                    .unwrap_or_default(),
+                from.as_deref()
+                    .map(|from| format!(" --since {from}"))
+                    .unwrap_or_default()
+            )
+        }
+        DoctorMsg::DriftEscalated {
+            since,
+            unreverted,
+            truncated,
+        } => {
+            let count = |n: &Option<u64>| {
+                n.map_or_else(|| "an unknown number of".to_owned(), |n| n.to_string())
+            };
+            format!(
+                "drift handling escalated{}: {} place(s) could not be put back or checked, and \
+                 the last scan stopped at {} place(s). The drift.reverted records name the paths \
+                 that failed to revert; andromedad's log says why",
+                since
+                    .as_deref()
+                    .map(|since| format!(" since {since}"))
+                    .unwrap_or_default(),
+                count(unreverted),
+                count(truncated)
+            )
+        }
+        DoctorMsg::DriftNotVerified => "no drift scan has completed since andromedad started: \
+                                        it started moments ago, or its scans fail (see its log)"
+            .to_owned(),
+        DoctorMsg::DriftUnreadable => "andromedad does not report when it last scanned for \
+                                       drift in a form this CLI reads"
+            .to_owned(),
+        DoctorMsg::DriftPeriodUnknown { at } => format!(
+            "last scan {at}, but andromedad does not report its scan period, so whether that is \
+             recent cannot be judged"
+        ),
+        DoctorMsg::DriftStale {
+            since,
+            interval_seconds,
+        } => format!(
+            "drift scan stale since {since}: none completed for over two scan periods \
+             ({interval_seconds}s); see andromedad's log"
+        ),
+        DoctorMsg::DriftChecked { at } => format!("last scan {at}"),
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,
@@ -2087,8 +2178,8 @@ fn doctor(message: &DoctorMsg) -> String {
             since.as_deref().unwrap_or("an unknown time")
         ),
         DoctorMsg::AdoptionFailedInForce => "drift adoption is held: a generation whose \
-                                             verification failed is in force (roll it back or \
-                                             approve a fix)"
+                                             verification failed is in force (the generation \
+                                             check says what to do)"
             .to_owned(),
         DoctorMsg::AdoptionUnknown { code } => {
             format!("drift adoption is held for a reason this CLI does not know: {code}")

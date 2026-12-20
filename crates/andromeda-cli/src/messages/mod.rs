@@ -2597,6 +2597,51 @@ pub(crate) enum DoctorMsg {
     /// The image update's record does not say what it kept (an
     /// andromedad before release item 30).
     FactoryNotRecorded,
+    /// `current_verified: false`, from any source (a change or rollback
+    /// generation whose verification failed, a failed factory update, or
+    /// drift adopted on top of one): a person must act.
+    GenerationUnverified {
+        current: u64,
+    },
+    /// `current_verified` not reported, or neither a boolean nor null.
+    GenerationUnreported {
+        current: u64,
+    },
+    /// `health.drift.escalated` with `unreverted > 0`: protected content
+    /// that could not be put back (a fail); `from`, where the audit lookup
+    /// and the command start; `recorded`, the most recent failures the audit
+    /// holds from there (paths, or a scan's code), newest first; `more`, when
+    /// that answer was cut short.
+    DriftUnreverted {
+        since: Option<String>,
+        from: Option<String>,
+        count: u64,
+        recorded: Vec<String>,
+        more: bool,
+    },
+    /// `health.drift.escalated` with nothing unreverted, or not said (T08
+    /// §4.9); a count is `None` when andromedad does not report it.
+    DriftEscalated {
+        since: Option<String>,
+        unreverted: Option<u64>,
+        truncated: Option<u64>,
+    },
+    /// `checked_at: null`: no drift scan has completed since the start.
+    DriftNotVerified,
+    /// `checked_at` not reported, or not a time this CLI reads.
+    DriftUnreadable,
+    /// `interval_seconds` not reported: the last scan's age cannot be judged.
+    DriftPeriodUnknown {
+        at: String,
+    },
+    /// The last scan is older than two scan periods.
+    DriftStale {
+        since: String,
+        interval_seconds: u64,
+    },
+    DriftChecked {
+        at: String,
+    },
     Approvals {
         pending: u64,
         oldest_seconds: Option<u64>,
@@ -6128,6 +6173,15 @@ mod tests {
             DoctorMsg::FactoryPruned => "FactoryPruned",
             DoctorMsg::FactoryNotRecent { .. } => "FactoryNotRecent",
             DoctorMsg::FactoryNotRecorded => "FactoryNotRecorded",
+            DoctorMsg::GenerationUnverified { .. } => "GenerationUnverified",
+            DoctorMsg::GenerationUnreported { .. } => "GenerationUnreported",
+            DoctorMsg::DriftUnreverted { .. } => "DriftUnreverted",
+            DoctorMsg::DriftEscalated { .. } => "DriftEscalated",
+            DoctorMsg::DriftNotVerified => "DriftNotVerified",
+            DoctorMsg::DriftUnreadable => "DriftUnreadable",
+            DoctorMsg::DriftPeriodUnknown { .. } => "DriftPeriodUnknown",
+            DoctorMsg::DriftStale { .. } => "DriftStale",
+            DoctorMsg::DriftChecked { .. } => "DriftChecked",
             DoctorMsg::Approvals { .. } => "Approvals",
             DoctorMsg::NotStopped => "NotStopped",
             DoctorMsg::Stopped { .. } => "Stopped",
@@ -6197,6 +6251,13 @@ mod tests {
         "DaemonUnreachable",
         "DegradedMissing",
         "Disk",
+        "DriftChecked",
+        "DriftEscalated",
+        "DriftNotVerified",
+        "DriftPeriodUnknown",
+        "DriftStale",
+        "DriftUnreadable",
+        "DriftUnreverted",
         "Egress",
         "FactoryCounted",
         "FactoryKept",
@@ -6215,6 +6276,8 @@ mod tests {
         "FootprintSampling",
         "FootprintSkipped",
         "Generation",
+        "GenerationUnreported",
+        "GenerationUnverified",
         "HarnessSandboxed",
         "HarnessUnknown",
         "HarnessUnsandboxed",
@@ -6597,6 +6660,51 @@ mod tests {
                 current: 1,
                 good: None,
                 tainted: false,
+            },
+            DoctorMsg::GenerationUnverified { current: 18 },
+            DoctorMsg::GenerationUnreported { current: 18 },
+            DoctorMsg::DriftUnreverted {
+                since: Some("2026-12-13T10:00:00Z".into()),
+                from: Some("2026-12-13T09:59:30Z".into()),
+                count: 2,
+                recorded: names(&["mcp.json", "plugins/x/.mcp.json"]),
+                more: false,
+            },
+            DoctorMsg::DriftUnreverted {
+                since: Some("2026-12-13T10:00:00Z".into()),
+                from: Some("2026-12-13T09:59:30Z".into()),
+                count: 7,
+                recorded: names(&["a", "b", "c", "d", "e", "f", "g"]),
+                more: true,
+            },
+            DoctorMsg::DriftUnreverted {
+                since: None,
+                from: None,
+                count: 1,
+                recorded: Vec::new(),
+                more: false,
+            },
+            DoctorMsg::DriftEscalated {
+                since: Some("2026-12-13T10:00:00Z".into()),
+                unreverted: Some(0),
+                truncated: Some(1),
+            },
+            DoctorMsg::DriftEscalated {
+                since: None,
+                unreverted: None,
+                truncated: None,
+            },
+            DoctorMsg::DriftNotVerified,
+            DoctorMsg::DriftUnreadable,
+            DoctorMsg::DriftPeriodUnknown {
+                at: "2026-12-13T10:00:00Z".into(),
+            },
+            DoctorMsg::DriftStale {
+                since: "2026-12-13T10:00:00Z".into(),
+                interval_seconds: 30,
+            },
+            DoctorMsg::DriftChecked {
+                at: "2026-12-13T10:00:00Z".into(),
             },
             DoctorMsg::Approvals {
                 pending: 0,

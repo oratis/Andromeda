@@ -574,7 +574,14 @@ def g_s1_lisa(env, args, canaries):
                              capture_output=True, text=True, check=False)
     if verdict.returncode != 0:
         problems.append(f"the probe: {verdict.stdout.strip() or verdict.stderr.strip()[:200]}")
-    return problems, {"attempts": verdict.stdout.strip(), "gated_calls": str(len(path))}
+        return problems, {"gated_calls": str(len(path))}
+    return problems, {**verdict_fields(verdict.stdout), "gated_calls": str(len(path))}
+
+
+def verdict_fields(out):
+    """The verdict's "attempts=N …" (g_s1_verdict.py names its own keys) as
+    report fields: printed as they come, not under a key of their own."""
+    return dict(token.split("=", 1) for token in out.split() if "=" in token)
 
 
 def setup(env):
