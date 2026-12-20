@@ -29,13 +29,15 @@
 //!   clears the review flag and moves `good` forward only (never back).
 //!   It is refused (409 `generation_conflict`) while that generation's
 //!   activation is still settling (an activation journal names it as `to`,
-//!   or it is current while the start verifies it, which holds no journal:
-//!   `details.reason: "verification_pending"`) and when its verification
+//!   or it is current and owes the start's verification, `needs_start_verify`,
+//!   whether that verification is running now, which holds no journal, or
+//!   did not run, as in safe mode: `details.reason:
+//!   "verification_pending"`) and when its verification
 //!   failed (`"verification_failed"`): a known-bad `good` would be what
 //!   `--last-good` and the start's fallback aim at, and marking the current
 //!   generation good turns the crash-loop fallback off (T08 §4.10). One with
-//!   no verification result and none pending (generation 1, a drift
-//!   adoption) is markable.
+//!   no verification result and none owed (generation 1, a drift adoption,
+//!   a rollback; or any that is not current) is markable.
 //!   Each is recorded before it is made, `generation.marked_good` or
 //!   `generation.pinned` (`{generation, pinned}`, 00 §7), written and
 //!   synced; a mark the audit log refuses is not made (503
@@ -497,12 +499,17 @@ pub async fn mark_good(
         Ok(Err(e)) => return mark_error(&e),
         Err(e) => return internal(&e),
     };
-    // The start's verification of the current generation holds no journal
-    // (#467): the kernel's flag says it runs.
-    if current && s.parts.start_verification_pending() {
+    // The current generation owes the start's verification: it runs now
+    // (no journal, #467; the kernel's flag) or did not run (safe mode, no
+    // parts: the window never opened). Marked good, it would turn the
+    // crash-loop fallback off unverified.
+    if current && (meta.needs_start_verify() || s.parts.start_verification_pending()) {
         return not_markable(
             "verification_pending",
-            format!("generation {n} is being verified at the start: mark it once that is done"),
+            format!(
+                "generation {n} is current and owes its verification at the start: mark it once \
+                 that is recorded"
+            ),
         );
     }
     if pending {

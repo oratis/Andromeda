@@ -213,6 +213,7 @@ fn current(k: &Booted, n: u64, verified: Option<bool>) {
                 name: "policy.load".into(),
                 ok,
                 ms: 3,
+                skipped: None,
             }],
         }),
         factory_conflicts: Vec::new(),

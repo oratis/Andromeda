@@ -1170,19 +1170,21 @@ fn approvals_route(
     })
 }
 
-/// The session rows T03 §4.8 specifies (release item 42, PR A). `GET
-/// /v2/sessions` (the list) and `POST /v2/sessions/claim` are not mounted
-/// yet (PR B): they answer 404 as before.
+/// The session rows T03 §4.8 specifies (release item 42): the six of PR
+/// A, and `POST /v2/sessions/claim` and `GET /v2/sessions` (the list) of PR
+/// B.
 fn sessions_route(
     method: Option<&axum::http::Method>,
     path: &str,
     state: &crate::session_routes::SessionsState,
 ) -> Option<MethodRouter> {
-    use crate::session_routes::{authorize, close, create, outcomes, taint};
+    use crate::session_routes::{authorize, claim, close, create, list, outcomes, taint};
     use axum::routing::post;
     let post_row = method == Some(&axum::http::Method::POST);
     Some(match path {
         "/v2/sessions" if post_row => post(create).with_state(state.clone()),
+        "/v2/sessions" => get(list).with_state(state.clone()),
+        "/v2/sessions/claim" => post(claim).with_state(state.clone()),
         "/v2/sessions/{id}" => get(crate::session_routes::get).with_state(state.clone()),
         "/v2/sessions/{id}/authorize" => post(authorize).with_state(state.clone()),
         "/v2/sessions/{id}/outcomes" => post(outcomes).with_state(state.clone()),
@@ -2323,6 +2325,8 @@ struct HealthRead {
     writable: bool,
     safe_mode: crate::safe_mode::HealthView,
     drift: Option<crate::drift::Escalation>,
+    /// Release item 37: why skill text is not adopted now, and since when.
+    held: Option<crate::drift::AdoptionHold>,
     /// Numbers and flags only: the same for every principal (F06 §3.7).
     generation: Option<crate::health_generation::GenerationHealth>,
 }
@@ -2338,6 +2342,7 @@ impl HealthState {
                 .health()
                 .as_of(self.context.snapshot().generation),
             drift: self.drift.escalation(),
+            held: self.drift.adoption_hold(),
             generation: self.generation.get().await,
         }
     }
@@ -2465,6 +2470,7 @@ async fn health(
         writable,
         safe_mode,
         drift,
+        held,
         generation,
     } = read;
     let stopped = stop.stopped;
@@ -2507,6 +2513,12 @@ async fn health(
             "checked_at": s.drift.checked_at(),
             // The effective `drift.scan_interval_seconds` (T08 §4.9).
             "interval_seconds": s.drift_interval.as_secs(),
+            // Release item 37: why skill text is not adopted now
+            // (`verify_pending`, `current_unverified`), as the drift
+            // handling last decided, and since when; `null` when it is not
+            // held. A code, not a path: the same for every principal.
+            "adoption_held": held.map(|h| h.code),
+            "adoption_held_since": held.map(|h| h.since),
         },
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},

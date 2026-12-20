@@ -178,12 +178,8 @@ pub const UNSERVED: &[(&str, &str, Unserved)] = {
         "signed approvals: v0.4, with T16 (T04 §4.5, coordinator 2026-12-06); the rows stay as \
          00 §4.3 has them",
     );
-    // Item 42's first part (#461) mounted the other six.
-    const SESSIONS: Unserved = Pending("release item 42, part B (a8): the session list and claim");
     const MODELS: Unserved = Pending("#453: the /v2/models routes");
     &[
-        ("GET", "/v2/sessions", SESSIONS),
-        ("POST", "/v2/sessions/claim", SESSIONS),
         ("POST", "/v2/approvals/{id}/signed-decide", SIGNED),
         ("GET", "/v2/approvers", SIGNED),
         ("POST", "/v2/approvers", SIGNED),
