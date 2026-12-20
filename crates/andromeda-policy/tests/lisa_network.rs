@@ -308,8 +308,9 @@ fn the_rule_is_the_harness_principals() {
 
 /// The factory rules with the interactive disposable template asking to
 /// confirm `@egress`: the generation's `[[egress]]` entries are then off
-/// LISA's own list on a disposable posture (T06 §4.9.3).
-fn rules_with_disposable_egress_confirmed() -> andromeda_policy::RuleSet {
+/// LISA's own list on a disposable posture (T06 §4.9.3). `extra` is more
+/// generation text (with its `schema = 1`).
+fn rules_with_disposable_egress_confirmed(extra: &str) -> andromeda_policy::RuleSet {
     use andromeda_policy::{PathVars, RuleSet, RuleSource};
     let templates = include_str!("../builtin/defaults/40-templates.toml");
     let edited = templates.replacen(
@@ -330,6 +331,7 @@ fn rules_with_disposable_egress_confirmed() -> andromeda_policy::RuleSet {
         ("30", include_str!("../builtin/defaults/30-exec.toml")),
         ("40", edited.as_str()),
         ("50", include_str!("../builtin/defaults/50-confirm.toml")),
+        ("60", extra),
     ]
     .map(|(name, text)| RuleSource { name, text });
     RuleSet::compile(
@@ -394,7 +396,7 @@ fn no_grant_says_what_would_help() {
     assert!(entry.contains("confirmation to never"), "{entry}");
 
     let mut template = fixture();
-    template.rules = rules_with_disposable_egress_confirmed();
+    template.rules = rules_with_disposable_egress_confirmed("schema = 1\n");
     let asks = message(&template.one(net("github.com", Some(443))));
     assert!(
         asks.starts_with("a session template of this posture asks to confirm @egress"),
@@ -412,10 +414,45 @@ fn no_grant_says_what_would_help() {
     ]
     .join(".");
     assert!(long.len() > 190);
-    for case in [&fixture(), &confirmed] {
+    // Each case with the long host itself in it, so each message is the
+    // one that case gives (its first words), and its advice is kept.
+    let entry_asks = format!(
+        "schema = 1\negress = [{{ id = \"asks\", hosts = [\"{long}\"], ports = [443], confirmation = \"once_per_session\" }}]\n"
+    );
+    let listed = format!(
+        "schema = 1\negress = [{{ id = \"listed\", hosts = [\"{long}\"], ports = [443], confirmation = \"never\" }}]\n"
+    );
+    let with_rules = |rules: andromeda_policy::RuleSet| {
+        let mut f = fixture();
+        f.rules = rules;
+        f
+    };
+    for (case, first, advice) in [
+        (
+            fixture(),
+            "allow the host in the generation's egress",
+            "andromeda change propose",
+        ),
+        (
+            fixture().with_posture(posture_json("personal", "enforced", &[])),
+            "on a personal posture LISA's own connections",
+            "manifests declare",
+        ),
+        (
+            with_rules(rules_with(&entry_asks)),
+            "the generation's [[egress]] entry for this host asks for a confirmation",
+            "confirmation to never",
+        ),
+        (
+            with_rules(rules_with_disposable_egress_confirmed(&listed)),
+            "a session template of this posture asks to confirm @egress",
+            "egress_confirmation never",
+        ),
+    ] {
         let m = message(&case.one(net(&long, Some(443))));
+        assert!(m.starts_with(first), "{m}");
         let kept: String = m.chars().take(300).collect();
-        assert!(kept.contains("andromeda change propose"), "{m}");
+        assert!(kept.contains(advice), "{m}");
     }
 }
 
@@ -430,10 +467,14 @@ fn no_grant_says_what_would_help() {
 /// decides.
 #[test]
 fn a_port_less_request_never_escapes_a_deny_rule() {
-    let text = "schema = 1\negress = [{ id = \"listed\", hosts = [\"evil.example\", \"evil2.example\"], confirmation = \"never\" }]\n[[deny_host]]\nid = \"evil_tls\"\nhosts = [\"evil.example\"]\nports = [443]\n[[deny_host]]\nid = \"evil_any\"\nhosts = [\"evil2.example\"]\n";
+    let text = "schema = 1\negress = [{ id = \"listed\", hosts = [\"evil.example\", \"evil2.example\", \"evil3.example\"], confirmation = \"never\" }]\n[[deny_host]]\nid = \"evil_tls\"\nhosts = [\"evil.example\"]\nports = [443]\n[[deny_host]]\nid = \"evil_any\"\nhosts = [\"evil2.example\"]\n[[deny_host]]\nid = \"evil_alt\"\nhosts = [\"evil3.example\"]\nports = [8443]\n";
     let mut f = fixture();
     f.rules = rules_with(text);
-    for (n, host) in [(97, "evil.example"), (98, "evil2.example")] {
+    for (n, host) in [
+        (97, "evil.example"),
+        (98, "evil2.example"),
+        (99, "evil3.example"),
+    ] {
         f.env.grants.push(grant(
             n,
             json!({"type":"network","host":{"match":"exact","host":host},"port":null}),
@@ -458,6 +499,19 @@ fn a_port_less_request_never_escapes_a_deny_rule() {
     }
     // The :443 rule is that port's alone.
     let v = f.one(net("evil.example", Some(8443)));
+    assert!(!codes(&v).contains(&"deny_rule"), "{v:?}");
+    // Deny rules see the port as sent, not the 443 a port-less request is
+    // otherwise evaluated on: a deny on `evil3.example:8443` refuses a
+    // request that names no port (it may reach 8443), and not one that
+    // names 443.
+    let v = f.one(net("evil3.example", None));
+    assert_eq!(
+        (v.effect, codes(&v).first().copied()),
+        (Effect::Deny, Some("deny_rule")),
+        "{v:?}"
+    );
+    assert!(v.reasons[0].message.contains("evil_alt"), "{v:?}");
+    let v = f.one(net("evil3.example", Some(443)));
     assert!(!codes(&v).contains(&"deny_rule"), "{v:?}");
     // The proxy decides the connection, always on an explicit port, by the
     // same rules.
