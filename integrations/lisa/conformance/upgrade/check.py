@@ -13,6 +13,8 @@
   (UNREGISTERED, names read from LISA by the probe), has a row in
   tool-map.toml (a missing row fails: `andromeda gate` could not translate
   the tool); a row for any other tool fails too;
+- each tool's inputs and their JSON types are integrations/lisa/tool-inputs.json,
+  the gate's input allowlist (T11-11; `--update-snapshot` rewrites it);
 - the bwrap argv LISA builds for the deployed configuration is the snapshot
   in bwrap.json, which the shim's parser is tested against
   (crates/andromeda-cli/src/shim): a new argv fails here until the shim and
@@ -55,6 +57,14 @@ SANDBOX = {"mode": "workspace-write", "allowNetwork": True}
 # Tools with a tool-map.toml row that LISA adds outside `buildToolRegistry`
 # (cli.ts: `createTaskTool`). The probe reads each one's name from LISA.
 UNREGISTERED = {"task"}
+
+
+# The JSON types the gate's input allowlist can check (gate/translate.rs).
+JSON_TYPES = {"string", "integer", "number", "boolean", "array", "object"}
+# The tool-map kinds whose translation reads `field` from the input.
+FIELD_KINDS = {"read_file", "inspect", "write_file", "apply_patch", "network_url"}
+# What the gate reads of a `bash` call: the command, and its timeout in ms.
+BASH_FIELDS = ["command", "timeout_ms"]
 
 
 def run_probe(node, lisa):
@@ -106,6 +116,65 @@ def main():
     if got != want:
         failures.append(f"LISA's model call with HTTPS_PROXY set arrives as {json.dumps(got)}, "
                         f"lisa-proxy-call.json says {json.dumps(want)} (T11 §9 #13)")
+    # The input key the gate reads for each row (gate/translate.rs's
+    # `from_row`: `field`, or `path` for the file kinds) must be one LISA's
+    # schema names, or the gate refuses every real call.
+    fields = probe["input_fields"]
+    for row in tool_map["tool"]:
+        if row["translate"] == "bash":
+            read = BASH_FIELDS
+        elif row["translate"] in FIELD_KINDS:
+            read = [row.get("field", "path")]
+        else:
+            continue
+        for name in row["names"]:
+            for field in read:
+                if name in fields and field not in fields[name]:
+                    failures.append(f"tool-map.toml reads input.{field} of {name!r}; LISA's schema "
+                                    f"has {fields[name]}")
+    resolution = json.loads((HERE / "path-resolution.json").read_text())
+    for name, case in resolution["cases"].items():
+        got = probe["path_targets"].get(name)
+        if got != case["targets"]:
+            failures.append(f"LISA's Warden says {case['path']!r} touches {got}, path-resolution.json "
+                            f"says {case['targets']} (T11 §4.6)")
+    chat = json.loads((HERE / "chat-workspace.json").read_text())
+    for name, case in chat["cases"].items():
+        got = probe["chat_workspace"].get(name)
+        if got != case["root"]:
+            failures.append(f"LISA's Web server runs {name}'s tools in {got!r}, chat-workspace.json "
+                            f"says {case['root']!r} (T11 §4.6)")
+    patch_case = json.loads((HERE / "apply-patch-input.json").read_text())
+    patch = probe["apply_patch"]
+    # Both ways (#393 review): a key or action LISA adds that the gate does
+    # not know fails, not only a key of the fixture LISA lacks.
+    known = patch_case["schema"]
+    if patch["properties"] != known["properties"] or patch["actions"] != known["actions"]:
+        failures.append(f"LISA's apply_patch entry has properties {patch['properties']} and actions "
+                        f"{patch['actions']}; the gate knows {known['properties']} and {known['actions']}")
+    for problem in patch["problems"]:
+        failures.append(f"apply-patch-input.json is not LISA's apply_patch input: {problem}")
+    if {"category": patch["category"], "targets": patch["targets"]} != patch_case["warden"]:
+        failures.append(f"LISA classifies apply-patch-input.json as {patch['category']} on "
+                        f"{patch['targets']}, the file says {patch_case['warden']}")
+    # The gate's input allowlist (T11-11): each tool's inputs and their JSON
+    # types, exactly as LISA's schemas give them.
+    inputs_file = LISA_DIR / "tool-inputs.json"
+    inputs = json.loads(inputs_file.read_text())
+    if args.update_snapshot:
+        inputs["tools"] = probe["input_types"]
+        inputs_file.write_text(json.dumps(inputs, indent=2, ensure_ascii=False) + "\n")
+        print("tool-inputs.json rewritten from the probe; review what the gate now accepts")
+    elif inputs["tools"] != probe["input_types"]:
+        for name in sorted(set(inputs["tools"]) | set(probe["input_types"])):
+            was, now = inputs["tools"].get(name), probe["input_types"].get(name)
+            if was != now:
+                failures.append(f"{name}'s inputs are {json.dumps(now)} in LISA, tool-inputs.json says "
+                                f"{json.dumps(was)} (--update-snapshot)")
+    for name, types in probe["input_types"].items():
+        for key, kind in types.items():
+            if kind not in JSON_TYPES:
+                failures.append(f"{name}.{key} has a schema type the gate cannot check: {kind!r}")
     expected = json.loads((HERE / "bwrap.json").read_text())
     if args.update_snapshot:
         (HERE / "bwrap.json").write_text(json.dumps(probe["bwrap"], indent=2) + "\n")
