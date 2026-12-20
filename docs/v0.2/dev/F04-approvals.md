@@ -36,7 +36,7 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
 | 一次变更 | `POST /v2/changes` 判定为 `ask`（T02 §4.10） | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package`、`removes_default_route`、`tainted_session`；另有审批详情 `tool_program_exposed`（harness 会话将能执行的确切程序路径，T02 §4.5），不决定效果 | `change` | 86 400 秒 |
 
 **永远不会出现**：模型请求（T02 §4.11 预先放行或直接拒绝）；`human_only` 操作（购买、凭据，永远拒绝并交还给人）；触及 Ring 0 的变更（直接拒绝）；
-操作员自己提出的变更（T02 §4.10 第 3 行）。批准只能把 `ask` 变成 `allow`，不能把 `deny` 变成 `allow`（T02 §4.7 的属性测试 P6）。
+操作员自己提出的变更（T02 §4.10 第 3 行）；LISA 自己的出网（harness 的 `NetworkRequest`，如 `web_search`）到它的 `harness-*` 列表之外的主机（v0.2.0，发布项 56，T02 §4.11 第 9b 步：直接拒绝为 `no_grant`，批准了 LISA 也连不上），所以 v0.2.0 不为 LISA 自己的流量提供批准，执行能到的主机只来自代际 `[[egress]]` 与 operator 的授权。批准只能把 `ask` 变成 `allow`，不能把 `deny` 变成 `allow`（T02 §4.7 的属性测试 P6）。
 
 ### 3.2 界面
 

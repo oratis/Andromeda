@@ -724,13 +724,15 @@ T03 随授权的调用存为 `AuthorizedExecute.egress_hosts`，`allowlist` 执�
 `generation_egress_hosts` 的条目**在个人姿态下一律不加**（按姿态本身判断，不看模板：把个人模板的 `@egress` 去掉或设成 `never` 都算收紧、可以不经人同意生效，
 不能因此让 LISA 自己的流量不经确认就连上这些主机）；其他姿态下只在没有任何模板对 `@egress` 要求确认时才加入。代理连接不属于任何会话、无人能确认。
 所以个人姿态下 LISA **自己经代理的流量**到不了 `[[egress]]` 的主机，即使用户在某个会话里确认过一次指向它的 `NetworkRequest`（那次确认只记在代际来源的授权上，
-`harness-*` 列表只并入 `Approval` 来源的授权）；要用这些主机，得经工具（`NetworkRequest` 由内核代为访问，或 `allowlist` 执行的快照）。
+`harness-*` 列表只并入 `Approval` 来源的授权）；要用这些主机，得经 `allowlist` 执行的快照；LISA 自己的 `NetworkRequest` 到列表之外的主机一律拒绝（见下面第 9b 步）。
 存活 harness 信封里 `Approval` 来源的 `Network` 授权由调用方（T04）另行并入；T04 必须传入实际生效的姿态（含降级）与当前已批准代际的清单主机。`decide_egress(rules, allowed, host, port)` 依次检查：
 主机合法（`HostPattern::exact`，否则 `invalid_host`）→ Ring 0 与 Ring 1 的 `deny_host`（与 `evaluate` 共用一个匹配函数：同一地址的各种写法、整个回环段都算命中）→ 允许列表（`None` 即 `full`，放行任何未被拒绝的主机），
 都不命中为 `not_granted`。命中的条目本身是该 IP 字面量时返回 `Allow { literal }`（按请求里的写法，不规范化，代理拿它与解析出的地址比较），只有这种情况代理才放行禁止网段里的地址。
 `denied_address(rules, addr, port)` 对一个解析出的地址做同样的 `deny_host` 检查，代理连接前对每个解析结果调用，所以授权的域名（或 `full` 下的任何域名）解析到被拒的地址也到不了。
 判定本身不写审计，`Allow` 也不带授权 ID；接线（T03-7、T04-4）给每个判定写审计。测试在 [`tests/egress_proxy.rs`](../../../crates/andromeda-policy/tests/egress_proxy.rs)：
 快照里没有需要确认的、被污染会话里非代际来源的、其他主体或会话的、预算用完的授权，解析出的地址也查 `deny_host`。
+
+**LISA 自己的 `NetworkRequest` 不问（发布项 56，协调方 2026-12-20；ADR 0014（#491））**：harness 主体的 `NetworkRequest` 是 LISA 用自己的 `harness-*` 凭据出网：v0.2.0 里只有 T11 gate 对 LISA 内置工具（`web_search`、`takoapi`；`web_fetch`、`kb_ingest` 由发布项 52 在 gate 拒绝）的翻译产生它，`andromeda_exec` 与代际工具只以一个 `Execute` 授权。`evaluate` 第 9 步之后（第 9b 步）：这样的请求没有被前面的步骤拒绝、而主机不在 `harness_egress_hosts(rules, posture, [])` 里时（`egress::lisa_reaches`），一律拒绝为 `no_grant`，消息写明经批准的变更把主机加进代际的 `[[egress]]`（`andromeda change propose`）；不产生待确认事项，人签发的授权（operator 的、先前批准的）也放不行。为什么：`harness-*` 列表不含任何信封授权（T06 §4.9.3），批准了 LISA 也连不上，问了只会教人点批准；会话范围的批准还会把主机悄悄加进本会话执行的快照。**不变式：只有批准后 LISA 确实连得上，才为 harness 的 `NetworkRequest` 提供批准。**两半：主机在列表里时照旧判定，会问的仍然问（例如一条对 `network_request` 要求确认的 `[[confirm]]` 规则；没有哪种权限模式对出网询问），批准后 LISA 连得上，授权覆盖的也只是执行本来就能到的主机；主机不在列表里时，任何询问都变成 `no_grant`。执行的网络（`Execute`）不受影响，所以 v0.2.0 里执行能到的主机只来自代际 `[[egress]]` 与 operator 的授权，没有逐主机的询问。**已知的不精确**：policy 看不到 T08 的清单主机（列表的 `manifest` 那一半），只在清单里声明的主机在这里会被拒绝，代理其实会放行；修法是把它也写进 `[[egress]]`。个人姿态下列表不含 `[[egress]]`，所以 LISA 自己的请求只到得了清单主机（在这里也就都被拒绝）。测试在 [`tests/lisa_network.rs`](../../../crates/andromeda-policy/tests/lisa_network.rs)；`tests/policy-mapping.toml` 里三个原本询问的用例改为拒绝。v0.2.x（协调方记录）：与按会话的 harness 凭据一起设计一个正式的、按主机的执行流量询问，取代这条旧的副作用。
 
 ### 4.12 L3 确认摘要
 
@@ -1048,7 +1050,8 @@ P3 现在带着已确认的键与人签发的授权一起检查（`tests/propert
 13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
 14. **harness 自己的出网跳过个人姿态的逐会话确认。** 已决定（review session 受仓库所有者委托，#163 合并后）：个人姿态下，harness 的出网只有
    **经批准的 harness 清单里声明的主机**可以不经确认；其他主机与工具一样须确认。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
-   个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11），LISA 只能经工具询问后使用这些主机。
+   个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11）。
+   发布项 56 之后（§4.11 第 9b 步）：LISA 自己的 `NetworkRequest` 到列表之外的主机不再询问、直接拒绝，因为批准了它也连不上；要用这些主机得经 `allowlist` 执行。
    清单主机在 T08 的 V9 接入之前为空，即个人姿态下 LISA 经代理什么也连不上（fail closed）。T06 §4.9.3 的表格同步修改。
 15. **多一条授权可能让判定更严（P3 不完全成立，T02-8 发现）**：第 5 步对每个覆盖单元独立地按 `(confirmation, issued_at, id)` 选授权，
    不看本会话已确认了哪些授权、授权的来源，也不看其他单元。三类反例（`tests/properties.rs` `extra_grants_can_make_a_decision_stricter`）：

@@ -1107,6 +1107,34 @@ impl<'a> Evaluator<'a> {
                 "this action needs a person's confirmation",
             );
         }
+        // 9b. LISA's own connection (release item 56, ADR 0014): a harness
+        // `NetworkRequest` is LISA fetching through its `harness-*` proxy
+        // credential, which reaches only the generation's part of its list.
+        // To any other host an approval could never let it connect (and a
+        // session-wide one would quietly open the host to that session's
+        // executions), so none is offered and nothing else lets it through:
+        // refused, saying how to allow the host. Only an Ask the list makes
+        // meaningful stays an Ask.
+        if let Action::NetworkRequest { host, port } = action
+            && self.ctx.principal == Principal::Harness
+            && !out.deny
+            && !crate::egress::lisa_reaches(self.rules, self.ctx.posture.kind, host, *port)
+        {
+            out.ask = false;
+            out.offered.clear();
+            out.once.clear();
+            out.keys.clear();
+            out.reasons
+                .retain(|(code, _)| code.effect() == Effect::Deny);
+            out.hit(
+                ReasonCode::NoGrant,
+                format!(
+                    "LISA's own connection reaches only the hosts the generation allows it, \
+                     so no approval is offered for {host}: allow the host in the generation's \
+                     egress with an approved change (andromeda change propose)"
+                ),
+            );
+        }
         if self.env.mode == PermissionMode::ReadOnly && out.ask && class != Class::Read {
             out.hit(
                 ReasonCode::ModeReadOnly,

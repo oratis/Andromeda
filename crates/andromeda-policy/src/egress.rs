@@ -18,7 +18,7 @@ use andromeda_core::{
 };
 
 use crate::evaluate::{EvalContext, deny_host_hit, normalize_host};
-use crate::rules::RuleSet;
+use crate::rules::{Compiled, RuleSet};
 use crate::session_confirm::ConfirmOrigin;
 
 /// The answer for one destination (the executor's `egress::Decision`).
@@ -143,8 +143,12 @@ pub fn egress_hosts(envelope: &Envelope, ctx: &EvalContext<'_>) -> Vec<String> {
 /// with `once_per_session` or `always` are left out.
 #[must_use]
 pub fn generation_egress_hosts(rules: &RuleSet) -> Vec<String> {
+    generation_hosts(rules.compiled())
+}
+
+fn generation_hosts(compiled: &Compiled) -> Vec<String> {
     let mut hosts = Vec::new();
-    for rule in &rules.compiled().egress {
+    for rule in &compiled.egress {
         if rule.confirmation != ConfirmationPolicy::Never {
             continue;
         }
@@ -182,17 +186,29 @@ pub fn generation_egress_hosts(rules: &RuleSet) -> Vec<String> {
 /// - The generation's `[[egress]]` entries ([`generation_egress_hosts`])
 ///   never on a personal posture, and on another posture only when no
 ///   template of it asks for `@egress`. A proxied connection belongs to no
-///   session and nobody can confirm it; on a personal posture LISA reaches
-///   those hosts only through tools that ask (`NetworkRequest`, an
-///   `allowlist` execution), not through its own proxied traffic.
+///   session and nobody can confirm it; on a personal posture LISA's own
+///   proxied traffic never reaches those hosts (an `allowlist` execution
+///   does, through its envelope's snapshot).
 ///
 /// The caller passes the posture in effect (degraded included) and the
 /// hosts of the current, approved generation.
 ///
-/// The `Approval` grants of live harness envelopes are added by the caller.
+/// No envelope grant is added in v0.2.0 (release item 56, ADR 0014): LISA
+/// has one credential for every session, so a host approved in one session
+/// would be open to all of LISA's traffic. For the same reason `evaluate`
+/// never offers an approval for LISA's own `NetworkRequest` to a host this
+/// list (without the manifest part) does not hold.
 #[must_use]
 pub fn harness_egress_hosts(
     rules: &RuleSet,
+    posture: PostureKind,
+    manifest: &[HostPattern],
+) -> Vec<String> {
+    harness_hosts(rules.compiled(), posture, manifest)
+}
+
+fn harness_hosts(
+    compiled: &Compiled,
     posture: PostureKind,
     manifest: &[HostPattern],
 ) -> Vec<String> {
@@ -211,20 +227,39 @@ pub fn harness_egress_hosts(
     if posture == PostureKind::Personal {
         return hosts;
     }
-    let asks = rules.compiled().template.iter().any(|t| {
+    let asks = compiled.template.iter().any(|t| {
         t.posture == posture
             && t.grants.iter().any(|g| g == "@egress")
             && t.egress_confirmation
                 .is_some_and(|c| c != ConfirmationPolicy::Never)
     });
     if !asks {
-        for text in generation_egress_hosts(rules) {
+        for text in generation_hosts(compiled) {
             if !hosts.contains(&text) {
                 hosts.push(text);
             }
         }
     }
     hosts
+}
+
+/// Whether LISA's own proxied connection to `host` (on `port`, or any port
+/// when `None`) is in the generation's part of its `harness-*` list, without
+/// the manifest hosts (T08 V9), which policy never sees: `evaluate` uses it
+/// for a harness `NetworkRequest` (release item 56). A host only a manifest
+/// declares is reported out, so policy may refuse what the proxy would let
+/// through; putting the host in `[[egress]]` fixes that. `deny_host` is not
+/// checked here: the caller has.
+pub(crate) fn lisa_reaches(
+    compiled: &Compiled,
+    posture: PostureKind,
+    host: &str,
+    port: Option<u16>,
+) -> bool {
+    harness_hosts(compiled, posture, &[]).iter().any(|text| {
+        parse_entry(text)
+            .is_some_and(|(pattern, entry_port, _)| pattern.covers(entry_port, host, port))
+    })
 }
 
 /// Decide one proxied connection to `host:port` (the port is always

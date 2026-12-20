@@ -879,6 +879,7 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 | `apt-*` | apt 通道的一次运行（§4.4.3）：T02 `os_packages` 的主机与端口（`EgressGrant::HostsOnPorts`，端口由代理检查） |
 
 - **检查顺序**：主机按 T02 `hosts.rs` 归一化 → `deny_host`（Ring 0 + Ring 1）→ 授权匹配（精确 / 后缀；代理请求的端口总是显式的：`CONNECT` 自带，绝对 URI 缺省 80）→ 在 `andromedad` 内解析 DNS → 每个解析结果再对 `deny_host` 判一次（T02 的 `denied_address`）→ 任一解析结果不是公网单播地址（与 T05 的 `is_public_unicast` 同一判断：回环、链路本地、RFC 1918、ULA、组播、`0.0.0.0/8`、文档与基准网段、保留网段，以及 NAT64、6to4、SIIT、Teredo 等内嵌 IPv4 的形式）即拒绝，授权条目本身就是该 IP 字面量时除外；云元数据地址（T05 的 `METADATA_ADDRESSES`）连这个例外也没有 → 只连接已检查过的地址（防 DNS 重绑定）。拒绝时返回 `403`，响应体 `{"error":"forbidden","message":"…","details":{"host":"…","rule":"…"}}`。
+- **LISA 自己的请求不问**（发布项 56，T02 §4.11 第 9b 步）：LISA 内置工具翻译成的 `NetworkRequest`（harness 主体）到 `harness-*` 列表之外的主机，`evaluate` 直接拒绝为 `no_grant`、不产生待确认事项：批准了它也连不上。所以 v0.2.0 不为 LISA 自己的流量提供批准，执行能到的主机只来自代际 `[[egress]]` 与 operator 的授权。
 - **代际工具的主机是合作式的**（协调方 2026-12-13，#402）：代际工具自己的运行（参数、`Minimal` 环境、工作区，见 §4.12.11）在 `exec-*` 的快照里另得清单 `requires.network` 的主机，并有私有的空 HOME、没有 user site 与解释器变量。这不是对同账户代码的边界：工具读的工作区文件可被同账户代码改动；同 UID 的并发进程能经 `/proc/<pid>/environ` 读到运行中的凭据；`/tmp`（工具的 `TMPDIR`）是共享的，工具放在那里的文件同账户代码能读、能换（#402 复审）。每次运行独立的命名空间是 T06-18 的事。
 - **限额**：每个凭据并发隧道 ≤ 64，所有执行（`exec-*`）合计 ≤ 256；字节数按会话计入 `Budget.egress_bytes`（T03、T05）；拒绝次数写进 `exec.finished.egress`。
 
