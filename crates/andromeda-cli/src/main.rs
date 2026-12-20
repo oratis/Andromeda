@@ -129,6 +129,11 @@ enum Command {
         #[command(subcommand)]
         command: cmd::keys::KeysCommand,
     },
+    /// The harness's generations: list, compare, roll back, pin, mark good.
+    Gen {
+        #[command(subcommand)]
+        command: cmd::generation::GenCommand,
+    },
     /// The supervised processes: list them, restart one (operator).
     Services {
         #[command(subcommand)]
@@ -680,6 +685,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Completions { shell } => cmd::completions::run(&Cli::command(), shell),
         Command::Setup(args) => cmd::setup::run(&context, &args),
         Command::Keys { command } => cmd::keys::run(&context, &command),
+        Command::Gen { command } => cmd::generation::run(&context, &command),
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Approvals { command } => cmd::approvals::run(&context, &command),
