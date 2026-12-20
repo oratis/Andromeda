@@ -54,6 +54,8 @@ struct FakeBackend {
     /// What the fake helper saw: signals in order, and whether a process
     /// connection was closed by the service.
     log: Arc<FakeLog>,
+    /// The helper reports no packet filter in effect (no `NET_ADMIN`).
+    no_filter: bool,
 }
 
 #[derive(Default)]
@@ -310,7 +312,11 @@ impl SandboxBackend for FakeBackend {
         "linux-landlock".into()
     }
     fn capabilities(&self) -> Option<HelperCapabilities> {
-        Some(capabilities())
+        let mut caps = capabilities();
+        if self.no_filter {
+            caps.egress_filter.installed = false;
+        }
+        Some(caps)
     }
     fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
         self.spawned.lock().unwrap().push(request.clone());
@@ -4002,4 +4008,45 @@ async fn lisas_proxy_variables_never_reach_an_execution() {
         "{:?}",
         spawned.env
     );
+}
+
+/// Q3 (the user's decision 2026-12-13, release item 36): without the packet
+/// filter, `full` is refused (Landlock cannot keep LISA's owner port closed
+/// while allowing the rest); with it, `full` runs; `allowlist` runs either
+/// way (the helper limits its connects to 7780 without the filter).
+#[tokio::test]
+async fn full_network_needs_the_packet_filter() {
+    let run = |no_filter: bool, need: NetworkNeed| async move {
+        let backend = Arc::new(FakeBackend {
+            no_filter,
+            ..FakeBackend::default()
+        });
+        let w = world_custom(8, Some(backend), |_| {}).await;
+        let mut action = execute(&w, "echo", &["ok"]);
+        if let Action::Execute { network, .. } = &mut action {
+            *network = need;
+        }
+        let started = w
+            .service
+            .start(ExecOrigin::Operator, request(action, None))
+            .await;
+        let result = match started {
+            Ok(mut stream) => {
+                collect(&mut stream).await;
+                Ok(())
+            }
+            Err(e) => Err((e.status(), e.body().error, e.to_string())),
+        };
+        (result, w.audit.kinds())
+    };
+    let (refused, kinds) = run(true, NetworkNeed::Full).await;
+    let (status, code, message) = refused.unwrap_err();
+    assert_eq!((status, code.as_str()), (422, "posture_violation"));
+    assert!(
+        message.contains("NET_ADMIN") && message.contains("LISA"),
+        "{message}"
+    );
+    assert!(!kinds.contains(&"exec.started"), "{kinds:?}");
+    assert!(run(false, NetworkNeed::Full).await.0.is_ok());
+    assert!(run(true, NetworkNeed::Allowlist).await.0.is_ok());
 }
