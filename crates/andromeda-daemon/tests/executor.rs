@@ -1212,19 +1212,20 @@ async fn the_kernels_run_home_parent_is_its_own_and_swept_at_the_next_start() {
     );
     second.stop("test").await;
     // #465 review minor 2: the name taken by something else, here a
-    // symlink to a file of the kernel's. It is not followed (the file's
-    // mode stays), a fresh random parent is used and recorded, and the next
-    // start removes it and its record (00 §8).
+    // symlink to a directory of the kernel's (so a check that followed it
+    // would take it for the kernel's parent). It is not followed (the
+    // directory's mode stays), a fresh random parent is used and recorded,
+    // and the next start removes it and its record (00 §8).
     let target = paths.kernel_dir().join("exec").join("squat-target");
-    std::fs::write(&target, "kernel's").unwrap();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::remove_dir(&parent).unwrap();
     std::os::unix::fs::symlink(&target, &parent).unwrap();
     let record = paths.kernel_dir().join("exec").join("tool-homes");
     let third = f.boot().await.unwrap();
     assert_eq!(
         std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
-        0o600
+        0o700
     );
     let random = std::path::PathBuf::from(std::fs::read_to_string(&record).unwrap().trim());
     assert_ne!(random, parent);

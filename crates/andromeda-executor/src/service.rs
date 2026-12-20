@@ -168,12 +168,48 @@ struct HomesDir {
     fd: std::os::fd::OwnedFd,
 }
 
+/// Whether nobody but root and this process's account (`uid`) can rename
+/// or replace what is in `dir`: a root-owned directory that is sticky
+/// (`/tmp`) or closed to its group and others, or one of `uid`'s closed to
+/// them (a private `TMPDIR`). The tool runs' HOME parent sits in the
+/// system's temporary directory (T06 §4.12.11, #465 re-review): elsewhere
+/// another account could swap the paths handed to a tool, or the parent
+/// itself before it is opened.
+///
+/// # Errors
+/// What fails, for the operator.
+pub fn holds_entries_safely(dir: &Path, uid: u32) -> Result<(), String> {
+    use rustix::fs::{FileType, Mode};
+    let st = rustix::fs::stat(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mode = Mode::from_raw_mode(st.st_mode);
+    let closed = !mode.intersects(Mode::WGRP | Mode::WOTH);
+    let safe = FileType::from_raw_mode(st.st_mode) == FileType::Directory
+        && ((st.st_uid == 0 && (closed || mode.contains(Mode::SVTX)))
+            || (st.st_uid == uid && closed));
+    if safe {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} lets other accounts replace its entries (uid {}, mode {:o}): it must be root's and sticky, or closed to its group and others",
+            dir.display(),
+            st.st_uid,
+            st.st_mode & 0o7777
+        ))
+    }
+}
+
 impl HomesDir {
     /// Opens `path` without following a symlink and checks it is a
     /// directory of the kernel's account (`uid`) that neither its group
-    /// nor others can write. A shared `flock` asks tmpfiles to leave it.
+    /// nor others can write, in a directory whose entries only root and
+    /// `uid` can replace ([`holds_entries_safely`]). A shared `flock` asks
+    /// tmpfiles to leave it.
     fn open(path: &Path, uid: u32) -> std::io::Result<Self> {
         use rustix::fs::{FileType, FlockOperation, Mode, OFlags};
+        if let Some(container) = path.parent() {
+            holds_entries_safely(container, uid)
+                .map_err(|why| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))?;
+        }
         let fd = rustix::fs::open(
             path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -208,7 +244,7 @@ impl HomesDir {
         use rustix::fs::{AtFlags, CWD};
         let named = rustix::fs::statat(CWD, &self.path, AtFlags::SYMLINK_NOFOLLOW)?;
         let held = rustix::fs::fstat(&self.fd)?;
-        if (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino) {
+        if (named.st_dev, named.st_ino, named.st_uid) == (held.st_dev, held.st_ino, held.st_uid) {
             Ok(())
         } else {
             Err(std::io::Error::other(format!(
@@ -263,20 +299,21 @@ impl RunHome {
 /// is touched), relative to the held parent.
 fn sweep_run_homes(dir: &HomesDir, uid: u32) {
     use rustix::fs::{AtFlags, FileType};
-    let Ok(entries) = std::fs::read_dir(&dir.path) else {
+    // Listed through the held handle too.
+    let Ok(entries) = rustix::fs::Dir::read_from(&dir.fd) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(RUN_HOME_PREFIX) {
+        if !name.to_bytes().starts_with(RUN_HOME_PREFIX.as_bytes()) {
             continue;
         }
-        let ours = rustix::fs::statat(&dir.fd, &name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| {
+        let ours = rustix::fs::statat(&dir.fd, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| {
             FileType::from_raw_mode(st.st_mode) == FileType::Directory && st.st_uid == uid
         });
         if ours {
             // Only an empty directory goes (`rmdir`).
-            let _ = rustix::fs::unlinkat(&dir.fd, &name, AtFlags::REMOVEDIR);
+            let _ = rustix::fs::unlinkat(&dir.fd, name, AtFlags::REMOVEDIR);
         }
     }
 }
@@ -2490,6 +2527,62 @@ mod tests {
         );
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// #465 re-review: the HOME parent's directory must let nobody but root
+    /// and the kernel's account replace its entries: root's and sticky
+    /// (`/tmp`) or closed, or the account's own and closed. A directory
+    /// others can write without the sticky bit is refused, and so is the
+    /// HOME parent in it.
+    #[test]
+    fn the_home_parents_directory_must_hold_entries_safely() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let base = std::env::temp_dir().join(format!("andromeda-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::fs::metadata(&base).unwrap().uid();
+        assert!(
+            holds_entries_safely(&base, uid).is_ok(),
+            "the account's own, closed"
+        );
+        assert!(
+            holds_entries_safely(Path::new("/"), uid).is_ok(),
+            "root's, closed"
+        );
+        if std::fs::metadata("/tmp").is_ok_and(|m| m.uid() == 0 && m.mode() & 0o1000 != 0) {
+            assert!(
+                holds_entries_safely(Path::new("/tmp"), uid).is_ok(),
+                "root's and sticky"
+            );
+        }
+        assert!(
+            holds_entries_safely(&base, uid + 1).is_err(),
+            "another account's"
+        );
+        let homes = base.join("homes");
+        std::fs::create_dir(&homes).unwrap();
+        std::fs::set_permissions(&homes, std::fs::Permissions::from_mode(0o711)).unwrap();
+        assert!(HomesDir::open(&homes, uid).is_ok());
+        for mode in [0o777, 0o770, 0o1777] {
+            // Writable by others: only root's sticky directory protects
+            // entries from them (a sticky one of the account's does not
+            // keep root's tmpfiles semantics, so it is refused too).
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).unwrap();
+            let why = holds_entries_safely(&base, uid).expect_err("refused");
+            assert!(
+                why.contains("lets other accounts replace its entries"),
+                "{why}"
+            );
+            let err = HomesDir::open(&homes, uid).err().expect("refused");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{mode:o}: {err}"
+            );
+        }
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// #465 review, the blocker: the parent removed and another directory

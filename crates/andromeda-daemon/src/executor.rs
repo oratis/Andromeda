@@ -418,15 +418,32 @@ fn tool_run_homes(
     kernel_uid: u32,
 ) -> Result<std::path::PathBuf, String> {
     use sha2::{Digest as _, Sha256};
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
     let tmp = std::env::temp_dir();
     let ours = |dir: &std::path::Path| {
         std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == kernel_uid)
     };
+    // 0711 on the directory itself, opened without following a symlink
+    // and checked to be the kernel's (#465 re-review: not a chmod by path).
+    let own = |dir: &std::path::Path| -> std::io::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if rustix::fs::fstat(&fd)?.st_uid != kernel_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "not the kernel's",
+            ));
+        }
+        Ok(rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o711))?)
+    };
     let make = |dir: &std::path::Path| -> std::io::Result<()> {
         std::fs::create_dir(dir)?;
         // The mode after: `mkdir`'s goes through the umask.
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711))
+        own(dir)
     };
     // A random parent an earlier start fell back to.
     let record = record_dir.join("tool-homes");
@@ -444,6 +461,13 @@ fn tool_run_homes(
         }
         let _ = std::fs::remove_file(&record);
     }
+    // Nothing is made or changed in a temporary directory whose entries
+    // another account could replace: the executor then refuses the runs
+    // that need a private HOME, saying why (#465 re-review).
+    if let Err(why) = andromeda_executor::service::holds_entries_safely(&tmp, kernel_uid) {
+        tracing::warn!(%why, "the tool runs' HOME parent is not made");
+        return Ok(tmp.join(format!("{TOOL_HOMES_PREFIX}unsafe-temporary-directory")));
+    }
     let digest = Sha256::digest(record_dir.as_os_str().as_encoded_bytes());
     let name = digest.iter().take(8).fold(String::new(), |mut name, b| {
         use std::fmt::Write as _;
@@ -454,8 +478,7 @@ fn tool_run_homes(
     match make(&dir) {
         Ok(()) => return Ok(dir),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && ours(&dir) => {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711))
-                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            own(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             return Ok(dir);
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
