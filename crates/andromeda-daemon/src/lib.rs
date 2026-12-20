@@ -24,6 +24,9 @@ pub mod exec;
 pub mod executor;
 pub mod fallback;
 pub mod gateway;
+#[cfg(unix)]
+pub mod generations_api;
+pub mod good_mark;
 pub mod harness_route;
 pub mod health_generation;
 pub mod init;
@@ -51,6 +54,8 @@ pub mod start_recovery;
 pub mod startup;
 pub mod stop;
 pub mod supervisor;
+#[cfg(unix)]
+pub mod usage_api;
 mod wire;
 
 use std::net::SocketAddr;

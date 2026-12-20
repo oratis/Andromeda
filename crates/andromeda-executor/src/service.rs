@@ -156,51 +156,175 @@ pub const TOOL_RUN_UNSET: [&str; 9] = [
 /// The name of a tool run's private `HOME` under `ExecConfig::tool_run_homes`.
 const RUN_HOME_PREFIX: &str = "andromeda-tool-home-";
 
+/// The parent of the tool runs' HOMEs, held open from the service's
+/// start (release item 44, #465 review): every HOME is made, opened, set
+/// and removed relative to this handle, never by a path looked up again.
+/// If root's tmpfiles removed the (usually empty) parent and another
+/// account made one under the same name, a lookup by path would land in
+/// that account's directory, where a symlink at the next HOME's name could
+/// point the kernel's `fchmod` at any file of the kernel's.
+struct HomesDir {
+    path: PathBuf,
+    fd: std::os::fd::OwnedFd,
+}
+
+/// Whether nobody but root and this process's account (`uid`) can rename
+/// or replace what is in `dir`: a root-owned directory that is sticky
+/// (`/tmp`) or closed to its group and others, or one of `uid`'s closed to
+/// them (a private `TMPDIR`). The tool runs' HOME parent sits in the
+/// system's temporary directory (T06 §4.12.11, #465 re-review): elsewhere
+/// another account could swap the paths handed to a tool, or the parent
+/// itself before it is opened.
+///
+/// # Errors
+/// What fails, for the operator.
+pub fn holds_entries_safely(dir: &Path, uid: u32) -> Result<(), String> {
+    use rustix::fs::{FileType, Mode};
+    let st = rustix::fs::stat(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mode = Mode::from_raw_mode(st.st_mode);
+    let closed = !mode.intersects(Mode::WGRP | Mode::WOTH);
+    let safe = FileType::from_raw_mode(st.st_mode) == FileType::Directory
+        && ((st.st_uid == 0 && (closed || mode.contains(Mode::SVTX)))
+            || (st.st_uid == uid && closed));
+    if safe {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} lets other accounts replace its entries (uid {}, mode {:o}): it must be root's and sticky, or closed to its group and others",
+            dir.display(),
+            st.st_uid,
+            st.st_mode & 0o7777
+        ))
+    }
+}
+
+impl HomesDir {
+    /// Opens `path` without following a symlink and checks it is a
+    /// directory of the kernel's account (`uid`) that neither its group
+    /// nor others can write, in a directory whose entries only root and
+    /// `uid` can replace ([`holds_entries_safely`]). A shared `flock` asks
+    /// tmpfiles to leave it.
+    fn open(path: &Path, uid: u32) -> std::io::Result<Self> {
+        use rustix::fs::{FileType, FlockOperation, Mode, OFlags};
+        if let Some(container) = path.parent() {
+            holds_entries_safely(container, uid)
+                .map_err(|why| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))?;
+        }
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let st = rustix::fs::fstat(&fd)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+            || st.st_uid != uid
+            || Mode::from_raw_mode(st.st_mode).intersects(Mode::WGRP | Mode::WOTH)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is not a directory of uid {uid} closed to its group and others (uid {}, mode {:o})",
+                    path.display(),
+                    st.st_uid,
+                    st.st_mode & 0o7777
+                ),
+            ));
+        }
+        // Advisory: systemd-tmpfiles skips a directory locked this way.
+        let _ = rustix::fs::flock(&fd, FlockOperation::NonBlockingLockShared);
+        Ok(Self {
+            path: path.to_owned(),
+            fd,
+        })
+    }
+
+    /// The path still names the directory held open: the HOME is handed to
+    /// the tool by path.
+    fn still_linked(&self) -> std::io::Result<()> {
+        use rustix::fs::{AtFlags, CWD};
+        let named = rustix::fs::statat(CWD, &self.path, AtFlags::SYMLINK_NOFOLLOW)?;
+        let held = rustix::fs::fstat(&self.fd)?;
+        if (named.st_dev, named.st_ino, named.st_uid) == (held.st_dev, held.st_ino, held.st_uid) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "{} is no longer the directory opened at the start",
+                self.path.display()
+            )))
+        }
+    }
+}
+
 /// A tool run's private `HOME`: created empty and read-only to the tool
 /// (mode 0555, the kernel's), so nothing planted in the shared tool home
 /// (a user site, `~/.local/bin`) is read; removed when the job ends or is
 /// dropped, and any a killed kernel left behind when the service opens.
-struct RunHome(PathBuf);
+struct RunHome {
+    path: PathBuf,
+    name: String,
+    parent: Arc<HomesDir>,
+}
 
 impl RunHome {
-    fn create(parent: &Path, id: ExecId) -> std::io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let path = parent.join(format!("{RUN_HOME_PREFIX}{id}"));
-        // `mkdir` fails if the name exists, so a directory someone else
-        // made first is never used. The mode is set after: `mkdir`'s goes
-        // through the umask (andromedad's is 0077, which would leave the
-        // tool unable to enter its HOME, #402 review).
-        std::fs::create_dir(&path)?;
-        let home = Self(path);
-        std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(0o555))?;
+    fn create(parent: &Arc<HomesDir>, id: ExecId) -> std::io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        parent.still_linked()?;
+        let name = format!("{RUN_HOME_PREFIX}{id}");
+        // `mkdirat` fails if the name exists (a symlink included), so
+        // nothing someone else made first is used. The mode is set after:
+        // `mkdir`'s goes through the umask (andromedad's is 0077, which
+        // would leave the tool unable to enter its HOME, #402 review).
+        rustix::fs::mkdirat(&parent.fd, name.as_str(), Mode::RWXU)?;
+        let home = Self {
+            path: parent.path.join(&name),
+            name,
+            parent: Arc::clone(parent),
+        };
+        // Through a handle on the directory just made, opened relative to
+        // the parent without following a symlink (`fchmod`, release item
+        // 44: no step looks the name up again).
+        let fd = rustix::fs::openat(
+            &parent.fd,
+            home.name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o555))?;
         Ok(home)
     }
 }
 
 /// Remove the empty private homes a killed kernel left behind (their
-/// owner is the kernel's account, `uid`; nothing else under `dir` is
-/// touched).
-fn sweep_run_homes(dir: &Path, uid: u32) {
-    use std::os::unix::fs::MetadataExt as _;
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// owner is the kernel's account, `uid`; nothing else under the directory
+/// is touched), relative to the held parent.
+fn sweep_run_homes(dir: &HomesDir, uid: u32) {
+    use rustix::fs::{AtFlags, FileType};
+    // Listed through the held handle too.
+    let Ok(entries) = rustix::fs::Dir::read_from(&dir.fd) else {
         return;
     };
     for entry in entries.flatten() {
-        let ours = entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(RUN_HOME_PREFIX)
-            && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && m.uid() == uid);
+        let name = entry.file_name();
+        if !name.to_bytes().starts_with(RUN_HOME_PREFIX.as_bytes()) {
+            continue;
+        }
+        let ours = rustix::fs::statat(&dir.fd, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| {
+            FileType::from_raw_mode(st.st_mode) == FileType::Directory && st.st_uid == uid
+        });
         if ours {
             // Only an empty directory goes (`rmdir`).
-            let _ = std::fs::remove_dir(entry.path());
+            let _ = rustix::fs::unlinkat(&dir.fd, name, AtFlags::REMOVEDIR);
         }
     }
 }
 
 impl Drop for RunHome {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.0);
+        let _ = rustix::fs::unlinkat(
+            &self.parent.fd,
+            self.name.as_str(),
+            rustix::fs::AtFlags::REMOVEDIR,
+        );
     }
 }
 
@@ -447,6 +571,9 @@ struct Inner {
     calls: Arc<dyn CallStore>,
     audit: Arc<dyn AuditSink>,
     config: ExecConfig,
+    /// The tool runs' HOME parent, held open (release item 44), or why it
+    /// is unusable.
+    run_homes: Result<Arc<HomesDir>, String>,
     running: Mutex<HashMap<ExecId, Running>>,
     inflight: Mutex<Vec<InflightEntry>>,
     /// The running LISA's `started` and the request it answered.
@@ -567,6 +694,14 @@ fn canonical(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 impl ExecService {
+    /// Why the tool runs' HOME parent is unusable, when it is: the runs
+    /// that need a private HOME are refused (release item 44). The caller
+    /// says so at its start.
+    #[must_use]
+    pub fn tool_run_homes_unusable(&self) -> Option<&str> {
+        self.inner.run_homes.as_ref().err().map(String::as_str)
+    }
+
     /// Where `allowlist` and `full` executions get their proxy credential
     /// (`None`: no proxy, no proxy variables).
     #[must_use]
@@ -608,7 +743,16 @@ impl ExecService {
             aside
         });
         sweep_spills(&config.spill_dir, config.spill_retention);
-        sweep_run_homes(&config.tool_run_homes, config.kernel_uid);
+        // Unusable, the tool runs that need a private HOME are refused
+        // with why; nothing else is.
+        // The parent is this process's own: andromedad, as the kernel's
+        // account, made it (in tests, the test's account).
+        let run_homes = HomesDir::open(&config.tool_run_homes, rustix::process::geteuid().as_raw())
+            .map(Arc::new)
+            .map_err(|e| e.to_string());
+        if let Ok(dir) = &run_homes {
+            sweep_run_homes(dir, config.kernel_uid);
+        }
         let service = Self {
             inner: Arc::new(Inner {
                 backend: std::sync::RwLock::new(backend),
@@ -618,6 +762,7 @@ impl ExecService {
                 calls,
                 audit,
                 config,
+                run_homes,
                 running: Mutex::new(HashMap::new()),
                 inflight: Mutex::new(Vec::new()),
                 harness_started: Mutex::new(None),
@@ -1146,8 +1291,13 @@ impl ExecService {
         // Environment (§4.12.2 step 7). A tool's own run: its private HOME,
         // no user site, none of the interpreter variables.
         let run_home = if own_run {
+            let parent = inner.run_homes.as_ref().map_err(|why| {
+                ExecError::Internal(format!(
+                    "the tool run's home: the parent is unusable: {why}"
+                ))
+            })?;
             Some(
-                RunHome::create(&inner.config.tool_run_homes, id)
+                RunHome::create(parent, id)
                     .map_err(|e| ExecError::Internal(format!("the tool run's home: {e}")))?,
             )
         } else {
@@ -1159,7 +1309,9 @@ impl ExecService {
             network,
             &EnvContext {
                 account: &inner.config.tool_account,
-                home: run_home.as_ref().map_or(&inner.config.tool_home, |h| &h.0),
+                home: run_home
+                    .as_ref()
+                    .map_or(&inner.config.tool_home, |h| &h.path),
                 exec_id: &exec_text,
                 control_socket: &inner.config.control_socket,
                 profile_env: &profile.env_set,
@@ -2320,18 +2472,20 @@ mod tests {
             0
         );
         std::fs::remove_dir(&plain).unwrap();
-        let home = RunHome::create(&dir, ExecId::new()).unwrap();
-        let meta = std::fs::metadata(&home.0).unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        let parent = Arc::new(HomesDir::open(&dir, uid).unwrap());
+        let home = RunHome::create(&parent, ExecId::new()).unwrap();
+        let meta = std::fs::metadata(&home.path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o7777, 0o555);
-        assert_eq!(meta.uid(), std::fs::metadata(&dir).unwrap().uid());
-        let path = home.0.clone();
+        assert_eq!(meta.uid(), uid);
+        let path = home.path.clone();
         drop(home);
         assert!(!path.exists(), "removed with the job");
         // A directory someone made first under the name is never used.
         let id = ExecId::new();
         let first = dir.join(format!("{RUN_HOME_PREFIX}{id}"));
         std::fs::create_dir(&first).unwrap();
-        assert!(RunHome::create(&dir, id).is_err());
+        assert!(RunHome::create(&parent, id).is_err());
         std::fs::remove_dir(&first).unwrap();
     }
 
@@ -2342,21 +2496,156 @@ mod tests {
         use std::os::unix::fs::MetadataExt as _;
         let dir = std::env::temp_dir().join(format!("andromeda-sweep-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let left = RunHome::create(&dir, ExecId::new()).unwrap();
-        let path = left.0.clone();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        let parent = Arc::new(HomesDir::open(&dir, uid).unwrap());
+        let left = RunHome::create(&parent, ExecId::new()).unwrap();
+        let path = left.path.clone();
         std::mem::forget(left);
         let other = dir.join("andromeda-something-else");
         std::fs::create_dir_all(&other).unwrap();
         let full = dir.join(format!("{RUN_HOME_PREFIX}not-empty"));
         std::fs::create_dir_all(&full).unwrap();
         std::fs::write(full.join("x"), "").unwrap();
-        let uid = std::fs::metadata(&dir).unwrap().uid();
-        sweep_run_homes(&dir, uid + 1);
+        sweep_run_homes(&parent, uid + 1);
         assert!(path.exists(), "not this kernel's");
-        sweep_run_homes(&dir, uid);
+        sweep_run_homes(&parent, uid);
         assert!(!path.exists());
         assert!(other.exists() && full.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #465 review: a parent that is not the kernel's own, closed to its
+    /// group and others, is refused at open (a symlink to one included).
+    #[test]
+    fn a_run_home_parent_must_be_the_kernels_and_closed() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir =
+            std::env::temp_dir().join(format!("andromeda-homes-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)).unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        assert!(HomesDir::open(&dir, uid).is_ok());
+        assert!(HomesDir::open(&dir, uid + 1).is_err(), "another account's");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(HomesDir::open(&dir, uid).is_err(), "writable by others");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o771)).unwrap();
+        assert!(HomesDir::open(&dir, uid).is_err(), "writable by its group");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)).unwrap();
+        let link = dir.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(
+            HomesDir::open(&link, uid).is_err(),
+            "a symlink is not followed"
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// #465 re-review: the HOME parent's directory must let nobody but root
+    /// and the kernel's account replace its entries: root's and sticky
+    /// (`/tmp`) or closed, or the account's own and closed. A directory
+    /// others can write without the sticky bit is refused, and so is the
+    /// HOME parent in it.
+    #[test]
+    fn the_home_parents_directory_must_hold_entries_safely() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let base = std::env::temp_dir().join(format!("andromeda-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut uid = std::fs::metadata(&base).unwrap().uid();
+        // Under root (the root-only test jobs) a closed directory of root's
+        // is safe by design: the account in question is another, `nobody`.
+        let as_root = uid == 0;
+        if as_root {
+            uid = 65534;
+            std::os::unix::fs::chown(&base, Some(uid), Some(uid)).unwrap();
+        }
+        assert!(
+            holds_entries_safely(&base, uid).is_ok(),
+            "the account's own, closed"
+        );
+        assert!(
+            holds_entries_safely(Path::new("/"), uid).is_ok(),
+            "root's, closed"
+        );
+        if std::fs::metadata("/tmp").is_ok_and(|m| m.uid() == 0 && m.mode() & 0o1000 != 0) {
+            assert!(
+                holds_entries_safely(Path::new("/tmp"), uid).is_ok(),
+                "root's and sticky"
+            );
+        }
+        assert!(
+            holds_entries_safely(&base, uid + 1).is_err(),
+            "another account's"
+        );
+        let homes = base.join("homes");
+        std::fs::create_dir(&homes).unwrap();
+        if as_root {
+            std::os::unix::fs::chown(&homes, Some(uid), Some(uid)).unwrap();
+        }
+        std::fs::set_permissions(&homes, std::fs::Permissions::from_mode(0o711)).unwrap();
+        assert!(HomesDir::open(&homes, uid).is_ok());
+        for mode in [0o777, 0o770, 0o1777] {
+            // Writable by others: only root's sticky directory protects
+            // entries from them (a sticky one of the account's does not
+            // keep root's tmpfiles semantics, so it is refused too).
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).unwrap();
+            let why = holds_entries_safely(&base, uid).expect_err("refused");
+            assert!(
+                why.contains("lets other accounts replace its entries"),
+                "{why}"
+            );
+            let err = HomesDir::open(&homes, uid).err().expect("refused");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{mode:o}: {err}"
+            );
+        }
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// #465 review, the blocker: the parent removed and another directory
+    /// made under its name, with a symlink at the next HOME's name pointing
+    /// at a file of the kernel's. The run is refused, and the file's mode
+    /// is untouched; nothing is made in the replacement.
+    #[test]
+    fn a_replaced_run_home_parent_is_refused_and_nothing_is_chmodded() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let base =
+            std::env::temp_dir().join(format!("andromeda-homes-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.join("homes");
+        std::fs::create_dir(&dir).unwrap();
+        let secret = base.join("secret");
+        std::fs::write(&secret, "token").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        let parent = Arc::new(HomesDir::open(&dir, uid).unwrap());
+        // tmpfiles removes it; someone makes one under the same name.
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let id = ExecId::new();
+        std::os::unix::fs::symlink(&secret, dir.join(format!("{RUN_HOME_PREFIX}{id}"))).unwrap();
+        let err = RunHome::create(&parent, id).err().expect("refused");
+        assert!(err.to_string().contains("no longer the directory"), "{err}");
+        assert_eq!(std::fs::metadata(&secret).unwrap().mode() & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "only the planted link"
+        );
+        // Even where the path still names the held directory, a symlink
+        // at the HOME's name is not followed: mkdirat fails on it.
+        let parent = Arc::new(HomesDir::open(&dir, uid).unwrap());
+        let err = RunHome::create(&parent, id).err().expect("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(std::fs::metadata(&secret).unwrap().mode() & 0o7777, 0o600);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     fn caps(installed: bool, verified: bool) -> HelperCapabilities {

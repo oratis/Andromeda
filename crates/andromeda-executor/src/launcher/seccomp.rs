@@ -35,6 +35,16 @@ compile_error!(
 /// the x32 filter.
 pub const FILTERS: u32 = if cfg!(target_arch = "x86_64") { 3 } else { 2 };
 
+/// `kexec_file_load`, spelled out: the libc crate has no
+/// `SYS_kexec_file_load` for aarch64 musl, the static CLI's target, so the
+/// Release workflow's build failed there. `x86_64` has its own table
+/// (320); `aarch64` and `riscv64` share the generic one (294). Where libc
+/// has it, a test checks the two agree.
+#[cfg(target_arch = "x86_64")]
+const SYS_KEXEC_FILE_LOAD: i64 = 320;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+const SYS_KEXEC_FILE_LOAD: i64 = 294;
+
 /// Calls refused outright.
 pub const DENIED: &[i64] = &[
     // Kernel and system.
@@ -42,7 +52,7 @@ pub const DENIED: &[i64] = &[
     libc::SYS_finit_module,
     libc::SYS_delete_module,
     libc::SYS_kexec_load,
-    libc::SYS_kexec_file_load,
+    SYS_KEXEC_FILE_LOAD,
     libc::SYS_reboot,
     libc::SYS_swapon,
     libc::SYS_swapoff,
@@ -424,6 +434,16 @@ fn install(programs: [BpfProgram; 2]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The spelled-out `kexec_file_load` is libc's wherever libc has it
+    /// (every target here but aarch64 musl), and it is refused.
+    #[test]
+    fn kexec_file_load_is_the_kernels_number_and_refused() {
+        #[cfg(not(all(target_arch = "aarch64", target_env = "musl")))]
+        assert_eq!(SYS_KEXEC_FILE_LOAD, libc::SYS_kexec_file_load);
+        assert!(DENIED.contains(&SYS_KEXEC_FILE_LOAD));
+        assert!(DENIED.contains(&libc::SYS_kexec_load));
+    }
 
     #[test]
     fn every_variant_compiles() {

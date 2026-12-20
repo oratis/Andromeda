@@ -127,10 +127,11 @@ WAITING_DAEMON=''
 WAITING_GENERATION=''
 #   GENERATIONS_ROUTE  andromedad serves GET /v2/generations (T08 §4.11,
 #           with T08-11's rollback, pin and mark-good). The CLI's `gen`
-#           (T10-13, #299) came first. While it waits, the restart's
-#           generation check is pending and the route must answer 404 (the
-#           tripwire in section 9).
-WAITING_GENERATIONS_ROUTE=T08-11
+#           (T10-13, #299) came first. Landed (release item 41, #464):
+#           cleared, so the restart's generation check is a hard one. While
+#           an entry waits the route must answer 404 (the tripwire in
+#           section 9, still tested on a copy that restores it).
+WAITING_GENERATIONS_ROUTE=''
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in

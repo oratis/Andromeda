@@ -1588,3 +1588,211 @@ async fn a_tool_change_whose_selftest_fails_rolls_back() {
     );
     k.booted.stop("test").await;
 }
+
+/// A serving kernel (`lisa` really `Ready`) whose current generation is a
+/// change, approved, applied and verified, that sets the good-mark window
+/// to a minute in its own `harness.toml`: the kernel and that generation.
+async fn verified_with_a_one_minute_window(f: Fixture) -> (Kernel, u64) {
+    let mut k = kernel(f).await;
+    k.serve_parts();
+    k.lisa_up().await;
+    let before = k.generation();
+    let change = k
+        .submit(
+            "mark good after a minute",
+            vec![put(
+                "harness.toml",
+                "schema = 1\n[generations]\nauto_mark_good_after_minutes = 1\n",
+                "0644",
+            )],
+        )
+        .await;
+    // A shorter window loosens (T02 §4.10 V12): T02 asks.
+    if change["state"] == "awaiting_approval" {
+        k.approve(&change).await;
+    }
+    let (status, answer) = k.apply(&change).await;
+    assert_eq!(status, 200, "{answer}");
+    let made = before + 1;
+    settled(&k, &change, &answer, made, &["policy.load"]).await;
+    (k, made)
+}
+
+/// Release item 50 through a serving kernel: the window comes from the
+/// current generation's own `harness.toml` (a minute here). The kernel's
+/// looks watch, then mark the generation good once a minute of monotonic
+/// time has passed: `good` moves to it, and `generation.marked_good` says
+/// `by: "system"` and the one-minute window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verified_generation_running_healthy_is_marked_good_after_its_window() {
+    use andromeda_daemon::good_mark::Tick;
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let (k, made) = Box::pin(verified_with_a_one_minute_window(f)).await;
+    let facts = k.booted.good_facts().await.unwrap();
+    assert_eq!(facts.current, GenerationId::new(made).unwrap(), "{facts:?}");
+    assert_eq!(facts.current_verified, Some(true), "{facts:?}");
+    assert_eq!(facts.status, "ok", "{facts:?}");
+    assert!(facts.services_started && facts.critical_ready, "{facts:?}");
+    assert_eq!(facts.interrupted(), None, "{facts:?}");
+    let (wall, mono) = (chrono::Utc::now(), tokio::time::Instant::now());
+    let minute = Duration::from_secs(60);
+    assert!(matches!(
+        k.booted.observe_good((wall, mono)).await.unwrap(),
+        Tick::Watching { .. }
+    ));
+    let good = k.store().pointers().unwrap().good;
+    assert_ne!(good, GenerationId::new(made).ok(), "not yet");
+    assert_eq!(
+        k.booted
+            .observe_good((wall + chrono::Duration::minutes(1), mono + minute))
+            .await
+            .unwrap(),
+        Tick::Due {
+            generation: GenerationId::new(made).unwrap(),
+            since: wall,
+        }
+    );
+    assert_eq!(
+        k.store().pointers().unwrap().good,
+        GenerationId::new(made).ok()
+    );
+    let marks = records(&k.f, "generation.marked_good");
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(marks[0]["data"]["by"], "system");
+    assert_eq!(marks[0]["data"]["window_minutes"], 1);
+    k.booted.stop("test").await;
+}
+
+/// #475 review, B1, with a real T08-11 rollback (the start's
+/// `rollback_unverified`) landing between the record and the mark: the
+/// generation the look decided on is no longer current when the mark is
+/// made, so `mark_observed_if_current` makes none. It gets no
+/// `marked_good_at`, `good` stays, the record stands for a mark that was
+/// not made (audit first), and the look answers `Skipped` with
+/// `audited: true` (the warning path).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_between_the_record_and_the_mark_leaves_the_generation_unmarked() {
+    use andromeda_daemon::good_mark::Tick;
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let (k, made) = Box::pin(verified_with_a_one_minute_window(f)).await;
+    let facts = k.booted.good_facts().await.unwrap();
+    assert_eq!(facts.interrupted(), None, "{facts:?}");
+    let window = andromeda_daemon::good_mark::window(&k.booted.paths);
+    assert_eq!(window, chrono::Duration::minutes(1));
+    let store = k.store();
+    let good = store.pointers().unwrap().good;
+    let (wall, mono) = (chrono::Utc::now(), tokio::time::Instant::now());
+    let mark = &k.booted.good_mark;
+    mark.observe(facts, (wall, mono), window, &store, &k.booted.audit)
+        .await
+        .unwrap();
+    let (rolling, layout) = (store.clone(), apply_layout(&k.booted.paths));
+    let back_to = GenerationId::new(made - 1).unwrap();
+    let tick = mark
+        .observe_with(
+            facts,
+            (wall + window, mono + Duration::from_secs(60)),
+            window,
+            &store,
+            &k.booted.audit,
+            move || {
+                andromeda_harness::apply::rollback_unverified(
+                    &rolling,
+                    &layout,
+                    back_to,
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            },
+        )
+        .await
+        .unwrap();
+    let made_id = GenerationId::new(made).unwrap();
+    assert_eq!(
+        tick,
+        Tick::Skipped {
+            generation: made_id,
+            current: GenerationId::new(made + 1).ok(),
+            audited: true,
+        }
+    );
+    assert_eq!(store.meta(made_id).unwrap().marked_good_at, None);
+    assert_eq!(store.pointers().unwrap().good, good, "good unmoved");
+    assert_eq!(
+        records(&k.f, "generation.marked_good").len(),
+        1,
+        "the record was written first"
+    );
+    k.booted.stop("test").await;
+}
+
+/// #475 re-review: a restart of `lisa` between two looks (it comes back
+/// `Ready` within a moment, well under the crash-loop limit) is seen: the
+/// critical services' `ready_at` changed, so the next look is
+/// `Interrupted("critical_restarted")`, and the window starts again from
+/// there: not due at the old `since + window`, nothing marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lisa_restart_between_looks_starts_the_window_again() {
+    use andromeda_daemon::good_mark::Tick;
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let (k, made) = Box::pin(verified_with_a_one_minute_window(f)).await;
+    let (wall, mono) = (chrono::Utc::now(), tokio::time::Instant::now());
+    let at = |secs: u64| {
+        (
+            wall + chrono::Duration::seconds(i64::try_from(secs).unwrap()),
+            mono + Duration::from_secs(secs),
+        )
+    };
+    assert!(matches!(
+        k.booted.observe_good(at(0)).await.unwrap(),
+        Tick::Watching { .. }
+    ));
+    let supervisor = k.booted.supervisor.clone().expect("services started");
+    let ready_at = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "lisa")
+            .and_then(|s| s.ready_at)
+    };
+    let before = ready_at();
+    supervisor
+        .restart_and_wait("lisa", "operator")
+        .await
+        .unwrap();
+    k.lisa_up().await;
+    for _ in 0..1000 {
+        if ready_at() != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_ne!(ready_at(), before, "lisa was Ready again");
+    assert_eq!(
+        k.booted.observe_good(at(30)).await.unwrap(),
+        Tick::Interrupted("critical_restarted")
+    );
+    assert!(
+        matches!(
+            k.booted.observe_good(at(60)).await.unwrap(),
+            Tick::Watching { since, .. } if since == at(60).0
+        ),
+        "not due at the old since + window"
+    );
+    assert_ne!(
+        k.store().pointers().unwrap().good,
+        GenerationId::new(made).ok(),
+        "not marked"
+    );
+    assert_eq!(records(&k.f, "generation.marked_good").len(), 0);
+    k.booted.stop("test").await;
+}

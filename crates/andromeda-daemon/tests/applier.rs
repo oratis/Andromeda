@@ -615,3 +615,57 @@ async fn an_activation_the_audit_log_refuses_keeps_its_journal() {
     );
     k.booted.stop("test").await;
 }
+
+/// #464 re-review B2 (00 §4.4): an apply that meets another activation's
+/// pending journal (one settling, or one interrupted) answers 409
+/// `recovery_pending`, not 500; nothing moved, and the change stays
+/// `approved`, to apply again once the journal is gone. Through the change
+/// routes and the production applier.
+#[tokio::test]
+async fn an_apply_meeting_a_pending_journal_answers_recovery_pending() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let before = k.generation();
+    let change = k.submit(SCHEDULE, BEAT).await;
+    let journal = andromeda_harness::apply::Journal {
+        change: ChangeId::new(),
+        from: andromeda_core::GenerationId::new(before).unwrap(),
+        to: andromeda_core::GenerationId::new(before + 5).unwrap(),
+        phase: andromeda_harness::apply::Phase::Written,
+        paths: Vec::new(),
+        packages_planned: Vec::new(),
+        packages: None,
+    };
+    let dir = k
+        .booted
+        .paths
+        .changes_dir()
+        .join(journal.change.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(andromeda_harness::apply::JOURNAL),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    let (status, body) = k.apply(&change).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (409, &json!("recovery_pending")),
+        "{body}"
+    );
+    assert_eq!(k.generation(), before, "nothing moved");
+    let id = change["id"].as_str().unwrap();
+    let (_, shown) = call(
+        &k.router,
+        k.operator(),
+        "GET",
+        &format!("/v2/changes/{id}"),
+        "",
+    )
+    .await;
+    assert_eq!(shown["change"]["state"], "approved", "{shown}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (status, body) = k.apply(&change).await;
+    assert_eq!(status, 200, "applied once the journal is gone: {body}");
+    k.booted.stop("test").await;
+}

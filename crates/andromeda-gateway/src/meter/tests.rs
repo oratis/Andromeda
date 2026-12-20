@@ -272,6 +272,11 @@ impl UsageLedger for FakeLedger {
         })
     }
 
+    /// Rows by provider only: no sessions.
+    fn records_sessions(&self) -> bool {
+        false
+    }
+
     fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
         let mut rows: std::collections::BTreeMap<String, UsageRow> =
             std::collections::BTreeMap::new();
