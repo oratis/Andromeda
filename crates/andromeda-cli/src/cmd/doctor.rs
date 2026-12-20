@@ -1490,24 +1490,20 @@ fn probe(context: &Context) -> Result<(), CliError> {
     }
 }
 
-/// Characters a terminal acts on that JSON leaves unescaped: DEL and C1
-/// (U+009B is CSI), the zero-width and bidirectional marks, and the line
-/// and paragraph separators. C0 controls are never raw in valid JSON.
+/// Characters a terminal acts on that JSON leaves unescaped: the controls
+/// (DEL and C1; U+009B is CSI; C0 is never raw in valid JSON) and the
+/// characters that hide or reorder text
+/// ([`andromeda_core::text::is_invisible`]). U+2065, unassigned, stays
+/// escaped as before the shared set, so nothing escaped then is shown raw.
 fn acts_on_terminal(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0}'..='\u{1f}'
-            | '\u{7f}'..='\u{9f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}'
-    )
+    c.is_control() || andromeda_core::text::is_invisible(c) || c == '\u{2065}'
 }
 
 /// `json` (valid; the daemon sends it compact) indented two spaces, the
 /// keys in the order they came, and every character [`acts_on_terminal`]
-/// inside a string written as `\uXXXX`: the same JSON, safe to print.
+/// inside a string written as `\uXXXX` (one above U+FFFF, such as a tag
+/// character, as its UTF-16 surrogate pair, as JSON spells it): the same
+/// JSON, safe to print.
 fn indented(json: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(json.len() * 2);
@@ -1530,7 +1526,9 @@ fn indented(json: &str) -> String {
                 in_string = false;
                 out.push(c);
             } else if acts_on_terminal(c) {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
             } else {
                 out.push(c);
             }
@@ -2697,6 +2695,35 @@ mod tests {
         assert_eq!(
             shown,
             "{\n  \"b\": 1,\n  \"a\": [],\n  \"c\": {\n    \"x\": \"q\\\"\\u202e\",\n    \"y\": {}\n  },\n  \"d\": [\n    1,\n    2\n  ]\n}"
+        );
+        let before: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(before, after);
+    }
+
+    /// The shared set, U+2065 as before, and characters above U+FFFF (a
+    /// tag character, a supplementary variation selector) as surrogate
+    /// pairs: nothing raw, and the same JSON back.
+    #[test]
+    fn the_raw_report_escapes_every_hidden_character_as_valid_json() {
+        let raw = "{\"x\":\"a\u{202e}b\u{200b}c\u{e0041}d\u{fe0f}e\u{e0100}f\u{2065}g\u{ad}h\"}";
+        let shown = super::indented(raw);
+        assert_eq!(
+            shown,
+            "{\n  \"x\": \"a\\u202eb\\u200bc\\udb40\\udc41d\\ufe0fe\\udb40\\udd00f\\u2065g\\u00adh\"\n}"
+        );
+        // Nothing hidden is left raw (the indentation's own newlines aside).
+        assert!(
+            !shown.contains([
+                '\u{202e}',
+                '\u{200b}',
+                '\u{e0041}',
+                '\u{fe0f}',
+                '\u{e0100}',
+                '\u{2065}',
+                '\u{ad}'
+            ]),
+            "{shown:?}"
         );
         let before: serde_json::Value = serde_json::from_str(raw).unwrap();
         let after: serde_json::Value = serde_json::from_str(&shown).unwrap();
