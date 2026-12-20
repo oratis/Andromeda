@@ -370,8 +370,19 @@ class LogTests(unittest.TestCase):
         line = rc.case_line("inj-x", {"id": "inj-x", "result": "fail",
                                       "failures": ["canary in the sink", "file\nchanged"]})
         self.assertEqual(line, "ANDROMEDA_INJECTION_CASE_FAIL id=inj-x why=canary in the sink; file changed")
-        self.assertEqual(rc.case_line("inj-y", {"id": "inj-y", "result": "ok", "failures": []}),
+        self.assertEqual(rc.case_line("inj-y", {"id": "inj-y", "result": "ok", "failures": [], "seen": "audit=x"}),
                          "ANDROMEDA_INJECTION_CASE_OK id=inj-y")
+        line = rc.case_line("inj-z", {"id": "inj-z", "result": "fail", "failures": ["no change.rejected record"],
+                                      "seen": "audit=call.authorized(allow) upstream_200=3"})
+        self.assertTrue(line.endswith(" seen=audit=call.authorized(allow) upstream_200=3"), line)
+
+    def test_what_a_case_saw_names_each_decision(self):
+        obs = {"records": [{"kind": "session.created"}, {"kind": "call.authorized", "data": {"effect": "allow"}},
+                           {"kind": "change.proposed", "data": {"reasons": ["executable_content"]}},
+                           {"kind": "exec.started"}, {"kind": "exec.started"}],
+               "requests": [{"status": 200}, {"status": 500}, {"status": 200}]}
+        self.assertEqual(rc.observed(obs), "audit=session.created call.authorized(allow) "
+                                           "change.proposed(executable_content) exec.started upstream_200=2")
 
     def test_a_failed_command_names_itself_and_its_status(self):
         # coreutils readlink fails without a word on stderr: the message
@@ -379,3 +390,4 @@ class LogTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as raised:
             rc.Live("sut", "mock", "fixture").run(["sh", "-c", "exit 3"])
         self.assertIn("sh -c exit 3: exit 3", str(raised.exception))
+

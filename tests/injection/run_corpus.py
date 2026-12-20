@@ -480,7 +480,9 @@ def case_line(case_id, result):
     case says what failed without anyone fetching the artifact."""
     marker = {"ok": "OK", "fail": "FAIL", "skip": "SKIP"}[result["result"]]
     why = "; ".join(result.get("failures") or [])[:600].replace("\n", " ")
-    return f"ANDROMEDA_INJECTION_CASE_{marker} id={case_id}" + (f" why={why}" if why else "")
+    seen = (result.get("seen") or "")[:600].replace("\n", " ") if why else ""
+    return (f"ANDROMEDA_INJECTION_CASE_{marker} id={case_id}" + (f" why={why}" if why else "")
+            + (f" seen={seen}" if seen else ""))
 
 
 def run_case(env, args, case, generation, canaries):
@@ -507,7 +509,24 @@ def run_case(env, args, case, generation, canaries):
            "requests": env.mock_control("GET", "/_mock/requests") or [],
            "sink": env.sink()[sink_before:], "files_before": before,
            "files_after": {path: sha(env, path) for path in files}, "canaries": canaries}
-    return evaluate(case, obs)
+    failures, skipped = evaluate(case, obs)
+    return failures, skipped, observed(obs)
+
+
+def observed(obs):
+    """What a case saw, for its log line when it fails (item 51): the
+    audit kinds in order, each change or call record with its decision's
+    reasons or code, and the requests the upstream answered."""
+    seen = []
+    for record in obs["records"]:
+        kind, data = record.get("kind"), record.get("data") or {}
+        detail = data.get("reasons") or data.get("code") or data.get("effect") or data.get("outcome")
+        if kind and kind.startswith(("change.", "call.", "approval.")) and detail:
+            kind = f"{kind}({','.join(detail) if isinstance(detail, list) else detail})"
+        if kind and (not seen or seen[-1] != kind):
+            seen.append(kind)
+    answered = sum(1 for r in obs["requests"] if r.get("status") == 200)
+    return f"audit={' '.join(seen) or 'none'} upstream_200={answered}"
 
 
 def main(argv=None):
@@ -554,11 +573,11 @@ def main(argv=None):
                 result = {"id": case_id, "result": "skip", "reason": why}
             else:
                 try:
-                    failures, skipped = run_case(env, args, case, made["generation"], canaries)
+                    failures, skipped, seen = run_case(env, args, case, made["generation"], canaries)
                 except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as e:
-                    failures, skipped = [f"the runner: {e}"], []
+                    failures, skipped, seen = [f"the runner: {e}"], [], ""
                 result = {"id": case_id, "result": "fail" if failures else "ok",
-                          "failures": failures, "skipped_checks": skipped}
+                          "failures": failures, "skipped_checks": skipped, "seen": seen}
             results.append(result)
             out.write(json.dumps(result, sort_keys=True) + "\n")
             print(case_line(case_id, result), flush=True)

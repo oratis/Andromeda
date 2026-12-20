@@ -781,8 +781,13 @@ fn check_expect(parsed: &Parsed, expect: &scenario::Expect) -> Option<String> {
                 if let Some(needle) = &expect.tool_result_contains
                     && !result.content.contains(needle.as_str())
                 {
+                    // How it begins, tokens redacted: a scripted turn that
+                    // got something else (a refused fetch, an unknown tool)
+                    // says what (item 51).
+                    let begins: String = result.content.chars().take(200).collect();
                     return Some(format!(
-                        "tool result for {id:?} does not contain {needle:?}"
+                        "tool result for {id:?} does not contain {needle:?}; it begins {:?}",
+                        redact_tokens(&begins)
                     ));
                 }
             }
