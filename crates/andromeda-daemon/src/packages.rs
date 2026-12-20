@@ -415,13 +415,18 @@ impl crate::activation::PresentProbe for ExecPackages {
                 .iter()
                 .map(|f| {
                     format!(
-                        "{}:{} ({:?})",
+                        "{}:{} ({:?}{})",
                         serde_json::to_value(f.package.manager)
                             .ok()
                             .and_then(|v| v.as_str().map(str::to_owned))
                             .unwrap_or_default(),
                         f.package.name,
-                        f.presence
+                        f.presence,
+                        // How the query ended (release item 57).
+                        f.why
+                            .as_deref()
+                            .map(|why| format!(": {why}"))
+                            .unwrap_or_default()
                     )
                 })
                 .collect();

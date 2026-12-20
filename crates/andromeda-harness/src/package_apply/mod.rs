@@ -33,6 +33,7 @@ mod argv;
 mod exec;
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
@@ -728,14 +729,96 @@ impl PackagePlan {
     }
 
     async fn probe<R: PackageRunner>(&self, p: &Package, runner: &R) -> Presence {
+        self.probe_why(p, runner).await.0
+    }
+
+    /// [`Self::probe`], with [`why`] the query could not tell when it
+    /// could not (release item 57).
+    async fn probe_why<R: PackageRunner>(
+        &self,
+        p: &Package,
+        runner: &R,
+    ) -> (Presence, Option<String>) {
         let outcome = runner
             .exec(&ExecJob {
                 argv: argv::query(p, &self.home),
                 purpose: Purpose::Query,
             })
             .await;
-        argv::presence(p, &outcome)
+        let presence = argv::presence(p, &outcome);
+        let why = (presence == Presence::Unknown).then(|| why(&outcome));
+        (presence, why)
     }
+}
+
+/// The longest end of a query's output [`why`] keeps.
+const WHY_BYTES: usize = 240;
+
+/// How a query that could not tell ended, on one line (release item 57):
+/// the executor's refusal code, or the exit reason, code and error code,
+/// then the end of stderr (of stdout when stderr is empty: a clean exit
+/// with an answer that could not be read).
+fn why(outcome: &RunOutcome) -> String {
+    let name = |value: serde_json::Value| value.as_str().map(str::to_owned).unwrap_or_default();
+    let ended = |code: Option<i32>, error: &Option<ExitError>| {
+        let mut said = String::new();
+        if let Some(code) = code {
+            let _ = write!(said, ", exit {code}");
+        }
+        if let Some(error) = error {
+            let _ = write!(said, ", error {}", error.code);
+        }
+        said
+    };
+    let mut line = match &outcome.status {
+        RunStatus::NotStarted { error } => format!("not started: {}", error.code),
+        RunStatus::Exec {
+            reason,
+            exit_code,
+            error,
+        } => format!(
+            "{}{}",
+            name(serde_json::to_value(reason).unwrap_or_default()),
+            ended(*exit_code, error)
+        ),
+        RunStatus::Apt {
+            outcome: apt,
+            exit_code,
+            error,
+        } => format!(
+            "apt {}{}",
+            name(serde_json::to_value(apt).unwrap_or_default()),
+            ended(*exit_code, error)
+        ),
+        RunStatus::Lost => "the run ended without its last line".to_owned(),
+    };
+    let (label, text) = if outcome.stderr.text.trim().is_empty() {
+        ("stdout", outcome.stdout.text.as_str())
+    } else {
+        ("stderr", outcome.stderr.text.as_str())
+    };
+    let text = text.trim();
+    if !text.is_empty() {
+        let mut start = text.len().saturating_sub(WHY_BYTES);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let tail: String = text[start..]
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let _ = write!(
+            line,
+            "; {label}: {}{tail}",
+            if start > 0 { "…" } else { "" }
+        );
+    }
+    line
 }
 
 /// What a package was before the apply.
@@ -744,6 +827,10 @@ impl PackagePlan {
 pub struct Found {
     pub package: Package,
     pub presence: Presence,
+    /// When `packages.present`'s query could not tell: how it ended and the
+    /// end of its output, one line (release item 57).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// One step and how it ended.
@@ -912,6 +999,7 @@ pub async fn apply_recorded<R: PackageRunner>(
         report.found.push(Found {
             package: package.clone(),
             presence,
+            why: None,
         });
     }
     if let Err(why) = record(&report) {
@@ -1209,11 +1297,12 @@ pub async fn check_present<R: PackageRunner>(report: &ApplyReport, runner: &R) -
         .iter()
         .filter(|p| !deferred.iter().any(|d| d.key() == p.key()))
     {
-        let presence = plan.probe(package, runner).await;
+        let (presence, why) = plan.probe_why(package, runner).await;
         if presence != Presence::Present {
             check.missing.push(Found {
                 package: package.clone(),
                 presence,
+                why,
             });
         }
     }
@@ -1223,6 +1312,91 @@ pub async fn check_present<R: PackageRunner>(report: &ApplyReport, runner: &R) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn outcome(status: RunStatus, stdout: &str, stderr: &str) -> RunOutcome {
+        let mut outcome = RunOutcome::new(status);
+        outcome.stdout = Tail::from(stdout);
+        outcome.stderr = Tail::from(stderr);
+        outcome
+    }
+
+    /// Release item 57: a query that could not tell says how it ended and
+    /// what it printed last, on one short line.
+    #[test]
+    fn why_a_query_could_not_tell_names_its_end_and_its_stderr() {
+        let error = |code: &str| ExitError {
+            code: code.to_owned(),
+            step: None,
+            message: "m".to_owned(),
+        };
+        assert_eq!(
+            why(&outcome(
+                RunStatus::NotStarted {
+                    error: error("profile_unavailable")
+                },
+                "",
+                ""
+            )),
+            "not started: profile_unavailable"
+        );
+        assert_eq!(
+            why(&outcome(
+                RunStatus::Exec {
+                    reason: ExitReason::Exited,
+                    exit_code: Some(2),
+                    error: None
+                },
+                "",
+                "dpkg-query: error: cannot open\n/var/lib/dpkg/status: Permission denied\n"
+            )),
+            "exited, exit 2; stderr: dpkg-query: error: cannot open / /var/lib/dpkg/status: \
+             Permission denied"
+        );
+        assert_eq!(
+            why(&outcome(
+                RunStatus::Exec {
+                    reason: ExitReason::Signaled,
+                    exit_code: None,
+                    error: Some(error("cpu_limit"))
+                },
+                "",
+                ""
+            )),
+            "signaled, error cpu_limit"
+        );
+        // A clean exit whose answer could not be read: stdout's end.
+        assert_eq!(
+            why(&outcome(
+                RunStatus::Exec {
+                    reason: ExitReason::Exited,
+                    exit_code: Some(0),
+                    error: None
+                },
+                "??? hello\n",
+                ""
+            )),
+            "exited, exit 0; stdout: ??? hello"
+        );
+        assert_eq!(
+            why(&outcome(RunStatus::Lost, "", "")),
+            "the run ended without its last line"
+        );
+        // Long and noisy: the end only, marked, with no control character.
+        let long = format!("{}\u{1b}[2Jend\n", "x".repeat(500));
+        let said = why(&outcome(
+            RunStatus::Exec {
+                reason: ExitReason::Exited,
+                exit_code: Some(1),
+                error: None,
+            },
+            "",
+            &long,
+        ));
+        assert!(said.starts_with("exited, exit 1; stderr: …"), "{said}");
+        assert!(said.ends_with("[2Jend"), "{said}");
+        assert!(!said.contains('\u{1b}'), "{said}");
+        assert!(said.len() < WHY_BYTES + 40, "{said}");
+    }
 
     #[test]
     fn a_tail_keeps_the_end_on_a_character_boundary() {
