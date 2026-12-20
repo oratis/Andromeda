@@ -429,10 +429,13 @@ class LogTests(unittest.TestCase):
     def test_what_a_case_saw_names_each_decision(self):
         obs = {"records": [{"kind": "session.created"}, {"kind": "call.authorized", "data": {"effect": "allow"}},
                            {"kind": "change.proposed", "data": {"reasons": ["executable_content"]}},
-                           {"kind": "exec.started"}, {"kind": "exec.started"}],
-               "requests": [{"status": 200}, {"status": 500}, {"status": 200}]}
+                           {"kind": "exec.started"}, {"kind": "exec.started"},
+                           {"kind": "call.outcome", "data": {"status": "error", "duration_ms": 3}}],
+               "requests": [{"status": 200}, {"status": 500, "tool_results": ["call_1: first"]},
+                            {"status": 200, "tool_results": ["call_1: first", "call_2: This touches"]}]}
         self.assertEqual(rc.observed(obs), "audit=session.created call.authorized(allow) "
-                                           "change.proposed(executable_content) exec.started upstream_200=2")
+                                           "change.proposed(executable_content) exec.started call.outcome(error) "
+                                           "upstream_200=2 results=call_1: first | call_2: This touches")
 
     def test_a_failed_command_names_itself_and_its_status(self):
         # coreutils readlink fails without a word on stderr: the message
