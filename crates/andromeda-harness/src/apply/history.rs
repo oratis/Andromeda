@@ -200,13 +200,14 @@ pub fn mark_good(
     generation: GenerationId,
     now: DateTime<Utc>,
 ) -> Result<(), ApplyError> {
-    mark(store, generation, now, true)
+    mark(store, generation, now, true, None).map(drop)
 }
 
 /// The end of an observation period without a critical service in
 /// `Failed` (§4.10): as [`mark_good`], but the review flag stays. Only a
 /// human clears it: a tainted generation that ran quietly for half an hour
-/// is still for a human to look at.
+/// is still for a human to look at. A timer-driven caller, whose decision
+/// is made outside the store's lock, uses [`mark_observed_if_current`].
 ///
 /// # Errors
 /// As [`mark_good`].
@@ -215,16 +216,40 @@ pub fn mark_observed(
     generation: GenerationId,
     now: DateTime<Utc>,
 ) -> Result<(), ApplyError> {
-    mark(store, generation, now, false)
+    mark(store, generation, now, false, None).map(drop)
 }
 
+/// [`mark_observed`], only while `generation` is current, checked under
+/// the store's lock: andromedad's automatic mark decides outside the lock,
+/// and a generation that stopped being current meanwhile (an apply or a
+/// rollback in between) is not marked (#475 review). `Ok(false)` then:
+/// nothing was read or written.
+///
+/// # Errors
+/// As [`mark_good`].
+pub fn mark_observed_if_current(
+    store: &GenerationStore,
+    generation: GenerationId,
+    now: DateTime<Utc>,
+) -> Result<bool, ApplyError> {
+    mark(store, generation, now, false, Some(generation))
+}
+
+/// The mark, with the lock held; with `expected`, only while it is current
+/// (`Ok(false)` otherwise, before anything is read).
 fn mark(
     store: &GenerationStore,
     generation: GenerationId,
     now: DateTime<Utc>,
     reviewed: bool,
-) -> Result<(), ApplyError> {
+    expected: Option<GenerationId>,
+) -> Result<bool, ApplyError> {
     let lock = store.lock()?;
+    if let Some(expected) = expected
+        && store.pointers()?.current != Some(expected)
+    {
+        return Ok(false);
+    }
     let mut meta = known(store, &lock, generation)?;
     meta.marked_good_at = Some(meta.marked_good_at.unwrap_or(now));
     if reviewed {
@@ -234,7 +259,7 @@ fn mark(
     if store.pointers()?.good.is_none_or(|good| good < generation) {
         store.set_good(&lock, generation)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// `pin` and `unpin`: a pinned generation is never pruned.

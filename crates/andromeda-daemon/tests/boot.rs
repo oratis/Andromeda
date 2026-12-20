@@ -858,6 +858,46 @@ async fn step_ten_refuses_what_it_cannot_serve() {
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.stopping").count(), 2);
 }
 
+/// Release item 41: every row of the endpoint table is either mounted by
+/// this kernel or listed in `endpoints::UNSERVED` with why (not served in
+/// this build, with its document; or pending on a pull request), never
+/// both and never neither: a row cannot be left 404 unnoticed, and a
+/// listed row that gets a handler must leave the list. Every entry names
+/// a row of the table.
+#[tokio::test]
+async fn every_endpoint_row_is_served_or_marked_unserved() {
+    use andromeda_daemon::endpoints::{ENDPOINTS, UNSERVED, Unserved};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let mounted = kernel.mounted();
+    let same = |method: &str, path: &str, e: &andromeda_daemon::endpoints::Endpoint| {
+        e.path() == path && e.method().is_some_and(|m| m.as_str() == method)
+    };
+    let mut problems = Vec::new();
+    for e in ENDPOINTS {
+        let served = mounted.iter().any(|m| std::ptr::eq(*m, e));
+        let listed = UNSERVED
+            .iter()
+            .find(|(method, path, _)| same(method, path, e));
+        let row = format!("{:?} {}", e.method(), e.path());
+        match (served, listed) {
+            (true, Some(_)) => problems.push(format!("{row} is mounted and listed unserved")),
+            (false, None) => problems.push(format!("{row} is neither mounted nor listed")),
+            (false, Some((_, _, Unserved::NotServed(why) | Unserved::Pending(why)))) => {
+                assert!(!why.trim().is_empty(), "{row}: say why");
+            }
+            (true, None) => {}
+        }
+    }
+    for (method, path, _) in UNSERVED {
+        if !ENDPOINTS.iter().any(|e| same(method, path, e)) {
+            problems.push(format!("{method} {path} is listed but no row of the table"));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+    kernel.stop("test").await;
+}
+
 /// Coordinator, 2026-12-06: every row this kernel serves that the table
 /// opens to `viewer` either has a viewer redactor or answers `viewer` 403
 /// on the read-only listener. A row mounted without one (`/v2/changes`'

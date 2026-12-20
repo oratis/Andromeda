@@ -1211,7 +1211,12 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 `limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
 
 **现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
-`andromedad` 路由了前两个（T04 §4.3 第 10 步的“模型端点”：注册表、路由与 `Finding` 是网关最后装上的，代际号是内核上下文的生效代际，每次激活结算都前进；`degraded` 恒为 `null`，`viewer` 因没有脱敏器得到 403）；`/v2/usage` 还没有路由。与上文的出入与补充（#212 评审后）：
+`andromedad` 路由了前两个（T04 §4.3 第 10 步的“模型端点”：注册表、路由与 `Finding` 是网关最后装上的，代际号是内核上下文的生效代际，每次激活结算都前进；`degraded` 恒为 `null`，`viewer` 因没有脱敏器得到 403）。
+`andromedad` 也路由了 `/v2/usage`（发布项 41，T04 §4.3 第 10 步）：响应体就是 `views::usage` 的，`viewer` 因没有脱敏器得到 403；**v0.2.0 不记录按会话的用量历史**：内核的账本适配器（`KernelLedger`）只有按服务商、模型的小时桶，没有会话。
+operator、host 按会话问（`by=session` 或 `session=`）答 400 `bad_request`，`details.reason` 为 `per_session_usage_not_recorded`（不是 503：账本没坏，只是没记；ADR 0007，协调方 2026-12-14）；harness 照旧先得到 403。
+由账本自己说：`UsageLedger::records_sessions`（没有默认，每个账本都要说明，#471 复审），`KernelLedger` 为 `false`，`views::usage` 据此直接回答、不去问账本。
+在账本里记下按会话的用量是 v0.2.x 的工作项。
+与上文的出入与补充（#212 评审后）：
 
 - **`/v2/models/providers`**：`last_probe` 取自密钥元数据（T05-12 写入），只在记录里的 `provider` 就是本服务商时显示（注册表不要求 secret 名唯一，别的服务商的探测不算）；不需要 key 的服务商 `secret_present` 为 `null`；`degraded` 由 `andromedad` 传入。
 - **`/v2/models/routes`**：
