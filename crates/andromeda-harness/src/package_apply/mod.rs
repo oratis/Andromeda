@@ -754,6 +754,36 @@ impl PackagePlan {
 /// The longest end of a query's output [`why`] keeps.
 const WHY_BYTES: usize = 240;
 
+/// The longest error message [`failed`] keeps.
+const ERROR_BYTES: usize = 160;
+
+/// An executor error as `code (step: message)`: the step (`chdir`,
+/// `landlock`, …) and message are what tells one failed spawn from another
+/// (release item 57's `spawn_failed`). The message is clipped and has no
+/// control character.
+fn failed(error: &ExitError) -> String {
+    let mut message: String = error
+        .message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if message.len() > ERROR_BYTES {
+        let mut end = ERROR_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push('…');
+    }
+    let message = message.trim();
+    match (error.step.as_deref(), message.is_empty()) {
+        (Some(step), false) => format!("{} ({step}: {message})", error.code),
+        (Some(step), true) => format!("{} ({step})", error.code),
+        (None, false) => format!("{} ({message})", error.code),
+        (None, true) => error.code.clone(),
+    }
+}
+
 /// How a query that could not tell ended, on one line (release item 57):
 /// the executor's refusal code, or the exit reason, code and error code,
 /// then the end of stderr (of stdout when stderr is empty: a clean exit
@@ -766,12 +796,12 @@ fn why(outcome: &RunOutcome) -> String {
             let _ = write!(said, ", exit {code}");
         }
         if let Some(error) = error {
-            let _ = write!(said, ", error {}", error.code);
+            let _ = write!(said, ", error {}", failed(error));
         }
         said
     };
     let mut line = match &outcome.status {
-        RunStatus::NotStarted { error } => format!("not started: {}", error.code),
+        RunStatus::NotStarted { error } => format!("not started: {}", failed(error)),
         RunStatus::Exec {
             reason,
             exit_code,
@@ -1327,7 +1357,7 @@ mod tests {
         let error = |code: &str| ExitError {
             code: code.to_owned(),
             step: None,
-            message: "m".to_owned(),
+            message: String::new(),
         };
         assert_eq!(
             why(&outcome(
@@ -1396,6 +1426,45 @@ mod tests {
         assert!(said.ends_with("[2Jend"), "{said}");
         assert!(!said.contains('\u{1b}'), "{said}");
         assert!(said.len() < WHY_BYTES + 40, "{said}");
+    }
+
+    /// A spawn that failed says at which step and why (release item 57's
+    /// `spawn_failed`, exit 125): the message clipped, with no control
+    /// character.
+    #[test]
+    fn a_failed_spawn_says_its_step_and_message() {
+        let spawn = ExitError {
+            code: "spawn_failed".to_owned(),
+            step: Some("chdir".to_owned()),
+            message: "/workspace/.home: No such file or directory\n".to_owned(),
+        };
+        assert_eq!(
+            why(&outcome(
+                RunStatus::Exec {
+                    reason: ExitReason::Exited,
+                    exit_code: Some(125),
+                    error: Some(spawn.clone())
+                },
+                "",
+                ""
+            )),
+            "exited, exit 125, error spawn_failed (chdir: /workspace/.home: No such file or \
+             directory)"
+        );
+        assert_eq!(
+            why(&outcome(RunStatus::NotStarted { error: spawn }, "", "")),
+            "not started: spawn_failed (chdir: /workspace/.home: No such file or directory)"
+        );
+        let long = failed(&ExitError {
+            code: "c".to_owned(),
+            step: None,
+            message: format!("{}\u{1b}", "y".repeat(400)),
+        });
+        assert!(long.starts_with("c (yyy") && long.ends_with("…)"), "{long}");
+        assert!(
+            long.len() < ERROR_BYTES + 12 && !long.contains('\u{1b}'),
+            "{long}"
+        );
     }
 
     #[test]
