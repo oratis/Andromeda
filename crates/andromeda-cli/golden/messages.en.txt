@@ -581,7 +581,7 @@
 [Doctor::NoSandbox] no sandbox backend: commands cannot be confined
 [Doctor::Sandbox] linux-landlock: uid_separation, landlock, seccomp
 [Doctor::Egress] outbound network enforced
-[Doctor::Egress] outbound network cooperative: the allowlist is not enforced by the kernel
+[Doctor::Egress] outbound network cooperative: the allowlist is not enforced by the kernel, and LISA's subagents, task-engine runs and scheduled heartbeats can fetch a URL with a literal IP address directly, outside the proxy (give the container CAP_NET_ADMIN before it handles untrusted content)
 [Doctor::Egress] outbound network none: nothing controls outbound traffic
 [Doctor::LimitsDelegated] cgroup limits delegated
 [Doctor::LimitsNotDelegated] cgroups not delegated: per-execution cgroup limits and approval-origin check 2 are unavailable (limits fall back to rlimits). The default Docker container cannot delegate them; use the VM unit (Delegate=yes), or set [spawner] cgroup_base to a root-owned subtree with the cpu, memory and pids controllers
@@ -671,6 +671,33 @@
 [Doctor::OfflineStartupFailure] startup  the last start failed: config_invalid: bad toml.
 [Doctor::OfflineCheck] check    andromedad --check exited 78: andromedad.toml: unknown key
 [Doctor::OfflineCheck] check    andromedad --check did not finish
+[Doctor::FootprintSampling] measuring the footprint for 120 s…
+[Doctor::FootprintHeader] Footprint · profile cli · container · budget limits 2 CPUs / 6.0 GiB · this machine 2.0 GiB · idle ✔ · window 120 s · budgets not calibrated (targets, 02 §10)
+[Doctor::FootprintHeader] Footprint · profile cli · vm · budget limits 1.5 CPUs / 4.0 GiB · not idle: results for reference only · one sample · budgets calibrated
+[Doctor::FootprintHeader] Footprint · profile cli · container · budget limits 2 CPUs / 6.0 GiB · this machine 6.0 GiB · idle ? · window 120 s · budgets calibrated
+[Doctor::FootprintColumns] ITEM	MEASURED	BUDGET	RESULT
+[Doctor::FootprintOver] harness PSS is 402.0 MiB, over its budget (≤ 350.0 MiB)
+[Doctor::FootprintBudgets] the footprint budgets could not be read, so nothing was measured: No such file or directory (os error 2)
+[Doctor::FootprintSkipped] kernel PSS was not judged (needs root)
+[Doctor::FootprintSkipped] start to chat was not judged
+[Doctor::FootprintItemName] kernel PSS
+[Doctor::FootprintItemName] working set
+[Doctor::FootprintItemName] idle CPU
+[Doctor::FootprintItemName] authorization p99
+[Doctor::FootprintItemName] start to chat
+[Doctor::FootprintNoteText] needs root
+[Doctor::FootprintNoteText] not measured in a VM yet
+[Doctor::FootprintNoteText] not idle
+[Doctor::FootprintNoteText] still settling after start
+[Doctor::FootprintNoteText] andromedad does not report it
+[Doctor::FootprintNoteText] no budget in budgets.toml
+[Doctor::FootprintNoteText] only 12 samples
+[Doctor::FootprintNoteText] 9,822 samples
+[Doctor::FootprintNoteText] 5.7 GiB left
+[Doctor::FootprintNoteText] without the container runtime
+[Doctor::FootprintNoteText] idle could not be told
+[Doctor::FootprintNoteText] lisa restarted since
+[Doctor::FootprintNoteText] could not read: /sys/fs/cgroup/memory.peak: No such file or directory
 [Console::NotOperator] the console is for the operator; this account is the viewer principal (see `andromeda whoami`)
 [Console::NotTerminal] the console needs a terminal on stdin and stdout
 [Console::DumbTerminal] the console cannot draw on TERM=dumb
@@ -924,6 +951,7 @@
 [State::Unaudited] the audit record could not be written (disk full); with --without-audit it went to logs/rescue.log
 [State::AuditRefused] the audit record cannot be written: disk full; nothing was done (--without-audit writes it to logs/rescue.log instead)
 [State::Refused] refused: lisa/x is a Symlink
+[State::Unfinished] not finished: the import is in place, but its leftovers in /tmp/t/home/.import-5e0c.done could not be removed (busy); clear the cause, then run `sudo andromeda state import --resume`
 [State::Verify] verification failed: the tree digest is 1; EXPORT.json says 2
 [State::Version] not an archive this release can import: export format 2 (this release reads 1)
 [State::Target] this volume cannot take an import: the target volume has usage records

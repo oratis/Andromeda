@@ -394,6 +394,11 @@ pub(crate) enum StateMsg {
     Refused {
         error: String,
     },
+    /// The import is in place but its last step did not finish
+    /// (`StateError::Unfinished`): said as such, never as a refusal.
+    Unfinished {
+        error: String,
+    },
     Verify {
         error: String,
     },
@@ -2324,7 +2329,7 @@ pub(crate) struct BasisSignal {
 
 /// The lines and check messages of `andromeda doctor`. Daemon text is
 /// sanitized by the caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DoctorMsg {
     /// The posture block (T07 §4.10), six lines: the posture itself. In
     /// every line, `None` is a value the body did not carry, or carried in
@@ -2639,6 +2644,137 @@ pub(crate) enum DoctorMsg {
         principal: String,
     },
     ProbeNotCollected,
+    /// `--footprint` (F06 §3.10): sampling for this long (a note).
+    FootprintSampling {
+        seconds: u64,
+    },
+    /// The footprint section's first line.
+    FootprintHeader {
+        profile: String,
+        form: String,
+        cpus: f64,
+        /// The budgets' `[limits]` memory.
+        memory: String,
+        /// The machine's own memory limit, when andromedad tells it.
+        machine: Option<String>,
+        /// `None`: could not be told.
+        idle: Option<bool>,
+        window_seconds: u64,
+        calibrated: bool,
+    },
+    /// The footprint table's column names, tab-separated.
+    FootprintColumns,
+    /// An item's name in the table.
+    FootprintItemName {
+        item: FootprintItem,
+    },
+    /// Why a result is what it is, after its mark.
+    FootprintNoteText {
+        note: FootprintNote,
+    },
+    /// The check of an item over its budget (`footprint.<name>`).
+    FootprintOver {
+        item: FootprintItem,
+        measured: String,
+        budget: String,
+    },
+    /// The budgets could not be read: nothing was measured.
+    FootprintBudgets {
+        error: String,
+    },
+    /// An item not judged, and why (a skip `--strict` counts).
+    FootprintSkipped {
+        item: FootprintItem,
+        note: Option<FootprintNote>,
+    },
+}
+
+// `cpus` is a budget read from a file: never NaN.
+impl Eq for DoctorMsg {}
+
+/// What `doctor --footprint` judges (F06 §3.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FootprintItem {
+    /// A group's PSS: `kernel`, `harness`, `base`, `tool`.
+    Pss(String),
+    WorkingSet,
+    IdleCpu,
+    AuthorizeP99,
+    Startup,
+}
+
+impl FootprintItem {
+    /// The name in `--json` and in `footprint.<name>` checks.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Pss(group) => format!("{group}_pss"),
+            Self::WorkingSet => "working_set".to_owned(),
+            Self::IdleCpu => "idle_cpu".to_owned(),
+            Self::AuthorizeP99 => "authorize_p99".to_owned(),
+            Self::Startup => "startup".to_owned(),
+        }
+    }
+
+    pub(crate) fn unit(&self) -> &'static str {
+        match self {
+            Self::Pss(_) | Self::WorkingSet => "bytes",
+            Self::IdleCpu => "percent",
+            Self::AuthorizeP99 => "ms",
+            Self::Startup => "seconds",
+        }
+    }
+}
+
+/// Why a footprint item is skipped, or what to know about its result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FootprintNote {
+    /// PSS of other accounts needs root.
+    NeedsRoot,
+    /// The VM form's PSS is not measured yet.
+    VmNotMeasured,
+    /// A tool process or a recent model request.
+    NotIdle,
+    /// Up for less than the settle time.
+    Settling,
+    /// andromedad does not report it.
+    NotReported,
+    /// `budgets.toml` has no budget for it.
+    NoBudget,
+    /// Too few authorizations for a p99.
+    FewSamples { count: u64 },
+    /// How many authorizations the p99 is of.
+    Samples { count: u64 },
+    /// Memory limit minus working set.
+    Headroom { bytes: u64 },
+    /// Startup does not count the container runtime.
+    ExcludesRuntime,
+    /// Whether the machine is idle could not be told.
+    IdleUnknown,
+    /// lisa restarted: its first ready time is gone.
+    Restarted,
+    /// The cgroup sample failed.
+    Unreadable { error: String },
+}
+
+impl FootprintNote {
+    /// The note's code in `--json`.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::NeedsRoot => "needs_root",
+            Self::VmNotMeasured => "vm_not_measured",
+            Self::NotIdle => "not_idle",
+            Self::Settling => "settling",
+            Self::NotReported => "not_reported",
+            Self::NoBudget => "no_budget",
+            Self::FewSamples { .. } => "few_samples",
+            Self::Samples { .. } => "samples",
+            Self::Headroom { .. } => "headroom",
+            Self::ExcludesRuntime => "excludes_runtime",
+            Self::IdleUnknown => "idle_unknown",
+            Self::Restarted => "restarted",
+            Self::Unreadable { .. } => "unreadable",
+        }
+    }
 }
 
 /// `41.2 GiB`, `512.0 MiB`: one decimal, binary units.
@@ -4798,6 +4934,7 @@ mod tests {
             StateMsg::Unaudited { .. } => "Unaudited",
             StateMsg::AuditRefused { .. } => "AuditRefused",
             StateMsg::Refused { .. } => "Refused",
+            StateMsg::Unfinished { .. } => "Unfinished",
             StateMsg::Verify { .. } => "Verify",
             StateMsg::Version { .. } => "Version",
             StateMsg::Target { .. } => "Target",
@@ -4843,6 +4980,7 @@ mod tests {
         "Unaudited",
         "AuditRefused",
         "Refused",
+        "Unfinished",
         "Verify",
         "Version",
         "Target",
@@ -4943,6 +5081,13 @@ mod tests {
             },
             StateMsg::Refused {
                 error: text("lisa/x is a Symlink"),
+            },
+            StateMsg::Unfinished {
+                error: text(
+                    "the import is in place, but its leftovers in /tmp/t/home/.import-5e0c.done \
+                     could not be removed (busy); clear the cause, then run `sudo andromeda state \
+                     import --resume`",
+                ),
             },
             StateMsg::Verify {
                 error: text("the tree digest is 1; EXPORT.json says 2"),
@@ -5942,6 +6087,14 @@ mod tests {
             DoctorMsg::OfflineVolume { .. } => "OfflineVolume",
             DoctorMsg::OfflineStartupFailure { .. } => "OfflineStartupFailure",
             DoctorMsg::OfflineCheck { .. } => "OfflineCheck",
+            DoctorMsg::FootprintSampling { .. } => "FootprintSampling",
+            DoctorMsg::FootprintHeader { .. } => "FootprintHeader",
+            DoctorMsg::FootprintColumns => "FootprintColumns",
+            DoctorMsg::FootprintItemName { .. } => "FootprintItemName",
+            DoctorMsg::FootprintNoteText { .. } => "FootprintNoteText",
+            DoctorMsg::FootprintOver { .. } => "FootprintOver",
+            DoctorMsg::FootprintBudgets { .. } => "FootprintBudgets",
+            DoctorMsg::FootprintSkipped { .. } => "FootprintSkipped",
         }
     }
 
@@ -5981,6 +6134,14 @@ mod tests {
         "DriftUnreadable",
         "DriftUnreverted",
         "Egress",
+        "FootprintBudgets",
+        "FootprintColumns",
+        "FootprintHeader",
+        "FootprintItemName",
+        "FootprintNoteText",
+        "FootprintOver",
+        "FootprintSampling",
+        "FootprintSkipped",
         "Generation",
         "GenerationUnreported",
         "GenerationUnverified",
@@ -6492,7 +6653,89 @@ mod tests {
                 exit_code: None,
                 output: String::new(),
             },
+            DoctorMsg::FootprintSampling { seconds: 120 },
+            DoctorMsg::FootprintHeader {
+                profile: "cli".into(),
+                form: "container".into(),
+                cpus: 2.0,
+                memory: "6.0 GiB".into(),
+                machine: Some("2.0 GiB".into()),
+                idle: Some(true),
+                window_seconds: 120,
+                calibrated: false,
+            },
+            DoctorMsg::FootprintHeader {
+                profile: "cli".into(),
+                form: "vm".into(),
+                cpus: 1.5,
+                memory: "4.0 GiB".into(),
+                machine: None,
+                idle: Some(false),
+                window_seconds: 0,
+                calibrated: true,
+            },
+            DoctorMsg::FootprintHeader {
+                profile: "cli".into(),
+                form: "container".into(),
+                cpus: 2.0,
+                memory: "6.0 GiB".into(),
+                machine: Some("6.0 GiB".into()),
+                idle: None,
+                window_seconds: 120,
+                calibrated: true,
+            },
+            DoctorMsg::FootprintColumns,
+            DoctorMsg::FootprintOver {
+                item: FootprintItem::Pss("harness".into()),
+                measured: "402.0 MiB".into(),
+                budget: "≤ 350.0 MiB".into(),
+            },
+            DoctorMsg::FootprintBudgets {
+                error: "No such file or directory (os error 2)".into(),
+            },
+            DoctorMsg::FootprintSkipped {
+                item: FootprintItem::Pss("kernel".into()),
+                note: Some(FootprintNote::NeedsRoot),
+            },
+            DoctorMsg::FootprintSkipped {
+                item: FootprintItem::Startup,
+                note: None,
+            },
         ]
+        .into_iter()
+        .chain(
+            [
+                FootprintItem::Pss("kernel".into()),
+                FootprintItem::WorkingSet,
+                FootprintItem::IdleCpu,
+                FootprintItem::AuthorizeP99,
+                FootprintItem::Startup,
+            ]
+            .map(|item| DoctorMsg::FootprintItemName { item }),
+        )
+        .chain(
+            [
+                FootprintNote::NeedsRoot,
+                FootprintNote::VmNotMeasured,
+                FootprintNote::NotIdle,
+                FootprintNote::Settling,
+                FootprintNote::NotReported,
+                FootprintNote::NoBudget,
+                FootprintNote::FewSamples { count: 12 },
+                FootprintNote::Samples { count: 9822 },
+                FootprintNote::Headroom {
+                    bytes: 6_140_461_056,
+                },
+                FootprintNote::ExcludesRuntime,
+                FootprintNote::IdleUnknown,
+                FootprintNote::Restarted,
+                FootprintNote::Unreadable {
+                    error: "/sys/fs/cgroup/memory.peak: No such file or directory".into(),
+                },
+            ]
+            .map(|note| DoctorMsg::FootprintNoteText { note }),
+        )
+        .collect()
     }
 
     /// The rescue variant's name, for the coverage test.

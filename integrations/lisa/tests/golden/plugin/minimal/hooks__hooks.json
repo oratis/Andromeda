@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(bash|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$",
+        "matcher": "^(bash|web_fetch|kb_ingest|watch_create|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$",
         "hooks": [
           {"type": "command", "command": "exec /usr/bin/andromeda gate pre --wait-seconds 630", "timeout": 660000}
         ]
@@ -10,7 +10,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^(bash|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$",
+        "matcher": "^(bash|web_fetch|kb_ingest|watch_create|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$",
         "hooks": [
           {"type": "command", "command": "exec /usr/bin/andromeda gate post", "timeout": 15000}
         ]
