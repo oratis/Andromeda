@@ -1268,6 +1268,89 @@ async fn an_unwritable_revocation_is_reported_and_holds_in_memory() {
         "in memory"
     );
     kernel.stop("test").await;
+    // The run's end, in the real audit log (#368 review 2): `heartbeat`,
+    // with that token's id.
+    let failed: Vec<serde_json::Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "token.revoke_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["principal"], "kernel", "{}", failed[0]);
+    assert_eq!(failed[0]["data"]["what"], "heartbeat", "{}", failed[0]);
+    assert_eq!(
+        failed[0]["data"]["id"],
+        serde_json::json!(run.token),
+        "{}",
+        failed[0]
+    );
+}
+
+/// The emergency stop's revocation that cannot be written (#368 review
+/// 2): the stop holds (no token live, LISA's next start refused) and the
+/// real audit log has one `token.revoke_failed` with `what: "all"`, no id.
+#[tokio::test]
+async fn an_unwritable_stop_revocation_is_recorded_and_the_stop_holds() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    // The stop reaches the gateway through the kernel's hooks, which the
+    // services' start wires (as in the emergency-stop test above).
+    kernel.lisa_preflight = std::sync::Arc::new(Installed);
+    let launch = std::sync::Arc::new(Recorder::default());
+    kernel.start_services_with(Some(std::sync::Arc::clone(&launch) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    for _ in 0..400 {
+        if !launch.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let run = kernel
+        .gateway_start
+        .runs
+        .for_run(session, None, Duration::from_secs(600))
+        .await
+        .unwrap();
+    let token = run
+        .set
+        .iter()
+        .find(|(k, _)| k == "ANTHROPIC_API_KEY")
+        .unwrap()
+        .1
+        .clone();
+    let secrets = f.kernel().join("secrets");
+    fs::set_permissions(&secrets, fs::Permissions::from_mode(0o500)).unwrap();
+    kernel.emergency.set_hook_timeout(Duration::from_secs(5));
+    let _ = kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), Utc::now())
+        .await;
+    let tokens = &kernel.model_gateway.tokens;
+    let held =
+        tokens.verify(token.as_bytes(), Utc::now()).is_none() && tokens.live(Utc::now()) == 0;
+    let refused = matches!(
+        kernel.gateway_start.lisa.for_next_start().await,
+        Err(LisaEnvError::Unavailable(_))
+    );
+    fs::set_permissions(&secrets, fs::Permissions::from_mode(0o700)).unwrap();
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+    assert!(held, "the stop revoked every token in memory");
+    assert!(refused, "LISA's next start waits for the stop to clear");
+    let failed: Vec<serde_json::Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "token.revoke_failed")
+        .collect();
+    if failed.is_empty() {
+        eprintln!("skipped: this user writes into a read-only directory (root)");
+        return;
+    }
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["data"]["what"], "all", "{}", failed[0]);
+    assert!(failed[0]["data"].get("id").is_none(), "{}", failed[0]);
 }
 
 /// A restart revokes every LISA and run token (nothing holding one survives
