@@ -243,7 +243,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | `audit tail\|query\|verify\|export` | `GET /v2/audit`、`POST /v2/audit/export` | operator | M1（tail、query）、M2 |
 | `services list\|restart` | `GET /v2/services`、`POST /v2/services/{name}/restart` | operator | M1 |
 | `stop`、`resume` | `POST /v2/stop-all`、`POST /v2/resume` | operator | M1 |
-| `session show\|close` | `GET /v2/sessions/{id}`、`POST /v2/sessions/{id}/close` | operator | M2 |
+| `session list\|show\|close` | `GET /v2/sessions`、`GET /v2/sessions/{id}`、`POST /v2/sessions/{id}/close` | operator | M2 |
 | `exec` | `POST /v2/exec`、`POST /v2/exec/{id}/signal` | operator | M1 |
 | `state export\|import` | 无（离线，直接读写状态卷） | root | M2 |
 | `rescue …` | 在线模式同上各端点；直接模式无 | root | M2 |
@@ -899,6 +899,7 @@ andromeda services list
 andromeda services restart <NAME>
 andromeda stop [--reason <TEXT>]
 andromeda resume
+andromeda session list
 andromeda session show <ID>
 andromeda session close <ID>
 ```
@@ -916,6 +917,10 @@ $ andromeda stop --reason "可疑的外发请求"
 
 现状（T10-13 的 `session`，[`cmd/session.rs`](../../../crates/andromeda-cli/src/cmd/session.rs)）：
 
+- `session list` 读 `GET /v2/sessions`（operator、host；T03 §10 第 4 条，随 #468 接上），不带查询参数，按应答的顺序（最早的在前）每个打开的会话一行：
+  完整的会话 ID（`show`、`close` 用的就是它）、来源（频道带名称，如 `channel:slack`）、模式、污点（`tainted`/`clean`）、父会话（没有为 `—`）、信封的代际、创建与到期时间。
+  应答缺的字段显示 `?`，不当作干净或没有（ADR 0007）；每格都经过转义。没有打开的会话时明说；应答里没有 `sessions` 数组时退出 1。`--json` 原样输出应答。
+  这是为 G-F2 补上的命令（协调方 2026-12-14：每个操作员可调用的端点都要有命令，T10-20）。测试 `tests/session.rs` 的 `list_shows_the_open_sessions_oldest_first`。
 - `session show ID [--calls N]` 读 `GET /v2/sessions/{id}?calls=N`（T03 §4.7–§4.8 的 `FullView`），依次给出：
   - 状态、创建者、来源、模式；创建与到期时间，以及“客户端引用”（`client_ref`）；
   - 继承关系：父会话、子会话、接续自（`predecessor`）、被接续为（`successor`），据此可以看出污点从哪里来、传到哪里；
@@ -1761,7 +1766,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | # | 建议 | 原因 | 目前按什么写 |
 |---|---|---|---|
 | 1 | [00 §4.3](./00-conventions.md) 给 `GET /v2/approvals`、`GET /v2/approvals/{id}`、`GET /v2/audit` 注明支持 `wait_seconds` 长轮询 | console 与 `gate` 都靠它避免忙轮询 | 按 F04 §5.4、F06 §3.4 定义的查询参数 |
-| 2 | 00 §4.3 增加 `GET /v2/sessions`（operator、host） | 操作员可以关闭会话，但没有办法列出会话 | 只提供 `session show|close`，ID 从审计或待确认事项里取 |
+| 2 | 00 §4.3 增加 `GET /v2/sessions`（operator、host） | 操作员可以关闭会话，但没有办法列出会话 | 只提供 `session show|close`，ID 从审计或待确认事项里取。现状：端点已加（T03 §10 第 4 条，#468），命令是 `session list` |
 | 3 | 00 §6 登记构建期变量 `ANDROMEDA_BUILD_COMMIT`（只在构建时读，写进 `andromeda version`） | 00 §6 列出全部环境变量，构建期的这一个还没有 | 未设置时显示 `unknown`；需要架构评审后再改 00 |
 | 3 | 00 §4.3 增加状态卷在线导出的端点，或明确“导出只能离线” | 目前没有任何端点能让运行中的系统产生一致的快照 | 离线导出（§4.6.9） |
 | 4 | 00 §3.3 的 `kernel/` 清单补上 `.lock`（T04 已使用）并写明“持有它即代表守护进程在运行” | rescue 直接模式以它为依据 | 按 T04 §4.3 第 3 步 |

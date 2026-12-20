@@ -2997,6 +2997,19 @@ fn session(message: &SessionMsg) -> String {
         SessionMsg::NoSession => {
             "cannot read andromedad's answer: it has no `session` object".to_owned()
         }
+        SessionMsg::ListHeader => {
+            "SESSION\tORIGIN\tMODE\tTAINT\tPARENT\tGENERATION\tCREATED\tEXPIRES".to_owned()
+        }
+        SessionMsg::NoneOpen => "No session is open.".to_owned(),
+        SessionMsg::NoSessionList => {
+            "cannot read andromedad's answer: it has no `sessions` list".to_owned()
+        }
+        SessionMsg::TaintCell { tainted } => match tainted {
+            Some(true) => "tainted",
+            Some(false) => "clean",
+            None => "?",
+        }
+        .to_owned(),
     }
 }
 
