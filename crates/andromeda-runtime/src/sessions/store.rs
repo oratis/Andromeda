@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use andromeda_core::audit::previous_line_hash;
-use andromeda_core::{CallId, Paths, Principal, SessionId, TaintState};
+use andromeda_core::{
+    CallId, GenerationId, Paths, PermissionMode, Principal, SessionId, SessionOrigin, TaintState,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -225,6 +227,37 @@ pub struct IndexEntry {
     /// The sidecar blocks startup recovery rewrote: a mismatched one is
     /// audited (`session.index_rebuilt`) when the session service starts.
     pub rewritten: super::callindex::Rewritten,
+    /// What `GET /v2/sessions` shows of it, kept current after every
+    /// record, so the list loads no session.
+    pub summary: SessionSummary,
+}
+
+/// What `GET /v2/sessions` shows of an open session beyond the index's own
+/// fields (T03 §10 item 4), from its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub origin: SessionOrigin,
+    pub created_at: DateTime<Utc>,
+    pub mode: PermissionMode,
+    pub tainted: bool,
+    /// The generation of its envelope.
+    pub generation: GenerationId,
+    /// Closed in memory (a close that failed after its record): not listed.
+    pub closed: bool,
+}
+
+impl SessionSummary {
+    #[must_use]
+    pub fn of(state: &SessionState) -> Self {
+        Self {
+            origin: state.origin.clone(),
+            created_at: state.created_at,
+            mode: state.envelope.mode,
+            tainted: state.taint.is_tainted(),
+            generation: state.envelope.generation,
+            closed: state.closed.is_some(),
+        }
+    }
 }
 
 /// One directory in `closed/`.
@@ -316,7 +349,7 @@ fn each_line_in(
         };
         let at = offset;
         offset += count(n);
-        let line: SessionLine = serde_json::from_slice(body)
+        let line: SessionLine = super::record::parse_line(body)
             .map_err(|e| LineError::Bad(format!("the line at byte {at}: {e}")))?;
         let head = ChainHead {
             seq: line.seq,
@@ -326,6 +359,34 @@ fn each_line_in(
         if !f(line, head).map_err(LineError::Bad)? {
             return Ok(());
         }
+    }
+}
+
+/// The envelope in force, followed through a log from its first line: what
+/// a whole-log lookup keeps of the session (T03 §4.12, #406 review: not the
+/// whole state, whose envelope alone holds 256 grants). `opened` sets it
+/// and must come first and once; each `resigned` replaces it.
+#[derive(Default)]
+struct Marks(Option<super::callindex::EnvMark>);
+
+impl Marks {
+    fn follow(&mut self, line: &SessionLine) -> Result<&super::callindex::EnvMark, String> {
+        let of = |env: &andromeda_core::Envelope| super::callindex::EnvMark {
+            id: env.id,
+            generation: env.generation,
+            posture_digest: env.posture_digest.clone(),
+        };
+        match &line.rec {
+            SessionRec::Opened(_) if self.0.is_some() => {
+                return Err("a second `opened` record".into());
+            }
+            SessionRec::Opened(o) => self.0 = Some(of(&o.envelope)),
+            SessionRec::Resigned(r) if self.0.is_some() => self.0 = Some(of(&r.envelope)),
+            _ => {}
+        }
+        self.0
+            .as_ref()
+            .ok_or_else(|| "the log does not start with `opened`".to_owned())
     }
 }
 
@@ -814,7 +875,7 @@ impl SessionDirs {
             BufReader::new(file.take(4 << 20))
                 .read_line(&mut first)
                 .ok()?;
-            let line: SessionLine = serde_json::from_str(&first).ok()?;
+            let line: SessionLine = super::record::parse_line(first.as_bytes()).ok()?;
             match line.rec {
                 SessionRec::Opened(o) => Some((o.parent, o.client_ref)),
                 _ => None,
@@ -854,13 +915,11 @@ impl SessionDirs {
         expected_seq: u64,
     ) -> Result<Option<CallEntry>, SessionStoreError> {
         let (events, end) = self.verified_events(id, expected_seq)?;
-        let mut state = None;
+        let mut marks = Marks::default();
         let mut trail = CallTrail::new(call);
         each_line(&events, 0, end, |line, _| {
-            step(&mut state, &line)?;
-            if let Some(state) = &state {
-                trail.follow(state, &line)?;
-            }
+            let mark = marks.follow(&line)?;
+            trail.follow_under(mark.id, mark.generation, &mark.posture_digest, &line)?;
             Ok(true)
         })
         .map_err(|e| e.into_store(id, &events))?;
@@ -883,14 +942,12 @@ impl SessionDirs {
         expected_seq: u64,
     ) -> Result<(Option<CallEntry>, super::callindex::Builder), SessionStoreError> {
         let (events, end) = self.verified_events(id, expected_seq)?;
-        let mut state = None;
+        let mut marks = Marks::default();
         let mut trail = CallTrail::new(call);
         let mut builder = super::callindex::Builder::new(self.call_block);
         each_line(&events, 0, end, |line, head| {
-            step(&mut state, &line)?;
-            if let Some(state) = &state {
-                trail.follow(state, &line)?;
-            }
+            let mark = marks.follow(&line)?;
+            trail.follow_under(mark.id, mark.generation, &mark.posture_digest, &line)?;
             builder.visit(&line, &head);
             Ok(true)
         })
@@ -898,10 +955,12 @@ impl SessionDirs {
         Ok((trail.into_entry(), builder))
     }
 
-    /// `GET ?calls=n` past the window (T03 §4.7.2): the session's newest
-    /// `n` calls, newest first, as its state would hold them if its window
-    /// kept `n`: the log folded with that window, read and checked as
-    /// [`Self::find_call`] reads it, ending at `expected_seq` as it must.
+    /// `GET ?calls=n` past the window (T03 §4.7.2): what `GET` shows of the
+    /// session's newest `n` calls, newest first, as its state would show
+    /// them if its window kept `n`: read and checked as [`Self::find_call`]
+    /// reads it, ending at `expected_seq` as it must. Only those `n` are
+    /// kept while the log is read, and of each only what `GET` shows (T03
+    /// §4.12, #406 review): not the session's state, nor whole call entries.
     ///
     /// # Errors
     /// As [`Self::find_call`].
@@ -910,21 +969,46 @@ impl SessionDirs {
         id: SessionId,
         n: usize,
         expected_seq: u64,
-    ) -> Result<Vec<CallEntry>, SessionStoreError> {
+    ) -> Result<Vec<super::service::RecentCallView>, SessionStoreError> {
+        use super::service::RecentCallView;
         let (events, end) = self.verified_events(id, expected_seq)?;
-        let mut state: Option<SessionState> = None;
+        let mut marks = Marks::default();
+        // As a window keeping `n` holds them: a call decided again goes to
+        // the back, as a new entry (its outcome, if any, comes after).
+        let mut newest: std::collections::VecDeque<RecentCallView> =
+            std::collections::VecDeque::new();
         each_line(&events, 0, end, |line, _| {
-            let first = state.is_none();
-            step(&mut state, &line)?;
-            if let (true, Some(state)) = (first, &mut state) {
-                state.keep_newest(n);
+            marks.follow(&line)?;
+            match &line.rec {
+                SessionRec::Call(c) => {
+                    if let Some(i) = newest.iter().position(|v| v.call == c.decision.call) {
+                        newest.remove(i);
+                    }
+                    newest.push_back(RecentCallView {
+                        call: c.decision.call,
+                        at: line.ts,
+                        tool: c.tool.clone(),
+                        effect: c.decision.effect,
+                        risk: c.decision.risk,
+                        approval: c.decision.approval,
+                        audit_seq: c.decision.audit_seq,
+                        outcome: None,
+                    });
+                    if newest.len() > n {
+                        newest.pop_front();
+                    }
+                }
+                SessionRec::Outcome(o) => {
+                    if let Some(view) = newest.iter_mut().find(|v| v.call == o.call) {
+                        view.outcome = Some(o.status);
+                    }
+                }
+                _ => {}
             }
             Ok(true)
         })
         .map_err(|e| e.into_store(id, &events))?;
-        Ok(state
-            .map(|s| s.recent.newest(n).cloned().collect())
-            .unwrap_or_default())
+        Ok(newest.into_iter().rev().collect())
     }
 
     /// The log of `id` (in `open/`, else in `closed/`) and the end of its
@@ -1242,6 +1326,7 @@ impl SessionDirs {
             active_at: state.active_at,
             calls,
             rewritten,
+            summary: SessionSummary::of(&state),
         }))
     }
 
@@ -1372,6 +1457,43 @@ pub struct SessionsVerifyReport {
     /// cuts. Not damage, and not verified (it is not a record yet); listed
     /// so nothing is dropped silently.
     pub torn_tails: Vec<SessionId>,
+    /// Sealed call-index blocks of intact logs whose sidecar
+    /// (`calls/<block>.idx`, T03 §4.4.6) is missing, counted, not flagged.
+    /// Benign causes: a crash between a block's seal and its file. A
+    /// session with no `calls/` at all (closed before the call index) is
+    /// not counted. An open session's files are written again at the next
+    /// start or when a lookup falls back to a full scan; a closed
+    /// session's never are.
+    pub sidecars_missing: u64,
+    /// Sidecars of intact logs that do not hold what the verified log
+    /// yields for their block (`index_mismatch`). Informational: a sidecar
+    /// is untrusted and never decides, so the log stays intact. Benign
+    /// causes: a failed sync after a block sealed (the writer cut back
+    /// records the file names) and startup recovery trimming records. An
+    /// open session's file is written again at the next start or when a
+    /// lookup falls back to a full scan; a closed session's never is, and
+    /// a file for no sealed block is never removed.
+    pub index_mismatches: Vec<IndexMismatch>,
+}
+
+/// One sidecar that [`verify_session_logs`] found not to match its block:
+/// the session and block, with counts only (never the call IDs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IndexMismatch {
+    pub session: SessionId,
+    pub code: IndexCode,
+    #[serde(flatten)]
+    pub sidecar: super::callindex::SidecarMismatch,
+}
+
+/// What is wrong with a sidecar (stable codes, T03 §4.3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexCode {
+    /// The file holds other IDs than the block's (changed, dropped, added),
+    /// is truncated or not a whole number of IDs, or is a file for no
+    /// sealed block.
+    IndexMismatch,
 }
 
 /// One session whose log failed [`verify_session_logs`].
@@ -1440,31 +1562,7 @@ pub fn verify_session_logs(
     paths: &Paths,
     ring: &andromeda_core::Keyring,
 ) -> Result<SessionsVerifyReport, SessionStoreError> {
-    let dirs = SessionDirs::new(paths);
-    let mut ids: BTreeSet<SessionId> = session_ids(&dirs.open)?.into_iter().collect();
-    ids.extend(session_ids(&dirs.closed)?);
-    let mut report = SessionsVerifyReport {
-        sessions: 0,
-        records: 0,
-        intact: true,
-        broken: Vec::new(),
-        torn_tails: Vec::new(),
-    };
-    for id in ids {
-        let Some(found) = dirs.verify_one(id, ring) else {
-            continue;
-        };
-        report.sessions += 1;
-        report.records += found.records;
-        if let Some(code) = found.problem {
-            report.broken.push(BrokenSession { session: id, code });
-        }
-        if found.torn {
-            report.torn_tails.push(id);
-        }
-    }
-    report.intact = report.broken.is_empty();
-    Ok(report)
+    SessionDirs::new(paths).verify_logs(ring)
 }
 
 /// One session's result in [`verify_session_logs`].
@@ -1472,6 +1570,7 @@ struct Verified {
     records: u64,
     problem: Option<BrokenLogCode>,
     torn: bool,
+    sidecars: super::callindex::Compared,
 }
 
 impl Verified {
@@ -1480,11 +1579,63 @@ impl Verified {
             records,
             problem: Some(code),
             torn: false,
+            sidecars: super::callindex::Compared::default(),
         }
     }
 }
 
 impl SessionDirs {
+    /// [`verify_session_logs`] with this `call_block` (tests use small
+    /// ones; production's sidecars are written with the default).
+    ///
+    /// # Errors
+    /// As [`verify_session_logs`].
+    pub fn verify_logs(
+        &self,
+        ring: &andromeda_core::Keyring,
+    ) -> Result<SessionsVerifyReport, SessionStoreError> {
+        let mut ids: BTreeSet<SessionId> = session_ids(&self.open)?.into_iter().collect();
+        ids.extend(session_ids(&self.closed)?);
+        let mut report = SessionsVerifyReport {
+            sessions: 0,
+            records: 0,
+            intact: true,
+            broken: Vec::new(),
+            torn_tails: Vec::new(),
+            sidecars_missing: 0,
+            index_mismatches: Vec::new(),
+        };
+        for id in ids {
+            let Some(found) = self.verify_one(id, ring) else {
+                continue;
+            };
+            report.sessions += 1;
+            report.records += found.records;
+            if let Some(code) = found.problem {
+                report.broken.push(BrokenSession { session: id, code });
+            }
+            if found.torn {
+                report.torn_tails.push(id);
+            }
+            report.sidecars_missing += found.sidecars.missing;
+            report
+                .index_mismatches
+                .extend(
+                    found
+                        .sidecars
+                        .mismatched
+                        .into_iter()
+                        .map(|sidecar| IndexMismatch {
+                            session: id,
+                            code: IndexCode::IndexMismatch,
+                            sidecar,
+                        }),
+                );
+        }
+        report.intact = report.broken.is_empty();
+        Ok(report)
+    }
+
     /// One session for [`verify_session_logs`], wherever it is when its log
     /// is opened (a close moves it from `open/` to `closed/`: `open/` is
     /// tried first, then `closed/`, so a log moved in between is found
@@ -1494,7 +1645,17 @@ impl SessionDirs {
         for (dir, closed) in &places {
             let events = dir.join(EVENTS);
             match File::open(&events) {
-                Ok(mut file) => return Some(verify_log(&mut file, &events, *closed, ring)),
+                Ok(mut file) => {
+                    // Where its sidecars are if it closes during the walk.
+                    let moved = self.closed_dir(id);
+                    return Some(verify_log(
+                        &mut file,
+                        &events,
+                        *closed,
+                        ring,
+                        (self.call_block, &moved),
+                    ));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Some(Verified::broken(0, BrokenLogCode::Unreadable)),
             }
@@ -1513,6 +1674,7 @@ impl SessionDirs {
                 records: 0,
                 problem: None,
                 torn: false,
+                sidecars: super::callindex::Compared::default(),
             })
     }
 }
@@ -1688,6 +1850,7 @@ fn verify_log(
     events: &Path,
     closed: bool,
     ring: &andromeda_core::Keyring,
+    (call_block, moved): (u64, &Path),
 ) -> Verified {
     let (head, recovery) =
         match chain::verify_open(file, events, &ChainStart::genesis(), valid_line) {
@@ -1713,7 +1876,10 @@ fn verify_log(
     }
     let mut state = None;
     let mut unsigned = false;
-    match each_line_in(file, 0, head.offset, |line, _| {
+    // The call index's blocks from this same verified pass: the reference
+    // the sidecars are compared with (no anchors in memory offline).
+    let mut builder = super::callindex::Builder::new(call_block);
+    match each_line_in(file, 0, head.offset, |line, at| {
         let envelope = match &line.rec {
             SessionRec::Opened(o) => Some(&o.envelope),
             SessionRec::Resigned(r) => Some(&r.envelope),
@@ -1724,6 +1890,7 @@ fn verify_log(
             return Ok(false);
         }
         step(&mut state, &line)?;
+        builder.visit(&line, &at);
         Ok(true)
     }) {
         Ok(()) => {}
@@ -1738,10 +1905,23 @@ fn verify_log(
     if closed && state.is_none_or(|s: SessionState| s.closed.is_none()) {
         return Verified::broken(head.seq, BrokenLogCode::FoldError);
     }
+    // The sidecars where the session is now: a close during the walk
+    // moved its directory to `closed/`.
+    let found_at = events.parent().unwrap_or(events);
+    let dir = if found_at.exists() { found_at } else { moved };
+    let mut sidecars = builder.compare(dir);
+    // Block files past this pass are judged only if the log has not grown
+    // since, its length taken after `calls/` was listed: a block sealed
+    // before the listing shows here as growth (#454 review).
+    let beyond = std::mem::take(&mut sidecars.beyond);
+    if file.metadata().is_ok_and(|m| m.len() == head.offset) {
+        sidecars.mismatched.extend(beyond);
+    }
     Verified {
         records: head.seq,
         problem: None,
         torn,
+        sidecars,
     }
 }
 

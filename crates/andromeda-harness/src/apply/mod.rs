@@ -40,7 +40,8 @@ pub use drift::{
 };
 pub use history::{
     Fallback, FallbackGate, Observation, Rollback, SafeMode, fallback_at_start, mark_good,
-    mark_observed, observation, rollback, rollback_if_current, rollback_unverified, set_pin,
+    mark_observed, mark_observed_if_current, observation, rollback, rollback_if_current,
+    rollback_unverified, set_pin,
 };
 pub use journal::{JOURNAL, Journal, PackageRun, Phase};
 pub use lisa::{Groups, LisaError};

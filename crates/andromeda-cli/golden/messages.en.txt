@@ -61,10 +61,14 @@
 [Code exec_not_authorized] This execution has no allowing decision: authorize the call first.
 [Code host_managed] On this platform the host app manages the keys: add or remove them there, not in the guest.
 [Code not_found] No such object: check the id.
+[Code generation_unknown] No such generation: it never existed, or was pruned. Nothing was changed.
 [Code already_exists] It already exists.
 [Code revision_conflict] It changed meanwhile (or is no longer pending): fetch it again and retry.
 [Code generation_conflict] The system moved to another generation meanwhile: review the current generation and propose again.
 [Code approval_digest_mismatch] The item changed or was replaced since you looked at it: open it again and confirm what it says now.
+[Code nothing_to_roll_back] Nothing to roll back: that generation is current, or has the same content.
+[Code drift_pending] Files were changed outside the change pipeline and are not adopted yet: andromedad adopts or reverts them first. Try again once the drift scan has run or the start's verification is done; see `andromeda doctor`.
+[Code recovery_pending] Another activation is settling, or an earlier one was interrupted: try again shortly. If it persists, andromedad recovers it when it next starts.
 [Code invalid_task] The task is not valid.
 [Code invalid_change] The change did not pass validation.
 [Code approval_required] This needs an approval first: find it with `andromeda approvals list`, decide it, then retry.
@@ -73,6 +77,7 @@
 [Code posture_violation] The current isolation posture does not allow this: see `andromeda doctor`.
 [Code action_mismatch] What would run differs from what was authorized, so it was not run.
 [Code authorization_stale] The authorization is too old to execute: authorize the call again.
+[Code package_failed] The package step failed, so nothing took effect; the message says which step. See `andromeda doctor`.
 [Code budget_exhausted] The budget is exhausted: see `andromeda usage`.
 [Code limit_exceeded] A count limit was reached (sessions, pending items and the like): finish or close some first.
 [Code sandbox_unavailable] No sandbox backend is available and degrading is not allowed: see `andromeda doctor`.
@@ -589,8 +594,10 @@
 [Doctor::HarnessSandboxed] LISA runs sandboxed
 [Doctor::HarnessUnsandboxed] LISA runs without a sandbox
 [Doctor::HarnessUnknown] LISA's isolation is not reported (not running, or not shown to this principal)
-[Doctor::LisaWebReachable] tools can reach LISA's web server on the loopback, which LISA trusts as its owner: a tool could approve its own requests (give the container CAP_NET_ADMIN)
-[Doctor::LisaWebNotReported] not reported yet: andromedad does not say whether tools can reach LISA's web server on the loopback
+[Doctor::LisaWebReachable] tools can reach LISA's web server on the loopback, which LISA trusts as its owner: a tool could approve its own requests (give the container CAP_NET_ADMIN, or run on a kernel with Landlock ABI 4, Linux 6.7 or later)
+[Doctor::LisaWebNotReported] not reported: andromedad does not say what keeps tools from LISA's web server on the loopback
+[Doctor::LisaWebClosed] LISA's owner port is closed to the tool account (agent): the packet filter (nft) rejects its connections
+[Doctor::LisaWebClosed] LISA's owner port is closed to tools the executor starts: Landlock's connect rule (a process it did not start, such as docker exec -u agent, is not covered)
 [Doctor::DegradedMissing] the posture lists no degradations at all, so this cannot be confirmed
 [Doctor::ChannelWithdrawn] the package channel is withdrawn (integrity unknown): system files may have changed. Check them, then delete /tmp/t-sandbox/withdrawn.json and restart the helper
 [Doctor::ChannelWithdrawn] the package channel is withdrawn (integrity): system files may have changed. Check them, then delete /tmp/t-sandbox/withdrawn.json and restart the helper
@@ -625,6 +632,12 @@
 [Doctor::AuditWritable] the audit log is writable
 [Doctor::AuditUnwritable] the audit log cannot be written: nothing that must be audited can run
 [Doctor::Disk] 41.2 GiB free
+[Doctor::AdoptionNotHeld] skill-text drift is not held from adoption
+[Doctor::AdoptionVerifying] drift adoption is held while the start verifies the generation in force (since 2026-12-14T09:30:00Z)
+[Doctor::AdoptionStuck] drift adoption has been held since 2026-12-14T09:30:00Z, waiting for a start verification that will not come on its own (a drift generation sits on the one awaiting it): stop andromedad, then run sudo andromeda rescue rollback --to <G>, G being the generation of the latest drift.reverted record with held "adoption" (andromeda audit query --kind drift.reverted), or --last-good
+[Doctor::AdoptionStuck] drift adoption has been held since an unknown time, waiting for a start verification that will not come on its own (a drift generation sits on the one awaiting it): stop andromedad, then run sudo andromeda rescue rollback --to <G>, G being the generation of the latest drift.reverted record with held "adoption" (andromeda audit query --kind drift.reverted), or --last-good
+[Doctor::AdoptionFailedInForce] drift adoption is held: a generation whose verification failed is in force (roll it back or approve a fix)
+[Doctor::AdoptionUnknown] drift adoption is held for a reason this CLI does not know: checks_pending
 [Doctor::CliPath] /opt/andromeda/bin/andromeda
 [Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda, not /opt/andromeda/bin/andromeda: check it is the installed version
 [Doctor::CliPathMissing] andromeda is not on PATH
@@ -949,6 +962,7 @@
 [State::NewSigningKey] andromedad makes a new signing key at its next start
 [State::LisaInUse] the target's lisa/ is in use (devices 1 · the Warden store 4 · the Warden rules 1 · memory 12 · settings 1 · andromedad's plugin and system skills 2); it must hold only what `sudo andromeda rescue factory-reset --level lisa` leaves (--yes does not override this)
 [State::UnknownGroup] [accounts] workspace_group names andromeda-ws, which is no group on this host
+[State::CallTtl] the deployment configuration is refused: approvals.call_ttl_seconds must be within 60–3600, not 30 (andromedad refuses it too); nothing was read or changed
 [State::NothingToResume] no import was cut short: nothing to resume
 [State::FinishedEarlier] an earlier import (.import-5e0c) was finished and is now the volume's; this archive was not imported
 [State::ResumeFirst] an import was cut short (/tmp/t/home/.import-5e0c): run `sudo andromeda state import --resume` first, which finishes or rolls it back

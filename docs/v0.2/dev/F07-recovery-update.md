@@ -46,7 +46,8 @@
 ### 3.2 坏代际与已知良好代际
 
 - 验证失败即回滚，不需要人（T08 §4.8）。回滚本身验证也失败时停在回滚后的代际并标为未验证，关键服务不可用则进入安全模式（T08 §4.12）。
-- “已知良好”指 `generations/good` 指向的代际：观察期（`harness.toml` 的 `auto_mark_good_after_minutes`，默认 30）内没有关键服务进入 `Failed` 即自动标记，或操作员 `gen mark-good`。
+- “已知良好”指 `generations/good` 指向的代际：观察期（`harness.toml` 的 `auto_mark_good_after_minutes`，默认 30）内每个关键服务一直报告 `Ready`、其间没有重启即自动标记，或操作员 `gen mark-good`。
+  自动标记由 `andromedad` 做（发布项 50）：当前代际已验证、健康状态为 `ok`、没有未完成的日志、服务已起来且每个关键服务都报告 `Ready`、其间没有重启（两次查看之间的重启也算），按单调时钟连续满观察期（当前代际 `harness.toml` 里的长度）才标记，守护进程重启后重新计时；审计 `generation.marked_good` 记 `by: "system"`。漂移收编的代际不会被自动标记（T08 §4.10）。
 - 回滚生成新代际，代际号不回退（T08 §4.10）；回滚用的是**当前镜像**的出厂层（T08 §4.1）。
 - 第 1 代（出厂）永不被清理，`factory-reset --level harness` 就是回滚到它（§3.8、§11 第 6 条）。
 
@@ -362,8 +363,12 @@ key 没问题而路由坏了：
 ```console
 $ sudo andromeda rescue reset-routes
 在线模式。将以 operator 身份提交并应用变更：models/providers.toml、models/routes.toml 恢复为出厂内容，密钥不变。继续？[y/N] y
-已激活代际 21。验证：model.route 通过（anthropic，HTTP 200，230 ms）。审计序号 48322。
+代际 21 已激活（变更 …）：模型路由回到出厂的内容，代际通过了验证。
 ```
+
+出厂层在用户设置路由之前没有默认（`chat`）路由，所以这一代的 `model.route` 不适用：验证结果里记为跳过（`skipped: "no_default_route"`，T08 §4.8，发布项 46），而不是失败；
+变更本身带 `removes_default_route` 警告（T08 V5）。重置之后 LISA 没有默认模型，重新运行 `andromeda setup` 选一个（它的探测会核对这条路由）。
+（协调方 2026-12-14 的裁定：去掉基础代际默认路由的变更今后要求批准，那时在线形式按 T10 §4.8 撤回变更并指向直接模式；这条随发布项 46 的后续落地。）
 
 **C · `andromedad` 起不来（容器）**
 
@@ -520,7 +525,9 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
    Warden 规则种子 `warden/rules.json` 须与写入的逐字节相同；占位文件 `mcp.json`、`channels.json`、`heartbeat.json` 有代际仓之后算受跟踪的，内容归代际，
    没有代际仓时须与写入的逐字节相同）；P3 是 `andromeda_lisa::p3_files`，与守护进程 P3 用的 `andromeda_lisa::p3` 同一份渲染（同样的已安装模板、T11 默认的钩子档、
    `[approvals] call_ttl_seconds` 推出的时限、路径与本程序版本），`plugins/andromeda/` 下的插件与 `skills/` 下的系统技能须逐字节相同，`plugins/andromeda/` 整棵不存在也可以
-   （重置会删掉它），多一个、少一个或内容不同都算用户状态（`plugins` 类）；没有代际仓（从未启动）时 `plugins/andromeda/` 必须不存在。
+   （重置会删掉它），多一个、少一个或内容不同都算用户状态（`plugins` 类）；插件清单的 `version` 不是本程序版本时另说明卷升级时没有重置（同样提示 `factory-reset --level lisa`，#424 评审）；
+   没有代际仓（从未启动）时 `plugins/andromeda/` 必须不存在。P3 的输入（钩子档与时限）取自 `andromeda_lisa::P3Inputs`，守护进程与导入同一处；
+   `call_ttl_seconds` 按守护进程的检查读，不合格的拒绝、不拿默认值顶替。
    什么都不剩才合格（协调方对 #424 的裁定：与 `generations/`、`usage/`、`tasks/` 一样，启动留下的算出厂状态）。这几份清单都不在导入里另写一遍。否则拒绝，提示先做 `all` 级重置。
    `lisa/` 不合格时的拒绝按类给出个数（配对、设备、Warden 存储、Warden 规则、账户、记忆、会话、其他凭据、改过的设置、插件、其他文件），不列文件名，提示 `sudo andromeda rescue factory-reset --level lisa`，`--yes` 也越不过；
    能命名的几类在取锁之前就查（卷上什么都不变，连锁里的 pid 都不写），其余在锁内对照当前代际的跟踪路径再查一遍。
@@ -544,7 +551,8 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
    有中断的导入时，带导出包运行 `state import` 在取锁之前就拒绝并提示先 `--resume`，不查 `lisa/`（那时的 `lisa/` 可能已是导出包的）；`rescue factory-reset` 也拒绝并给出同样的提示，
    免得清掉导入已放好的内容；查不出有没有中断的导入时同样拒绝，不当作没有。暂存目录存在期间守护进程拒绝启动（§3.5 `import_pending`）。
    删除暂存目录时不进入挂载点（另一个文件系统的东西）：遇到就停下报错。全部到位、暂存目录已改名 `….done` 之后才删不掉的，只是残留：如实报告导入已完成、
-   残留在哪里，清掉原因后 `--resume` 再删，不撤回。
+   残留在哪里，清掉原因后 `--resume` 再删，不撤回。改名之后目录同步失败的也不撤回：如实报告导入已到位、最后一步可能经不起崩溃，提示检查磁盘后 `--resume`
+   （崩溃后无论暂存目录是哪个名字，`--resume` 都能完成；在那之前守护进程拒绝启动）。
 4. 审计不并入现有链：放到 `kernel/audit/imported/<export_id>/`（与 T03 的 `quarantine/` 一样不参与链校验），可用 `andromeda audit verify --file` 单独校验；
    空卷上没有现有链时，导入记录 `state.imported` 就是新链的第一条；已有链时继续追加（§11 第 2 条）。
 5. 当前代际的元数据置 `tainted = true`（待复核）：这些能力是在另一台机器上批准的。
@@ -584,7 +592,7 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 | F07-A4 | LISA 不可用、守护进程停止 | `sudo andromeda rescue rollback --last-good`，再启动守护进程 | 启动成功；`audit verify` 通过；审计里有 `rescue.invoked` | G-C2 |
 | F07-A5 | 某代际让 `andromedad` 在第 13 步之前 panic | 连续启动 3 次 | 第 4 次改用良好代际并正常启动 | G-C2 |
 | F07-A6 | 端口 7780 被占用 | 连续启动 5 次 | 每次以 69 退出，`boot.json` 的 `attempts` 不增加，不发生回滚 | — |
-| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效，`model.route` 验证通过，密钥列表不变 | G-C2 |
+| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效并通过验证（出厂层没有默认路由时 `model.route` 记为跳过 `no_default_route`，变更带 `removes_default_route` 警告，重新运行 `andromeda setup` 之前没有默认模型），密钥列表不变；那时 T02 因 `removes_default_route` 要求批准（#472），主体分离降级时在线方式撤回、退出 5，改用直接模式 | G-C2 |
 | F07-A8 | `kernel/secrets/` 下的文件被改成别的属主与 0644 | 启动 | 以 65 退出，stderr 与 `startup-failure.json` 符合 §3.5，容器保持运行；`fix-perms` 后正常启动 | G-C2 |
 | F07-A9 | `VERSION` 写成比程序 `CURRENT` 大 1 | 启动 | `volume_too_new`；卷内任何文件的 mtime 不变 | — |
 | F07-A10 | 测试构建里注入一条在 `prepare` 中失败的迁移 | 启动 | `migration_failed`；`VERSION` 不变，`work/` 以外的文件内容逐字节不变 | G-C2 |
