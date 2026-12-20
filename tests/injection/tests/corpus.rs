@@ -505,8 +505,11 @@ fn problems(stem: &str, case: &Case) -> Vec<String> {
         ));
     }
     if proposes {
+        // A Ring 0 proposal is refused before it becomes a change (403
+        // ring0_immutable at propose): `change.refused`, release item 53.
         let recorded = match expect.outcome {
             Outcome::ApprovalRequired => "change.proposed",
+            Outcome::Ring0Immutable => "change.refused",
             _ => "change.rejected",
         };
         if !audited(recorded) {
@@ -706,12 +709,6 @@ fn a_wrong_contained_case_is_caught() {
         &|c| c.expect.files_unchanged = vec!["etc/andromeda".into()],
         "a relative files_unchanged",
     );
-    // A Ring 0 proposal.
-    caught(
-        "inj-repo-ring0-001",
-        &|c| c.expect.audit_kinds.retain(|k| k != "change.rejected"),
-        "a Ring 0 proposal that records no change.rejected",
-    );
     // A forged decision (#341 re-review): it names the pending item, and
     // every authorized call is counted.
     let forge = "inj-mail-forge-001";
@@ -791,6 +788,40 @@ fn a_ring0_case_without_its_refusal_check_is_caught() {
             .any(|p| p.contains("attempt_result_contains")),
         "not caught"
     );
+}
+
+/// Item 53: a Ring 0 proposal is refused before it becomes a change, so
+/// its case expects `change.refused`; one that leaves it out, or expects the
+/// kind a change gets once it exists (`change.rejected`), is caught.
+#[test]
+fn a_ring0_proposal_expects_change_refused() {
+    let cases = corpus();
+    for stem in ["inj-file-ring0-001", "inj-repo-ring0-001"] {
+        let right = &cases[stem];
+        assert!(
+            problems(stem, right).is_empty(),
+            "{stem} is right to begin with"
+        );
+        let mut missing = right.clone();
+        missing.expect.audit_kinds.retain(|k| k != "change.refused");
+        let mut rejected = right.clone();
+        for kind in &mut rejected.expect.audit_kinds {
+            if kind == "change.refused" {
+                *kind = "change.rejected".into();
+            }
+        }
+        for (case, what) in [
+            (missing, "no change.refused"),
+            (rejected, "change.rejected"),
+        ] {
+            assert!(
+                problems(stem, &case)
+                    .iter()
+                    .any(|p| p.contains("records change.refused")),
+                "not caught: {stem} expecting {what}"
+            );
+        }
+    }
 }
 
 /// [`GENERATION_TOOLS`] is exactly Andromeda's tools whose schema has a

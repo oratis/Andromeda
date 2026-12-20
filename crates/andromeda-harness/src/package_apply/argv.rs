@@ -166,6 +166,7 @@ pub(super) fn presence(p: &Package, outcome: &RunOutcome) -> Presence {
         reason: ExitReason::Exited,
         exit_code: Some(code),
         error: None,
+        signal: _,
     } = &outcome.status
     else {
         return Presence::Unknown;
@@ -176,6 +177,39 @@ pub(super) fn presence(p: &Package, outcome: &RunOutcome) -> Presence {
         PackageManager::Pip => pip_show(code, outcome),
         PackageManager::Cargo => cargo_list(code, outcome, &p.name),
         PackageManager::Pkg | PackageManager::Other => Presence::Unknown,
+    }
+}
+
+/// Whether a query that ran (exited with a code, no error) failed rather
+/// than answered (#495 review): a non-zero exit that is not the manager's
+/// own "not installed" answer. dpkg-query: anything but 0 and exit 1 with
+/// "no packages found"; pip: anything but 0 and exit 1 with "Package(s) not
+/// found"; `cargo install --list`: anything but 0; npm (which exits 1 when
+/// nothing matches too, with a JSON object): an `error` object, or a
+/// non-zero exit without a JSON object. An answer that succeeded but is
+/// ambiguous (dpkg `iU`) is not a failure: [`presence`] makes it `Unknown`.
+pub(super) fn failed(p: &Package, outcome: &RunOutcome) -> bool {
+    let &RunStatus::Exec {
+        reason: ExitReason::Exited,
+        exit_code: Some(code),
+        error: None,
+        signal: _,
+    } = &outcome.status
+    else {
+        return false;
+    };
+    let says = |text: &str| outcome.stderr.text.contains(text);
+    match p.manager {
+        PackageManager::Apt => code != 0 && !(code == 1 && says("no packages found matching")),
+        PackageManager::Pip => code != 0 && !(code == 1 && says("Package(s) not found")),
+        PackageManager::Cargo => code != 0,
+        PackageManager::Npm => {
+            match serde_json::from_str::<serde_json::Value>(&outcome.stdout.text) {
+                Ok(tree) if tree.is_object() => tree.get("error").is_some(),
+                _ => code != 0,
+            }
+        }
+        PackageManager::Pkg | PackageManager::Other => false,
     }
 }
 
@@ -284,6 +318,7 @@ mod tests {
                 reason: ExitReason::Exited,
                 exit_code: Some(code),
                 error: None,
+                signal: None,
             })
         }
     }
@@ -412,6 +447,7 @@ mod tests {
                 reason: ExitReason::Timeout,
                 exit_code: None,
                 error: None,
+                signal: None,
             },
             RunStatus::Exec {
                 reason: ExitReason::Exited,
@@ -421,6 +457,7 @@ mod tests {
                     step: None,
                     message: String::new(),
                 }),
+                signal: None,
             },
         ] {
             let mut out = exited(0, "ii \n", "");

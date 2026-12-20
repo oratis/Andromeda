@@ -461,6 +461,92 @@ fn the_view_groups_items_by_component_with_their_history() {
     assert_eq!(json["components"][0]["items"][0]["domain"], "andromeda");
 }
 
+/// T11-15 deferred (coordinator, 2026-12-13): third-party MCP servers run
+/// as LISA's own children in v0.2.0, so the view names them for `doctor`.
+/// `mcp.json` and a plugin's `.mcp.json` (either form) give their servers'
+/// names, sorted; nothing else of a server (command, URL) is shown; a
+/// plugin without one, the factory plugin and the Andromeda domain carry
+/// none; one that does not parse says so in the summary.
+#[test]
+fn the_view_names_lisas_mcp_servers() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let lisa = |path: &str, content: &str| put(&store, Domain::Lisa, path, content, 0o644);
+    generation(
+        &store,
+        2,
+        vec![
+            lisa(
+                "mcp.json",
+                r#"{"mcpServers":{"zeta":{"command":"zeta-mcp","args":["--token","s3cret"]},
+                    "alpha":{"type":"http","url":"https://alpha.example/mcp"}}}"#,
+            ),
+            lisa(
+                "plugins/notes/.lisa-plugin/plugin.json",
+                r#"{"name":"notes"}"#,
+            ),
+            lisa(
+                "plugins/notes/.mcp.json",
+                r#"{"mcpServers":{"notes-db":{"command":"db-mcp"}}}"#,
+            ),
+            lisa(
+                "plugins/table/.mcp.json",
+                r#"{"bare":{"command":"bare-mcp"}}"#,
+            ),
+            lisa(
+                "plugins/quiet/.lisa-plugin/plugin.json",
+                r#"{"name":"quiet"}"#,
+            ),
+            lisa("plugins/broken/.mcp.json", "not json"),
+        ],
+    );
+    ensure_active(&store, &layout, now()).unwrap();
+    let view = harness_view(&store, &layout).unwrap();
+    let item = |component: &str, name: &str| {
+        view.components
+            .iter()
+            .find(|c| c.component == component)
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("no {component}/{name} in {view:#?}"))
+            .clone()
+    };
+    let names = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+    assert_eq!(item("tools", "mcp").mcp_servers, names(&["alpha", "zeta"]));
+    assert_eq!(item("hooks", "notes").mcp_servers, names(&["notes-db"]));
+    assert_eq!(item("hooks", "table").mcp_servers, names(&["bare"]));
+    assert_eq!(item("hooks", "quiet").mcp_servers, Some(Vec::new()));
+    assert_eq!(item("hooks", "andromeda").mcp_servers, None);
+    assert_eq!(item("tools", "repo_digest").mcp_servers, None);
+    let broken = item("hooks", "broken");
+    assert_eq!(broken.mcp_servers, None);
+    assert!(
+        broken
+            .summary
+            .starts_with("plugins/broken/.mcp.json: not JSON"),
+        "{}",
+        broken.summary
+    );
+    let json = serde_json::to_string(&view).unwrap();
+    for leaked in ["zeta-mcp", "s3cret", "alpha.example", "db-mcp", "bare-mcp"] {
+        assert!(!json.contains(leaked), "{leaked} in {json}");
+    }
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let tools = &value["components"][0]["items"];
+    let repo = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "repo_digest")
+        .unwrap();
+    assert!(
+        repo.get("mcp_servers").is_none(),
+        "absent, not null: {repo}"
+    );
+}
+
 /// #215 review, blocker: a new image on the same state volume. The view
 /// is rebuilt from the image's factory layer, not kept from the old one.
 #[test]

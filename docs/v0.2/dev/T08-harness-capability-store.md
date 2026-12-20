@@ -371,6 +371,9 @@ $ANDROMEDA_HOME/
 - **`harness_view`**：`GET /v2/harness` 的内容。11 个部件按 §4.11 的顺序给出。
   - **Andromeda 域**：从生效的树里读，工具的 `summary` 取自 `tool.toml` 的 `description`。
   - **LISA 域**：从当前代际的覆盖里读，另把出厂插件列为 Ring 0 的 `plugins/andromeda`。`mcp.json` 归在 tools 部件，`heartbeat.json` 归在 schedules 部件。
+  - **`mcp_servers`**：`mcp.json` 条目与插件条目多这一项，按名字排序列出配置的 MCP 服务器，**只有名字**（不含命令、参数、环境或 URL，它们可能带密钥）；没有 `.mcp.json` 的插件为空列表，其余条目没有这个键（没有这个键因此不等于“没有服务器”）。
+    解析与 V9 用同一个函数（`mcpServers`，插件的 `.mcp.json` 也可以就是这张表）；解析不了时没有 `mcp_servers`，`summary` 写明哪个文件、什么原因。供 `doctor` 的 `mcp_servers` 一项列出第三方服务器（T11-15 推迟，T11 §4.4.4 末尾）；
+    测试 `the_view_names_lisas_mcp_servers`（两种形式、没有 `.mcp.json` 的插件为空列表、出厂插件不带、不解析的说明原因、JSON 里不出现命令与 URL）。
   - **`since_generation`**：沿 `parent` 链回溯，找到该项（文件，或目录及其下全部条目）内容未变的最早代际。祖先代际已被清理（T08-15）时，历史从仍在的最老一代算起。
   - **`source`**：只来自出厂层的项为 `factory`；其余取 `since_generation` 那一代的来源。
 - **接线（Track A，T04）**：
@@ -468,7 +471,7 @@ T08-5/6/12 的拒绝（400、403 `ring0_immutable`、404、409 `generation_confl
 写不进去就答 503 `storage_unavailable`，不答那个拒绝。每个被拒请求恰好一条，受已有的请求速率限制。`data` 是 `proposer`、`session`、`tainted`、`code`（拒绝的码，纯字符串）、`paths_count`、`ring`（`ring0_immutable` 时为 `"ring0"`，否则 `null`）
 与 `paths`（请求里的路径 `<域>:<路径>`，至多 8 条，`paths_count` 是真实条数），不含内容，也不含内容的摘要。
 被拒的那条已知时（路径的环、归类拒绝）排第一：按域与路径一起找（同一路径在两个域里时不会认错），即请求顺序里第一个按自己的域归类得到同一拒绝的操作。
-列出的路径里反斜杠写成两个，控制字符转义（`\n`、`\u{1b}`），会改变人读到的顺序或断行的字符（双向文本的嵌入、覆盖与隔离 U+202A–U+202E、U+2066–U+2069，行与段落分隔符 U+2028、U+2029）写成 `\u{…}`；
+列出的路径里反斜杠写成两个，控制字符转义（`\n`、`\u{1b}`），会隐藏文字、改变人读到的顺序或断行的字符写成 `\u{…}`：与 CLI 的 `output::sanitize` 同一个集合，`andromeda_core::text::is_invisible`（双向文本的嵌入、覆盖、隔离 U+202A–U+202E、U+2066–U+2069 与标记 U+200E、U+200F、U+061C，零宽与不可见的格式字符，行与段落分隔符 U+2028、U+2029，变体选择符，标签字符，韩文填充符）；
 每条至多 256 字符，超过时在转义之间截断（不切开一个转义），以 `…` 结尾。被拒的 `rollback_to` 没有路径，它的目标代际写在记录的顶层 `generation`。
 事件的主体是提出者的；`session` 只在 harness 带的确是它自己的打开会话时填（否则那个会话号是请求方给的，不能让它把记录挂到别人的会话上），`tainted` 取自该会话
 （operator 为 `false`；内核自己的提议为 `true`，与 T02 §4.10 和 `KernelJudge` 一样按带污点处理；没有自己的会话或读不出时为 `null`）。
@@ -706,7 +709,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - `channels: ChannelHosts`：默认 `ChannelUrls`，取通道配置里每个 URL 的主机；没有 URL 的通道拒绝，因为新增通道必须记入 `adds_egress`，而 T02 对没有任何标记的 Ring 2 变更直接放行。T11 给出通道表后替换。
   - `pricing_enabled`：成本预算的警告用。
 - **留给后续**：
-  - `mcp.json` 的 stdio 服务器必须经 `andromeda mcp wrap`（T11-15）；
+  - `mcp.json` 的 stdio 服务器必须经 `andromeda mcp wrap`（T11-15，推迟到 v0.2.x）；
   - `ui/` 的完整校验（T08-16）；
   - V11 改为调用 T08-10 的 `PackagePlan::validate`（两者谁后合入谁接上；版本号、名字与数量现在已由 V11 自己检查）；
   - `tree.rs` 的 `next_entries` 与 T08-8 的同名函数合为一份。
@@ -769,10 +772,16 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **通道关闭时推迟**（V11 的决定，协调方 2026-12-06；T06 §4.4.3）：调用方按能力报告给出通道状态。`closed`（关闭、不可用，或 `auto` 下的个人姿态）时 apt 步骤不运行，记进 `deferred`，npm、pip、cargo 照常执行，变更不失败；新代际的 `[[apt]]` 由 `andromeda-init` 在下次启动时安装，审批详情写明“下次启动时生效”。通道报告可用、执行器却以 `package_manager_unavailable` 或 `posture_violation` 拒绝时同样处理，之后的 apt 步骤也不再尝试。`withdrawn`（完整性失败后被撤回）时第一个 apt 步骤失败（`channel_unavailable`），只有操作员能恢复。执行器对关闭与撤回都回 `package_manager_unavailable`：`ExecRunner` 遇到它时看助手的通道报告（`ExecService::package_channel`），已撤回就改报 `package_channel_withdrawn`，按失败处理而不推迟（#225 re-review NOTE：能力报告之后、运行之前才撤回的情形）。
   推迟的 apt **卸载**不会在下次启动时发生：`andromeda-init --apply-apt` 只安装。这些包留在系统上，也仍在“已归 Andromeda 的 apt 包”里；之后由 init 在启动时卸掉“已归 Andromeda 却没有任何代际声明”的包，或由操作员处理（T04-7 的后续，Track A）。
 - **家目录一致**：执行者报告自己运行的家目录（`ExecRunner` 报 `RunnerConfig.home`），与计划的不同就什么都不执行（`home_mismatch`）。
-- **失败原因**：apt 的 `failed` → `failed`；`refused` → `preflight_refused`（只能留到下次启动）；`integrity` → `integrity`；`integrity_unknown` → `integrity_unknown`；`killed` → `killed`。执行器以 `package_manager_unavailable` 或 `posture_violation` 拒绝 → 通道撤回时为 `channel_unavailable`，否则推迟（见上）；`package_channel_withdrawn`（执行者判定的撤回）→ `channel_unavailable`；其他拒绝 → `rejected`，带原码；流在结束行之前断开 → `lost`。执行的 `output_limit`（只有终端会话会有，包步骤不开终端）→ `failed`；`timeout`、`cpu_limit` → `timeout`；`oom` → `out_of_memory`；`killed`、`stopped`、`posture_changed`、`client_disconnected` → `killed`。成功但带错误（例如 `exec.finished` 没写进去）也算 `failed`。
+- **安装前的查询跑不起来就不装**（发布项 57 第 3 部分，协调方裁定）：查询没有开始（`NotStarted`）、流断了（`Lost`）、返回了 apt 状态（查询不该有），或执行带错误、不是自己退出的（被杀、停止、超时、超内存、启动失败、助手丢失）、退出却没有退出码，都算“没跑起来”（`query_not_run`）。
+  **跑了但出错的也一样**（#495 评审）：退出了、却是非 0 且不是该管理器自己的“没装”回答——dpkg-query 除了“exit 1 + no packages found”之外的非 0（例如 `/var/lib/dpkg` 读不了时 exit 2），pip 除了“exit 1 + Package(s) not found”之外的非 0，`cargo install --list` 的任何非 0，npm 回答里的 `error` 对象（或非 0 退出却没有 JSON 对象；npm 没有匹配时也是 exit 1，但带 `{}`）——也说明不了包在不在（`query_failed`）。
+  这时在第一步之前失败（`query_not_run`），所有步骤列为未执行，什么都不装：`error` 总说明原因——执行器给了错误就用它；没给时合成一个：没自己退出的为 `query_<结束方式>`（退出原因的名字，如 `query_killed`、`query_signaled`、`query_timeout`、`query_oom`；有信号时消息里写出，如 `(signaled, signal SIGKILL)`，同 `why`），流断了为 `query_lost`，没有退出码为 `query_no_exit_code`，跑了但出错为 `query_failed`（消息带退出码与标准错误的第一个非空行，按 `one_line` 转义、截断，同 `why` 显示输出：它会进变更记录与审计日志，#495 复审）。线上格式不变（仍是 `RunFailure.error` 的 `ExitError`）。按“存在”处理会让应用装上一个包，撤销却把它当作原本就有、留在系统上且没有记录（默认容器里每个 `dpkg-query` 都以 `spawn_failed`/125 失败，回滚后 `apt:hello` 还在）。
+  查询到此为止：`found` 列出已查询的包，失败的那个排最后、记为 `unknown`；与家目录不一致时一样不调用 `记录`（什么都没执行，没有要撤销的）。查询成功退出、但回答含糊的（dpkg 的 `iU`、`iF`、`iiR` 这类包状态）仍按“存在”处理，照常应用；“查询自己出错”不是一种包状态，按上面失败。
+  已知通道关闭（调用方传入 `closed`）时**不查询 apt 包**：它们的安装推迟到下次启动、不在这次应用里执行，不会留下需要“安装前”记录的东西，`found` 也不列它们（`new` 与撤销都不要求每个待装的包都有 `found`：没有的既不算新装、也不会被卸）。
+  npm、pip、cargo 的查询，以及通道未知关闭时 apt 的查询，跑不起来仍让应用失败。
+- **失败原因**：apt 的 `failed` → `failed`；`refused` → `preflight_refused`（只能留到下次启动）；`integrity` → `integrity`；`integrity_unknown` → `integrity_unknown`；`killed` → `killed`。执行器以 `package_manager_unavailable` 或 `posture_violation` 拒绝 → 通道撤回时为 `channel_unavailable`，否则推迟（见上）；`package_channel_withdrawn`（执行者判定的撤回）→ `channel_unavailable`；其他拒绝 → `rejected`，带原码；流在结束行之前断开 → `lost`。执行的 `output_limit`（只有终端会话会有，包步骤不开终端）→ `failed`；`timeout`、`cpu_limit` → `timeout`；`oom` → `out_of_memory`；`killed`、`stopped`、`posture_changed`、`client_disconnected` → `killed`。成功但带错误（例如 `exec.finished` 没写进去）也算 `failed`。安装前的查询没跑起来或跑了出错 → `query_not_run`（见上）；家目录不一致 → `home_mismatch`。
 - **撤销**：`undo(报告)` 用报告里的计划，只卸同时满足以下条件的包：
   - 在计划的安装列表里；
-  - 安装前查询为“不存在”（查询失败或读不懂按“存在”处理）；
+  - 安装前查询为“不存在”（回答含糊按“存在”处理；查询没跑起来或跑了出错时应用根本不会开始，见上）；
   - 不在 `PackageDiff.replaced` 里（旧清单已声明、只改了版本）；
   - 它的安装步骤成功了。
 
@@ -783,7 +792,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - cargo：`cargo install --locked --root ${agent_home}/.cargo [--version <版本>] -- <名>`；卸载用 `cargo uninstall --root … -- <名>`；查询用 `cargo install --list --root …`。镜像里没有 cargo，需要先声明 `[[apt]] cargo`，或者由 agent 自己在 `~/.cargo/bin` 装 rustup。
   - apt：不构造命令行，名称交给 root 通道（它把名称放在 `--` 之后）。查询为 `/usr/bin/dpkg-query --show --showformat=${db:Status-Abbrev}\n -- <名>`：`ii` 为已装，`rc`、`un` 与 “no packages found” 为未装，其余为未知。
   - npm、pip、cargo 按工具账户的 `PATH` 查找程序：它们本来就以该账户、在它的沙箱里、带它的环境运行，该账户能改的东西只影响它自己的家目录。dpkg-query 例外，用绝对路径：它的结果决定撤销时是否请 root 通道卸载，不能运行该账户可写目录里的程序（`PATH` 以 `~/.local/bin` 等开头）。
-- **`packages.present`**：`check_present(报告)` 对报告里计划的每个待装的包跑同一个查询，都必须“存在”，推迟到下次启动的 apt 安装除外（#225 re-review：通道关闭时加的 `[[apt]]` 否则会让验证失败、变更被回滚，“下次启动时生效”永远等不到）；查询失败或读不懂算不通过。只看在不在，不比对版本。查询都经执行器、离线（`purpose = query`）。
+- **`packages.present`**：`check_present(报告)` 对报告里计划的每个待装的包跑同一个查询，都必须“存在”，推迟到下次启动的 apt 安装除外（#225 re-review：通道关闭时加的 `[[apt]]` 否则会让验证失败、变更被回滚，“下次启动时生效”永远等不到）；查询失败或读不懂算不通过，失败说明写明原因（发布清单第 57 项）：执行器没启动时的码，或退出原因、退出码、信号与错误（码、步骤与说明），再加 stderr 与 stdout 的结尾（像第 53 项那样转义控制字符与隐藏或重排文字的字符，同一个 `andromeda_core::text::is_invisible`；各限 160 个字符）、哪路输出被截断，以及 `exec.finished` 的记录号。只看在不在，不比对版本。查询都经执行器、离线（`purpose = query`）。
 - **真实执行器**：`ExecRunner::new(&ExecService, RunnerConfig { home, install_limits, quick_limits, apt_wall_seconds, egress })`，实现在本 crate 里（`andromeda-harness` 依赖 `andromeda-executor` 不成环）。apt 走 `ExecService::apt`；命令行走 `ExecService::start(ExecOrigin::Kernel, …)`，档位 `package-install`，工作目录为家目录，环境 `minimal`；安装用 `allowlist` 网络，卸载与查询不出网。
 - **接线（T08-8，#243）**：#243 的 `PackageStep` 在第 4 步调用 `apply_recorded`，把每次记录写进日志，在第 9 步验证失败时调用 `undo`，并保存 `owned_after` 的结果；`packages.present` 由 T08-9 接入验证表，`andromedad` 的端口经包步骤（`ExecPackages`，`PresentProbe`）对新增的包跑 `check_present`（#380 review；没有执行器时仍回答“未接线”）。#243 的 `PackageStep::run` 为此加一个记录回调。适配层（守护进程）只需在两边之间搬运序列化的 `ApplyReport`：#243 的 `undo(change, generation, run)` 把 `run` 读回 `ApplyReport`、核对计划的 `Approval`，再调用 `undo(报告, 执行者)`。
 - **andromedad 里的软件包步骤（[`packages.rs`](../../../crates/andromeda-daemon/src/packages.rs)，测试在 [`tests/packages.rs`](../../../crates/andromeda-daemon/tests/packages.rs)）**：`ExecPackages` 实现 `PackageStep`，生产 `Applier` 用它跑变更与回滚（`settle` 的回滚同一个步骤反向跑）。
@@ -1047,7 +1056,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 - **`preview(store, layout, proposal)`**：以基础代际的生效内容为“旧”。先核对 `proposal.digest` 与按操作重算的摘要一致，展示的就是审批绑定的内容；`mode` 不是八进制时报 `invalid_change`，不回落到 0644；对象内容与摘要不符（被改过）时报错（#222 review）。
 - **文本与二进制**：不含 NUL 且是合法 UTF-8 的才算文本，给统一差异。新建文件的旧端写作 `/dev/null`，删除文件的新端写作 `/dev/null`。权限位像 git 那样写在差异前：变化时 `old mode` / `new mode` 两行，新建文件 `new file mode`，删除文件 `deleted file mode`；没有内容变化的操作也给出头部，仍然看得到。二进制给新内容的大小与摘要；权限位另有 `mode`、`old_mode` 两个字段，二进制只改权限位时也看得出来（#222 review）。
-- **路径**：头部里的路径含控制字符、引号或反斜杠时像 git 那样加引号转义，路径里的换行写不出自己的差异行（伪造 hunk）（#222 review）。
+- **路径**：头部里的路径含控制字符、隐藏或重排文字的字符（`andromeda_core::text::is_invisible`）、引号或反斜杠时像 git 那样加引号转义，前两类写成 UTF-8 字节的八进制（同 git 的 `core.quotePath`），路径里的换行写不出自己的差异行（伪造 hunk，#222 review），双向覆盖或零宽字符也让它读不成另一个路径。
 - **耗时**：每个文件的差异最多搜索 500 毫秒（`DIFF_TIMEOUT`），超时后 `similar` 给出更粗但仍然正确的差异。两个 2 MiB、毫无共同之处的文本否则要算上几个小时，而能读差异的主体都能触发（#222 review）。
 - **截断**：单文件差异超过 64 KiB 时在行边界截断，标注 `truncated: true` 并在末尾写明。
 - **`effects`**：

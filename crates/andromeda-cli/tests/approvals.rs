@@ -1332,3 +1332,103 @@ fn what_approving_confirms_for_the_session_is_never_guessed() {
         text(&output.stdout)
     );
 }
+
+/// T10 §4.6.3 (coordinator, 2026-12-14): `cancel` withdraws a pending item
+/// without deciding it. It takes a unique 8-character prefix even without
+/// a terminal (no digest binds a cancel), shows the item on stderr
+/// (escaped), asks no confirmation code since it grants nothing, and posts
+/// `{}` to `/cancel`, never `/decide`. `--json` is andromedad's answer. An
+/// item no longer pending is refused before anything is sent, and a 409
+/// from andromedad says it was decided meanwhile.
+#[test]
+fn cancel_withdraws_without_a_decision() {
+    let mut cancelled = item();
+    cancelled["state"] = json!("cancelled");
+    cancelled["cancel_cause"] = json!("abandoned");
+    let answer = json!({"approval": cancelled});
+    let daemon =
+        || daemon_with(&item()).answer(&format!("POST /v2/approvals/{ID}/cancel"), 200, &answer);
+    let prefix = &ID[..8];
+    let server = serve(daemon());
+    let output = andromeda(&server.path, &["approvals", "cancel", prefix]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.starts_with(&format!("Cancelled {prefix}: withdrawn without a decision")),
+        "{stdout}"
+    );
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("git push origin main"),
+        "the item is shown: {stderr}"
+    );
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert_eq!(
+        server.daemon.requests(),
+        [
+            "GET /v2/approvals?state=all&limit=200".to_owned(),
+            format!("GET /v2/approvals/{ID}"),
+            format!("POST /v2/approvals/{ID}/cancel"),
+        ]
+    );
+    assert_eq!(
+        server
+            .daemon
+            .bodies(&format!("POST /v2/approvals/{ID}/cancel")),
+        [Some(json!({}))]
+    );
+    assert!(
+        decisions(&server, ID).is_empty(),
+        "a cancel is not a decision"
+    );
+
+    let server = serve(daemon());
+    let output = andromeda(&server.path, &["--json", "approvals", "cancel", ID]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        answer
+    );
+
+    let output = andromeda(
+        &serve(daemon()).path,
+        &["--lang", "zh", "approvals", "cancel", ID],
+    );
+    assert!(
+        text(&output.stdout).starts_with("已撤销"),
+        "{}",
+        text(&output.stdout)
+    );
+
+    // Decided already: refused here, nothing sent.
+    let decided_item = decided(&item(), "deny", None)["approval"].clone();
+    let server = serve(daemon_with(&decided_item));
+    let output = andromeda(&server.path, &["approvals", "cancel", ID]);
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("no longer pending (it is denied)"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(
+        !server
+            .daemon
+            .requests()
+            .iter()
+            .any(|r| r.ends_with("/cancel"))
+    );
+
+    // Decided meanwhile: andromedad's 409.
+    let server = serve(daemon_with(&item()).answer(
+        &format!("POST /v2/approvals/{ID}/cancel"),
+        409,
+        &json!({"error": "revision_conflict", "message": "not pending", "details": {"state": "approved"}}),
+    ));
+    let output = andromeda(&server.path, &["approvals", "cancel", ID]);
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("it is approved"),
+        "{}",
+        text(&output.stderr)
+    );
+}

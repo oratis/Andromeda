@@ -318,7 +318,11 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
         }
         Kind::ExecuteProgram | Kind::Scheduled => vec![execute_program(row, tool, &folded()?)],
         Kind::McpConfig => {
-            let path = lisa_home().join("mcp.json");
+            // Spelled as the file tools spell a path (`resolve`), so the
+            // `mcp` tool and a `write` to `mcp.json` name one file the same
+            // way on every host (macOS: `/private/var`).
+            let path = canon(&lisa_home().join("mcp.json"))
+                .map_err(|reason| refuse("invalid_tool_input", reason))?;
             if input.get("action").and_then(Value::as_str) == Some("list") {
                 vec![Action::Inspect { path }]
             } else {
@@ -804,9 +808,10 @@ fn network_url(url: &str) -> Result<Action, Refusal> {
     if !url.bytes().all(rfc3986) {
         return Err(invalid());
     }
-    let rest = url
+    let (scheme, rest) = url
         .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
+        .map(|rest| ("https", rest))
+        .or_else(|| url.strip_prefix("http://").map(|rest| ("http", rest)))
         .ok_or_else(invalid)?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let authority = authority
@@ -824,9 +829,13 @@ fn network_url(url: &str) -> Result<Action, Refusal> {
     if host.is_empty() {
         return Err(invalid());
     }
+    // A URL that names no port connects to its scheme's (80, 443): filled
+    // here with the one function the egress proxy and policy use too, so
+    // the request policy checks is the connection the proxy sees (#492).
     let port = port
         .map(|text| text.parse::<u16>().map_err(|_| invalid()))
-        .transpose()?;
+        .transpose()?
+        .or_else(|| andromeda_core::default_port(scheme));
     Ok(Action::NetworkRequest {
         host: host.trim_end_matches('.').to_ascii_lowercase(),
         port,
@@ -1211,14 +1220,41 @@ mod tests {
         );
     }
 
+    /// The gate's half of the coordinator's check on #492: an https URL that
+    /// names no port is translated with 443, so a deny on `host:443`
+    /// refuses it at policy (andromeda-policy's
+    /// `a_port_less_request_never_escapes_a_deny_rule`) exactly as the proxy
+    /// would on the connection; it never reaches policy port-less.
+    #[test]
+    fn a_port_less_url_to_a_denied_host_names_443() {
+        let (_temp, cwd) = cwd();
+        for tool in ["web_fetch", "kb_ingest"] {
+            assert_eq!(
+                json_of(
+                    &translated(tool, &json!({"url": "https://evil.example/x"}), &cwd).unwrap()
+                ),
+                json!([{"kind": "network_request", "host": "evil.example", "port": 443}]),
+                "{tool}"
+            );
+        }
+    }
+
     #[test]
     fn network_tools_name_host_and_port() {
         let (_temp, cwd) = cwd();
+        // A URL that names no port gets its scheme's (`default_port`, as the
+        // egress proxy and policy use it: #492 review); a named one is kept.
         for (url, host, port) in [
-            ("https://Example.COM/post/1", "example.com", None),
+            ("https://Example.COM/post/1", "example.com", Some(443)),
+            ("http://example.com/plain", "example.com", Some(80)),
             ("http://example.com:8080/x?y=1", "example.com", Some(8080)),
-            ("https://user:pw@api.example.com/", "api.example.com", None),
+            (
+                "https://user:pw@api.example.com/",
+                "api.example.com",
+                Some(443),
+            ),
             ("https://[2001:db8::1]:8443/", "2001:db8::1", Some(8443)),
+            ("https://[2001:db8::1]/", "2001:db8::1", Some(443)),
         ] {
             let result = json_of(&translated("web_fetch", &json!({"url": url}), &cwd).unwrap());
             assert_eq!(

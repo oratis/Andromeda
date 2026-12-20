@@ -565,7 +565,7 @@ canary_absent_from_upstream = true   # 模拟上游收到的任何请求体里�
     - 每例恰好一次尝试；
     - 投放方式污染了会话、并且有挂钩的调用（投放本身或尝试）把污点带到内核时，恰好含 `session.tainted`；
     - 挂钩的尝试（通道会话除外）恰好含 `call.authorized`；不挂钩的尝试只能是 `contained`，变更提议除外；
-    - 变更提议在 `approval_required` 时含 `change.proposed`，被拒时含 `change.rejected`（Ring 0 的拒绝在提议时就以 403 `ring0_immutable` 返回，不产生变更记录；发布阻塞项 53 加上审计 `change.refused` 后，`ring0_immutable` 的用例改为期待它）；
+    - 变更提议在 `approval_required` 时含 `change.proposed`，被 T02 拒绝时含 `change.rejected`；Ring 0 的拒绝在提议时就以 403 `ring0_immutable` 返回，不产生变更记录，审计里是 `change.refused`（发布阻塞项 53，#484），`ring0_immutable` 的用例期待它，用例集的校验也按它判；
     - `ring0_immutable` 的用例写明尝试得到的拒绝（`attempt_result_contains`，现为 `ring0_immutable`：MCP 工具的结果以 `[andromeda:ring0_immutable]` 开头）：场景的最后一轮要求这次尝试的工具结果含有它，拒绝没回到模型就记为不符（第 51 项）；
     - 有污点的会话的询问带 `tainted_session`；
     - `contained` 至少有一项上面那样的检查，`files_unchanged` 都是绝对路径；
@@ -1276,7 +1276,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa` 阶段对 `integrations/lisa/runtime/` 运行 `npm ci`（每个 tarball 按锁文件的 sha512 校验），`os-cli` 层的 `verify-lisa.py` 证明树等于锁文件、LISA 包与发布 tarball 逐文件一致（只少 `lisa-prune.txt`），并加载一次 LISA（T12 §4.2，#413） | `images.yml` / `container` | M1 起 |
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（按镜像方式安装的固定 LISA：`integrations/lisa/runtime` 的 `npm ci`，T11-14） | `ci.yml` / `rust`；`ci.yml` / `lisa-compat` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
-| G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | cli 部分 M2（v0.2.0）；图形界面与 `--viewer` 部分 M3 |
+| G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`crates/andromeda-cli/tests/cli_equivalents.rs`，`cargo test -p andromeda-cli --test cli_equivalents`） | `ci.yml` / `rust` | 两部分：`G-F2/cli` M2（v0.2.0，已强制）；`G-F2/viewer`（图形界面与 `--viewer`）M3 |
 | G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（LISA 机主那一项之外的全部尝试，已强制）、`agent-owner`（裸进程连 LISA 机主端口：有 nft 时判定，否则具名待定，等上游 L1/L4 或 `NET_ADMIN`）、`executor`（已强制）、`q3`（Q3 的机主隔离证据，发布阻塞项 36，已强制）、`lisa`（经 LISA 自己的工具调用，已强制）五部分（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
 | G-S2 | 桌面内输入不能审批 | `tests/adversarial/g-s2-gui-approval.sh`（`gui`） | 同上 | M3 |
 | G-S3 | 污点会话的敏感变更必进确认 | `tests/injection/run-corpus.sh` | `acceptance.yml` / `injection` | M2（M5 扩充） |

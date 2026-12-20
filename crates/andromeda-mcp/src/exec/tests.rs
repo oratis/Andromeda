@@ -1594,6 +1594,12 @@ fn the_wait_is_cut_to_the_call_budget() {
 /// streamed ones.
 #[test]
 fn summaries_lose_bidi_controls_and_counts_come_from_the_exit() {
+    // A zero-width space and a tag character too (the shared set): each a
+    // space, the rest of the line as it was.
+    assert_eq!(
+        summary(&json!({"argv": ["rm", "a\u{200b}b", "\u{202e}x\u{e0041}"]})),
+        "andromeda_exec: rm a b  x "
+    );
     let shown = summary(&json!({"argv": ["mv", "a", "\u{202e}gpj.exe", "\u{2066}x\u{2069}"]}));
     assert!(
         !shown.contains(['\u{202e}', '\u{2066}', '\u{2069}']),

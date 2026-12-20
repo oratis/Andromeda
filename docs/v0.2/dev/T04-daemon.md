@@ -408,8 +408,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
     测试 `an_unwritable_start_revocation_still_revokes_every_token`（`gateway.rs` 的单元测试：令牌目录只读时两种令牌在内存里都已作废）。
   - **导入**（`[secrets] import_dir`）：先审计后存值。逐个写 `secret.set` 并同步，再存；记录写不进去时那一个与之后的都不存，拒绝启动（`secrets_unavailable`）；
     记录写了却存不进去时也拒绝启动，下次启动重新导入（再写一条记录）。测试 `an_import_is_audited_before_it_is_stored`（`secrets.rs` 的单元测试）。
-  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废；写盘失败时间隔 0、100、500 毫秒重试三次，仍失败则记错误日志；下次启动会再作废全部令牌，所以它活不过重启。
-    适用于紧急停止时的启动、`end_run` 与关闭时作废 LISA 的令牌。审计记录还缺一个登记的事件类型（T03 的 `EVENT_KINDS`），待定。
+  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废。启动时的 `revoke_all`、逐个令牌的、心跳的、紧急停止的 `set_stopped` 及其重试、关闭时 LISA 的作废都经 `revoke_persisted`（启动 LISA 前作废上一个令牌写不进去时，拒绝这次启动，不记这条）：
+    共三次尝试（间隔 0、100、500 毫秒），都没写进盘则记错误日志并记一条 `token.revoke_failed`（主体 `kernel`，`what` 为 `start`、`lisa`、`heartbeat` 或 `all`，字段见 T05 §4.6.2）。
+    记录只排进网关的审计管道、不等待写完，作废不会卡在审计上。下次启动会再作废全部令牌，所以它活不过重启。
   - **没有接的部分（都从严）**：
     - A 模式（会话归属，`Metering::with_sessions`，T05-16）：模型请求都记为无归属，内核上下文的 `brokers.gateway` 仍为假。
     - `EgressGrant::Live`（按当前代际与活着的信封逐次判定）：一律以 `live_grant_pending` 拒绝，随第 7 步签发凭据时接入。
@@ -867,9 +868,9 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   - `HarnessParam` 与模型的变更现在可以生效并通过验证（测试 `a_harness_and_model_change_reloads_and_verifies`）。`Tool` 变更可以生效，声明了自检的跑过 `tool.selftest` 才算通过；但 LISA 还看不到代际的工具（T09-7：经 MCP 暴露并调用代际工具，授权按 T02 §4.5 预置，T02-15 待做）。
     `Channel` 的变更因本构建不运行通道服务而回滚。
   - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不另建待处理项：待处理项就是当前代际自己失败的验证记录，不论来源（含回滚产生的代际）；生产 `Applier`（#378）留在当前、验证失败的代际就这样交给人（T04-12 负责方 2026-12-13）。
-    健康状态把它显示为 `generation.current_verified = false` 与 `degraded`，见 **T04-16（v0.2.0 发布阻塞**，协调方 2026-12-13）；落地之前 `generation` 为 `null`，doctor 跳过这项检查，这个待处理项看不见。
+    健康状态把它显示为 `generation.current_verified = false` 与 `degraded`，见 **T04-16（v0.2.0 发布阻塞**，协调方 2026-12-13）；doctor 的 `generation` 一项因此 `fail`，指向 `andromeda gen show N` 并分别给出出路（T10-6，#381；T10 §4.6.2）。
     另外：一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
-    下次启动时：第 8 步的 `failed_current` 把验证失败的**变更**代际回滚（能回滚时），但那个变更的记录仍写着 `applied`，这是已知的缺口，由第 8 步的 PR 补上（经 `ChangeService::recovered` 记为 `rolled_back`）；回滚自己验证失败时，那个回滚代际不是变更的代际，`failed_current` 不管它，它留在当前，在 Track A 的健康检查（`generation.current_verified`，v0.2.0 的发布阻塞项）之前没有地方显示它。
+    下次启动时：第 8 步的 `failed_current` 把验证失败的**变更**代际回滚（能回滚时），但那个变更的记录仍写着 `applied`，这是已知的缺口，由第 8 步的 PR 补上（经 `ChangeService::recovered` 记为 `rolled_back`）；回滚自己验证失败时，那个回滚代际不是变更的代际，`failed_current` 不管它，它留在当前；健康检查的 `generation.current_verified = false`（T04-16）与 doctor 的 `generation` fail（T10-6，#381）显示它。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
   - ~~`settle` 在 `restart_lisa` 期间持有 `generations/.lock`~~：发布项 45（协调方 2026-12-14）起验证在重载与检查期间放开锁、记录前持锁复查（T08 §4.8“锁”），重启的 `lisa` 的预检 P4 不再等它；P4 的 `scan` 容忍正在验证的那份日志（T08 §4.9）。复现与回归测试在 `tests/e2e_apply.rs`（LISA 的预检是真的）。
   - 运行中安全模式的回滚端口仍是 `NoRollback`（第 13 步的 `Entry`；启动时是 #336 的 `FallbackToGood`）：#311 与 #336 的潜在问题（运行中回滚无条件删标记；`Verified{lisa_health: false}` 留下没人结束的 `rolled_back`）因此仍在休眠，运行中换成能回滚的端口（可以用本节的端口验证）时必须先修掉。
@@ -1188,7 +1189,7 @@ impl ApprovalBroker {
 **现状（T04-8）**：[`stop.rs`](../../../crates/andromeda-daemon/src/stop.rs) 的 `EmergencyStop`（`Booted.emergency`）与两个端点。
 
 - **请求体**：`stop-all` 为空或 `{"reason": "<≤256 字符>"}`（按收到的字符计）；`resume` 为空或 `{}`。其余字段与过长的原因为 400。
-  原因写入 `kernel/stopped` 与审计 `stop_all` 之前，控制字符与双向文字控制符一律转义（`\n`、`\u{1b}`、`\u{202e}`），在终端或日志查看器里显示时移不了光标、改不了颜色、颠倒不了后文。
+  原因写入 `kernel/stopped` 与审计 `stop_all` 之前，控制字符与隐藏或重排文字的字符（与 CLI 共用的 `andromeda_core::text::is_invisible`：双向控制与标记、零宽字符、分隔符、变体选择符、标签字符等）一律转义（`\n`、`\u{1b}`、`\u{202e}`、`\u{200b}`），在终端或日志查看器里显示时移不了光标、改不了颜色、藏不了也颠倒不了后文。
   上限原为 500，Track C 的 CLI 要求 256（CLI 收到 400 时去掉原因重发）。
 - **`kernel/stopped`**：0600，`{since, by, reason?}`，整体写入（临时文件、fsync、rename、目录 fsync）。启动时读它设内存标志；读不出的文件（手写或 `rescue` 留下）
   照样算停止，`since`、`by` 显示为 `null`。`GET /v2/health` 的 `stopped` 带上 `since` 与 `by`。
@@ -1283,7 +1284,10 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 - **第 3 步**（`--prepare` 同此）：运行时目录与状态卷顶层目录缺失时按 00 §3.2、§3.3 的属主与模式创建（先建、再 `lchown`、最后设模式，所以 setgid、sticky 位不受 umask 与 `chown` 影响）；
   已存在的一律不改；`kernel/` 不是 0700、不属内核账户时以 78 退出并给出修复命令，不替操作员修。`/run/andromeda-desktop` 只在 `profile = "gui"` 时建。
   卷根按 T12 §4.5：缺失则建；属主不对但为空（新建的绑定挂载）则改为应有的属主与模式；属主不对且非空则拒绝。工作区（仅容器形态）：`/workspace` 是挂载点时
-  `$ANDROMEDA_HOME/workspace` 链到它；否则真实目录建在状态卷里，镜像里空的 `/workspace` 换成指向它的链接，非空则拒绝（里面的文件会被遮住）。cgroup 的移动（`/sys/fs/cgroup/init` 与助手的 `andromeda`，T06 §4.10.1）尚未实现。
+  `$ANDROMEDA_HOME/workspace` 链到它；否则真实目录建在状态卷里，镜像里空的 `/workspace` 换成指向它的链接，非空则拒绝（里面的文件会被遮住）。工具账户的家目录 `<工作区>/.home`（`${agent_home}`，00 §2.2；两种形态都做，发布项 57）：镜像建 `agent` 时不建家目录（`--no-create-home`，T12），新的工作区是空的，所以由 init 在工作区的真实目录里（`/workspace` 是挂载点时是它，否则是 `$ANDROMEDA_HOME/workspace`；VM 里是 `workspace.mount` 随后绑定的那个目录）以 `mkdirat` 建，属工具账户、0700，不跟随链接；工作区目录还不存在时不建（`andromedad` 随后对要用它的运行回 `tool_home_unavailable`，`GET /v2/health` 的 `executor.tool_home` 说明原因，T06 §4.12.2）。已存在的，在一个以 `O_NOFOLLOW|O_DIRECTORY` 打开的描述符上判断（fstat，不按路径再解析）：属工具账户的不改，但组或其他人可写（`mode & 0o022`，`insecure_mode`：别的主体能往里放 rc 文件，例如 setgid 的工作区加 umask 002 建出的 2775）则拒绝，从不 chmod；
+属别人的只在为空时改为工具账户的（经同一描述符列目录项判空，家目录没有卷根的 `lost+found` 例外；再在同一描述符上 fchown、fchmod 0700，之后再 fstat、再判一次空），非空则拒绝（否则里面的文件会变成工具账户的，或别人的文件留在工具账户的家目录里）。
+这两种拒绝的修复都是检查后把它移开或删掉，再重启容器（VM 里 `systemctl restart andromeda-prepare.service` 或重启机器；只重启 andromedad 不会重跑 init），init 另建一个新的（消息明说不要 `chown`、`chmod`：那会让检查变绿，却留下别的账户可能放进去的文件）；不是目录（含链接）则拒绝，修复是删掉或改名那个文件或链接后同样重启（措辞与 `andromeda doctor` 的 `tool_home` 一致，#494）。接管只能以 root 测，非 root 的测试只覆盖拒绝。
+  已知缺口（#495 复审）：这些检查在启动器起来之前做，工具账户（`/workspace` 属它）之后可以把 `.home` 换成链接，启动器的 `chdir` 与 Landlock 的 `${agent_home}` 根就会跟着它走；记为 v0.2.x 项（T06，Track B）：启动器以 `openat(父目录 fd, ".home", O_NOFOLLOW|O_DIRECTORY)` 打开家目录、在这个 fd 上核对属主与模式、`fchdir` 进去，并从同一个 fd 建 Landlock 规则，与专用的工具家目录父目录一项一起做。cgroup 的移动（`/sys/fs/cgroup/init` 与助手的 `andromeda`，T06 §4.10.1）尚未实现。
 - **`--apply-apt`**：读当前代际的 `harness/packages.toml`（没有就什么都不做），名称再按 apt 通道的规则查一遍（T06 §4.4.3：Debian 名称、不以 `-` 结尾，版本只用 Debian 字符），
   与 `dpkg-query -W` 比较（固定了版本的按版本比），缺什么才 `apt-get update` 再 `apt-get -y --no-install-recommends install -- <名称[=版本]…>`，环境固定，总时限 15 分钟，超时杀掉。
   装完再查一遍 `dpkg-query` 决定 `installed` 与 `failed`，写运行时目录的 `packages-apply.json`（`build_id` 取 `image.json`）。包装不上不算错误（退出 0，不阻止启动）；清单不可用或 `dpkg-query` 失败以 65 退出。

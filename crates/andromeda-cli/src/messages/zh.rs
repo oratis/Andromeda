@@ -103,6 +103,9 @@ fn code(code: Code) -> &'static str {
             "软件包步骤失败，没有生效；消息里写明是哪一步。参见 `andromeda doctor`。"
         }
         Code::SandboxUnavailable => "没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。",
+        Code::ToolHomeUnavailable => {
+            "工具账户的家目录（<workspace>/.home）不可用，执行器的运行都无法开始：`andromeda doctor` 会说明原因与修法。"
+        }
         Code::ApplyUnavailable => "已批准的变更暂时无法生效，变更保持已批准。",
         Code::StorageUnavailable => {
             "状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。"
@@ -454,6 +457,27 @@ fn list_or_none(items: Option<&[String]>) -> String {
     }
 }
 
+/// 出厂更新没有之前的清单时，对计数的说明。
+fn inexact(exact: bool) -> &'static str {
+    if exact {
+        ""
+    } else {
+        "（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）"
+    }
+}
+
+/// 当前已是更新之后的代际时：说的是当时的情形。
+fn later(since: Option<u64>) -> String {
+    since.map_or_else(String::new, |now| {
+        format!("；那是当时的情形：现在的当前代际是 {now}，它们是否仍不同没有核对")
+    })
+}
+
+/// A number, or "未知".
+fn known(value: Option<u64>) -> String {
+    value.map_or_else(|| "未知".to_owned(), |v| v.to_string())
+}
+
 fn or_unknown(value: Option<&str>) -> &str {
     value.unwrap_or("未知")
 }
@@ -644,21 +668,30 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::SetupNeedsApproval {
             change,
             reasons,
-            withdrawn,
+            approval,
+            again,
             stored,
             enabling,
         } => {
-            let state = if *withdrawn {
-                "已撤回它"
+            let earlier = if *again {
+                "之前一次运行提交的同样变更已在等待批准，这次的副本已撤回。"
             } else {
-                "没能撤回，它在等待批准，但批准它什么都不会应用"
+                ""
             };
+            let approve = approval.as_ref().map_or_else(
+                || "批准该变更的审批项（`andromeda approvals list` 可以看到）".to_owned(),
+                |approval| format!("用 `andromeda approvals approve {approval}` 批准它"),
+            );
             let why = enabling.as_ref().map_or_else(String::new, |provider| {
                 format!("启用 {provider} 是 Ring 1 的放宽，只有主体分离为 full 时 T02 才不问就允许。")
             });
-            let kept = if *stored { "key 已保存，路由不变。" } else { "路由不变。" };
+            let kept = if *stored {
+                "key 已保存；变更应用之后路由才改变。"
+            } else {
+                "变更应用之后路由才改变。"
+            };
             format!(
-                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更：{state}。{why}{kept}"
+                "andromedad 要求批准变更 {change}（{reasons}）；变更留着等待批准。{earlier}{why}请{approve}，再用 `andromeda change apply {change}` 应用它。{kept}"
             )
         }
         KeysMsg::SetupRefused {
@@ -695,7 +728,7 @@ fn keys(message: &KeysMsg) -> String {
             };
             let kept = if *stored { "key 已保存。" } else { "" };
             format!(
-                "启用服务商会替换整个 models/providers.toml，而变更 {change} 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。{state}，什么都没有应用。{kept}"
+                "启用服务商会替换整个 models/providers.toml，而变更 {change} 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。{state}，什么都没有应用。{kept}要启用该服务商，请用 `andromeda change propose` 修改 models/providers.toml。"
             )
         }
         KeysMsg::SetupSuperseded { change } => {
@@ -733,7 +766,7 @@ fn keys(message: &KeysMsg) -> String {
             format!("  {index}) {display:<24} {id}{hint}")
         }
         KeysMsg::WizardEnableNeedsApproval { separation } => format!(
-            "主体分离为 {separation} 时，启用服务商需要批准，而 setup 还不能给：启用服务商的变更会被撤回（退出码 5）。"
+            "主体分离为 {separation} 时，启用服务商需要批准：setup 让这个变更留着等待批准，并说明如何批准与应用（退出码 6）。"
         ),
         KeysMsg::WizardKeepsKey { name } => format!("{name} 保持不变。"),
         KeysMsg::WizardKeyNotDeleted { name } => {
@@ -784,12 +817,12 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::WizardDone => "完成。查看用量：andromeda usage。管理 key：andromeda keys list。".to_owned(),
         KeysMsg::WizardEnded { stored } => if stored.is_empty() { "已中止：什么都没有录入，也没有写路由。再运行 andromeda setup 继续。".to_owned() } else { format!("已中止：已录入的 key 保留（{}）；没有写路由。再运行 andromeda setup 选择默认模型。", stored.join("、")) },
         KeysMsg::WizardCannotEnablePriced { provider } => format!(
-            "无法在这里启用 {provider}：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。"
+            "无法在这里启用 {provider}：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。"
         ),
         KeysMsg::WizardViewsDiffer { providers, routes } => format!(
             "andromedad 的服务商（代际 {providers}）与路由（代际 {routes}）来自不同的代际：请再运行 andromeda setup。"
         ),
-        KeysMsg::WizardCannotEnable { provider } => format!("无法在这里启用 {provider}：models/providers.toml 已有别的覆盖，向导不改写它们。"),
+        KeysMsg::WizardCannotEnable { provider } => format!("无法在这里启用 {provider}：models/providers.toml 已有别的覆盖，向导不改写它们。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。"),
         KeysMsg::WizardMenuPrompt => "选择: ".to_owned(),
         KeysMsg::WizardMenu => "1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出".to_owned(),
         KeysMsg::WizardCurrentProvider { id, key, enabled } => format!("  {id:<12} {}{}", if *key { "已录入 key" } else { "没有 key" }, if *enabled { "" } else { " · 未启用" }),
@@ -1039,6 +1072,9 @@ fn approvals(message: &ApprovalsMsg) -> String {
         }
         ApprovalsMsg::Approved { scope, seq } => format!("已批准（{scope}）。{}", seq_text(*seq)),
         ApprovalsMsg::Denied { seq } => format!("已拒绝。{}", seq_text(*seq)),
+        ApprovalsMsg::Withdrawn { id } => format!(
+            "已撤销 {id}：没有做出决定就撤回了它，等待它的一方被拒绝，什么都没有授予（审计为 approval.cancelled）。"
+        ),
         ApprovalsMsg::Replaced => {
             "该事项在显示之后变了（andromedad 记的摘要不同）；请重新查看。".to_owned()
         }
@@ -1598,6 +1634,27 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::ServicesReady { count } => format!("{count} 个服务就绪"),
         DoctorMsg::ServicesNotReady { services } => format!("未就绪：{}", list(services)),
         DoctorMsg::ServicesFailed { services } => format!("关键服务失败：{}", list(services)),
+        DoctorMsg::SafeModeNeedsPerson {
+            service,
+            from,
+            to,
+            why,
+        } => {
+            let number = |n: &Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let held = service.as_deref().unwrap_or("它扣住的服务");
+            format!(
+                "处于安全模式{}：从第 {} 代回到第 {} 代需要人来决定{}。在线：`andromeda gen rollback {to}`；\
+                 停掉 andromedad 时：`sudo andromeda rescue rollback --to {to}`，再 `sudo andromeda rescue clear-safe-mode`，\
+                 然后启动 andromedad；要在当前代际上重试：`andromeda services restart {held}`",
+                service
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!("（因为 {s}）")),
+                number(from),
+                number(to),
+                why.as_deref().map_or_else(String::new, |why| format!("：{why}")),
+                to = number(to),
+            )
+        }
         DoctorMsg::SafeMode { service } => match service {
             Some(service) => format!("处于安全模式（因 {service}）"),
             None => "处于安全模式".to_owned(),
@@ -1630,6 +1687,198 @@ fn doctor(message: &DoctorMsg) -> String {
             }
             line
         }
+        DoctorMsg::McpServersNone => "LISA 没有配置第三方 MCP 服务器".to_owned(),
+        DoctorMsg::McpServersUnreported { plugins } => format!(
+            "andromedad 没有说 {} 是否配置了 MCP 服务器（`mcp_servers` 之前的 andromedad）",
+            plugins.join("、")
+        ),
+        DoctorMsg::McpServersUnsandboxed {
+            servers,
+            unnamed,
+            unreported,
+        } => {
+            let mut line = if servers.is_empty() {
+                String::from("LISA 有第三方 MCP 配置")
+            } else {
+                format!(
+                    "{} 个第三方 MCP 服务器：{}",
+                    servers.len(),
+                    servers.join("、")
+                )
+            };
+            if !unnamed.is_empty() {
+                let _ = write!(
+                    line,
+                    "{}{}（这里列不出服务器名）",
+                    if servers.is_empty() { "，在 " } else { "；另在 " },
+                    unnamed.join("、")
+                );
+            }
+            if !unreported.is_empty() {
+                let _ = write!(line, "；andromedad 没有说 {}", unreported.join("、"));
+            }
+            line.push_str(
+                "。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限、网络与环境（模型网关令牌与 LISA_WEB_TOKEN 在内），直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点",
+            );
+            line
+        }
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+            since,
+            exact,
+        } => {
+            let more = if *unlisted == 0 {
+                String::new()
+            } else {
+                format!(" 等，另有 {unlisted} 个")
+            };
+            format!(
+                "镜像更新到代际 {} 时，{count} 个文件保留了覆盖的内容，没有用较新的出厂版本：{}{more}{}{}；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）",
+                known(*generation),
+                paths.join("、"),
+                inexact(*exact),
+                later(*since)
+            )
+        }
+        DoctorMsg::FactoryCounted {
+            generation,
+            count,
+            since,
+            exact,
+        } => format!(
+            "镜像更新到代际 {} 时，{count} 个文件保留了覆盖的内容，没有用较新的出厂版本{}{}；operator 的 `andromeda doctor` 会列出它们",
+            known(*generation),
+            inexact(*exact),
+            later(*since)
+        ),
+        DoctorMsg::FactoryOverlayDropped {
+            generation,
+            previous,
+            reason,
+        } => {
+            let why = reason.as_ref().map_or_else(String::new, |r| format!("：{r}"));
+            let earlier = previous.map_or_else(|| "更早的代际".to_owned(), |p| format!("代际 {p}"));
+            format!(
+                "镜像更新（代际 {}）丢弃了覆盖，它在新的出厂层上没有通过检查{why}；覆盖的文件现在都是出厂的内容。覆盖仍在{earlier}里：修好失败的原因后可以回滚过去",
+                known(*generation)
+            )
+        }
+        DoctorMsg::FactoryKept { generation } => format!(
+            "最近的出厂层（代际 {}）没有在它改过的文件上保留覆盖",
+            known(*generation)
+        ),
+        DoctorMsg::FactoryNoUpdate => "没有记录到镜像更新".to_owned(),
+        DoctorMsg::FactoryPruned => {
+            "审计日志现存的记录里既没有镜像更新，也没有首次启动：更早的记录已被清理，镜像更新保留了什么无从知道".to_owned()
+        }
+        DoctorMsg::FactoryNotRecent { looked } => {
+            format!("最近 {looked} 次代际激活里没有镜像更新；更早的没有读")
+        }
+        DoctorMsg::FactoryNotRecorded => {
+            "这个 andromedad 不记录镜像更新保留了什么".to_owned()
+        }
+        DoctorMsg::GenerationUnverified { current } => format!(
+            "代际 {current}（或它所基于的某个失败代际）没通过验证：需要人处理。`andromeda gen show {current}` 显示它的来源与没通过的检查项，`andromeda gen list` 标出哪一代没通过验证。变更或回滚产生的代际：`andromeda gen rollback --last-good`，或批准一个修好它的变更。出厂层（镜像）更新失败时回滚没用：在当前代际上批准修正，或按 F07 §4.1 处理（`sudo andromeda rescue factory-reset --level harness` 后重新应用修正，或换回上一个镜像）"
+        ),
+        DoctorMsg::GenerationUnreported { current } => {
+            format!("代际 {current}：andromedad 没有报告它的验证状态（可能是较旧的 andromedad）")
+        }
+        DoctorMsg::DriftUnreverted {
+            since,
+            from,
+            count,
+            recorded,
+            more,
+        } => {
+            let mut shown = match recorded.len() {
+                0 => String::new(),
+                n if n <= 5 => format!("；最近记录到的失败：{}", recorded.join("、")),
+                n => format!("；最近记录到的失败：{} 等 {n} 处", recorded[..5].join("、")),
+            };
+            if *more && !recorded.is_empty() {
+                shown.push_str("（审计里可能还有更多）");
+            }
+            format!(
+                "漂移处理已升级{}：{count} 处受保护的内容没能还原或检查不了{shown}。需要人处理：`andromeda audit query --kind drift.reverted{}` 列出它们（带 `failed` 的记录与原因；记录的是错误码而不是路径时，是一次没能运行的扫描，需要什么见 andromedad 的日志）。手工把它们改回去（内核走不了的目录：`sudo andromeda rescue fix-perms`），下一次漂移扫描就会解除；或者经 `andromeda change propose --from <DIR> --title <TEXT>` 把这次改动作为变更收编，再经批准",
+                since
+                    .as_deref()
+                    .map(|since| format!("（自 {since} 起）"))
+                    .unwrap_or_default(),
+                from.as_deref()
+                    .map(|from| format!(" --since {from}"))
+                    .unwrap_or_default()
+            )
+        }
+        DoctorMsg::DriftEscalated {
+            since,
+            unreverted,
+            truncated,
+        } => {
+            let count = |n: &Option<u64>| n.map_or_else(|| "数目未知的".to_owned(), |n| format!("{n} "));
+            let at = |n: &Option<u64>| n.map_or_else(|| "数目未知的".to_owned(), |n| format!(" {n} "));
+            format!(
+                "漂移处理已升级{}：{}处没能还原或检查不了，上一次扫描在{}处停下。还原失败的路径见 drift.reverted 记录，原因见 andromedad 的日志",
+                since
+                    .as_deref()
+                    .map(|since| format!("（自 {since} 起）"))
+                    .unwrap_or_default(),
+                count(unreverted),
+                at(truncated)
+            )
+        }
+        DoctorMsg::DriftNotVerified => {
+            "andromedad 启动以来还没有完成过一次漂移扫描：它刚启动，或扫描一直失败（查看它的日志）".to_owned()
+        }
+        DoctorMsg::DriftUnreadable => {
+            "andromedad 没有以本 CLI 读得懂的形式报告最近一次漂移扫描的时间".to_owned()
+        }
+        DoctorMsg::DriftPeriodUnknown { at } => {
+            format!("最近一次扫描 {at}，但 andromedad 没有报告扫描周期，判断不了它是否够新")
+        }
+        DoctorMsg::DriftStale {
+            since,
+            interval_seconds,
+        } => format!(
+            "漂移扫描自 {since} 起就没有更新：超过两个扫描周期（{interval_seconds} 秒）没有完成过扫描；查看 andromedad 的日志"
+        ),
+        DoctorMsg::DriftChecked { at } => format!("最近一次扫描 {at}"),
+        DoctorMsg::ToolHomeReady => {
+            "工具账户的家目录就绪：是目录，属 agent，同组与其他账户不可写".to_owned()
+        }
+        DoctorMsg::ToolHomeUnusable { reason } => {
+            let refused = "执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable";
+            let home = "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）";
+            let restart = "重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）";
+            match reason.as_str() {
+                "missing" => format!(
+                    "{home}不存在：{refused}。要创建它，{restart}：工作区挂上之后，andromeda-init 会创建它，属 agent，权限 0700（只重启 andromedad 不会）。不运行 andromeda-init 的部署，以工具账户创建：`sudo -u agent mkdir -m 0700 <workspace>/.home`（不用 root，遇到链接会失败而不会跟过去）"
+                ),
+                "not_a_directory" => format!(
+                    "{home}不是目录（是文件或链接）：{refused}。andromeda-init 会因它拒绝启动：删掉或改名那个路径上的文件或链接，再{restart}，andromeda-init 会创建目录"
+                ),
+                _ => format!(
+                    "andromedad 检查不了{home}（权限或读写错误）：{refused}。只重启解决不了：检查工作区卷的权限与挂载（andromedad 的账户要能搜索工作区；错误见它的日志）"
+                ),
+            }
+        }
+        DoctorMsg::ToolHomeWrongOwner => {
+            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）属别的账户，它可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的（它只接管空的，有文件的会拒绝）。不要 chown：那样会留下被放进去的文件".to_owned()
+        }
+        DoctorMsg::ToolHomeInsecureMode => {
+            "工具账户的家目录（<workspace>/.home，缺省为 /workspace/.home）同组或其他账户可写，它们可能放进工具运行时会读的文件：执行器的每次运行（agent 的命令、`andromeda exec`、软件包步骤）都会被拒绝，返回 503 tool_home_unavailable。先检查它，再把它挪到一边或删掉，然后重启容器（VM 里 `systemctl restart andromeda-prepare.service`，或重启机器）：andromeda-init 会创建一个新的，权限 0700。不要 chmod：那样会留下被放进去的文件".to_owned()
+        }
+        DoctorMsg::ToolHomeUnknown { code } => {
+            format!("andromedad 报告工具账户的家目录为 {code}，本 CLI 不认识")
+        }
+        DoctorMsg::ToolHomeExecutorClosed => {
+            "执行器没有打开：执行器的运行都无法开始，工具账户的家目录也没有检查（原因见 andromedad 的日志）".to_owned()
+        }
+        DoctorMsg::ToolHomeNotReported => {
+            "andromedad 没有报告工具账户的家目录（早于发布清单第 57 项，那时家目录缺失会出错）：请更新它".to_owned()
+        }
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,
@@ -1654,7 +1903,7 @@ fn doctor(message: &DoctorMsg) -> String {
             since.as_deref().unwrap_or("某个不知道的时间")
         ),
         DoctorMsg::AdoptionFailedInForce => {
-            "漂移收编被扣住：验证失败的代际在生效（回滚它，或批准修正）".to_owned()
+            "漂移收编被扣住：验证失败的代际在生效（出路见 generation 一项）".to_owned()
         }
         DoctorMsg::AdoptionUnknown { code } => {
             format!("漂移收编因这个 CLI 不认识的原因被扣住：{code}")
@@ -2325,6 +2574,17 @@ fn session(message: &SessionMsg) -> String {
         }
         SessionMsg::MessageTooLong => "说明最多 200 个字符".to_owned(),
         SessionMsg::NoSession => "无法读取 andromedad 的应答：其中没有 `session` 对象".to_owned(),
+        SessionMsg::ListHeader => "会话\t来源\t模式\t污点\t父会话\t代际\t创建于\t过期于".to_owned(),
+        SessionMsg::NoneOpen => "没有打开的会话。".to_owned(),
+        SessionMsg::NoSessionList => {
+            "无法读取 andromedad 的应答：其中没有 `sessions` 列表".to_owned()
+        }
+        SessionMsg::TaintCell { tainted } => match tainted {
+            Some(true) => "有污点",
+            Some(false) => "无",
+            None => "?",
+        }
+        .to_owned(),
     }
 }
 
@@ -2530,6 +2790,53 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::AuditBroken { error } => {
             format!("审计哈希链校验不通过：{error}。什么都没有改动。")
         }
+        RescueMsg::SessionsChecked {
+            sessions,
+            records,
+            broken,
+        } => {
+            if *broken == 0 {
+                format!("会话日志：校验了 {sessions} 个会话、{records} 条记录，完好。")
+            } else {
+                format!("会话日志：校验了 {sessions} 个会话、{records} 条记录；{broken} 个日志损坏：")
+            }
+        }
+        RescueMsg::SessionBroken { session, code } => format!(
+            "  会话 {session}：{}（{}）",
+            super::broken_log_code(*code),
+            session_code_zh(*code)
+        ),
+        RescueMsg::SessionsTorn { sessions } => format!(
+            "{} 个日志以不完整的记录结尾（正在写入，或启动恢复会截掉的残尾；不算损坏，也不校验）：{}",
+            sessions.len(),
+            sessions.join("、")
+        ),
+        RescueMsg::SidecarsMissing { count } => format!(
+            "缺少 {count} 个调用索引文件（仅供参考）：打开的会话在下次启动或查找回退到整条扫描时重写；已关闭的会话不会重写。调用索引出现之前就关闭的会话从来没有这些文件，不计在内。"
+        ),
+        RescueMsg::IndexMismatch {
+            session,
+            block,
+            expected,
+            found,
+        } => {
+            let found = found.map_or_else(
+                || "文件不是整数个 ID 或读不了".to_owned(),
+                |f| format!("实有 {f} 个"),
+            );
+            format!(
+                "会话 {session} 第 {block} 块的调用索引与日志不符（应有 {expected} 个 ID，{found}）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。"
+            )
+        }
+        RescueMsg::SessionsKeyUnreadable { error } => format!(
+            "读不了内核的验证密钥（kernel/keys/signing.key）：{error}。没有校验任何会话日志。"
+        ),
+        RescueMsg::SessionsUnreadable { error } => {
+            format!("列不出会话日志：{error}。没有校验任何会话日志。")
+        }
+        RescueMsg::SessionsNotIntact { broken, sessions } => {
+            format!("{sessions} 个会话日志中有 {broken} 个校验不通过。什么都没有改动。")
+        }
         RescueMsg::NothingToClear {
             target: RescueTarget::Stop,
         } => "没有需要清除的紧急停止。".to_owned(),
@@ -2634,15 +2941,20 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RoutesOnlineNeedsApproval {
             change,
             reasons,
-            withdrawn,
+            approval,
+            again,
         } => {
-            let state = if *withdrawn {
-                "已撤回它"
+            let earlier = if *again {
+                "之前一次运行提交的同样变更已在等待批准，这次的副本已撤回。"
             } else {
-                "没能撤回，它在等待批准，但批准它什么都不会应用"
+                ""
             };
+            let approve = approval.as_ref().map_or_else(
+                || "批准该变更的审批项（`andromeda approvals list` 可以看到）".to_owned(),
+                |approval| format!("用 `andromeda approvals approve {approval}` 批准它"),
+            );
             format!(
-                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更（它无法核对变更的摘要）：{state}。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
+                "andromedad 要求批准变更 {change}（{reasons}）；变更留着等待批准，什么都还没有应用。{earlier}请{approve}，再用 `andromeda change apply {change}` 应用它。或者停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
             )
         }
         RescueMsg::RoutesOnlineUnclear {
@@ -3307,5 +3619,20 @@ fn console_act(message: &ConsoleMsg) -> String {
             format!(" 其他用户仍能向这个终端写入（mesg n 失败：{error}）")
         }
         _ => String::new(),
+    }
+}
+
+pub(super) fn session_code_zh(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "有记录的 prev 不是前一条的哈希",
+        C::SeqGap => "记录缺失、重复或乱序",
+        C::InvalidRecord => "有一行接在链上却不是会话记录",
+        C::UnreadableLine => "有一行不是 JSON，且后面还有记录",
+        C::FoldError => "这些记录拼不成一个会话",
+        C::MissingLog => "有检查点却没有日志",
+        C::SetAside => "之前已作为损坏放到一边（保留为 events.corrupt.jsonl）",
+        C::Unreadable => "日志读不了",
+        C::SignatureInvalid => "有信封或授权不带本内核的签名",
     }
 }
