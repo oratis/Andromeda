@@ -2478,8 +2478,8 @@ impl Booted {
         }
     }
 
-    fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
-        let health_state = HealthState {
+    fn health_state(&self) -> HealthState {
+        HealthState {
             started_at: self.started_at,
             context: Arc::clone(&self.context),
             stop: Arc::clone(&self.emergency),
@@ -2495,7 +2495,11 @@ impl Booted {
                 }
                 VolumeStatus::Migrated { to, .. } => *to,
             },
-        };
+        }
+    }
+
+    fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
+        let health_state = self.health_state();
         let tasks = crate::task_routes(Arc::new(self.tasks.clone()));
         let secrets = crate::secrets::SecretsState {
             store: Arc::clone(&self.secrets),

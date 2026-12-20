@@ -352,23 +352,34 @@ async fn a_probe_answers_as_t05_says() {
     assert_eq!(by_harness["ok"], true, "{by_harness}");
     assert_eq!(by_harness["models_sample"], Value::Null, "{by_harness}");
     // A `models` probe's list serves every model of the provider for five
-    // seconds (T05 §4.11.3): a model not on it is not listed, and the
-    // provider is not asked again. (A `models` probe carries no model, so
-    // route admission has nothing to refuse for the harness.)
+    // seconds (T05 §4.11.3) for callers that skip route admission: a model
+    // not on it is not listed, and the provider is not asked again.
     let asked = mock.requests().len();
     let unlisted = r#"{"provider":"openai","model":"gpt-unlisted"}"#;
-    let (status, absent) = probe(&control, harness, unlisted).await;
+    let (status, absent) = probe(&control, operator, unlisted).await;
     assert_eq!(status, 200, "{absent}");
     assert_eq!(
-        (
-            &absent["ok"],
-            &absent["model_listed"],
-            &absent["models_sample"]
-        ),
-        (&Value::from(true), &Value::from(false), &Value::Null),
+        (&absent["ok"], &absent["model_listed"]),
+        (&Value::from(true), &Value::from(false)),
         "{absent}"
     );
+    assert!(absent["models_sample"].is_array(), "{absent}");
     assert_eq!(mock.requests().len(), asked, "the cached list answered");
+    // The harness's list probe is route-admitted by its model (T05
+    // §4.11.3, 4c8e873a): an unrouted model is refused before anything is
+    // sent, with no `model_listed` to give away.
+    let (status, refused) = probe(&control, harness, unlisted).await;
+    assert_eq!(status, 200, "{refused}");
+    assert_eq!(
+        (
+            &refused["ok"],
+            &refused["http_status"],
+            &refused["model_listed"]
+        ),
+        (&Value::from(false), &Value::from(403), &Value::Null),
+        "{refused}"
+    );
+    assert_eq!(mock.requests().len(), asked, "nothing was sent");
     let (_, providers) = call(&control, operator, "GET", "/v2/models/providers", "").await;
     let last = &provider(&providers, "openai")["last_probe"];
     assert_eq!(
