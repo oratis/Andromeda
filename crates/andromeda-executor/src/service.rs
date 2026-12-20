@@ -1009,6 +1009,17 @@ impl ExecService {
                 "network exceeds profile {profile_name}"
             )));
         }
+        // Q3 (the user's decision, 2026-12-13, release item 36): `full`
+        // keeps every port, and Landlock can only allow listed ones, so
+        // only the packet filter keeps LISA's owner port closed to the run.
+        // Refused rather than run with it reachable (T06 §4.9.2).
+        if network == NetworkNeed::Full && !caps.egress_filter.in_effect() {
+            return Err(ExecError::PostureViolation(
+                "network full needs the egress packet filter (NET_ADMIN): without it \
+                 LISA's owner port would be open to the run"
+                    .into(),
+            ));
+        }
 
         // Concurrency (§4.12.2 step 4): checked and reserved under one
         // lock, so requests arriving together cannot both take the last slot.
@@ -1574,7 +1585,9 @@ fn network_enforcement(
     match need {
         _ if pf => NetworkEnforcement::Kernel,
         NetworkNeed::None if inet == Some(InetRule::DenyAll) => NetworkEnforcement::Kernel,
-        NetworkNeed::GatewayOnly if landlock_net => NetworkEnforcement::Partial,
+        NetworkNeed::GatewayOnly | NetworkNeed::Allowlist if landlock_net => {
+            NetworkEnforcement::Partial
+        }
         NetworkNeed::GatewayOnly | NetworkNeed::Allowlist => NetworkEnforcement::Cooperative,
         NetworkNeed::None | NetworkNeed::Full => NetworkEnforcement::None,
     }
@@ -2453,6 +2466,16 @@ mod tests {
                 &verified
             ),
             E::Partial
+        );
+        // Q3: `allowlist` under Landlock's port rule is kernel-enforced in
+        // part (TCP to 7780 only); without the rule it stays cooperative.
+        assert_eq!(
+            network_enforcement(N::Allowlist, &applied(Some(InetRule::Allow), true), &none),
+            E::Partial
+        );
+        assert_eq!(
+            network_enforcement(N::Allowlist, &applied(Some(InetRule::Allow), false), &none),
+            E::Cooperative
         );
         let mut partial = applied(Some(InetRule::DenyDgramRaw), true);
         partial.landlock.status = LandlockStatus::PartiallyEnforced;
