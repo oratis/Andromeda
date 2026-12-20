@@ -115,6 +115,12 @@ impl Fixture {
         // (`me + 2`): the health body reports `wrong_owner`, and a run that
         // reaches the check is refused for it.
         fs::create_dir_all(dir.path().join("workspace/.home")).unwrap();
+        // 0700 whatever the umask: a home its group could write is refused.
+        fs::set_permissions(
+            dir.path().join("workspace/.home"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         let config = dir.path().join("andromedad.toml");
         let root = dir.path().display();
         fs::write(

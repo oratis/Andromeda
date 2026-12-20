@@ -485,6 +485,12 @@ async fn world(present: &[&str]) -> World {
     // production now always has; the missing-home case is
     // a_missing_tool_home_fails_the_apply_before_any_step.
     std::fs::create_dir_all(root.join("ws/.home")).unwrap();
+    // 0700 whatever the umask: a home its group could write is refused.
+    std::fs::set_permissions(
+        root.join("ws/.home"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     std::fs::create_dir_all(root.join("home/kernel/exec")).unwrap();
     let root = std::fs::canonicalize(root).unwrap();
     let paths = Paths::resolve(

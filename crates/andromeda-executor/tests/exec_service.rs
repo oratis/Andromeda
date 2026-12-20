@@ -586,6 +586,12 @@ async fn world_custom(
     std::fs::create_dir_all(root.join("homes")).unwrap();
     // The tool account's home: andromeda-init makes it (release item 57).
     std::fs::create_dir_all(root.join("ws/.home")).unwrap();
+    // 0700 whatever the umask: a home its group could write is refused.
+    std::fs::set_permissions(
+        root.join("ws/.home"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let mut config = config;
     edit(&mut config);
     let service = ExecService::open(
@@ -4106,6 +4112,7 @@ async fn a_run_needs_the_tool_accounts_home() {
     assert!(w.backend.spawned.lock().unwrap().is_empty());
     std::fs::remove_file(&home).unwrap();
     std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     start().await.unwrap();
 }
 
