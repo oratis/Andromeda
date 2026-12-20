@@ -87,8 +87,15 @@ Four differences go the other way. The first three are on purpose:
   (`["files", "/work", "read"]` for a `files` resource). Eleven types do:
   `Action`, `CapabilitySignature`, `ChangeClassification`, `EnvPolicy`,
   `ExecLimits`, `Grant`, `GrantSource`, `HostPattern`, `Resource`,
-  `SandboxFeature` and `SessionOrigin`, wherever they are nested. The values
+  `SandboxFeature` and `SessionOrigin`, decoded on their own or nested. Three
+  nested fields read through `encoding::object` and refuse an array there:
+  `Action::Execute.limits` and `ExecConstraints.limits` (`ExecLimits`), and
+  `Envelope.signature` (`CapabilitySignature`). The values
   pass the same checks either way, and digests are taken over what Rust
   writes back (an object), so the array form decides nothing differently. It
   is a known leniency, not a contract: a client must send objects. The test
-  pins the list.
+  pins the list (`ARRAY_FORMS`, which probes top-level types only); the three
+  nested exceptions are pinned in `tests/v2_sessions.rs` by
+  `request_and_decision_require_named_json_objects` (`Action::Execute.limits`,
+  `Envelope.signature`) and `exec_constraints_limits_refuse_the_array_form`
+  (`ExecConstraints.limits`).

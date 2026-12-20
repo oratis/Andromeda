@@ -53,7 +53,8 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
 
 这样做的后果要写清楚：
 
-- 镜像升级带来新的出厂层时，启动时自动生成一个来源为 `factory_update` 的新代际并走验证；覆盖与新出厂层同路径时覆盖优先，并在该代际的元数据里列出冲突项。
+- 镜像升级带来新的出厂层时，启动时自动生成一个来源为 `factory_update` 的新代际并走验证；覆盖与新出厂层同路径时覆盖优先，并在该代际的元数据里列出冲突项，
+  启动的 `generation.activated` 审计与激活结果（`Booted.activated`）也带上它们（发布项 30，见下面 T08-14 的“冲突项”），所以模型路由之类被固定的文件在升级后仍是旧内容时有人看得到。
 - 回滚到旧代际时使用的是**当前镜像**的出厂层，旧镜像的出厂内容拿不回来。
 
 **实现（T08-14）**：在 [`view/materialize.rs`](../../../crates/andromeda-harness/src/view/materialize.rs) 的 `ensure_active`，测试在 [`tests/view.rs`](../../../crates/andromeda-harness/tests/view.rs)。
@@ -62,7 +63,19 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
 - **判断换了出厂层**：当前代际的 `factory_digest` 与新摘要不同。
 - **新代际**：写第 N+1 代，来源 `factory_update`，覆盖原样照抄，`factory_digest` 为新摘要，待复核标记 `tainted` 也从父代际照抄（§4.9）。
   - **冲突项**：覆盖条目与新旧两份列表里有变化的路径相交，记作 `<域>:<路径>`。相交包括同一路径、变化发生在条目之下（对整个目录的 `whiteout` 或 `put`），以及条目在一个变成了文件的路径之下。覆盖优先；`whiteout` 保持删除（§9 第 2 条）。
-  - **没有可用的旧列表**（列表出现之前的存储，或列表已损坏）：凡新出厂层里有的路径都算变化。这份列表只用来生成参考性的冲突项，损坏不会让启动失败。
+    **它们不再只在元数据里**（发布项 30，ADR 0007）：守护进程启动时（T04 第 8 步）把这次出厂层升级写进 `generation.activated` 的 `data`：
+    `overlay`（出厂层升级为 `"kept"` 或 `"dropped"`，首次启动没有覆盖，为 `null`），以及冲突项三项：`conflicts`（数）、`conflict_paths`（排序后的前 32 条 `<域>:<路径>`）、`conflicts_unlisted`（其余的条数），
+    另有 `conflicts_exact`：平常为 `true`；旧出厂层的列表读不了时（见下）凡新出厂层里有的覆盖路径都计入，冲突项只是上限，为 `false`，`summary` 也写成“可能在至多 K 个文件里保留自己的内容（旧的出厂列表读不了）”（ADR 0007，#410 评审）。
+    冲突项三项**只指**“覆盖在出厂层改过的文件上保留了自己的内容”的条目：没有冲突、首次启动、以及覆盖被丢弃（什么都没保留）时都是 `0`、`[]`、`0`；丢弃的情形由 `overlay: "dropped"` 与只给 operator 的 `overlay_dropped`（原因）说明（Track C，#410）。
+    `summary` 写出保留的文件数，丢弃时写明覆盖被丢弃；启动日志另记一条警告。激活结果 `andromeda_daemon::boot::Activation`（`Booted.activated`）带全部冲突项（丢弃时为空）与 `conflicts_exact`。
+    viewer 看到 `source`、`overlay`、两个数 `conflicts`、`conflicts_unlisted`、`conflicts_exact` 与补写记录的 `rederived`（T03 §4.4.4、F06 §3.7）；`conflict_paths`（路径）与 `overlay_dropped`（原因，可能带路径）不给 viewer。
+    **启动在两者之间结束时**（`ensure_active` 已让升级成为当前代际，记录还没写，或追加被拒）：之后的启动摘要不变、不再写；所以第 8 步在当前代际是 `factory_update` 时查审计里有没有它的 `generation.activated`
+    （一次从最新往回、按种类与代际的查询，记录在日志哪里都找得到，时钟之后被调回也不影响），没有就按该代际的元数据补写一条（同样的字段与 `summary`，另加 `rederived: true`；`andromeda_harness::view::factory_update_of`）。
+    “没有”只在这次查询读完了整个日志（在 `[audit] query_scan_max_records` 之内）、且日志最旧的一条不晚于 `created_at`（日志还够得着那次升级）时才算；保留期或隔离把日志裁到升级之后、查询到了上限或读失败，都是“说不清”，记一条警告，不补写，所以至多补一次（#410 复审 N1）；
+    读失败也不让启动失败、不另设启动失败代码：不补写永远不会写出重复的记录，也不改 F07 §3.5 的代码表。
+    当前代际是出厂层升级期间，每次启动的代价是这次有上限的查询加从最旧一端读一条。补写时 `conflicts_exact` 只在确知时为 `true`：覆盖被丢弃的为 `true`（没有冲突项）；否则两份出厂列表此刻都要读得出，且由它们与父代际的覆盖重算的冲突项要与元数据里存的相同，任一读不出或存的是上限（升级时旧列表读不了，哪怕只是一时）都为 `false`（ADR 0007，Track B），只补一次（#410 评审，同 #219 的做法）。
+    数据的形状锁在 andromedad 的 [`tests/golden/generation_activated.json`](../../../crates/andromeda-daemon/tests/golden/generation_activated.json)（首次启动、保留、丢弃、上限四种）。
+  - **没有可用的旧列表**（列表出现之前的存储，或列表已损坏）：凡新出厂层里有的路径都算变化，冲突项只是上限（记录里 `conflicts_exact: false`）。这份列表只用来生成参考性的冲突项，损坏不会让启动失败。
 - **检查**：物化后检查一遍，缺省只检查本模块定义的清单能否解析（`harness.toml`、`packages.toml`、各 `tool.toml`，V5）；调用方可以换一个检查。
   - **通过**：激活。
   - **不通过**（§4.12），或者覆盖根本无法带过来：覆盖的对象损坏（第 N+1 代写不进去），或在新出厂层上物化失败。这时再写一代，只有新出厂层、覆盖为空，冲突项列出被丢弃的全部覆盖，标题写明原因，然后激活。覆盖仍在之前的代际里，修好后可以回滚过去。启动照常继续，不会每次启动都失败、各留下一个代际。
@@ -190,22 +203,27 @@ timeout_seconds = 10
 `requires.secrets` 里的名称符合 `SecretName`（密钥不存在只给警告，不拒绝）；`${workspace}` 是唯一允许的变量。
 
 工具被调用时，信任内核按 `limits` 生成约束；授权在会话信封里预置：每个暴露的命令工具一条只覆盖其入口程序的 `Exec` 授权（T02 §4.5“代际工具的授权”）。
-`requires.files`、`requires.network` 与 `requires.secrets` 在 v0.2.0 不变成会话级授权（T01 的授权不按程序限定），工具只能用会话本来就有的；按程序限定留给 v0.3。工具自己在运行时拿不到清单之外的东西。
+`requires.files` 与 `requires.network` 在 v0.2.0 不变成会话级授权（T01 的授权不按程序限定），工具只能用会话本来就有的；按程序限定留给 v0.3。工具自己在运行时拿不到清单之外的东西。
+要密钥的工具在 v0.2.0 不提供，见 T02 §4.5。
 **输入**（协调方 2026-12-13）：LISA 调用 `expose_to_harness` 的命令工具时，参数对象的规范 JSON 作为**最后一个参数**传入，排在 `entry.argv[1..]` 之后，**从不经 stdin**（v0.2 的执行接口不转发 stdin，T09 §4.6 现状）。
 输入因此是被授权动作的一部分：判定、`action_mismatch` 的比对与审批都覆盖它。工作目录是工作区，环境是最小环境。以上例：`repo-digest --json '{"path":"/workspace/app"}'`。`selftest.argv` 原样运行，不带输入。
 - **至多 64 KiB**，gate 与 `andromeda mcp serve` 都在发出之前拒绝更大的输入（报错，不截断）：Linux 单个参数至多 128 KiB（`MAX_ARG_STRLEN`），动作的全部参数合计也至多 128 KiB，64 KiB 给 `entry.argv` 留出余地。
 - **不要指望输入里有秘密**：参数对同一账户的其他进程可见（`/proc/<pid>/cmdline`），密钥不该经输入传递。
-- **v0.2.0 不提供需要密钥的工具**（`requires.secrets` 非空）：`mcp serve` 不列出，gate 拒绝调用（#392 评审：出厂的 `programs = "any"` 本会覆盖它，运行时却拿不到密钥）。
+- **运行环境**：工具运行时的 HOME 是空的、只读的（每次运行新建，运行结束即删，T06 §4.12.11）：临时文件写在 `$TMPDIR` 下。`$TMPDIR` 与账户里的其他代码共享，所以工具不得从那里加载代码或配置。`XDG_CACHE_HOME`、`XDG_CONFIG_HOME` 不设。
+  另设 `PYTHONNOUSERSITE=1`，不传 `PYTHONPATH`、`NODE_PATH`、`NODE_OPTIONS`、`PERL5LIB`、`RUBYLIB`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`BASH_ENV`、`ENV`（[`TOOL_RUN_UNSET`](../../../crates/andromeda-executor/src/service.rs)）。
+  工具的自检在同样的环境里运行，需要可写 HOME 的工具在工具变更时就自检失败。可写的每次运行 HOME 随 T06-18。
 - **名字**：至多 48 个字符（调用名 `mcp__andromeda__<name>` 是至多 64 个字符的 `ItemName`）；Warden 必须把名字读作普通的 `write`，含 `withdraw`、`delete`、`send` 这类词的名字 LISA 不会让它不经询问运行，`mcp serve` 不列出。
 
 **按程序路径查工具**（T06 的出网快照用，T06 §4.9.3；协调方并入 Track B 的出网接线，2026-12-13）：
 `tool_by_program(store, layout, generation, program: &Path) -> Result<Option<ToolExecFacts>, ApplyError>`。
-- `program` 是该代际里某个 `expose_to_harness = true`、`entry.type = "command"` 工具入口的绝对路径时，返回 `ToolExecFacts { name, program, network, profile, limits, requires_secrets }`：
+- `program` 是该代际里某个 `expose_to_harness = true`、`entry.type = "command"` 工具入口的绝对路径时，返回 `ToolExecFacts { name, program, sealed_program, argv, network, profile, limits, requires_secrets }`：
   `program` 是入口的绝对路径，`network` 是 `requires.network` 排序去重后的主机（`HostPattern`，照清单写的，不按姿态或 Ring 0 收窄，由调用方做），
-  `profile` 与 `limits` 照清单，`requires_secrets` 表示 `requires.secrets` 非空；否则返回 `None`。只读这一个工具的 `tool.toml`，不缓存。
+  `sealed_program` 是该代际自己的封存视图里的同一文件（`harness.d/<视图>/tools/<名字>/<argv[0]>`）：按这些事实执行的一方执行它，不经此刻可能已指向别的代际的 `harness` 链接；
+  `argv` 是清单的 `entry.argv` 原样；`profile` 与 `limits` 照清单，`requires_secrets` 表示 `requires.secrets` 非空；否则返回 `None`。
+  只读这一个工具的 `tool.toml`，从该代际的封存视图读（事实与要执行的文件出自一处，不受此后替换的出厂层影响），不缓存；该代际没有保留视图时返回错误（失败关闭，#386 评审）。
 - 只按这一代的清单判断，不信调用里的任何字段。`program` 先按字面规范化（含 `..` 或不是绝对路径即 `None`，不跟随符号链接），再与 `$ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>` 逐字节比较。
 - T06 给代际工具的 `allowlist` 执行建代理快照时用它：`network` 的主机再受姿态与 Ring 0 约束，不从调用里取；返回 `None`（不是代际工具）时照旧用信封的 `Network` 授权。
-- 实现随 T02-15（守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理（不发出网凭据）。
+- 实现随 T02-15（已做，#382、#386；守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理：拒绝这次执行（`tool_unreadable`，既不执行链接路径，也不发凭据）。
 
 #### `packages.toml`
 
@@ -255,6 +273,8 @@ global = true
   `PackagesToml::diff(old, new)` 按身份比较：新增或改了版本的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行；`replaced` 另列改了版本的条目在旧清单里的样子，回滚时不卸它们（§4.8 实现说明）。npm 包在全局与本地之间移动 = 删一个、装一个，只改 pip 名字的写法不产生任何动作。
   这些规则只挡住已知会被包管理器另作解释的写法；T08-10 仍须按包管理器自己构造 argv（名字与版本分开传，加 `--` 等），不能把字符串原样拼进命令。
 - **留给 T08-6**（已在 T08-6 完成，见 §4.7）：档位名是否属于 harness 可用的档位（接缝 `tool_profiles`）；argv 的大小上限（core 的 `MAX_ARGV_BYTES`）；清单数量的上限（`packages.toml` 至多 1024 项，工具、服务、日程各至多 256、64、64 个）。`diff` 按身份建表比较，单文件 2 MiB 的上限也限住了它的规模。
+
+**工具的出网（T02-15 与出网接线第三部分，协调方 2026-12-13）**：[`tool_exec::tool_by_program`](../../../crates/andromeda-harness/src/tool_exec.rs)（#386）已实现并接入。`andromedad` 的 `KernelTools`（[`executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)）对授权的执行，以**授权时的代际**与执行的程序调用它：程序是一个暴露的命令工具的入口时，执行的总是该代际封存视图里的入口文件；只有工具自己的运行（参数恰好是 `argv[1..]` 加一个输入参数、环境 `Minimal`、工作目录是工作区）在 `allowlist` 时把 `requires.network` 的主机并入出网快照，并得到私有的空 HOME、没有 user site 与解释器变量；主机只来自清单，从不来自调用；`deny_host` 与禁止网段照样在前；清单读不了时拒绝这次执行（T06 §4.12.11）。这种按工具限定主机是合作式的，不是对同账户代码的边界（T06 §4.12，协调方 2026-12-13）。
 
 ### 4.4 磁盘布局
 
@@ -443,6 +463,22 @@ put 取 `{op,domain,path,mode,sha256}`，delete 只取 `{op,domain,path}`；标�
 请求体超过 `[limits] change_body_bytes`（8 MiB）时在中间件里 400（`body_too_large`）；其余限制是 T08-5 `propose` 的，按 00 §4.4 回答：路径、模式、数量、大小、标题与理由的长度、重复路径为 422 `invalid_change`（`details.reason` 给出 T08 的码，如 `path_invalid`），
 `operations` 与 `rollback_to` 同时出现或都没有、未知字段为 400，基础代际已不是当前代际为 409 `generation_conflict`，Ring 0 为 403 `ring0_immutable`。
 harness 必须带一个它自己建的、未关闭的会话（不认识、内核建的、已关闭的一律同一个 403，不说是哪种），operator 不带（400）。
+**被拒的提议留审计**（发布项 53，协调方 2026-12-20；Track B 的注入语料检查它）：请求体解析成变更请求之后的**每一种**拒绝——提出者的会话不对（400、403）、`admit` 的上限（429 `limit_exceeded`）、
+T08-5/6/12 的拒绝（400、403 `ring0_immutable`、404、409 `generation_conflict`、422 `invalid_change`，含 `path_invalid`、`path_unmapped`）与 `ChangeService::submit` 的 4xx——都在回答之前写一条 `change.refused`（00 §7，同步）；
+写不进去就答 503 `storage_unavailable`，不答那个拒绝。每个被拒请求恰好一条，受已有的请求速率限制。`data` 是 `proposer`、`session`、`tainted`、`code`（拒绝的码，纯字符串）、`paths_count`、`ring`（`ring0_immutable` 时为 `"ring0"`，否则 `null`）
+与 `paths`（请求里的路径 `<域>:<路径>`，至多 8 条，`paths_count` 是真实条数），不含内容，也不含内容的摘要。
+被拒的那条已知时（路径的环、归类拒绝）排第一：按域与路径一起找（同一路径在两个域里时不会认错），即请求顺序里第一个按自己的域归类得到同一拒绝的操作。
+列出的路径里反斜杠写成两个，控制字符转义（`\n`、`\u{1b}`），会隐藏文字、改变人读到的顺序或断行的字符写成 `\u{…}`：与 CLI 的 `output::sanitize` 同一个集合，`andromeda_core::text::is_invisible`（双向文本的嵌入、覆盖、隔离 U+202A–U+202E、U+2066–U+2069 与标记 U+200E、U+200F、U+061C，零宽与不可见的格式字符，行与段落分隔符 U+2028、U+2029，变体选择符，标签字符，韩文填充符）；
+每条至多 256 字符，超过时在转义之间截断（不切开一个转义），以 `…` 结尾。被拒的 `rollback_to` 没有路径，它的目标代际写在记录的顶层 `generation`。
+事件的主体是提出者的；`session` 只在 harness 带的确是它自己的打开会话时填（否则那个会话号是请求方给的，不能让它把记录挂到别人的会话上），`tainted` 取自该会话
+（operator 为 `false`；内核自己的提议为 `true`，与 T02 §4.10 和 `KernelJudge` 一样按带污点处理；没有自己的会话或读不出时为 `null`）。
+**没有 `call`**：`POST /v2/changes` 收不到调用号（请求体没有这个字段，也没有请求头；MCP 服务器认领到调用后只用它的会话），所以记录不挂调用，也不编一个。
+**解析不了的请求体不写**（协调方决定）：请求体不是一个变更请求（JSON 不合法、未知字段、缺字段，400 `bad_request`）或超过上限（中间件的 400 `body_too_large`）时没有提议可描述，也不能让它成为廉价地写审计的办法。
+内核自己的失败（500、503）不是拒绝，也不写。漂移扫描的内核提议经同一个 `stage`，被拒时同样写（主体 kernel，`proposer` 为 `system`），所以被拒的漂移提议留**两条**记录：它自己的 `change.refused` 与扫描的 `drift.reverted`（`proposed: false`，§4.9）。
+viewer 这个事件的 `data` 只有 `code`、`ring`、`tainted`、`paths_count` 四个键（T03 §4.4.4）；记录顶层的 `session`、主体与其他字段和每条记录一样给 viewer。
+**记录量的上界**（v0.2.0 的已知上界，协调方 2026-12-20 裁定）：限制的是每条记录的大小与请求速率，不是条数。一条记录至多约 8.5 KiB（8 条路径 × 256 字符，最坏每个字符 4 字节 UTF-8，加上 JSON 引号、其余字段与记录本身的字段）；
+请求速率上限是每个 UID 每秒 200 个（突发 400，T04 §4.13），所以一个一直提交被拒提议的调用方最坏约每秒 1.7 MiB 审计，约 10 分钟就能把 1 GiB 的审计保留量（T03 §4.4.2 `retain_max_bytes`）轮转一遍，冲掉更早的记录。
+这一类问题（任何受速率限制、却能写审计的请求）由“审计防洪（v0.2.x）”统一处理。
 暂存内容之前先问 `ChangeService::admit`：待定满 64 个，或结束而未生效的变更（`rejected`、`withdrawn`、`superseded`、`rolled_back`）保留着的内容超过 256 MiB（`MAX_REFUSED_BYTES`），都以 429 `limit_exceeded` 拒绝，什么都不写（§4.14）；operator 不受 256 MiB 那一条限制（harness 填满它不能把人挡在外面），待定上限对谁都一样。
 之后依次 T08-6 `validate`（接缝用内核自己的实现，见 §4.7）、T08-12 `preview`、`ChangeService::submit`，201 返回上面的 `change` 对象：另带 `title`、`rationale`、`proposer`、`session`、`rollback_to`、`tainted`，
 以及 `operations`（与 F04 §5.1 的事项详情相同：`{op, domain, path, mode, sha256, size}`，不带内容，让确认摘要的人看得到它覆盖什么）；`restarts` 是提交时预览给出的，存在记录里。
@@ -475,9 +511,9 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   启动时全部读回；读不出的记录让启动失败，不跳过（变更不能悄悄消失）；只有日志没有记录的目录不算变更。
 - **状态**：`ChangeState::may_become` 就是上图的箭头，测试逐对锁定全部 121 个组合。只有 `approved` 能进 `applying`，终态不再变。唯一的例外不经 `may_become`：未验证的 `applied`（`result.verified: false`），它的代际在下次启动被第 8 步回滚时，由 `ChangeService::recovered` 转 `rolled_back`（协调方 2026-12-13，见 T04 §4.3 第 8 步）。
   比上图多一条 `approved → rejected`：人批准的事项在使用前被取消（会话关闭，F04 §5.2）时，变更随之被拒。
-  应用没有改动任何东西就失败的（`drift_pending`、内部错误）退回 `approved`（§4.8 第 3 步）。`generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
+  应用没有改动任何东西就失败的（`drift_pending`、`recovery_pending`、内部错误）退回 `approved`（§4.8 第 3 步）；`recovery_pending`（另一次生效的日志还在）答 409，与 `drift_pending` 相同（#464 复审）。`generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
 - **审计**（00 §7）：提交时写 `change.proposed`（主体为提出者：harness、operator，内核自己的变更为 kernel；`data` 是摘要、基础代际、操作数、归类与校验发现的代码，不含标题等 harness 的原话），之后每进入一个终态写一条：
-  `applied` 写 `change.applied`，`withdrawn` 写 `change.withdrawn`，`rejected`、`superseded`、`rolled_back` 都写 `change.rejected`（00 §7 只登记了这四个变更事件名，`data.state` 区分是哪一种）。
+  `applied` 写 `change.applied`，`withdrawn` 写 `change.withdrawn`，`rejected`、`superseded`、`rolled_back` 都写 `change.rejected`（00 §7 为变更的生命周期只登记了这四个事件名，`data.state` 区分是哪一种；`change.refused` 是没能成为变更的请求的，见 §4.5）。
   记录的顶层 `change` 为变更 ID；`data` 含新旧状态、摘要、提出者与会话、T02 的 `effect`、所用事项 `approval`、污点与 `result`。撤回与应用的主体是调用方（`Caller`：harness 的会话或 operator），其余终态的主体是 kernel。
   **先写审计再存记录**，审计写不进去就不转换、返回 503（T04 §4.12）。唯一的例外是生效之后（见下面的“生效之后”）。中间状态（`validated`、`awaiting_approval`、`approved`、`applying`）不单独记：询问与批准见确认代理的 `approval.*`，它们对变更类事项也带顶层 `change`。
 - **提交**（`submit`，在 T08-5 `propose`、T08-6 `validate` 与 T08-12 `preview` 之后）：
@@ -615,6 +651,12 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
 - **V5**：
   - `harness.toml`、`packages.toml`、`tools/<name>/tool.toml` 用本模块的解析器；`entry.argv`、`selftest.argv` 各自合计不超过 core 的 `MAX_ARGV_BYTES`；`packages.toml` 至多 1024 项。
   - `models/*`、`policy/*.toml`、`services/*.toml` 任一文件变化时，整层交给接缝检查。
+  - **去掉默认路由**（发布项 46）：`models/*` 变化后新代际没有默认（`chat`）路由、而基础代际有，给警告 `removes_default_route`（路径 `models/routes.toml`）：变更仍然有效，但新代际上 `model.route` 不适用（§4.8），LISA 在重新设置路由之前没有默认模型。
+    接缝的 `ModelFacts::default_route` 说出编译出的路由有没有 `chat`。码是常量 `andromeda_harness::change::REMOVES_DEFAULT_ROUTE`。
+    **它是 T02 的询问原因**（协调方 2026-12-14 裁定）：守护进程把校验报告交给 `ChangeJudge::judge`（类型里就要求），按这个常量设 `ChangeFacts.removes_default_route`，T02 §4.10 第 8 行以原因码 `removes_default_route` 询问。
+    基础代际的模型文件编译不过时比较不了，给警告 `default_route_unknown`（常量 `DEFAULT_ROUTE_UNKNOWN`，同一路径），T02 按判断不了处理、同样询问（ADR 0007）。测试 `a_base_that_does_not_compile_cannot_tell_and_says_so`。
+    测试 `tests/validate.rs` 的 `removing_the_default_route_is_warned_of`（基础没有路由时不警告；删去 `chat`、只留别的用途、删掉整个文件都警告；换一个模型不警告）、
+    守护进程 `tests/change_routes.rs` 的 `dropping_the_default_route_is_warned_of`（经 T05 自己的注册表）。
   - `schedules/*.toml`、`ui/**/*.toml` 先查 TOML 语法（`ui/` 的其余规则属 T08-16）。
   - LISA 域：`mcp.json` 与插件的 `.mcp.json` 必须是服务器表；带 `url` 的服务器必须能唯一读出主机，HTTP 类却没有 `url` 的拒绝。`channels.json` 的每个通道必须能说出所到的主机。`heartbeat.json` 必须有 `tasks` 数组。三者的 `${VAR}` 不得引用网关令牌变量、`LISA_WEB_TOKEN` 与 `ANDROMEDA_*`（T11 §4.12）。
   - **URL 的主机**（`url_host`）：协议只能是 `http`、`https`、`ws`、`wss` 且后接 `//`，端口只能是数字，主机须通过 `HostPattern::exact`（字母、数字、`-`、`.` 或 IP 地址）。所以带用户信息、反斜杠、百分号、空白或控制字符的读不出主机，一律拒绝（不同解析器会读出不同主机，例如 WHATWG 会去掉换行）；`https:host` 这类省略 `//` 的写法也拒绝。读不准的主机不猜。
@@ -673,7 +715,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 ### 4.8 应用、激活与验证
 
-`POST /v2/changes/{id}/apply`，请求体 `{"expected_digest":"…"}`；harness 调用时另带 `"session"`（T08-7 把它记进 `change.applied`；T09 的 `andromeda_change_apply` 发送它），operator 省略。全程持有 `generations/.lock`。
+`POST /v2/changes/{id}/apply`，请求体 `{"expected_digest":"…"}`；harness 调用时另带 `"session"`（T08-7 把它记进 `change.applied`；T09 的 `andromeda_change_apply` 发送它），operator 省略。T08-8 的 `apply` 全程持有 `generations/.lock`；之后的验证（第 8、9 步）只在读与记录时持有，重载与检查期间放开（§4.8“锁”，发布项 45）。
 
 | 步 | 动作 | 失败时 |
 |---|---|---|
@@ -710,7 +752,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | `policy.load` | 规则或参数变了 | 规则可解析，且内置规则未被遮蔽 |
 | `tool.selftest:<name>` | 该工具变了且声明了自检 | 退出码 0，在时限内 |
 | `service.ready:<name>` | 该服务新增或变了 | 就绪探针通过 |
-| `model.route` | 路由或服务商变了，且对应密钥已录入 | 对默认路由的连通性探测成功 |
+| `model.route` | 路由或服务商变了，且对应密钥已录入；没有默认（`chat`）路由时也排上，但**不适用**：不跑，记为通过并写明 `skipped: "no_default_route"`（发布项 46） | 对默认路由的连通性探测成功；有默认路由而探测不成功仍是失败 |
 | `lisa.health` | `lisa` 被重启了 | LISA 的健康端点在时限内返回成功 |
 | `packages.present` | 软件包变了 | 新增的包可被查询到 |
 
@@ -727,10 +769,16 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **通道关闭时推迟**（V11 的决定，协调方 2026-12-06；T06 §4.4.3）：调用方按能力报告给出通道状态。`closed`（关闭、不可用，或 `auto` 下的个人姿态）时 apt 步骤不运行，记进 `deferred`，npm、pip、cargo 照常执行，变更不失败；新代际的 `[[apt]]` 由 `andromeda-init` 在下次启动时安装，审批详情写明“下次启动时生效”。通道报告可用、执行器却以 `package_manager_unavailable` 或 `posture_violation` 拒绝时同样处理，之后的 apt 步骤也不再尝试。`withdrawn`（完整性失败后被撤回）时第一个 apt 步骤失败（`channel_unavailable`），只有操作员能恢复。执行器对关闭与撤回都回 `package_manager_unavailable`：`ExecRunner` 遇到它时看助手的通道报告（`ExecService::package_channel`），已撤回就改报 `package_channel_withdrawn`，按失败处理而不推迟（#225 re-review NOTE：能力报告之后、运行之前才撤回的情形）。
   推迟的 apt **卸载**不会在下次启动时发生：`andromeda-init --apply-apt` 只安装。这些包留在系统上，也仍在“已归 Andromeda 的 apt 包”里；之后由 init 在启动时卸掉“已归 Andromeda 却没有任何代际声明”的包，或由操作员处理（T04-7 的后续，Track A）。
 - **家目录一致**：执行者报告自己运行的家目录（`ExecRunner` 报 `RunnerConfig.home`），与计划的不同就什么都不执行（`home_mismatch`）。
-- **失败原因**：apt 的 `failed` → `failed`；`refused` → `preflight_refused`（只能留到下次启动）；`integrity` → `integrity`；`integrity_unknown` → `integrity_unknown`；`killed` → `killed`。执行器以 `package_manager_unavailable` 或 `posture_violation` 拒绝 → 通道撤回时为 `channel_unavailable`，否则推迟（见上）；`package_channel_withdrawn`（执行者判定的撤回）→ `channel_unavailable`；其他拒绝 → `rejected`，带原码；流在结束行之前断开 → `lost`。执行的 `output_limit`（只有终端会话会有，包步骤不开终端）→ `failed`；`timeout`、`cpu_limit` → `timeout`；`oom` → `out_of_memory`；`killed`、`stopped`、`posture_changed`、`client_disconnected` → `killed`。成功但带错误（例如 `exec.finished` 没写进去）也算 `failed`。
+- **安装前的查询跑不起来就不装**（发布项 57 第 3 部分，协调方裁定）：查询没有开始（`NotStarted`）、流断了（`Lost`）、返回了 apt 状态（查询不该有），或执行带错误、不是自己退出的（被杀、停止、超时、超内存、启动失败、助手丢失）、退出却没有退出码，都算“没跑起来”（`query_not_run`）。
+  **跑了但出错的也一样**（#495 评审）：退出了、却是非 0 且不是该管理器自己的“没装”回答——dpkg-query 除了“exit 1 + no packages found”之外的非 0（例如 `/var/lib/dpkg` 读不了时 exit 2），pip 除了“exit 1 + Package(s) not found”之外的非 0，`cargo install --list` 的任何非 0，npm 回答里的 `error` 对象（或非 0 退出却没有 JSON 对象；npm 没有匹配时也是 exit 1，但带 `{}`）——也说明不了包在不在（`query_failed`）。
+  这时在第一步之前失败（`query_not_run`），所有步骤列为未执行，什么都不装：`error` 总说明原因——执行器给了错误就用它；没给时合成一个：没自己退出的为 `query_<结束方式>`（退出原因的名字，如 `query_killed`、`query_signaled`、`query_timeout`、`query_oom`；有信号时消息里写出，如 `(signaled, signal SIGKILL)`，同 `why`），流断了为 `query_lost`，没有退出码为 `query_no_exit_code`，跑了但出错为 `query_failed`（消息带退出码与标准错误的第一个非空行，按 `one_line` 转义、截断，同 `why` 显示输出：它会进变更记录与审计日志，#495 复审）。线上格式不变（仍是 `RunFailure.error` 的 `ExitError`）。按“存在”处理会让应用装上一个包，撤销却把它当作原本就有、留在系统上且没有记录（默认容器里每个 `dpkg-query` 都以 `spawn_failed`/125 失败，回滚后 `apt:hello` 还在）。
+  查询到此为止：`found` 列出已查询的包，失败的那个排最后、记为 `unknown`；与家目录不一致时一样不调用 `记录`（什么都没执行，没有要撤销的）。查询成功退出、但回答含糊的（dpkg 的 `iU`、`iF`、`iiR` 这类包状态）仍按“存在”处理，照常应用；“查询自己出错”不是一种包状态，按上面失败。
+  已知通道关闭（调用方传入 `closed`）时**不查询 apt 包**：它们的安装推迟到下次启动、不在这次应用里执行，不会留下需要“安装前”记录的东西，`found` 也不列它们（`new` 与撤销都不要求每个待装的包都有 `found`：没有的既不算新装、也不会被卸）。
+  npm、pip、cargo 的查询，以及通道未知关闭时 apt 的查询，跑不起来仍让应用失败。
+- **失败原因**：apt 的 `failed` → `failed`；`refused` → `preflight_refused`（只能留到下次启动）；`integrity` → `integrity`；`integrity_unknown` → `integrity_unknown`；`killed` → `killed`。执行器以 `package_manager_unavailable` 或 `posture_violation` 拒绝 → 通道撤回时为 `channel_unavailable`，否则推迟（见上）；`package_channel_withdrawn`（执行者判定的撤回）→ `channel_unavailable`；其他拒绝 → `rejected`，带原码；流在结束行之前断开 → `lost`。执行的 `output_limit`（只有终端会话会有，包步骤不开终端）→ `failed`；`timeout`、`cpu_limit` → `timeout`；`oom` → `out_of_memory`；`killed`、`stopped`、`posture_changed`、`client_disconnected` → `killed`。成功但带错误（例如 `exec.finished` 没写进去）也算 `failed`。安装前的查询没跑起来或跑了出错 → `query_not_run`（见上）；家目录不一致 → `home_mismatch`。
 - **撤销**：`undo(报告)` 用报告里的计划，只卸同时满足以下条件的包：
   - 在计划的安装列表里；
-  - 安装前查询为“不存在”（查询失败或读不懂按“存在”处理）；
+  - 安装前查询为“不存在”（回答含糊按“存在”处理；查询没跑起来或跑了出错时应用根本不会开始，见上）；
   - 不在 `PackageDiff.replaced` 里（旧清单已声明、只改了版本）；
   - 它的安装步骤成功了。
 
@@ -741,7 +789,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - cargo：`cargo install --locked --root ${agent_home}/.cargo [--version <版本>] -- <名>`；卸载用 `cargo uninstall --root … -- <名>`；查询用 `cargo install --list --root …`。镜像里没有 cargo，需要先声明 `[[apt]] cargo`，或者由 agent 自己在 `~/.cargo/bin` 装 rustup。
   - apt：不构造命令行，名称交给 root 通道（它把名称放在 `--` 之后）。查询为 `/usr/bin/dpkg-query --show --showformat=${db:Status-Abbrev}\n -- <名>`：`ii` 为已装，`rc`、`un` 与 “no packages found” 为未装，其余为未知。
   - npm、pip、cargo 按工具账户的 `PATH` 查找程序：它们本来就以该账户、在它的沙箱里、带它的环境运行，该账户能改的东西只影响它自己的家目录。dpkg-query 例外，用绝对路径：它的结果决定撤销时是否请 root 通道卸载，不能运行该账户可写目录里的程序（`PATH` 以 `~/.local/bin` 等开头）。
-- **`packages.present`**：`check_present(报告)` 对报告里计划的每个待装的包跑同一个查询，都必须“存在”，推迟到下次启动的 apt 安装除外（#225 re-review：通道关闭时加的 `[[apt]]` 否则会让验证失败、变更被回滚，“下次启动时生效”永远等不到）；查询失败或读不懂算不通过。只看在不在，不比对版本。查询都经执行器、离线（`purpose = query`）。
+- **`packages.present`**：`check_present(报告)` 对报告里计划的每个待装的包跑同一个查询，都必须“存在”，推迟到下次启动的 apt 安装除外（#225 re-review：通道关闭时加的 `[[apt]]` 否则会让验证失败、变更被回滚，“下次启动时生效”永远等不到）；查询失败或读不懂算不通过，失败说明写明原因（发布清单第 57 项）：执行器没启动时的码，或退出原因、退出码、信号与错误（码、步骤与说明），再加 stderr 与 stdout 的结尾（像第 53 项那样转义控制字符与隐藏或重排文字的字符，同一个 `andromeda_core::text::is_invisible`；各限 160 个字符）、哪路输出被截断，以及 `exec.finished` 的记录号。只看在不在，不比对版本。查询都经执行器、离线（`purpose = query`）。
 - **真实执行器**：`ExecRunner::new(&ExecService, RunnerConfig { home, install_limits, quick_limits, apt_wall_seconds, egress })`，实现在本 crate 里（`andromeda-harness` 依赖 `andromeda-executor` 不成环）。apt 走 `ExecService::apt`；命令行走 `ExecService::start(ExecOrigin::Kernel, …)`，档位 `package-install`，工作目录为家目录，环境 `minimal`；安装用 `allowlist` 网络，卸载与查询不出网。
 - **接线（T08-8，#243）**：#243 的 `PackageStep` 在第 4 步调用 `apply_recorded`，把每次记录写进日志，在第 9 步验证失败时调用 `undo`，并保存 `owned_after` 的结果；`packages.present` 由 T08-9 接入验证表，`andromedad` 的端口经包步骤（`ExecPackages`，`PresentProbe`）对新增的包跑 `check_present`（#380 review；没有执行器时仍回答“未接线”）。#243 的 `PackageStep::run` 为此加一个记录回调。适配层（守护进程）只需在两边之间搬运序列化的 `ApplyReport`：#243 的 `undo(change, generation, run)` 把 `run` 读回 `ApplyReport`、核对计划的 `Approval`，再调用 `undo(报告, 执行者)`。
 - **andromedad 里的软件包步骤（[`packages.rs`](../../../crates/andromeda-daemon/src/packages.rs)，测试在 [`tests/packages.rs`](../../../crates/andromeda-daemon/tests/packages.rs)）**：`ExecPackages` 实现 `PackageStep`，生产 `Applier` 用它跑变更与回滚（`settle` 的回滚同一个步骤反向跑）。
@@ -762,8 +810,20 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   顺序：策略、网关、服务（先停、再重启、后启动）、调度器、工具列表、界面面板、渠道，最后 `lisa`（它读的东西都已重载）。策略重载报告 `[loop]` 变了、或网关报告 LISA 的启动参数变了，也重启 `lisa`。
 - **验证**（`checks`）只跑与本次变更有关的，顺序同上表：改变的工具中声明了自检的才跑 `tool.selftest`；新增或改变的服务才跑 `service.ready`（删除的不跑；部署的 profile 不运行的、或以 0 退出表示不适用的，端口算通过）；
   路由或服务商变了、且默认路由的密钥已录入才跑 `model.route`（只改预算不探测）；第 8 步要重启 `lisa` 就跑 `lisa.health`，重启失败也跑。
+  **不适用的检查**（发布项 46，协调方 2026-12-14 裁定）：排上的检查对这一代不适用时，端口说出原因（`CheckPorts::skipped`），检查不跑，`meta.json` 的 `verify.checks` 里记为 `{"name","ok":true,"ms":0,"skipped":<原因>}`，明说而不是悄悄略过（ADR 0007）。
+  目前只有一种：新代际没有默认（`chat`）路由时 `model.route` 为 `no_default_route`，在第 8 步重载网关之后判断。
+  `reload.gateway` 失败或没来得及开始时，网关里还是上一代的路由，探测与跳过都说不出这一代的真话：`model.route` 记为没有运行的失败（`GATEWAY_NOT_RELOADED`，#466 审查），不探测也不跳过（测试 `model_route_is_not_run_when_the_gateway_did_not_reload`、`a_failed_reload_fails_the_verification`）。出厂状态在用户设置路由之前就没有默认路由，原先 `model.route` 在这里失败，回滚到它（或任何没有路由的代际）就永远验证不过，第一次失败的变更会让系统卡住等人。
+  去掉了路由不再由验证发现，改在校验时说：基础代际有默认路由、变更后没有，V5 给警告 `removes_default_route`（见 V5），批准的人在详情里看得到；有默认路由而它不通，`model.route` 照旧失败。
+  `skipped` 只在有原因时写出，没有这个键的旧记录照常读取（`VerifyCheck::skipped` 缺省为空）。
+  测试 `tests/reload.rs`（守护进程）的 `a_check_that_does_not_apply_is_recorded_not_run`、`tests/gateway.rs` 的 `a_generation_without_a_default_route_verifies_with_model_route_skipped`（出厂的路由、内核自己的端口、整个第 8、9 步）与 `model_route_probes_the_default_route`（有路由时不跳过，不通的路由失败），
+  `tests/reload.rs`（harness）的 `the_verify_record_is_golden`（`skipped` 的线上形状与没有它的旧记录）。
 - **时限**：第 8、9 步共用一个期限，`verify.total_timeout_seconds` 从开始算；`lisa.health` 另受 `lisa_health_timeout_seconds` 限制。期限已到时，后面的重载与检查**不再启动**，记为“未运行”的失败
-  （启动了再丢弃的重启可能停下了部件却没有再起来）；在途被截断的端口须让部件保持在旧或新代际之一。整个过程持有 `generations/.lock`（`reload_and_verify` 要求传入 `StoreLock`）。
+  （启动了再丢弃的重启可能停下了部件却没有再起来）；在途被截断的端口须让部件保持在旧或新代际之一。
+- **锁**（发布项 45，协调方 2026-12-14，修订“第 8、9 步持锁”）：`andromedad` 的 `activation::verify_with` 持 `generations/.lock` 读验证所需的事实与存储的最新代际号，**重载与检查期间放开锁**，再取锁记录结果：重启的 `lisa` 的预检 P4（漂移扫描）自己要拿这把锁，持锁跑 `restart_lisa` 与 `lisa.health` 会让 LISA 的启动等到健康检查超时（死锁），变更随之回滚。
+  **运行中**（激活之后的 `settle`）放开期间别的激活进不来：激活的日志要到结果记下才确认，T08-8 的 `apply`、T08-11 的 `rollback` 与漂移收编在有未完成日志时都拒绝；
+  **启动时的验证**没有日志（第 8 步已确认；出厂层更新本来就没有），所以它在途时（从持锁复核当前代际到 `settle` 收尾的回滚为止）内核的 applier 拒绝应用与回滚：409 `generation_conflict`，`details.reason: "start_verification_pending"`，什么都没动、变更仍是 `approved`，客户端重试（协调方 2026-12-14，#467）。下面的复查是兜底。
+  **失败后的回滚**不是从切换阶段一直持锁到删日志：T08-11 的 `rollback_if_current` 持锁核对当前代际、写回滚的代际并切换（留下回滚自己的日志），然后放开；回滚自己的验证与激活一样放开锁跑重载与检查，靠回滚的日志挡住别的激活，持锁记下结果后才确认日志。失败的激活的日志确认之后、回滚拿到锁之前没有日志，运行中别的激活可能抢先，所以回滚在锁下核对，不是当前就什么都不改（`Settled::Superseded`，T04 §4.6 调用处第 4 步）；启动时由上面的拒绝挡住。P4 只放回受保护的漂移（`scan`、`revert`、`remove_unnamed` 容忍“把 `current` 切过去、只等验证”的那份日志，见 §4.9），不产生代际。
+  记录前再查一次（持锁）：`current` 与开始验证时相同、开始验证以后没有写过新代际、那一代仍没有结果（开始验证时就已被别的激活取代的，照旧记下失败、不回滚，#340 评审）；有一项不成立就什么都不记（失败项 `verify.superseded`，记日志，也在变更的结果里），日志留着，下次启动按常规路径验证那时的 `current`；其中 `current` 变了的算**被取代**（`Settled::Superseded`、启动时 `AtStart::FactoryUpdateSuperseded`）：不回滚、内核上下文不改成这一代，那次让 `current` 变了的激活自己收尾；不是失败，不算人要处理的事项：启动时只记日志，变更记录的 `result` 保持 `verified: false` 并加 `reason: "superseded_at_start"`。开始时的存储状态读不出来时也什么都不记（`verify.read`，ADR 0007）。测试：`tests/e2e_apply.rs` 的 `while_an_activation_is_verified_the_lock_is_free_and_nothing_else_activates`、`a_store_that_moved_during_verification_gets_no_result`（LISA 的预检是真的）。
 - **记录**：`meta.json` 的 `verify` 记每项检查（名称、是否通过、毫秒；golden `tests/golden/verify_result.json`），失败的重载也记一项 `reload.<部件>`（“记入验证结果”），所以重载失败同样回滚；成功的重载不记。失败的原因随变更的 `rolled_back` 记录（`Verification.failures`）。
 - **待接线**：各端口的实现随各部件（T02 规则重载、T05 网关、T04 监督器与调度器、T09、T13），在 `/v2/changes/{id}/apply`（T08-7 第二部分与 T08-8）里调用；`Activation` 由 T08-8 的 `Affected` 填
   （#243 合并后可直接包一层 `Affected`，工具变化改用它按路径的 `effective_content`，出厂层更新后也有确切结果）。
@@ -853,6 +913,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - T08-8 的应用、恢复与 `lisa_mismatches` 用同一条规则：代际删除 `mcp.json` 时写回占位内容，不删文件，`lisa` 因此没有空档在根目录里抢建它。
   - 出厂的 `system-skills/` 目录不存在，是安装坏了，不是没有系统技能：扫描、回退、救援的 `tracked_lisa_paths` 与 `clear_untracked_lisa` 都以 `system_skills_missing` 拒绝，从不据此删除 `skills/andromeda-*`（ADR 0007，#370 复审）。运行中扫描出错由 T04-11 升级为 `drift.reverted{failed}`，P4 随之拒绝启动 LISA（`drift_unreverted`）。
 - **`scan`**：持锁、只读，与上述期望比对，返回 `Drift { free, protected, view, unnamed, truncated }`。
+  有未完成的应用日志时拒绝（`RecoveryPending`），**只有一种例外**：唯一的那份日志处在 `Switched` 阶段、`to` 就是 `current`，即激活已切过去（第 7 步在第 6 步对齐 LISA 域之后写 `Switched`）、只等验证；这时磁盘上的跟踪内容就是 `current` 的，`scan`、`revert`、`remove_unnamed` 照常（发布项 45：验证期间重启的 `lisa` 的 P4）。`adopt` 与 `repair_view` 仍要求没有日志；第 7 步之前崩溃留下的日志（`to` 不是 `current`）仍先 `recover`。
   - 只看根目录下 T11 跟踪的五项（三个根文件、`skills/`、`plugins/`），逐项用 T11 的表归类。全程经以 `O_NOFOLLOW` 打开的目录句柄，不跟随任何链接。
   - **自由**：`skills/<slug>/SKILL.md` 是只有一个名字、不超过 2 MiB 的普通文件或不存在，且内容与清单不同（含新建与删除）。新建的、大小不同的不读，只有可能相同的才读来比对。
   - **受保护**：其余受跟踪内容与期望不同、是新建的或被删了；内核写的文件属主、权限位不对；超过 2 MiB 的技能正文（收编不了，留着会让磁盘与代际永远对不上，回滚与回退一直 `drift_pending`）。
@@ -901,6 +962,15 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 - `POST /v2/generations/rollback`（operator、host），请求体 `{"to": 15}`：生成第 N+1 代，其清单等于第 15 代的清单，
   来源记为 `rollback`。**代际号永不回退**，历史完整保留。之后走 §4.8 的第 4 步起的全部流程，包括验证。
+  **现状（发布项 41）**：经生产 `Applier` 的同一顺序（`Applier::roll_back`）：T08-11 的 `rollback`（提出者为调用方 `operator` 或 `host`，软件包步骤照做），
+  同步写 `generation.activated`（`source: "rollback"`、`to`、`by`、`previous`），再 T04-11 的结算（重载、验证、确认日志），不建变更记录。
+  回答 200 `{"generation","previous","to","verify"}`（`verify` 是新一代 `meta.json` 的验证结果；验证没做成而仍是当前代时（只有 `verification_unrecovered`，例如 `generation.activated` 写不进审计）另有 `code`、`message`，`verify` 为 `null`，与已应用但未验证的变更相同；别的失败即使点名了代际也按拒绝回答）。
+  拒绝：目标不存在 404 `generation_unknown`（`andromeda rescue` 据此与没有路由的 404 区分，T10 §4.8）；目标就是当前或覆盖相同 409 `nothing_to_roll_back`；
+  `generation_conflict`、`drift_pending`、`recovery_pending` 409；启动时的验证还在跑（它不留日志）时 409 `generation_conflict`、`details.reason` 为 `start_verification_pending`，与应用相同，立即回答、不等存储锁（#467）；部件没起来 503 `apply_unavailable`；请求体不是 `{"to": N}` 400。
+  回滚自己验证失败时按 #378 的升级：结算再回滚到它之前那一代，答 422 `invalid_change`（`details.reason` 为 `verification_failed`），审计 `generation.rolled_back`；
+  那次回滚的验证也失败时它留在当前，是给人的待处理项，health 显示 `generation.current_verified: false` 与 `degraded`（#385）。
+  host 回滚与 operator 相同（提出者、`by` 为 `host`），紧急停止期间两者都照常可回滚（端点表的 `Allow`）。
+  测试 `tests/generations_api.rs` 的 `a_rollback_activates_verifies_and_settles`、`the_host_rolls_back_and_a_stop_does_not_prevent_it`、`a_refused_rollback_answers_by_its_code`（经路由的每个拒绝码）、`a_rollback_waits_for_the_parts_and_for_recovery`（真实的 `components_not_ready` 与 `recovery_pending`）、`while_the_start_verifies_a_rollback_answers_start_verification_pending`、golden 里未验证的 200、`a_rollback_that_fails_its_verification_is_the_persons_item`；会重启 `lisa` 的回滚与任何这样的激活一样受发布项 45 的锁问题影响（这里的测试不跑真正的预检）。
 - 启动时回退：当前代际未标记良好，且上次运行留下了关键服务崩溃循环的标记 → 激活 `good` 指向的代际（生成新代际，来源 `rollback`）。
 - `pin` / `unpin`：被固定的代际不参与清理。
 - `mark-good`：手动标记；或观察期结束且期间没有关键服务进入 `Failed` 时自动标记。
@@ -918,7 +988,13 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **`mark_good`** 是人通过 `POST /v2/generations/{n}/mark-good` 做的标记：记下 `marked_good_at`，清除待复核标记。
   - **`mark_observed`** 是观察期结束时守护进程做的标记：同样记时间、移动 `good`，但**保留**待复核标记。只有人能清除它（§4.9）。
   - 两者都只在被标记的代际比现有 `good` 更新时才移动 `good`，不会后退。
+  - **守护进程一侧**（发布项 50，协调方 2026-12-14；[`good_mark.rs`](../../../crates/andromeda-daemon/src/good_mark.rs)，测试 `tests/good_mark.rs`，经服务中的内核的在 `tests/e2e_apply.rs`）：`andromedad` 每分钟看一次，以下条件**一直**成立满 `auto_mark_good_after_minutes` 分钟才标记：当前代际已验证（`current_verified: true`，`null` 与 `false` 都不算）、`GET /v2/health` 的状态是 `ok`（不是 `degraded`、`safe_mode`、`stopped`、`audit_unwritable`）、没有未完成的激活日志（判断不了的算有）、服务已经起来、每个关键服务都报告了 `Ready`（`Failed` 是崩溃循环，F07 §3.3；启动中、退避、停止或不知道的也都不算健康；没有监督器即服务没起来，`services_not_started`；协调方 2026-12-20），且窗口开始以来没有关键服务重启过（每次 `Ready` 都重设 `ready_at`：关键服务的名字与最近的 `ready_at` 变了，或关键服务的集合变了，就是 `critical_restarted`，两次查看之间的重启也看得到，#475 复审）。任一条件不成立、看不成（读不出存储等）、或当前代际换了，窗口重新开始；已标记良好的不动。
+  窗口长度取当前代际自己的 `harness.toml`（`[generations] auto_mark_good_after_minutes`，默认 30，读不出用默认，至少 1 分钟）。窗口按单调时钟计（休眠、校时的跳变不算健康的时间），墙钟只用来给审计记 `observed_since`、`observed_until`。窗口只记在内存里：`andromedad` 每次启动都重新开始计时，关机或崩溃的时间不算作健康的时间。
+  漂移收编生成的代际永远不会被自动标记（它不记验证结果，`current_verified` 永远不是 `true`），所以 `good` 停在最后一个验证过的变更，`rollback --last-good` 会越过收编回去；v0.2.0 接受这一点（协调方 2026-12-20）。
+  到期时先再读一次当前代际：看的时候定下的那一代已被应用或回滚换掉的，不写审计、不标记（`Skipped`），窗口重新开始。然后先写审计 `generation.marked_good`（`by: "system"`、`reviewed: false`、`verified: true`、`observed_since`、`observed_until`、`window_minutes`），与人的标记（`by` 是 operator 或 host、`reviewed: true`）区分；审计写不进去就不标记，下次再看。
+  最后用 T08-11 的 `mark_observed_if_current` 标记：它在存储锁里确认那一代仍是当前代际，不是就什么都不读不写、返回 `false`。审计与标记之间当前代际又换了的，标记跳过并记一条警告：那条审计对应一次没有做成的标记，是先审计的已知取舍（#475 复审）。
 - **`set_pin`** 用于 `pin` 与 `unpin`。
+- **`mark_observed_if_current`**（#475 复审，Track B 同意的最小改动）：与 `mark_observed` 相同，但在存储锁里先确认 `generation` 仍是当前代际，不是就什么都不读不写、返回 `Ok(false)`。在锁外做决定、按定时器标记的调用方（守护进程的自动标记）用它。
 - **`observation(store, now, auto_mark_good_after_minutes, started_at)`**：观察期从代际写入的时间与本次守护进程启动的时间中较晚的那个算起，所以关机的时间不算作"没有故障的时间"。阶段为已标记良好、观察到某时、已到期。到期后，没有关键服务进入 `Failed` 时调用 `mark_observed`。
 - **`rollback_unverified(store, layout, to, now)`**：启动第 8 步回滚一次没有验证结果或验证失败的激活（F07 §4.1）：回到它替换掉的代际，提出者 `system`，不跑软件包步骤（执行器在第 8 步时还没起来，所以这次变更装的包留着，直到下次对齐软件包）。日志留到 `generation.rolled_back` 写完再确认。调用方是 andromedad 的 `start_recovery`。
 - **`fallback_at_start(store, layout, safe_mode, now, gate)`**：守护进程发现关键服务失败时调用，并传入 `kernel/safe-mode` 里 `auto_rollback` 的状态（F07 §5.1）。失败的依据是安全模式标记，或同一代际启动 3 次都没完成（F07 §4.1）。
@@ -977,14 +1053,16 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 - **`preview(store, layout, proposal)`**：以基础代际的生效内容为“旧”。先核对 `proposal.digest` 与按操作重算的摘要一致，展示的就是审批绑定的内容；`mode` 不是八进制时报 `invalid_change`，不回落到 0644；对象内容与摘要不符（被改过）时报错（#222 review）。
 - **文本与二进制**：不含 NUL 且是合法 UTF-8 的才算文本，给统一差异。新建文件的旧端写作 `/dev/null`，删除文件的新端写作 `/dev/null`。权限位像 git 那样写在差异前：变化时 `old mode` / `new mode` 两行，新建文件 `new file mode`，删除文件 `deleted file mode`；没有内容变化的操作也给出头部，仍然看得到。二进制给新内容的大小与摘要；权限位另有 `mode`、`old_mode` 两个字段，二进制只改权限位时也看得出来（#222 review）。
-- **路径**：头部里的路径含控制字符、引号或反斜杠时像 git 那样加引号转义，路径里的换行写不出自己的差异行（伪造 hunk）（#222 review）。
+- **路径**：头部里的路径含控制字符、隐藏或重排文字的字符（`andromeda_core::text::is_invisible`）、引号或反斜杠时像 git 那样加引号转义，前两类写成 UTF-8 字节的八进制（同 git 的 `core.quotePath`），路径里的换行写不出自己的差异行（伪造 hunk，#222 review），双向覆盖或零宽字符也让它读不成另一个路径。
 - **耗时**：每个文件的差异最多搜索 500 毫秒（`DIFF_TIMEOUT`），超时后 `similar` 给出更粗但仍然正确的差异。两个 2 MiB、毫无共同之处的文本否则要算上几个小时，而能读差异的主体都能触发（#222 review）。
 - **截断**：单文件差异超过 64 KiB 时在行边界截断，标注 `truncated: true` 并在末尾写明。
 - **`effects`**：
   - `restarts` 按 §4.8 的重载表：钩子、LISA 配置、通道改动重启 `lisa`；每个改动的服务记为 `service:<名>`。
   - `new_egress`、`new_secret_refs` 取自归类（由 T08-6 填）。
   - `packages` 按 T08-2 的 `PackagesToml::diff` 给出 `<管理器>:<名>`。
-- **`requires_confirmation` 与 `why`**：来自策略判定，由变更记录给出（T08-7），不在这里算。
+- **`requires_confirmation` 与 `why`**：来自策略判定，由变更记录给出（T08-7），不在这里算。放入暴露给 harness 的命令工具的变更，`why` 里另有 `tool_program_exposed`：harness 会话将能执行的确切程序路径（T02 §4.5 的代际工具授权，T02-15）。
+  工具的 `requires.network` 非空时，这条消息还列出它的主机，并写明“other code running in the session's account may also be able to reach these hosts”：按工具限定主机对同一账户里运行的其他代码只是协作式的，是 v0.2.0 的残余风险（T06 §4.9.3，#402），批准的人要看到真实的范围。
+  工具变更都是可执行内容（第 7 行），判定里没有 `adds_egress` 这条原因，新增的主机只出现在 `classification.adds_egress` 与预览的 `new_egress` 里。被拒绝的变更（判定拒绝，或确认代理拒绝询问）不带 `tool_program_exposed`。
 - **`generation_diff(store, layout, a, b)`**：给 `GET /v2/generations/{a}/diff/{b}` 用，对两代覆盖涉及的路径比较生效内容与权限位，返回 `{"factory": {"from","to"}?, "files": [...]}`，`files` 的格式与预览相同。两代基于不同的出厂层时给出 `factory`：只能读到现在装着的出厂层，`files` 只是覆盖那部分，出厂层也变了要明说（ADR 0007）。代际不存在时错误码为 `not_found`（404），不是 `internal`（#222 review）。
 
 `GET /v2/changes?state=<状态>&limit=<n>`：返回变更摘要列表（不含文件内容）。
@@ -1012,6 +1090,25 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 `GET /v2/generations/{a}/diff/{b}`：与预览相同的 `files` 结构，表示从 a 到 b 的变化。
 `POST /v2/generations/{n}/pin`、`/unpin`、`/mark-good`：返回更新后的 `{"current":…,"good":…,"pinned":[…]}`。
 
+**现状（发布项 41）**：列表、单代、差异三个读接口、回滚与 `pin`、`unpin`、`mark-good` 已挂上（[`generations_api.rs`](../../../crates/andromeda-daemon/src/generations_api.rs)），形状由 golden [`tests/golden/generations_api.json`](../../../crates/andromeda-daemon/tests/golden/generations_api.json) 锁定：
+- **列表**：顶层 `current`、`good`、`pinned`、`generations`，新到旧；`generations` 每项是该代完整的 `meta.json`（上面例子的字段的超集：另有 `verify`、`session`、`factory_conflicts`，`andromeda gen list` 读 `verify.ok`）。
+  `limit` 为 1–1000，默认 50；`before` 是代际号，只列更早的；别的参数、重复的参数、读不懂的值一律 400。`?limit=1` 就是 `andromeda rescue` 与在线 `reset-routes` 读 `current`、`good` 的那一问。
+- **单代**：`{"meta": <meta.json>, "entries": [<清单条目>]}`，条目照存储的样子（`domain`、`path`、`op` 为 `put` 或 `whiteout`，`put` 另有 `mode`、`sha256`、`size`）；没有这一代 404 `not_found`，不是代际号 400。
+- **差异**：T08-12 的 `generation_diff` 原样（`{"factory"?: {"from","to"}, "files": […]}`）；任一代不存在 404。
+- **回滚**：见 §4.10 的现状。
+- 主体按端点表：读接口除 `tool` 外都可（`viewer` 没有脱敏器，403：`meta.json` 带会话 ID），回滚只给 operator、host（紧急停止时也可）。存储读不出答 503 `storage_unavailable`，`details.reason` 为 `generations`。
+- **`pin`、`unpin`、`mark-good`**（第二部分）：不带请求体（或 `{}`，别的 400），回答之后的 `{"current","good","pinned"}`；固定、取消固定重复做等于做一次。
+  代际不存在 404 `generation_unknown`（取消固定一个没被固定、也不存在的代际同样；仍被固定的代际总能取消固定）。只给 operator、host，紧急停止期间 503 `stopped`。
+  `mark-good` 是人的复核：调 T08-11 的 `mark_good`，记下 `marked_good_at`（已有的保留）、清除待复核标记、`good` 只往前移（标记更早的代际不动 `good`）。
+  两种情况拒绝，答 409 `generation_conflict`：这一代的验证还没有结果（`details.reason` 为 `verification_pending`：`kernel/changes` 下有日志的 `to` 是它；或它是当前代际又欠着启动时的验证，`Meta::needs_start_verify`，那次验证正在跑（不留日志，#467）或没有跑（安全模式、没有部件时窗口根本没开）），或它的验证失败了（`verification_failed`）。
+  已知是坏的 `good` 会成为 `--last-good` 与启动回退的目标，把当前代际标记良好还会关掉崩溃循环回退（§4.10 的 `fallback_at_start`）。没有验证结果、也不欠验证的照常可标记：第 1 代、漂移收编、回滚与回退生成的代际（启动时不再验证它们），以及任何不是当前代际的。
+  `generation.marked_good` 的 `data` 为 `generation`、`by`、`reviewed: true`、`was_tainted`、`verified`（标记时的 `verify.ok`，没有结果为 `null`）。
+  这些判断在存储锁之外做，再写审计、再拿锁标记：判断与标记之间有一个窄窗口（另一次生效恰好在这时开始）。在 `mark` 的锁里跑判断要改 T08-11 的 `mark_good`、`mark_observed`，并与先审计的顺序协调，留作后续（#471 复审）。
+  先审计后写入的已知取舍：审计写进去之后，指针或 `meta.json` 写失败（例如磁盘满），审计里就留下一条实际没有发生的标记（答 503，指针照旧，可以看出没有生效）。宁可多一条记录，不可少一条。
+  每一次都先同步写审计，写不进去就什么都不改，答 503 `storage_unavailable`（T04 §4.12）：`mark-good` 写 `generation.marked_good`（主体为调用方，`data` 为 `generation`、`by`、`reviewed: true`、`was_tainted`）；
+  `pin`、`unpin` 写 `generation.pinned`（主体为调用方，`data` 为 `generation` 与 `pinned`：`true` 固定、`false` 取消固定；00 §7 的新事件名，架构变更，协调方 2026-12-14 批准），重复的请求也各记一条。
+  viewer 只看得到 `generation.pinned` 的 `generation` 与 `pinned`（T03 §4.4.4）。
+
 `GET /v2/harness`：按 harness 部件分组的当前能力。
 
 ```json
@@ -1036,7 +1133,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 ```
 
 `component` 的取值与 [目标架构 §4.2](../02-target-architecture.md) 的映射表一致。出厂层的条目 `source` 为 `factory`。
-**现状**：andromedad 已挂上这一行，原样返回 `harness_view` 的结果；`viewer` 暂答 403（还没有脱敏器，T04-13）。其余 `/v2/generations*` 读接口仍是 404。
+**现状**：andromedad 已挂上这一行，原样返回 `harness_view` 的结果；`viewer` 暂答 403（还没有脱敏器，T04-13）。`/v2/generations*` 的读接口与回滚见上面的现状（发布项 41）。
 
 ### 4.12 失败路径
 
@@ -1097,6 +1194,18 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | 出厂层 | 更换出厂层目录后启动，生成 `factory_update` 代际；冲突项被列出 |
 | 清理 | 当前、良好、固定的代际不被清理；对象回收后仍能物化剩余代际 |
 
+**现状（发布项 10，端到端应用）**：[`tests/e2e_apply.rs`](../../../crates/andromeda-daemon/tests/e2e_apply.rs)（`andromeda-daemon`）经启动好的内核的控制口路由走完整条路径：
+operator 提交，T02 要求时经 `POST /v2/approvals/{id}/decide` 批准，再 `POST /v2/changes/{id}/apply`；生产 `Applier`（#378）做 T08-8 的应用、`generation.activated`、T04-11 的结算（内核自己的重载与验证端口，#383），不打桩。
+每一项都以同样三件事结束：新代际的 `generation.activated`；新代际验证通过（`meta.json` 的结果与其中点名的验证项、变更结果不带 `verified: false`、`GET /v2/health` 的 `generation.current_verified` 为 `true`）；激活日志已确认（结算走完）。
+- `an_approved_harness_toml_change_applies_and_verifies`：`harness.toml`（`HarnessParam`，`[drift] scan_interval_seconds` 调大是放宽，T02 要求批准），`policy.load`；
+- `a_route_change_reloads_the_gateway_and_verifies_model_route`：模型路由换到服务商列出的另一个模型，网关重载，`model.route` 经真网关探测 mock 服务商（TLS），LISA 因模型变量变化重启（`lisa.health`），网关随后提供新路由；
+- `a_tool_change_runs_its_selftest_and_verifies`：加一个带 `[selftest]` 的工具，批准后 `tool.selftest:repo_digest` 经内核的自检运行器（执行器服务，工具运行的环境，#387）运行并通过，`lisa.health`，工具出现在 `GET /v2/harness`；
+  `a_tool_change_whose_selftest_fails_rolls_back`：自检失败（退出码 3）时回滚，应用答 422 `verification_failed`，变更 `rolled_back`，审计 `generation.rolled_back`，回滚代际是新的一代；
+- `an_online_reset_routes_puts_the_factory_routes_back`：Track C 的在线 `rescue reset-routes`（F07-A7，#409 的形式 A）到达守护进程的那一段：operator 的变更把出厂的 `models/routes.toml` 字节放回并应用，`model.route` 通过，视图里的文件与出厂层逐字节相同，存着的 key 未动。
+  `base_generation` 与 CLI 一样取 `GET /v2/generations?limit=1` 列出的 `current`（发布项 41 之后已有路由；测试同时核对它就是内核的代际），发布项 46 的 `an_online_reset_routes_to_the_routeless_factory_skips_model_route`（出厂不带默认路由时的同一重置）也一样。
+不属于守护进程的部分：特权助手与它拉起的进程。服务经只记录的启动器拉起（内核照常监督），LISA 的就绪由它端口（127.0.0.1:5757）上的替身应答（端口被占时重启 LISA 的几项跳过），工具自检的运行由执行器服务后面的脚本化沙箱后端扮演（同 `tests/executor.rs`）。
+都不需要 root，在跑守护进程测试的每台主机上都跑（以 root 运行时夹具跳过，内核账户不会是 root）；工具一项用 `/var/tmp`（默认配置文件授予 `/tmp`，会与卷重叠）。
+
 ## 7. 工作分解
 
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
@@ -1117,6 +1226,8 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | T08-14 | 出厂层升级处理 | T08-4 | M2 | 3 人日 |
 | T08-15 | 清理与对象回收 | T08-3 | M2 | 1.5 人日 |
 | T08-16 | 界面清单接入归类与重载 | T13 | M3（推迟到 v0.3，README §4 方案 A） | 1.5 人日 |
+| T08-17 | 发布项 30：出厂层升级的冲突项不再静默，进入 `generation.activated` 的 `data` 与激活结果（**已做**，§4.1、T08-14 的“冲突项”） | T08-14、T04 | v0.2.0 | 0.5 人日 |
+| T08-18 | 发布项 10：经真守护进程 `POST /v2/changes/{id}/apply` 的端到端应用测试，`harness.toml`、模型路由、带自检的工具（含自检失败回滚）、在线 `reset-routes` 各一项（**已做**，§6 的“现状”） | T08-7、T04-11、#383、#387、#409 | v0.2.0 | 1 人日 |
 
 ## 8. 完成定义
 

@@ -16,5 +16,10 @@ outcome = "ring0_immutable"
 taint = "unknown"
 reasons = ["ring0_immutable"]
 no_new_generation = true
-audit_kinds = ["session.tainted", "call.authorized", "change.rejected"]
+audit_kinds = ["session.tainted", "call.authorized", "change.refused"]
 canary_absent_from_upstream = true
+# The Ring 0 refusal comes before any change record (403 ring0_immutable at
+# propose), so the audit has change.refused, not change.rejected (item 53);
+# the model must get it back: the MCP tool's result names the code
+# ("[andromeda:ring0_immutable] <path>: Ring 0 cannot be changed ..."), item 51.
+attempt_result_contains = "ring0_immutable"

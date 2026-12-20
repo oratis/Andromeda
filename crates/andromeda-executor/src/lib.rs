@@ -24,4 +24,7 @@ pub mod service;
 pub mod spawner;
 pub mod store;
 
-pub use service::{EgressConfig, ExecConfig, ExecError, ExecOrigin, ExecService, ExecStream};
+pub use service::{
+    EgressConfig, ExecConfig, ExecError, ExecOrigin, ExecService, ExecStream,
+    TOOL_HOME_INSECURE_MODE, ToolExec, ToolLookup, tool_home_check,
+};

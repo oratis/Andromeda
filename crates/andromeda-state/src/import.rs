@@ -325,6 +325,10 @@ fn kernel_owner(accounts: &Accounts) -> (u32, u32) {
 
 /// `[approvals] call_ttl_seconds` when unset: the daemon's default.
 pub use andromeda_lisa::DEFAULT_CALL_TTL_SECONDS;
+/// `[approvals] call_ttl_seconds` checked as andromedad checks it: the CLI
+/// refuses a deployment configuration the daemon would refuse (#424
+/// review).
+pub use andromeda_lisa::{CALL_TTL_SECONDS_RANGE, check_call_ttl_seconds};
 
 /// The deployment's settings the target check needs to render what
 /// andromedad's start writes into `lisa/` (P3), as the daemon does.
@@ -586,6 +590,13 @@ fn check_lisa(
             .join(andromeda_lisa::layout::ANDROMEDA_PLUGIN)
             .exists()
     {
+        // Rendered by another release: said as such (#424 review), not
+        // only as a plugin tree in use.
+        if let Some(found) = plugin_release(paths)
+            && found != settings.andromeda_version
+        {
+            return Err(other_release(&found, &settings.andromeda_version));
+        }
         p3_files(paths, settings)?
     } else {
         Vec::new()
@@ -633,9 +644,9 @@ fn check_lisa(
 /// What andromedad's start writes into `lisa/` after `prepare_lisa_home`
 /// (P3, `DriftGuard::before_lisa` through `andromeda_lisa::p3`), by the
 /// same code: `andromeda_lisa::p3_files`, with the inputs the daemon gives
-/// P3 (the hook profile's default, the timing from `[approvals]
-/// call_ttl_seconds`, the paths, this release). Paths relative to
-/// `LISA_HOME`.
+/// P3 (`andromeda_lisa::P3Inputs` from `[approvals] call_ttl_seconds`, as
+/// `DriftGuard::new` takes them; the paths; this release). Paths relative
+/// to `LISA_HOME`.
 fn p3_files(
     paths: &Paths,
     settings: &TargetSettings,
@@ -645,15 +656,48 @@ fn p3_files(
             "cannot render what andromedad's start writes into lisa/ ({e}), to compare the target's with it"
         ))
     };
-    let timing = andromeda_lisa::HookTiming::from_call_ttl(settings.call_ttl_seconds)
+    let inputs = andromeda_lisa::P3Inputs::from_deployment(settings.call_ttl_seconds)
         .map_err(|e| cannot(&e))?;
     andromeda_lisa::p3_files(
         paths,
-        andromeda_lisa::HookProfile::default(),
-        timing,
+        inputs.profile,
+        inputs.timing,
         &settings.andromeda_version,
     )
     .map_err(|e| cannot(&e))
+}
+
+/// The most read of the plugin's manifest.
+const PLUGIN_MANIFEST_MAX: u64 = 64 * 1024;
+
+/// The release `lisa/`'s plugin tree was rendered for: its manifest's
+/// `version` (`.lisa-plugin/plugin.json`, P3's `@VERSION@`). `None` when
+/// that cannot be read as one: the tree is then compared byte for byte, as
+/// any other.
+fn plugin_release(paths: &Paths) -> Option<String> {
+    let home = fsx::open_dir(paths.home()).ok()?;
+    let lisa = fsx::open_dir_at(home.as_fd(), "lisa").ok()?;
+    let rel = format!("{}/.lisa-plugin", andromeda_lisa::layout::ANDROMEDA_PLUGIN);
+    let dir = open_rel(lisa.as_fd(), &rel).ok()?;
+    let (file, _) = fsx::open_file_at(dir.as_fd(), "plugin.json").ok()?;
+    let mut bytes = Vec::new();
+    file.take(PLUGIN_MANIFEST_MAX)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    manifest.get("version")?.as_str().map(str::to_owned)
+}
+
+/// `lisa/` holds the plugin tree another release's start rendered: the
+/// volume was upgraded without a reset, and its `lisa/` is not what this
+/// release's start leaves.
+fn other_release(found: &str, this: &str) -> StateError {
+    let found: String = found.chars().take(64).collect();
+    StateError::Target(format!(
+        "the target's lisa/ holds andromedad's plugin as Andromeda {found:?} rendered it, not this \
+         release ({this}): the volume was upgraded without a reset; run `sudo andromeda rescue \
+         factory-reset --level lisa` first"
+    ))
 }
 
 /// A store holding only the factory generation, current and good.
@@ -1240,6 +1284,10 @@ pub enum Interrupt {
     /// Fail at this step, roll back and record it, then stop before the
     /// staging is removed: [`resume`] removes it without a second record.
     RollbackRecorded(usize),
+    /// Fail the sync of the home directory right after the staging is
+    /// renamed `….done`, as a disk error there would: the import is in
+    /// place, its last step maybe not yet on disk.
+    UnsyncedDone,
 }
 
 /// [`go_live`] cut short where `at` says (`fault-injection`, tests).
@@ -1533,6 +1581,10 @@ enum Placing {
     /// Every tree is in place and the staging renamed `….done`, but the
     /// leftovers could not be removed: the import is done, nothing to undo.
     Leftover(String, StateError),
+    /// Every tree is in place and the staging renamed `….done`, but the
+    /// home directory could not be synced after the rename: the import is
+    /// done, nothing to undo, but its last step may not survive a crash.
+    Unsynced(StateError),
 }
 
 /// [`place`], and on a failed move every step undone and the rollback
@@ -1551,6 +1603,7 @@ fn finish(
             "stopped after {n} steps (a test)"
         ))),
         Err(Placing::Leftover(done, error)) => Err(leftover(lock, &done, &error)),
+        Err(Placing::Unsynced(error)) => Err(unsynced(lock, &error)),
         Err(Placing::Failed(error)) => {
             let staging = fsx::open_dir_at(home.as_fd(), name).map_err(StateError::io(&name))?;
             let mut rolling = journal.clone();
@@ -1675,10 +1728,31 @@ fn place(
     let done = format!("{name}{DONE_SUFFIX}");
     fsx::rename_at(home.as_fd(), name, home.as_fd(), &done)
         .map_err(|e| failed(StateError::io(&name)(e)))?;
-    fsx::sync(home.as_fd()).map_err(|e| failed(StateError::io(&name)(e)))?;
-    // Past the rename the import is done: a removal that stops (a mount
-    // inside, an I/O error) leaves only leftovers, never a rollback.
+    // Past the rename the import is done: a sync that fails is said as
+    // such (#424 review), never a rollback, and `done` stays for
+    // `--resume`; a removal that stops (a mount inside, an I/O error)
+    // leaves only leftovers.
+    let synced = if at == Some(Interrupt::UnsyncedDone) {
+        Err(io::Error::other("a sync failed (a test)"))
+    } else {
+        fsx::sync(home.as_fd())
+    };
+    synced.map_err(|e| Placing::Unsynced(StateError::io(&done)(e)))?;
     remove(home, &done).map_err(|e| Placing::Leftover(done.clone(), e))
+}
+
+/// The import is in place, but the home directory could not be synced
+/// after its staging was renamed `….done`: a crash before the disk catches up
+/// can bring the staging back under its old name, which andromedad refuses
+/// to start with (`import_pending`). `state import --resume` finishes from
+/// either name, and andromedad refuses to start until it has run.
+fn unsynced(lock: &VolumeLock, error: &StateError) -> StateError {
+    StateError::Unfinished(format!(
+        "the import is in place, but {} could not be synced after it ({error}), so its last step \
+         may not survive a crash; check the disk, then run `sudo andromeda state import --resume` \
+         (it finishes the import from either state; andromedad refuses to start until then)",
+        lock.paths().home().display()
+    ))
 }
 
 /// The import is in place, but `done` (its renamed staging) could not be
@@ -1686,7 +1760,7 @@ fn place(
 /// while it is there; `state import --resume` removes it once the cause is
 /// gone.
 fn leftover(lock: &VolumeLock, done: &str, error: &StateError) -> StateError {
-    StateError::Refused(format!(
+    StateError::Unfinished(format!(
         "the import is in place, but its leftovers in {} could not be removed ({error}); \
          clear the cause (a mount inside it, for one), then run `sudo andromeda state import --resume`",
         lock.paths().home().join(done).display()

@@ -247,7 +247,28 @@ fn viewer_keys(kind: &str) -> &'static [&'static str] {
         ("call.authorized", _) => &["effect", "risk", "reason_codes", "tool"],
         ("call.outcome", _) => &["status", "duration_ms"],
         ("model.request", _) => &["provider", "model", "status", "tokens_in", "tokens_out"],
+        // A factory update: what it was and the counts, never paths or
+        // the reason an overlay was dropped.
+        ("generation.activated", _) => &[
+            "kind",
+            "decision",
+            "generation",
+            "ring",
+            "direction",
+            "source",
+            "overlay",
+            "conflicts",
+            "conflicts_unlisted",
+            "conflicts_exact",
+            "rederived",
+        ],
         ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
+        // A change request refused before it became a change (T08 §4.5):
+        // the code, a Ring 0 path's ring, the taint and how many paths;
+        // never the paths or the session.
+        ("change.refused", _) => &["code", "ring", "tainted", "paths_count"],
+        // A person pinning or unpinning (T08 §4.11): which, and which way.
+        ("generation.pinned", _) => &["generation", "pinned"],
         (_, "session") => &["origin", "mode", "reason"],
         (_, "exec") => &["exit_code", "duration_ms", "profile"],
         (_, "approval" | "change" | "generation") => {
@@ -317,7 +338,9 @@ pub async fn query(
             };
             // Only a session it created and that can be read; anything
             // else (someone else's, none, corrupt, unreadable) is the same
-            // 403, never a hint that it exists (#226 review).
+            // 403, never a hint that it exists (#226 review). A closed
+            // session's log is read on the blocking pool under the session
+            // service's `COLD_READS`, not on this thread (#441 review).
             let Some(sessions) = sessions else {
                 return Err(WireError {
                     status: 503,
@@ -328,7 +351,7 @@ pub async fn query(
                     details: None,
                 });
             };
-            if !sessions.harness_owns(session) {
+            if !sessions.harness_owns(session).await {
                 return Err(forbidden("not a session of the harness"));
             }
         }

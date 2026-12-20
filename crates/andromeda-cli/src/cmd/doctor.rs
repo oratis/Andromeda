@@ -11,7 +11,13 @@
 //!
 //! `--json` prints the report (T10 §4.6.2's shape) even when the exit
 //! status is 8 or 3: the report is the answer, not an error.
+//!
+//! `--footprint` (T10-14, F06 §3.10) adds the footprint check of
+//! [`super::footprint`]: a table after the checks, `footprint` in
+//! `--json`, and every item over its budget as a failed `footprint.<name>`
+//! check.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -19,20 +25,31 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use andromeda_core::paths::{Executable, InstallLayout, Paths, install_layout};
+use chrono::Timelike as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::footprint::{self, Footprint};
 use super::{COMMIT, Context, VERSION};
+use crate::client::http::with_query;
 use crate::client::{API_VERSION, Client, ClientError, Method};
 use crate::failure::{CliError, exit, local_message};
 use crate::messages::{BasisSignal, DoctorMsg, Membership, Msg};
-use crate::output::{Output, sanitize_line};
+use crate::output::{Output, sanitize_line, table};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
     /// Count warnings as failures (exit 8).
     #[arg(long)]
     strict: bool,
+    /// Also measure memory, CPU, authorization latency and startup against
+    /// the image's footprint budgets (PSS needs root).
+    #[arg(long)]
+    footprint: bool,
+    /// Budgets to judge against instead of the image's (with --footprint;
+    /// for tests and development).
+    #[arg(long, value_name = "PATH", requires = "footprint")]
+    budgets: Option<PathBuf>,
     /// Print T07's environment report as andromedad collected it (operator
     /// and host only) instead of the checks; replaces `hardware probe`.
     #[arg(long, conflicts_with = "strict")]
@@ -51,14 +68,14 @@ pub(crate) enum Status {
 /// One check: its F06 §3.1 name, status and message.
 #[derive(Debug, Clone)]
 struct Check {
-    name: &'static str,
+    name: Cow<'static, str>,
     status: Status,
     message: DoctorMsg,
 }
 
 fn check(name: &'static str, status: Status, message: DoctorMsg) -> Check {
     Check {
-        name,
+        name: Cow::Borrowed(name),
         status,
         message,
     }
@@ -69,8 +86,17 @@ const DISK_WARN_BYTES: u64 = 2 << 30;
 const DISK_FAIL_BYTES: u64 = 256 << 20;
 /// An approval older than half its default 10 minutes warns (F04 §6.1).
 const APPROVAL_WARN_SECONDS: u64 = 300;
+/// How long `drift.adoption_held: "verify_pending"` may last before doctor
+/// warns (release item 37): a start verifies within minutes, so a hold
+/// older than this is T04 §4.6's stuck case, which never ends on its own.
+const ADOPTION_HELD_WARN_SECONDS: i64 = 600;
 /// How long `andromedad --check` may take in the offline branch.
 const CHECK_SECONDS: u64 = 10;
+/// `factory_update` reads `generation.activated` newest first, this many
+/// pages of [`ACTIVATIONS_PER_PAGE`] (the audit query's most), looking for
+/// the latest image update.
+const ACTIVATION_PAGES: u64 = 5;
+const ACTIVATIONS_PER_PAGE: u64 = 1000;
 
 /// What a request to andromedad gave.
 enum Answer {
@@ -352,7 +378,15 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
     } else {
         check("posture.harness", Status::Warn, DoctorMsg::HarnessUnknown)
     });
-    // T11 §4.11: tools can reach LISA's loopback-trusting web server.
+    // T11 §4.11, Q3 (release item 36): can tools reach LISA's
+    // loopback-trusting web server? T07 raises `lisa_web_loopback_trusted`
+    // when nothing closes the owner port, and says what does in
+    // `explain.owner_isolation`: the packet filter (`nft`) or Landlock's
+    // connect rule (`landlock_port`, which binds only the tools the
+    // executor starts; the message says so). Only a named mechanism passes; an
+    // answer without the field (an older andromedad), or `none` or an
+    // unknown value without the reason, confirms nothing (ADR 0007).
+    let isolation = body["explain"]["owner_isolation"].as_str();
     checks.push(if !listed {
         check("posture.lisa_web", Status::Fail, DoctorMsg::DegradedMissing)
     } else if reason("lisa_web_loopback_trusted").is_some() {
@@ -361,9 +395,15 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
             Status::Fail,
             DoctorMsg::LisaWebReachable,
         )
+    } else if let Some(mechanism @ ("nft" | "landlock_port")) = isolation {
+        check(
+            "posture.lisa_web",
+            Status::Pass,
+            DoctorMsg::LisaWebClosed {
+                mechanism: mechanism.to_owned(),
+            },
+        )
     } else {
-        // Nothing reports the code yet (T07 gains it with T11-10): its
-        // absence proves nothing, so this is not a pass (#245 review).
         check(
             "posture.lisa_web",
             Status::Skip,
@@ -405,6 +445,26 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
     checks
 }
 
+/// `services` in safe mode (F07 §3.3): the service it holds, and when the
+/// rollback to `good` waits for a person (`safe_mode.needs_person`, #336,
+/// the coordinator's condition for `AskFirst`) which generations, why
+/// (`null` for `viewer`) and the ways out.
+fn safe_mode_check(health: &Value) -> Check {
+    let service = text(&health["safe_mode"]["service"]);
+    let person = &health["safe_mode"]["needs_person"];
+    let message = if person.is_object() {
+        DoctorMsg::SafeModeNeedsPerson {
+            service,
+            from: person["generation"].as_u64(),
+            to: person["to"].as_u64(),
+            why: text(&person["why"]),
+        }
+    } else {
+        DoctorMsg::SafeMode { service }
+    };
+    check("services", Status::Fail, message)
+}
+
 /// `sandbox` and `services` from `GET /v2/services` (F06 §3.3), and the
 /// safe mode `health` reports.
 fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
@@ -415,13 +475,7 @@ fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
                 .unwrap_or_else(|| check(name, Status::Skip, DoctorMsg::NotReported))
         };
         let services = if safe_mode {
-            check(
-                "services",
-                Status::Fail,
-                DoctorMsg::SafeMode {
-                    service: text(&health["safe_mode"]["service"]),
-                },
-            )
+            safe_mode_check(health)
         } else {
             skipped("services")
         };
@@ -472,13 +526,7 @@ fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
         .filter_map(|service| text(&service["name"]))
         .collect();
     let services = if safe_mode {
-        check(
-            "services",
-            Status::Fail,
-            DoctorMsg::SafeMode {
-                service: text(&health["safe_mode"]["service"]),
-            },
-        )
+        safe_mode_check(health)
     } else if !critical_failed.is_empty() {
         check(
             "services",
@@ -567,13 +615,37 @@ fn providers(answer: &Answer, principal: &str) -> Check {
 }
 
 /// The checks read from `GET /v2/health` (F06 §3.2): `generation`,
-/// `approvals`, `stopped`, `audit`, `disk`. A field this andromedad
-/// reports as `null` is skipped.
+/// `approvals`, `stopped`, `audit`, `disk`, `drift`. A field this
+/// andromedad reports as `null`, or does not report, is skipped.
 fn from_health(health: &Value) -> Vec<Check> {
     let skip = |name| check(name, Status::Skip, DoctorMsg::NotReported);
     let generation = &health["generation"];
     let generation = match generation["current"].as_u64() {
         None => skip("generation"),
+        // `current_verified: false`, whatever its source (#381 review): a
+        // change or rollback generation whose verification failed, a failed
+        // factory update (never rolled back), or drift adopted on top of
+        // one. Health does not say which, so the message points at `gen
+        // show` and the way out of each (F06 §3.2, T04 §4.3 step 8).
+        Some(current) if generation.get("current_verified") == Some(&Value::Bool(false)) => check(
+            "generation",
+            Status::Fail,
+            DoctorMsg::GenerationUnverified { current },
+        ),
+        // Not reported, or not a boolean or null: unknown is never a pass
+        // (ADR 0007, coordinator 2026-12-20), whatever the marks say.
+        Some(current)
+            if !matches!(
+                generation.get("current_verified"),
+                Some(Value::Bool(true) | Value::Null)
+            ) =>
+        {
+            check(
+                "generation",
+                Status::Warn,
+                DoctorMsg::GenerationUnreported { current },
+            )
+        }
         Some(current) => {
             let good = generation["good"].as_u64();
             let tainted = generation["current_tainted"] == true;
@@ -584,6 +656,11 @@ fn from_health(health: &Value) -> Vec<Check> {
                 } else {
                     Status::Warn
                 },
+                // `current_verified: null` says nothing (#381 review M1):
+                // generation 1, an offline rescue rollback, a start's
+                // fallback and adopted drift are never verified (an online
+                // rollback is, through settle), and a start still verifying
+                // is drift.adoption's `verify_pending`.
                 DoctorMsg::Generation {
                     current,
                     good,
@@ -643,7 +720,370 @@ fn from_health(health: &Value) -> Vec<Check> {
             DoctorMsg::Disk { free_bytes: free },
         ),
     };
-    vec![generation, approvals, stopped, audit, disk]
+    vec![
+        generation,
+        approvals,
+        stopped,
+        audit,
+        disk,
+        drift(&health["drift"], chrono::Utc::now()),
+        tool_home(&health["executor"]),
+    ]
+}
+
+/// `tool_home` from `health.executor` (release item 57): the tool
+/// account's home, `<workspace>/.home`, which every executor run uses as
+/// `HOME` (and package steps as their working directory). With the
+/// executor open (`open: true`), `tool_home` is null when the home is in
+/// place, or why it is not: `missing`, `not_a_directory`, `unreadable`,
+/// `wrong_owner` and `insecure_mode` (group- or other-writable, #495 review)
+/// fail, as andromedad refuses every run then (503
+/// `tool_home_unavailable`); an unknown code warns. The executor not open
+/// warns on its own. Anything else (no `executor` object, no `tool_home`,
+/// `open` not a boolean) is an andromedad older than item 57, the one that
+/// failed on a missing home: a warning, never a pass, never a skip
+/// (ADR 0007, #494 review).
+fn tool_home(executor: &Value) -> Check {
+    const NAME: &str = "tool_home";
+    match (executor.get("open"), executor.get("tool_home")) {
+        (Some(Value::Bool(false)), _) => {
+            check(NAME, Status::Warn, DoctorMsg::ToolHomeExecutorClosed)
+        }
+        (Some(Value::Bool(true)), Some(Value::Null)) => {
+            check(NAME, Status::Pass, DoctorMsg::ToolHomeReady)
+        }
+        (Some(Value::Bool(true)), Some(Value::String(code))) => match code.as_str() {
+            "missing" | "not_a_directory" | "unreadable" => check(
+                NAME,
+                Status::Fail,
+                DoctorMsg::ToolHomeUnusable {
+                    reason: code.clone(),
+                },
+            ),
+            "wrong_owner" => check(NAME, Status::Fail, DoctorMsg::ToolHomeWrongOwner),
+            "insecure_mode" => check(NAME, Status::Fail, DoctorMsg::ToolHomeInsecureMode),
+            other => check(
+                NAME,
+                Status::Warn,
+                DoctorMsg::ToolHomeUnknown {
+                    code: sanitize_line(other),
+                },
+            ),
+        },
+        (Some(Value::Bool(true)), Some(other)) => check(
+            NAME,
+            Status::Warn,
+            DoctorMsg::ToolHomeUnknown {
+                code: sanitize_line(&other.to_string()),
+            },
+        ),
+        _ => check(NAME, Status::Warn, DoctorMsg::ToolHomeNotReported),
+    }
+}
+
+/// A daemon time to the second, or the sanitized text when it is not one.
+fn seconds(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| {
+            at.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
+        .or_else(|| text(value))
+}
+
+/// `drift` from `health.drift` (T08 §4.9, F06 §3.2): escalated needs a
+/// person; a scan that never completed, or none for two scan periods, is
+/// not checked yet or stale. Unknown is never a pass (ADR 0007, #381
+/// review M3): no `checked_at`, or one this CLI cannot read, and no
+/// `interval_seconds` warn, and missing counts are shown as unknown.
+fn drift(drift: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
+    let Some(escalated) = drift["escalated"].as_bool() else {
+        return check("drift", Status::Skip, DoctorMsg::NotReported);
+    };
+    // Protected content changed and could not be put back: a person must
+    // act, like `current_verified: false` (coordinator 2026-12-20,
+    // extending #372). Unknown or none unreverted: a warning.
+    if escalated && drift["unreverted"].as_u64().is_some_and(|n| n > 0) {
+        // The round that escalated audits its failures just before `since`
+        // is set (#381 re-review S1), so the lookup, and the command the
+        // message gives, start one scan period earlier, to the second.
+        let back = drift["interval_seconds"]
+            .as_u64()
+            .and_then(|seconds| i64::try_from(seconds).ok())
+            .unwrap_or(0);
+        let from = drift["since"]
+            .as_str()
+            .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
+            .map(|since| {
+                let since = since.with_timezone(&chrono::Utc);
+                let since = since.with_nanosecond(0).unwrap_or(since);
+                since
+                    .checked_sub_signed(chrono::Duration::seconds(back))
+                    .unwrap_or(since)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            });
+        return check(
+            "drift",
+            Status::Fail,
+            DoctorMsg::DriftUnreverted {
+                since: seconds(&drift["since"]),
+                from,
+                count: drift["unreverted"].as_u64().unwrap_or_default(),
+                recorded: Vec::new(),
+                more: false,
+            },
+        );
+    }
+    if escalated {
+        return check(
+            "drift",
+            Status::Warn,
+            DoctorMsg::DriftEscalated {
+                since: seconds(&drift["since"]),
+                unreverted: drift["unreverted"].as_u64(),
+                truncated: drift["truncated"].as_u64(),
+            },
+        );
+    }
+    let checked = match drift.get("checked_at") {
+        Some(Value::Null) => return check("drift", Status::Warn, DoctorMsg::DriftNotVerified),
+        at => at
+            .and_then(Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc)),
+    };
+    let Some(checked) = checked else {
+        return check("drift", Status::Warn, DoctorMsg::DriftUnreadable);
+    };
+    let at = checked.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let Some(interval) = drift["interval_seconds"].as_u64() else {
+        return check("drift", Status::Warn, DoctorMsg::DriftPeriodUnknown { at });
+    };
+    let age = (now - checked).num_seconds();
+    if age > i64::try_from(interval.saturating_mul(2)).unwrap_or(i64::MAX) {
+        check(
+            "drift",
+            Status::Warn,
+            DoctorMsg::DriftStale {
+                since: at,
+                interval_seconds: interval,
+            },
+        )
+    } else {
+        check("drift", Status::Pass, DoctorMsg::DriftChecked { at })
+    }
+}
+
+/// The failed `drift` names what failed (coordinator 2026-12-20, #395):
+/// health only counts it, the audit keeps each failure, so the most recent
+/// `drift.reverted` records with `failed` from the lookup's start are read
+/// (a path, or the code of a scan that could not run), newest first; when
+/// the answer is cut short (a page full, a `next` cursor, the scan limit),
+/// the message says the audit may hold more. No readable start, or an
+/// audit not served or not visible: the count alone.
+fn name_unreverted(checks: &mut [Check], client: &Client, output: Output) {
+    const LIMIT: usize = 200;
+    let Some(DoctorMsg::DriftUnreverted {
+        from: Some(from),
+        recorded,
+        more,
+        ..
+    }) = checks
+        .iter_mut()
+        .find(|c| c.name == "drift")
+        .map(|c| &mut c.message)
+    else {
+        return;
+    };
+    let path = with_query(
+        "/v2/audit",
+        &[
+            ("kind", Some("drift.reverted")),
+            ("since", Some(from.as_str())),
+            ("limit", Some(&LIMIT.to_string())),
+        ],
+    );
+    let Answer::Body(body) = ask(client, output, &path) else {
+        return;
+    };
+    let records = body["records"].as_array().map_or(&[][..], Vec::as_slice);
+    *more = records.len() >= LIMIT
+        || body["next"]["before_seq"].is_u64()
+        || body["scanned_limit_hit"] == true;
+    for record in records {
+        let data = &record["data"];
+        if data.get("failed").is_none_or(Value::is_null) {
+            continue;
+        }
+        if let Some(name) = text(&data["path"]).or_else(|| text(&data["code"]))
+            && !recorded.contains(&name)
+        {
+            recorded.push(name);
+        }
+    }
+}
+
+/// `factory_update` (release item 30, F06 §3.1): what the latest image
+/// update did with the overlay, from its `generation.activated` record
+/// (`GET /v2/audit`, newest first; there is no health field). Only the
+/// activations a start makes carry `source`, for every principal: the
+/// first `factory_update` is the one; reaching `factory` (the first start)
+/// means there was none. Other activations (changes, rollbacks, recovery,
+/// rescue) are passed over.
+fn factory_update(client: &Client, output: Output, principal: &str, current: Option<u64>) -> Check {
+    const NAME: &str = "factory_update";
+    let mut cursor = None;
+    for _ in 0..ACTIVATION_PAGES {
+        let path = format!(
+            "/v2/audit?kind=generation.activated&limit={ACTIVATIONS_PER_PAGE}{}",
+            cursor.map_or_else(String::new, |before| format!("&before_seq={before}"))
+        );
+        let body = match ask(client, output, &path) {
+            Answer::Body(body) => body,
+            other => {
+                return unanswered(NAME, &other, principal)
+                    .unwrap_or_else(|| check(NAME, Status::Skip, DoctorMsg::NotReported));
+            }
+        };
+        for record in body["records"].as_array().into_iter().flatten() {
+            let data = &record["data"];
+            match data["source"].as_str() {
+                Some("factory_update") => return factory_conflicts(NAME, data, current),
+                Some("factory") => return check(NAME, Status::Pass, DoctorMsg::FactoryNoUpdate),
+                _ => {}
+            }
+        }
+        cursor = body["next"]["before_seq"].as_u64();
+        if cursor.is_none() {
+            // Neither an image update nor the first start in what the log
+            // still holds: retention pruned the older records (ADR 0007:
+            // unknown, never "none").
+            return check(NAME, Status::Skip, DoctorMsg::FactoryPruned);
+        }
+    }
+    check(
+        NAME,
+        Status::Skip,
+        DoctorMsg::FactoryNotRecent {
+            looked: ACTIVATION_PAGES * ACTIVATIONS_PER_PAGE,
+        },
+    )
+}
+
+/// One image update's `generation.activated` data, as [`factory_update`]
+/// found it (#410): `overlay` is `kept` or `dropped`; `conflicts` counts
+/// the overlay files that kept their content over a changed factory file
+/// (0 when dropped). `conflict_paths` and the `overlay_dropped` reason are
+/// the operator's only: without them only the count is said.
+fn factory_conflicts(name: &'static str, data: &Value, current: Option<u64>) -> Check {
+    let generation = data["generation"].as_u64();
+    if data["overlay"] == "dropped" || !data["overlay_dropped"].is_null() {
+        return check(
+            name,
+            Status::Warn,
+            DoctorMsg::FactoryOverlayDropped {
+                generation,
+                previous: data["previous"].as_u64(),
+                reason: text(&data["overlay_dropped"]),
+            },
+        );
+    }
+    let Some(count) = data["conflicts"].as_u64() else {
+        return check(name, Status::Skip, DoctorMsg::FactoryNotRecorded);
+    };
+    if count == 0 {
+        return check(name, Status::Pass, DoctorMsg::FactoryKept { generation });
+    }
+    // The record says what the update did then; a later generation is
+    // said, since a rollback or a reset may have changed it since. The count
+    // is exact unless the old factory list was missing (#410: every path of
+    // the new layer then counts as changed).
+    let since = current.filter(|now| Some(*now) != generation);
+    let exact = data["conflicts_exact"] != false;
+    let Some(listed) = data.get("conflict_paths").and_then(Value::as_array) else {
+        return check(
+            name,
+            Status::Warn,
+            DoctorMsg::FactoryCounted {
+                generation,
+                count,
+                since,
+                exact,
+            },
+        );
+    };
+    let paths = listed.iter().filter_map(text).collect::<Vec<_>>();
+    let shown = u64::try_from(paths.len()).unwrap_or(u64::MAX);
+    // What the record counts beyond its list, or beyond what it listed.
+    let unlisted = data["conflicts_unlisted"]
+        .as_u64()
+        .unwrap_or(0)
+        .max(count.saturating_sub(shown));
+    check(
+        name,
+        Status::Warn,
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+            since,
+            exact,
+        },
+    )
+}
+
+/// `drift.adoption` (release item 37, T04 §4.6's adoption gate): why
+/// skill-text drift is not adopted now, from `GET /v2/health`'s
+/// `drift.adoption_held` (the hold's code, or `null`) and
+/// `adoption_held_since`. Held while the start verifies the generation in
+/// force (`verify_pending`) passes for [`ADOPTION_HELD_WARN_SECONDS`], then
+/// warns with T04's way out: a drift generation on top of the one awaiting
+/// its verification means that verification never comes. A failed
+/// generation in force (`current_unverified`), or a code this CLI does not
+/// know, warns too. An andromedad without the field is skipped; a hold
+/// whose start cannot be read is taken as stuck (ADR 0007).
+fn drift_adoption(health: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
+    let drift = &health["drift"];
+    let Some(held) = drift.get("adoption_held") else {
+        return check("drift.adoption", Status::Skip, DoctorMsg::NotReported);
+    };
+    let since = drift["adoption_held_since"]
+        .as_str()
+        .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
+        .map(|since| since.with_timezone(&chrono::Utc));
+    let shown = since.map(|since| since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    match held {
+        Value::Null => check("drift.adoption", Status::Pass, DoctorMsg::AdoptionNotHeld),
+        Value::String(code) if code == "verify_pending" => match since {
+            Some(since) if (now - since).num_seconds() < ADOPTION_HELD_WARN_SECONDS => check(
+                "drift.adoption",
+                Status::Pass,
+                DoctorMsg::AdoptionVerifying {
+                    since: shown.unwrap_or_default(),
+                },
+            ),
+            _ => check(
+                "drift.adoption",
+                Status::Warn,
+                DoctorMsg::AdoptionStuck { since: shown },
+            ),
+        },
+        Value::String(code) if code == "current_unverified" => check(
+            "drift.adoption",
+            Status::Warn,
+            DoctorMsg::AdoptionFailedInForce,
+        ),
+        other => check(
+            "drift.adoption",
+            Status::Warn,
+            DoctorMsg::AdoptionUnknown {
+                code: text(other).unwrap_or_else(|| sanitize_line(&other.to_string())),
+            },
+        ),
+    }
 }
 
 /// `cli_path`: where `andromeda` resolves on `PATH`, against the install
@@ -926,7 +1366,7 @@ fn render_checks(output: Output, checks: &[Check]) -> Vec<Value> {
 fn print_checks(output: Output, checks: &[Check]) -> Result<(), CliError> {
     let width = checks
         .iter()
-        .map(|check| check.name.len())
+        .map(|check| check.name.chars().count())
         .max()
         .unwrap_or(0);
     let mut text = String::new();
@@ -1050,24 +1490,20 @@ fn probe(context: &Context) -> Result<(), CliError> {
     }
 }
 
-/// Characters a terminal acts on that JSON leaves unescaped: DEL and C1
-/// (U+009B is CSI), the zero-width and bidirectional marks, and the line
-/// and paragraph separators. C0 controls are never raw in valid JSON.
+/// Characters a terminal acts on that JSON leaves unescaped: the controls
+/// (DEL and C1; U+009B is CSI; C0 is never raw in valid JSON) and the
+/// characters that hide or reorder text
+/// ([`andromeda_core::text::is_invisible`]). U+2065, unassigned, stays
+/// escaped as before the shared set, so nothing escaped then is shown raw.
 fn acts_on_terminal(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0}'..='\u{1f}'
-            | '\u{7f}'..='\u{9f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}'
-    )
+    c.is_control() || andromeda_core::text::is_invisible(c) || c == '\u{2065}'
 }
 
 /// `json` (valid; the daemon sends it compact) indented two spaces, the
 /// keys in the order they came, and every character [`acts_on_terminal`]
-/// inside a string written as `\uXXXX`: the same JSON, safe to print.
+/// inside a string written as `\uXXXX` (one above U+FFFF, such as a tag
+/// character, as its UTF-16 surrogate pair, as JSON spells it): the same
+/// JSON, safe to print.
 fn indented(json: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(json.len() * 2);
@@ -1090,7 +1526,9 @@ fn indented(json: &str) -> String {
                 in_string = false;
                 out.push(c);
             } else if acts_on_terminal(c) {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
             } else {
                 out.push(c);
             }
@@ -1141,7 +1579,9 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     let client = context.client();
     let health = match client.send(Method::Get, "/v2/health", None) {
         Ok(health) => health,
-        Err(error) => return without_health(context, &client, error, args.strict),
+        Err(error) => {
+            return without_health(context, &client, error, args.strict, args.footprint);
+        }
     };
     let whoami = ask(&client, output, "/v2/whoami");
     let posture_answer = ask(&client, output, "/v2/posture");
@@ -1170,6 +1610,14 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
     checks.extend(from_health(&health));
+    name_unreverted(&mut checks, &client, output);
+    checks.push(drift_adoption(&health, chrono::Utc::now()));
+    checks.push(factory_update(
+        &client,
+        output,
+        &principal,
+        health["generation"]["current"].as_u64(),
+    ));
     checks.extend(local_checks());
     let mut bodies = Map::new();
     for (key, answer) in [
@@ -1192,7 +1640,134 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
             _ => Value::Null,
         },
     );
-    report(output, &health, &bodies, &checks, args.strict)
+    let footprint = args
+        .footprint
+        .then(|| {
+            footprint_checks(
+                context,
+                &client,
+                args,
+                &health,
+                &services_answer,
+                &mut checks,
+            )
+        })
+        .flatten();
+    report(
+        output,
+        &health,
+        &bodies,
+        &checks,
+        args.strict,
+        match (&footprint, args.footprint) {
+            (_, false) => Part::NotAsked,
+            (Some(footprint), true) => Part::Measured(footprint),
+            (None, true) => Part::Unread,
+        },
+    )
+}
+
+/// `--footprint`: the check, and a failed `footprint.<name>` check for
+/// every item over its budget; unreadable budgets are a warning.
+fn footprint_checks(
+    context: &Context,
+    client: &Client,
+    args: &DoctorArgs,
+    health: &Value,
+    services: &Answer,
+    checks: &mut Vec<Check>,
+) -> Option<Footprint> {
+    let services = match services {
+        Answer::Body(body) => Some(body),
+        _ => None,
+    };
+    let path = args
+        .budgets
+        .clone()
+        .unwrap_or_else(|| paths().footprint_budgets());
+    match footprint::run(context.output, client, health, services, &path) {
+        Ok(result) => {
+            // A failed item fails; a skipped one is a skip, which
+            // `--strict` counts as a failure (#245; #285 review).
+            for item in &result.items {
+                let message = match item.status {
+                    Status::Fail => DoctorMsg::FootprintOver {
+                        item: item.what.clone(),
+                        measured: item.shown_measured(),
+                        budget: item.shown_budget(),
+                    },
+                    Status::Skip => DoctorMsg::FootprintSkipped {
+                        item: item.what.clone(),
+                        note: item.note.clone(),
+                    },
+                    Status::Pass | Status::Warn => continue,
+                };
+                checks.push(Check {
+                    name: Cow::Owned(format!("footprint.{}", item.what.name())),
+                    status: item.status,
+                    message,
+                });
+            }
+            Some(result)
+        }
+        Err(error) => {
+            checks.push(check(
+                "footprint",
+                Status::Warn,
+                DoctorMsg::FootprintBudgets {
+                    error: sanitize_line(&error),
+                },
+            ));
+            None
+        }
+    }
+}
+
+/// The footprint part of a report.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    NotAsked,
+    /// `--footprint`, but its budgets could not be read.
+    Unread,
+    Measured(&'a Footprint),
+}
+
+/// The footprint section: its header and table (F06 §3.10).
+fn print_footprint(output: Output, footprint: &Footprint) -> Result<(), CliError> {
+    let render = |message: DoctorMsg| output.render(&Msg::Doctor(message));
+    let mut rows = vec![
+        render(DoctorMsg::FootprintColumns)
+            .split('\t')
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    ];
+    for item in &footprint.items {
+        let mark = match item.status {
+            Status::Pass => "✔",
+            Status::Warn => "!",
+            Status::Fail => "✘",
+            Status::Skip => "-",
+        };
+        let result = match &item.note {
+            Some(note) => format!(
+                "{mark} ({})",
+                render(DoctorMsg::FootprintNoteText { note: note.clone() })
+            ),
+            None => mark.to_owned(),
+        };
+        rows.push(vec![
+            render(DoctorMsg::FootprintItemName {
+                item: item.what.clone(),
+            }),
+            item.shown_measured(),
+            item.shown_budget(),
+            result,
+        ]);
+    }
+    let mut text = format!("\n{}\n", render(footprint.header()));
+    text.push_str(&table(&rows).join("\n"));
+    text.push('\n');
+    Output::raw(text.as_bytes())
 }
 
 /// The endpoint bodies of a report none of which could be read: every key
@@ -1218,8 +1793,16 @@ fn without_health(
     client: &Client,
     error: ClientError,
     strict: bool,
+    footprint: bool,
 ) -> Result<(), CliError> {
     let output = context.output;
+    // Asked for and not measured: `footprint: null`, never a missing key
+    // (#285 review).
+    let part = if footprint {
+        Part::Unread
+    } else {
+        Part::NotAsked
+    };
     match error {
         error if error.may_be_restart() => offline(context, &error),
         ClientError::VersionMismatch { found, .. } => {
@@ -1241,7 +1824,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
         // It answered, but not to this caller: the daemon is up (F06 §3.1)
         // and the identity is the problem, explained as for any command
@@ -1266,7 +1849,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
         error => {
             let mut checks = vec![check(
@@ -1277,7 +1860,7 @@ fn without_health(
                 },
             )];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
     }
 }
@@ -1289,6 +1872,7 @@ fn report(
     bodies: &Map<String, Value>,
     checks: &[Check],
     strict: bool,
+    footprint: Part<'_>,
 ) -> Result<(), CliError> {
     let status = exit_status(checks, strict);
     if output.json {
@@ -1301,6 +1885,12 @@ fn report(
             document[key] = value.clone();
         }
         document["checks"] = Value::Array(render_checks(output, checks));
+        match footprint {
+            Part::NotAsked => {}
+            // Asked for but unread: `null`, every key kept (T10 §4.6.2).
+            Part::Unread => document["footprint"] = Value::Null,
+            Part::Measured(footprint) => document["footprint"] = footprint.json(),
+        }
         Output::data(&document)?;
         return finish(status, output);
     }
@@ -1314,6 +1904,9 @@ fn report(
         output.line(&Msg::Doctor(line))?;
     }
     print_checks(output, checks)?;
+    if let Part::Measured(footprint) = footprint {
+        print_footprint(output, footprint)?;
+    }
     finish(status, output)
 }
 
@@ -1711,14 +2304,18 @@ mod tests {
     fn statuses(checks: &[Check]) -> Vec<(&'static str, Status)> {
         checks
             .iter()
-            .map(|check| (check.name, check.status))
+            .map(|check| match check.name {
+                Cow::Borrowed(name) => (name, check.status),
+                Cow::Owned(ref name) => panic!("a footprint check here: {name}"),
+            })
             .collect()
     }
 
     #[test]
     fn health_fields_map_to_checks() {
         let health = json!({
-            "generation": {"current": 17, "good": 15, "current_tainted": false},
+            "generation": {"current": 17, "good": 15, "current_tainted": false,
+                "current_verified": true},
             "approvals": {"pending": 2, "oldest_pending_age_seconds": 301},
             "stopped": {"active": true, "since": null, "by": "operator"},
             "audit": {"writable": false},
@@ -1732,14 +2329,20 @@ mod tests {
                 ("stopped", Status::Warn),
                 ("audit", Status::Fail),
                 ("disk", Status::Fail),
+                ("drift", Status::Skip),
+                ("tool_home", Status::Warn),
             ]
         );
         let quiet = json!({
-            "generation": {"current": 3, "good": 3, "current_tainted": false},
+            "generation": {"current": 3, "good": 3, "current_tainted": false,
+                "current_verified": true},
             "approvals": {"pending": 0, "oldest_pending_age_seconds": null},
             "stopped": {"active": false},
             "audit": {"writable": true},
             "disk": {"home_free_bytes": 1u64 << 31},
+            "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
+                      "checked_at": chrono::Utc::now().to_rfc3339(), "interval_seconds": 30},
+            "executor": {"open": true, "tool_home": null},
         });
         assert!(
             from_health(&quiet)
@@ -1757,10 +2360,329 @@ mod tests {
                 ("stopped", Status::Pass),
                 ("audit", Status::Pass),
                 ("disk", Status::Skip),
+                ("drift", Status::Skip),
+                ("tool_home", Status::Warn),
             ]
         );
         let low = json!({"disk": {"home_free_bytes": 1u64 << 30}});
         assert_eq!(from_health(&low)[4].status, Status::Warn);
+    }
+
+    /// `health.executor.tool_home` (release item 57): in place passes; a
+    /// missing, non-directory, unreadable, foreign-owned or group- or
+    /// other-writable home fails; an
+    /// unknown answer warns; the executor not open warns; an andromedad
+    /// older than item 57 (no object, no `tool_home`, a strange `open`)
+    /// warns, never a skip the boot test would reject (#494 review).
+    #[test]
+    fn the_tool_home_is_checked_once_the_executor_opened() {
+        let of = |executor: Value| {
+            let found = super::tool_home(&executor);
+            assert_eq!(found.name, "tool_home");
+            (found.status, found.message)
+        };
+        assert_eq!(
+            of(json!({"open": true, "tool_home": null})),
+            (Status::Pass, DoctorMsg::ToolHomeReady)
+        );
+        for reason in ["missing", "not_a_directory", "unreadable"] {
+            assert_eq!(
+                of(json!({"open": true, "tool_home": reason})),
+                (
+                    Status::Fail,
+                    DoctorMsg::ToolHomeUnusable {
+                        reason: reason.to_owned()
+                    }
+                ),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            of(json!({"open": true, "tool_home": "wrong_owner"})),
+            (Status::Fail, DoctorMsg::ToolHomeWrongOwner)
+        );
+        assert_eq!(
+            of(json!({"open": true, "tool_home": "insecure_mode"})),
+            (Status::Fail, DoctorMsg::ToolHomeInsecureMode)
+        );
+        assert_eq!(
+            of(json!({"open": true, "tool_home": "gone\u{1b}[2J"})),
+            (
+                Status::Warn,
+                DoctorMsg::ToolHomeUnknown {
+                    code: "gone\\x1b[2J".to_owned()
+                }
+            )
+        );
+        assert_eq!(
+            of(json!({"open": true, "tool_home": 5})),
+            (
+                Status::Warn,
+                DoctorMsg::ToolHomeUnknown {
+                    code: "5".to_owned()
+                }
+            )
+        );
+        for closed in [
+            json!({"open": false, "tool_home": null}),
+            json!({"open": false}),
+        ] {
+            assert_eq!(
+                of(closed.clone()),
+                (Status::Warn, DoctorMsg::ToolHomeExecutorClosed),
+                "{closed}"
+            );
+        }
+        // Today's main: `{open: true}` with no `tool_home`.
+        for older in [
+            json!({"open": true}),
+            Value::Null,
+            json!({}),
+            json!({"tool_home": null}),
+            json!({"tool_home": "missing"}),
+            json!({"open": "yes", "tool_home": null}),
+        ] {
+            assert_eq!(
+                of(older.clone()),
+                (Status::Warn, DoctorMsg::ToolHomeNotReported),
+                "{older}"
+            );
+        }
+    }
+
+    /// `health.drift` (T08 §4.9, #372's shape): escalated warns with the
+    /// counts (unknown when missing) and `since` to the second; a null
+    /// `checked_at` (never scanned since the start) warns, and so do a
+    /// missing or unreadable one and a missing `interval_seconds` (unknown
+    /// is never a pass, #381 review M3); a scan older than two periods is
+    /// stale; a recent one passes. Not reported: skipped.
+    #[test]
+    fn drift_is_escalated_unverified_stale_or_checked() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-13T10:02:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let drift_of = |drift: Value| super::drift(&drift, now);
+        // Escalated with protected content not put back: a failure
+        // (coordinator 2026-12-20); its recorded paths are filled in by
+        // `name_unreverted` from the audit.
+        let unreverted = drift_of(
+            json!({"escalated": true, "since": "2026-12-13T09:00:00.123456789Z",
+            "unreverted": 2, "truncated": 1, "checked_at": "2026-12-13T10:01:50Z",
+            "interval_seconds": 30}),
+        );
+        assert_eq!(unreverted.status, Status::Fail);
+        assert_eq!(
+            unreverted.message,
+            DoctorMsg::DriftUnreverted {
+                since: Some("2026-12-13T09:00:00Z".to_owned()),
+                // One scan period before the start, to the second.
+                from: Some("2026-12-13T08:59:30Z".to_owned()),
+                count: 2,
+                recorded: Vec::new(),
+                more: false,
+            }
+        );
+        // Nothing unreverted (only a scan cut short), or not said: a warning.
+        let escalated = drift_of(
+            json!({"escalated": true, "since": "2026-12-13T09:00:00Z", "unreverted": 0,
+            "truncated": 1}),
+        );
+        assert_eq!(escalated.status, Status::Warn);
+        assert_eq!(
+            escalated.message,
+            DoctorMsg::DriftEscalated {
+                since: Some("2026-12-13T09:00:00Z".to_owned()),
+                unreverted: Some(0),
+                truncated: Some(1),
+            }
+        );
+        let bare = drift_of(json!({"escalated": true}));
+        assert_eq!(bare.status, Status::Warn);
+        assert_eq!(
+            bare.message,
+            DoctorMsg::DriftEscalated {
+                since: None,
+                unreverted: None,
+                truncated: None,
+            }
+        );
+        let never = drift_of(json!({"escalated": false, "since": null, "unreverted": 0,
+            "truncated": 0, "checked_at": null, "interval_seconds": 30}));
+        assert_eq!(never.status, Status::Warn);
+        assert_eq!(never.message, DoctorMsg::DriftNotVerified);
+        for unreadable in [
+            json!({"escalated": false, "interval_seconds": 30}),
+            json!({"escalated": false, "checked_at": "yesterday", "interval_seconds": 30}),
+            json!({"escalated": false, "checked_at": 5, "interval_seconds": 30}),
+        ] {
+            let found = drift_of(unreadable.clone());
+            assert_eq!(found.status, Status::Warn, "{unreadable}");
+            assert_eq!(found.message, DoctorMsg::DriftUnreadable, "{unreadable}");
+        }
+        // 61 s ago with a 30 s period: stale; 59 s ago: not.
+        let stale = drift_of(
+            json!({"escalated": false, "checked_at": "2026-12-13T10:00:59Z",
+            "interval_seconds": 30}),
+        );
+        assert_eq!(stale.status, Status::Warn);
+        assert!(matches!(
+            stale.message,
+            DoctorMsg::DriftStale {
+                interval_seconds: 30,
+                ..
+            }
+        ));
+        let fresh = drift_of(
+            json!({"escalated": false, "checked_at": "2026-12-13T10:01:01Z",
+            "interval_seconds": 30}),
+        );
+        assert_eq!(fresh.status, Status::Pass);
+        // The real period counts: 5 s (Android), 11 s ago is stale.
+        let android = drift_of(
+            json!({"escalated": false, "checked_at": "2026-12-13T10:01:49Z",
+            "interval_seconds": 5}),
+        );
+        assert_eq!(android.status, Status::Warn);
+        // No `interval_seconds`: even a scan a second ago is not a pass.
+        let unknown = drift_of(json!({"escalated": false, "checked_at": "2026-12-13T10:01:59Z"}));
+        assert_eq!(unknown.status, Status::Warn);
+        assert_eq!(
+            unknown.message,
+            DoctorMsg::DriftPeriodUnknown {
+                at: "2026-12-13T10:01:59Z".to_owned()
+            }
+        );
+        assert_eq!(drift_of(Value::Null).status, Status::Skip);
+    }
+
+    /// `generation.current_verified` (F06 §3.2): `false` fails (a person
+    /// must act), whatever its source; `true` and `null` say nothing
+    /// (generation 1, an offline rescue rollback, a start's fallback and
+    /// adopted drift are never verified, #381 review M1).
+    #[test]
+    fn an_unverified_generation_needs_a_person() {
+        let at = |generation: Value| from_health(&json!({"generation": generation})).remove(0);
+        let failed = at(json!({"current": 18, "good": 17, "current_tainted": false,
+            "current_verified": false}));
+        assert_eq!(failed.status, Status::Fail);
+        assert_eq!(
+            failed.message,
+            DoctorMsg::GenerationUnverified { current: 18 }
+        );
+        for verified in [json!(null), json!(true)] {
+            let found = at(json!({"current": 18, "good": 18, "current_tainted": false,
+                "current_verified": verified}));
+            assert_eq!(found.status, Status::Pass);
+            assert_eq!(
+                found.message,
+                DoctorMsg::Generation {
+                    current: 18,
+                    good: Some(18),
+                    tainted: false,
+                }
+            );
+        }
+    }
+
+    /// No `current_verified` (an older andromedad): a warning, never the
+    /// old pass (ADR 0007, coordinator 2026-12-20).
+    #[test]
+    fn a_generation_whose_verification_is_not_reported_warns() {
+        let found = from_health(
+            &json!({"generation": {"current": 18, "good": 18, "current_tainted": false}}),
+        )
+        .remove(0);
+        assert_eq!(found.status, Status::Warn);
+        assert_eq!(
+            found.message,
+            DoctorMsg::GenerationUnreported { current: 18 }
+        );
+    }
+
+    /// A `current_verified` that is neither a boolean nor null: a warning.
+    #[test]
+    fn a_generation_whose_verification_has_the_wrong_type_warns() {
+        for verified in [json!("false"), json!(0), json!({}), json!([])] {
+            let found = from_health(&json!({"generation": {"current": 18, "good": 18,
+                "current_tainted": false, "current_verified": verified}}))
+            .remove(0);
+            assert_eq!(found.status, Status::Warn, "{verified}");
+            assert_eq!(
+                found.message,
+                DoctorMsg::GenerationUnreported { current: 18 }
+            );
+        }
+    }
+
+    /// Release item 37: `drift.adoption` passes with no hold, and while the
+    /// start verifies for less than the threshold; warns past it (or with
+    /// an unreadable start), for a failed generation in force, and for an
+    /// unknown code; an andromedad without the field is skipped.
+    #[test]
+    fn a_drift_adoption_hold_that_does_not_end_warns() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-14T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let of = |drift: Value| {
+            let found = drift_adoption(&json!({"drift": drift}), now);
+            assert_eq!(found.name, "drift.adoption");
+            (found.status, found.message)
+        };
+        assert_eq!(
+            of(json!({"escalated": false})),
+            (Status::Skip, DoctorMsg::NotReported)
+        );
+        assert_eq!(
+            drift_adoption(&json!({"drift": null}), now).status,
+            Status::Skip
+        );
+        assert_eq!(
+            of(json!({"adoption_held": null, "adoption_held_since": null})),
+            (Status::Pass, DoctorMsg::AdoptionNotHeld)
+        );
+        let pending = |since: Value| {
+            of(json!({"adoption_held": "verify_pending", "adoption_held_since": since}))
+        };
+        assert_eq!(
+            pending(json!("2026-12-14T09:51:00Z")),
+            (
+                Status::Pass,
+                DoctorMsg::AdoptionVerifying {
+                    since: "2026-12-14T09:51:00Z".to_owned()
+                }
+            )
+        );
+        assert_eq!(
+            pending(json!("2026-12-14T09:50:00+00:00")),
+            (
+                Status::Warn,
+                DoctorMsg::AdoptionStuck {
+                    since: Some("2026-12-14T09:50:00Z".to_owned())
+                }
+            )
+        );
+        for unreadable in [Value::Null, json!("yesterday"), json!(5)] {
+            assert_eq!(
+                pending(unreadable.clone()),
+                (Status::Warn, DoctorMsg::AdoptionStuck { since: None }),
+                "{unreadable}"
+            );
+        }
+        assert_eq!(
+            of(
+                json!({"adoption_held": "current_unverified", "adoption_held_since": "2026-12-14T09:59:00Z"})
+            ),
+            (Status::Warn, DoctorMsg::AdoptionFailedInForce)
+        );
+        assert_eq!(
+            of(json!({"adoption_held": "checks_pending"})),
+            (
+                Status::Warn,
+                DoctorMsg::AdoptionUnknown {
+                    code: "checks_pending".to_owned()
+                }
+            )
+        );
     }
 
     /// `doctor --probe`'s human form: indented, keys in the order sent,
@@ -1773,6 +2695,35 @@ mod tests {
         assert_eq!(
             shown,
             "{\n  \"b\": 1,\n  \"a\": [],\n  \"c\": {\n    \"x\": \"q\\\"\\u202e\",\n    \"y\": {}\n  },\n  \"d\": [\n    1,\n    2\n  ]\n}"
+        );
+        let before: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(before, after);
+    }
+
+    /// The shared set, U+2065 as before, and characters above U+FFFF (a
+    /// tag character, a supplementary variation selector) as surrogate
+    /// pairs: nothing raw, and the same JSON back.
+    #[test]
+    fn the_raw_report_escapes_every_hidden_character_as_valid_json() {
+        let raw = "{\"x\":\"a\u{202e}b\u{200b}c\u{e0041}d\u{fe0f}e\u{e0100}f\u{2065}g\u{ad}h\"}";
+        let shown = super::indented(raw);
+        assert_eq!(
+            shown,
+            "{\n  \"x\": \"a\\u202eb\\u200bc\\udb40\\udc41d\\ufe0fe\\udb40\\udd00f\\u2065g\\u00adh\"\n}"
+        );
+        // Nothing hidden is left raw (the indentation's own newlines aside).
+        assert!(
+            !shown.contains([
+                '\u{202e}',
+                '\u{200b}',
+                '\u{e0041}',
+                '\u{fe0f}',
+                '\u{e0100}',
+                '\u{2065}',
+                '\u{ad}'
+            ]),
+            "{shown:?}"
         );
         let before: serde_json::Value = serde_json::from_str(raw).unwrap();
         let after: serde_json::Value = serde_json::from_str(&shown).unwrap();
@@ -1800,6 +2751,37 @@ mod tests {
 
     fn providers_status(answer: &Answer) -> Status {
         providers(answer, "operator").status
+    }
+
+    /// #336: safe mode whose rollback to `good` waits for a person fails
+    /// `services` with the generations, the reason (none for `viewer`) and
+    /// the ways out; daemon text is sanitized.
+    #[test]
+    fn safe_mode_waiting_for_a_person_says_what_to_do() {
+        let render = |health: &Value| {
+            let check = safe_mode_check(health);
+            assert_eq!(check.status, Status::Fail);
+            Msg::Doctor(check.message).render(crate::messages::Lang::En)
+        };
+        let shown = render(&json!({"safe_mode": {"active": true, "service": "lisa",
+            "needs_person": {"generation": 17, "to": 15,
+                             "why": "proposed by the operator\u{1b}[2J"}}}));
+        for part in [
+            "in safe mode (because of lisa)",
+            "from generation 17 to generation 15 needs a person: proposed by the operator",
+            "`andromeda gen rollback 15`",
+            "`sudo andromeda rescue rollback --to 15`",
+            "`andromeda services restart lisa`",
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        let viewer = render(&json!({"safe_mode": {"active": true, "service": "lisa",
+            "needs_person": {"generation": 17, "to": 15, "why": null}}}));
+        assert!(viewer.contains("needs a person. Online"), "{viewer}");
+        let plain = render(&json!({"safe_mode": {"active": true, "service": "lisa",
+            "needs_person": null}}));
+        assert_eq!(plain, "in safe mode (because of lisa)");
     }
 
     #[test]
@@ -2148,9 +3130,52 @@ mod tests {
         assert!(unknown(with("integrity"), report("integrity_unknown")));
     }
 
-    /// #245 re-review: nothing produces `lisa_web_loopback_trusted` yet,
-    /// so its absence is a skip, not a pass; a posture without a
-    /// `degraded` list fails the checks that read it.
+    /// Q3 (release item 36): LISA's owner port passes only when T07 names
+    /// what closes it (`explain.owner_isolation`: `nft` or `landlock_port`)
+    /// and does not raise `lisa_web_loopback_trusted`; the reason fails
+    /// whatever the field says; without the field, or with `none` or an
+    /// unknown value and no reason, nothing is confirmed (skip).
+    #[test]
+    fn the_owner_port_passes_only_when_a_mechanism_closes_it() {
+        let with = |isolation: Value, degraded: Value| {
+            let mut body = healthy();
+            body["explain"] = json!({"owner_isolation": isolation});
+            body["posture"]["degraded"] = degraded;
+            let checks = posture(&Answer::Body(body), "operator", "/x-sandbox/withdrawn.json");
+            let found = checks
+                .into_iter()
+                .find(|c| c.name == "posture.lisa_web")
+                .expect("the check");
+            (found.status, found.message)
+        };
+        let reason = json!([{"code": "lisa_web_loopback_trusted", "message": "x"}]);
+        for mechanism in ["nft", "landlock_port"] {
+            assert_eq!(
+                with(json!(mechanism), json!([])),
+                (
+                    Status::Pass,
+                    DoctorMsg::LisaWebClosed {
+                        mechanism: mechanism.to_owned()
+                    }
+                ),
+                "{mechanism}"
+            );
+            assert_eq!(with(json!(mechanism), reason.clone()).0, Status::Fail);
+        }
+        assert_eq!(with(json!("none"), reason.clone()).0, Status::Fail);
+        for unconfirmed in [json!("none"), json!("smoke"), Value::Null, json!(4)] {
+            assert_eq!(
+                with(unconfirmed.clone(), json!([])),
+                (Status::Skip, DoctorMsg::LisaWebNotReported),
+                "{unconfirmed}"
+            );
+        }
+    }
+
+    /// #245 re-review: without T07's `explain.owner_isolation` the absence of
+    /// `lisa_web_loopback_trusted` proves nothing, so it is a skip, not a
+    /// pass; a posture without a `degraded` list fails the checks that read
+    /// it.
     #[test]
     fn unobserved_and_unlisted_degradations_do_not_pass() {
         let checks = posture_of(&healthy());

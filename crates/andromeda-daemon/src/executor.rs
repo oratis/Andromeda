@@ -338,6 +338,178 @@ pub struct Parts<'a> {
     pub egress: Option<andromeda_executor::EgressConfig>,
 }
 
+/// A generation tool's entry for its execution's egress (T06 §4.9.3,
+/// T02-15): T08's `tool_by_program` against the current generation, its
+/// manifest read from that generation's own sealed view. The hosts come
+/// from the manifest's `requires.network`, never from the call; `deny_host`
+/// and the forbidden ranges still apply at each connection.
+pub struct KernelTools {
+    paths: andromeda_core::Paths,
+}
+
+impl KernelTools {
+    #[must_use]
+    pub fn new(paths: andromeda_core::Paths) -> Self {
+        Self { paths }
+    }
+}
+
+impl andromeda_executor::ToolLookup for KernelTools {
+    /// In the generation the execution was authorized in (#402 review:
+    /// the store's current one may already be the next, during its
+    /// verification). Only a program under `harness/tools/` opens the store:
+    /// any other execution (`/usr/bin/git`) is not a tool, without I/O.
+    fn tool(
+        &self,
+        program: &std::path::Path,
+        generation: GenerationId,
+    ) -> Result<Option<andromeda_executor::ToolExec>, String> {
+        if !program.starts_with(self.paths.harness_view().join("tools")) {
+            return Ok(None);
+        }
+        let store = andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| e.to_string())?;
+        let layout = andromeda_harness::view::Layout::of(&self.paths);
+        let Some(facts) =
+            andromeda_harness::tool_exec::tool_by_program(&store, &layout, generation, program)
+                .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(andromeda_executor::ToolExec {
+            hosts: facts.network.iter().filter_map(allowlist_entry).collect(),
+            sealed_program: facts.sealed_program,
+            argv: facts.argv,
+            // T09's tool_call runs a tool in the workspace.
+            cwd: self.paths.workspace(),
+        }))
+    }
+}
+
+/// A host pattern in the egress allowlist's string form (T02 `egress`):
+/// `host`, or `.suffix` for any subdomain; no port (a manifest's
+/// `requires.network` names hosts only).
+fn allowlist_entry(pattern: &andromeda_core::HostPattern) -> Option<String> {
+    let wire = serde_json::to_value(pattern).ok()?;
+    wire.get("host")
+        .or_else(|| wire.get("suffix"))?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The prefix of an instance's parent of tool-run HOMEs, in the system
+/// temporary directory.
+const TOOL_HOMES_PREFIX: &str = "andromeda-tool-homes-";
+
+/// The parent of this kernel's tool-run HOMEs (#402; release item 44), in
+/// the system temporary directory: kernel-owned and 0711 (the tool account
+/// passes through it to its HOME, and can neither list it nor make anything
+/// in it). Named after the state volume (`andromeda-tool-homes-` and a
+/// digest of `kernel/exec`), so no other kernel on the host (another
+/// volume, a test's) shares it and the executor's sweep of leftover HOMEs
+/// when it opens removes nothing of theirs: with one shared parent, a
+/// starting kernel removed another's live HOMEs. One volume has one kernel
+/// at a time (its lock), and restarts reuse the name, so what a killed
+/// kernel left is swept there. A name someone else made first (not a
+/// kernel-owned directory) is not used: a fresh random one is, recorded in
+/// `kernel/exec/tool-homes` and removed at the next start.
+fn tool_run_homes(
+    record_dir: &std::path::Path,
+    kernel_uid: u32,
+) -> Result<std::path::PathBuf, String> {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = std::env::temp_dir();
+    let ours = |dir: &std::path::Path| {
+        std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == kernel_uid)
+    };
+    // 0711 on the directory itself, opened without following a symlink
+    // and checked to be the kernel's (#465 re-review: not a chmod by path).
+    let own = |dir: &std::path::Path| -> std::io::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if rustix::fs::fstat(&fd)?.st_uid != kernel_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "not the kernel's",
+            ));
+        }
+        Ok(rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o711))?)
+    };
+    let make = |dir: &std::path::Path| -> std::io::Result<()> {
+        std::fs::create_dir(dir)?;
+        // The mode after: `mkdir`'s goes through the umask.
+        own(dir)
+    };
+    // A random parent an earlier start fell back to.
+    let record = record_dir.join("tool-homes");
+    if let Ok(previous) = std::fs::read_to_string(&record) {
+        let previous = std::path::PathBuf::from(previous.trim());
+        let named = previous.parent() == Some(tmp.as_path())
+            && previous
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(TOOL_HOMES_PREFIX));
+        if named && ours(&previous) {
+            for entry in std::fs::read_dir(&previous).into_iter().flatten().flatten() {
+                let _ = std::fs::remove_dir(entry.path());
+            }
+            let _ = std::fs::remove_dir(&previous);
+        }
+        let _ = std::fs::remove_file(&record);
+    }
+    // Nothing is made or changed in a temporary directory whose entries
+    // another account could replace: the executor then refuses the runs
+    // that need a private HOME, saying why (#465 re-review).
+    if let Err(why) = andromeda_executor::service::holds_entries_safely(&tmp, kernel_uid) {
+        tracing::warn!(%why, "the tool runs' HOME parent is not made");
+        return Ok(tmp.join(format!("{TOOL_HOMES_PREFIX}unsafe-temporary-directory")));
+    }
+    let digest = Sha256::digest(record_dir.as_os_str().as_encoded_bytes());
+    let name = digest.iter().take(8).fold(String::new(), |mut name, b| {
+        use std::fmt::Write as _;
+        let _ = write!(name, "{b:02x}");
+        name
+    });
+    let dir = tmp.join(format!("{TOOL_HOMES_PREFIX}{name}"));
+    match make(&dir) {
+        Ok(()) => return Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && ours(&dir) => {
+            own(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            return Ok(dir);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            tracing::warn!(dir = %dir.display(), "the tool-run HOMEs' parent is not the kernel's: a fresh one is used");
+        }
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    for _ in 0..8 {
+        let dir = tmp.join(format!(
+            "{TOOL_HOMES_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        match make(&dir) {
+            Ok(()) => {
+                // Unrecorded, nothing would remove it (#465 review NOTE).
+                if let Err(e) = std::fs::write(&record, format!("{}\n", dir.display())) {
+                    let _ = std::fs::remove_dir(&dir);
+                    return Err(format!("{}: {e}", record.display()));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "no directory for tool-run HOMEs in {}",
+        tmp.display()
+    ))
+}
+
 /// Open the executor service over step 7's link (see the module). It
 /// settles what a previous instance left in its in-flight table
 /// (`exec.finished`, `orphaned`).
@@ -375,8 +547,13 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         control_socket: parts.config.control_socket(paths),
         tool_account: parts.config.accounts.tool.clone(),
         tool_home: tool_home(paths),
+        tool_uid: Some(parts.accounts.tool),
         kernel_uid: parts.accounts.kernel,
         egress: parts.egress,
+        tools: Some(Arc::new(KernelTools::new(paths.clone()))),
+        // A tool's own run gets a private HOME under this instance's own
+        // parent in the system temporary directory (#402, release item 44).
+        tool_run_homes: tool_run_homes(&inflight_dir, parts.accounts.kernel)?,
     };
     let profiles = ProfileSet::from_texts(
         profile::builtin::FACTORY,
@@ -394,5 +571,10 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         config,
     )
     .await
+    .inspect(|service| {
+        if let Some(why) = service.tool_run_homes_unusable() {
+            tracing::warn!(%why, "the tool runs' HOME parent is unusable: tool runs are refused");
+        }
+    })
     .map_err(|e| e.to_string())
 }

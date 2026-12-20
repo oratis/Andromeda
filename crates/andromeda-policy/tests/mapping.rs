@@ -90,6 +90,7 @@ fn issued(
             posture,
             parent: None,
             model_routes: &routes,
+            tools: &[],
             replaces: None,
             now: now(),
         },
@@ -578,9 +579,9 @@ fn one_changed_cell_breaks_the_consistency_checks() {
         ),
         // A reason.
         in_case(
-            "web_fetch_off_the_allowlist_asks",
-            "reasons = [\"grant_required\"]",
+            "web_fetch_off_the_allowlist_is_refused",
             "reasons = [\"no_grant\"]",
+            "reasons = [\"grant_required\"]",
         ),
         // A host moved off the allowlist.
         in_case(

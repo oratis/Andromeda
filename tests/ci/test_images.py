@@ -4,18 +4,23 @@ on synthetic archives, and the shell scripts against a stand-in `docker`.
 None of them needs Docker or a built image.
 """
 
+import base64
 import fnmatch
 import gzip
+import http.server
 import importlib.util
 import io
 import json
 import os
 import re
 import shlex
+import shutil
+import socketserver
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path
@@ -692,13 +697,27 @@ class SbomTests(unittest.TestCase):
 #   FAKE_PROC_STATUS='{"<pid>": {"<field>": "<value>"}}'  /proc/<pid>/status
 #   FAKE_PROC_LIMITS='{"<pid>": {"<row>": "<soft> <hard> <units>"}}'  /proc/<pid>/limits
 #   FAKE_STAT='{"<path>": "<type>|<mode>|<owner>|<group>"}'  stat answers
+#   FAKE_APT_VERDICT='<line>'  what item 11's change in the container prints
+#       (`applied <generation> <asked> <codes>`, `no-package-step <part>`,
+#       `no-approvals-api`, `problem <text>`); `applied 2 yes package_next_start`
+#       by default (the package step and the approvals have landed)
+#   FAKE_APT_BASELINE=installed  the package is there before the change
+#   FAKE_APT_RESTART=missing  not installed after the restart that follows the change
+#   FAKE_APT_UPDATED=installed  the image item 11 builds already has the package
+#   FAKE_APT_IMAGE=missing  not installed in the container of that image
+#   FAKE_APT_REPORT=stale|failed|absent  andromeda-init's packages-apply.json there
+#   FAKE_PACKAGES_TOML='<text>'  the current generation's packages.toml (absent if unset)
+#   FAKE_BUILD_FAIL=1  docker build fails
 #   FAKE_DOCTOR=crash|garbage|audit|identity  how `andromeda --json doctor`
 #       goes wrong (it answers its T10-6 report otherwise)
+#   FAKE_OWNER_ISOLATION=nft|landlock_port|none  explain.owner_isolation in
+#       GET /v2/posture (absent: an andromedad before Q3, release item 36)
+#   FAKE_GEN_ROUTE=absent|broken  andromedad does not serve /v2/generations
+#       yet: `gen` exits 7 (404); or the CLI fails (exit 1)
 # The doctor checks a running container still skips, in the order the run
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
-                          ["APPROVALS", "DISK", "POSTURE_LISA_WEB",
-                           "PROVIDERS", "SANDBOX", "SERVICES"])
+                          ["APPROVALS", "DISK", "POSTURE_LISA_WEB", "SANDBOX"])
 
 FAKE_DOCKER = r'''#!PYTHON
 import io, json, os, sys, tarfile
@@ -818,6 +837,15 @@ if command == "logs":
     say(logs(args[-1]))
 if command in ("restart", "start"):
     count("starts-" + args[-1], 1)
+if command == "restart":
+    count("restarts-" + args[-1], 1)
+if command == "build":
+    sys.stdin.read()
+    build_arg = [a for a in args if a.startswith("BUILD_ID=")][0].split("=", 1)[1]
+    open(os.path.join(state, "build-id"), "w").write(build_arg)
+    say("sha256:0123\n", 1 if env("FAKE_BUILD_FAIL") else 0)
+if args[:2] == ["image", "rm"]:
+    say()
 if command in ("create", "rm", "start") or args[:2] == ["volume", "rm"]:
     say()
 if args[:2] == ["volume", "create"]:
@@ -840,6 +868,29 @@ if command == "cp":
 if command == "export":
     sys.stdout.buffer.write(open(env("FAKE_EXPORT"), "rb").read())
     sys.exit(0)
+APT = "hello"
+BUILD_ID = "20261213.1"
+
+
+def built():
+    """The BUILD_ID of the image item 11 built."""
+    return open(os.path.join(state, "build-id")).read()
+
+
+def has_package(name):
+    """Whether dpkg has item 11's package in that container."""
+    if name.endswith("-b"):  # the container of the image item 11 built
+        return env("FAKE_APT_IMAGE") != "missing"
+    applied = os.path.join(state, "applied-" + name)
+    if not os.path.exists(applied):
+        return env("FAKE_APT_BASELINE") == "installed"
+    # Installed at the start after the change (package_next_start).
+    return count("restarts-" + name) > int(open(applied).read()) and env("FAKE_APT_RESTART") != "missing"
+
+
+if command == "run" and "--entrypoint" in args and args[args.index("--entrypoint") + 1] == "dpkg-query":
+    has = env("FAKE_APT_UPDATED") == "installed"
+    say("install ok installed" if has else "", 0 if has else 1)
 if command == "run":
     if "--detach" in args:
         count("starts-" + args[args.index("--name") + 1], 1)
@@ -866,7 +917,35 @@ if command == "diff":
     probe = "C /var/tmp\nA /var/tmp/andromeda-probe-1\n" if count("ps-" + args[-1]) < len(SEQUENCE) else ""
     say("C /run\nA /run/andromeda\nC /tmp\nA /tmp/x\nC /var\nC /var/lib\n" + probe + env("FAKE_DIFF_EXTRA", ""))
 if command == "exec":
-    name, cmd = args[1], args[2:]
+    rest = args[1:]
+    if rest[0] == "-i":
+        rest = rest[1:]
+    name, cmd = rest[0], rest[1:]
+    ISOLATION = env("FAKE_OWNER_ISOLATION", "")
+    if cmd[:2] == ["/usr/bin/python3", "-"]:
+        sys.stdin.read()
+        verdict = env("FAKE_APT_VERDICT", "applied 2 yes package_next_start")
+        if verdict.startswith("applied"):
+            open(os.path.join(state, "applied-" + name), "w").write(str(count("restarts-" + name)))
+        say(verdict + "\n")
+    if cmd[:2] == ["/usr/bin/python3", "-c"] and "image.json" in cmd[2]:
+        say((built() if name.endswith("-b") else BUILD_ID) + "\n")
+    if cmd[:3] == ["dpkg-query", "-W", "-f"]:
+        has = has_package(name)
+        say("install ok installed" if has else "", 0 if has else 1)
+    if cmd == ["cat", HOME + "/generations/current"]:
+        say("1\n")
+    if cmd == ["test", "-e", HOME + "/harness/packages.toml"]:
+        say("", 0 if env("FAKE_PACKAGES_TOML") is not None else 1)
+    if cmd == ["cat", HOME + "/harness/packages.toml"]:
+        say(env("FAKE_PACKAGES_TOML", ""))
+    if cmd == ["cat", "/run/andromeda/packages-apply.json"]:
+        report = env("FAKE_APT_REPORT", "")
+        if report == "absent":
+            sys.stderr.write("cat: /run/andromeda/packages-apply.json: No such file or directory\n")
+            sys.exit(1)
+        say(json.dumps({"build_id": BUILD_ID if report == "stale" else built(), "installed": [APT],
+                        "failed": [{"name": APT, "error": "x"}] if report == "failed" else []}))
     m2 = env("FAKE_M2") == "1"
     if cmd[:3] == ["andromeda", "--quiet", "whoami"]:
         say("", 0 if DAEMON else 1)
@@ -884,7 +963,13 @@ if command == "exec":
         if not known:
             sys.stderr.write(f"error: unrecognized subcommand '{cmd[1]}'\n")
         say("", 0 if known else 2)
-    if cmd == ["andromeda", "--json", "gen", "list"]:
+    if cmd[:3] == ["andromeda", "--json", "gen"] and env("FAKE_GEN_ROUTE") == "absent":
+        sys.stderr.write("error: andromedad does not serve this yet (404 not_found)\n")
+        sys.exit(7)
+    if cmd[:3] == ["andromeda", "--json", "gen"] and env("FAKE_GEN_ROUTE") == "broken":
+        sys.stderr.write("error: cannot read andromedad's answer\n")
+        sys.exit(1)
+    if cmd[:4] == ["andromeda", "--json", "gen", "list"]:
         say('{"current":1,"good":1,"pinned":[]}\n')
     if cmd == ["andromeda", "audit", "verify"]:
         say()
@@ -910,14 +995,20 @@ if command == "exec":
             if doctor == "started_and_failed":
                 offline["startup_failure"] = {"step": 5, "code": "x"}
             say(json.dumps({"health": None, "offline": offline, "checks": checks[:1]}) + "\n", 3)
-        pending = ["sandbox", "services", "approvals", "disk", "operator_tty"]
+        # GET /v2/services is served (#266): its services check answers; the
+        # sandbox one waits for the spawner in its components.
+        checks.append({"name": "services", "status": "pass", "message": ""})
+        pending = ["sandbox", "approvals", "disk", "operator_tty"]
         if doctor == "posture_not_served":
             pending.append("posture")
-        if doctor == "providers_served":
-            # Served: a fresh container has no key, so it fails.
-            checks.append({"name": "providers", "status": "fail", "message": ""})
-        else:
+        # GET /v2/models/providers is served (#453): a fresh container has
+        # no key, so it fails; a skip or a pass is not what the image gives.
+        if doctor == "providers_skipped":
             pending.append("providers")
+        else:
+            checks.append({"name": "providers",
+                           "status": "pass" if doctor == "providers_passed" else "fail",
+                           "message": ""})
         checks += [{"name": name, "status": "skip", "message": ""} for name in pending]
         if doctor == "audit":
             checks[3]["status"] = "fail"
@@ -933,9 +1024,20 @@ if command == "exec":
                        # CAP_NET_ADMIN, a warning (T07 §4.2).
                        {"name": "posture.egress",
                         "status": "fail" if doctor == "egress_uncontrolled" else "warn", "message": ""},
-                       {"name": "posture.lisa_web", "status": "fail", "message": ""},
+                       # Q3 (release item 36): fails while nothing closes
+                       # LISA's owner port; with a mechanism, T07 raises no
+                       # reason and doctor passes it, naming the mechanism
+                       # (T10-6, #458).
+                       {"name": "posture.lisa_web",
+                        "status": "pass"
+                        if ISOLATION in ("nft", "landlock_port") and doctor != "lisa_web_reachable"
+                        else "fail", "message": ""},
                        {"name": "posture.harness", "status": "warn", "message": ""}]
         say(json.dumps({"health": {}, "checks": checks}) + "\n", 8)
+    if cmd[0] == "curl" and cmd[-1] == "http://localhost/v2/posture":
+        # T07's posture: explain.owner_isolation when FAKE_OWNER_ISOLATION
+        # names one (an older andromedad has no such field).
+        say(json.dumps({"explain": {"owner_isolation": ISOLATION} if ISOLATION else {}}) + "\n")
     if cmd[:2] == ["andromeda", "--json"]:
         say("{}\n")
     if cmd == ["id", "-u", "andromeda"]:
@@ -994,7 +1096,8 @@ class ScriptTests(unittest.TestCase):
                         FAKE_LISA_VERSION=lock["lisa"]["version"], ANDROMEDA_TEST_PREFIX="unit",
                         ANDROMEDA_BOOT_DEADLINE_ARMED="1", FAKE_DAEMON="present")
         # The image once every boot step has landed, checked as hard as it will be.
-        self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present"}
+        self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present",
+                         "FAKE_APT_VERDICT": "applied 2 yes package_next_start"}
 
     def run_script(self, name, *args, **env):
         return subprocess.run([str(IMAGES / name), *args], capture_output=True, text=True,
@@ -1086,6 +1189,11 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("STATE_LAYOUT_HARNESS", result.stdout)
         self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending="
                       "RESTART_GENERATION,AUDIT_VERIFY," + DOCTOR_PENDING + ",STOP_AUDIT\n", result.stdout)
+        # Item 11 is a hard check: the package step (#378, #380) and the
+        # approvals (#287) have landed.
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_OK package=hello generation=2 asked=yes "
+                      "findings=package_next_start\n", result.stdout)
+        self.assertNotIn("APT_PACKAGES_PENDING", result.stdout)
         calls = self.calls()
         # The socket T04 §4.4 names, checked as a 0666 socket.
         self.assertTrue(any("/run/andromeda/andromedad.sock" in c and " stat " in f" {c} " for c in calls),
@@ -1143,7 +1251,8 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 "
                                         r"pending=STARTUP,HEALTH,DAEMON,STATE_LAYOUT_DAEMON,RESTART_GENERATION,"
-                                        r"AUDIT_VERIFY,STOP_EXIT,STOP_AUDIT$")
+                                        r"AUDIT_VERIFY,STOP_EXIT,STOP_AUDIT,APT_PACKAGES$")
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T06-15:no-andromedad\n", result.stdout)
         calls = self.calls()
         # Nothing asks andromedad while it waits, but doctor (offline).
         asked = [c.split(maxsplit=2)[2] for c in calls if c.startswith("exec") and c.split()[2:3] == ["andromeda"]]
@@ -1162,7 +1271,7 @@ class ScriptTests(unittest.TestCase):
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **self.complete)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for item in ["INIT", "STARTUP", "HEALTH", "PROCESSES", "DAEMON", "ACCOUNTS", "STATE_LAYOUT", "WORKSPACE",
-                     "STATELESS", "LISA_VERSION", "RESTART", "DOCTOR", "STOP"]:
+                     "STATELESS", "LISA_VERSION", "RESTART", "DOCTOR", "STOP", "APT_PACKAGES"]:
             self.assertRegex(result.stdout, rf"(?m)^ANDROMEDA_TEST_{item}_OK")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_OK status=8$")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_STARTUP_OBSERVED form=container seconds=[0-9.]+ "
@@ -1174,12 +1283,133 @@ class ScriptTests(unittest.TestCase):
         calls = self.calls()
         started = {call.split("--name ")[1].split()[0] for call in calls if call.startswith("run --detach")}
         volumes = {call.split()[-1] for call in calls if call.startswith("volume create")}
-        self.assertEqual(len(started), 3)
+        # a, the single-volume and the fresh container, and item 11's
+        # container of the image it built, on a's volumes.
+        self.assertEqual(len(started), 4)
         self.assertEqual(len(volumes), 5)
         for name in started:
             self.assertTrue(any(call.startswith("rm") and name in call for call in calls), name)
         for name in volumes:
             self.assertIn(f"volume rm --force {name}", calls)
+        built = [call.split(" -t ")[1].split()[0] for call in calls if call.startswith("build ")]
+        self.assertEqual(len(built), 1)
+        self.assertIn(f"image rm --force {built[0]}", calls)
+
+    # --- item 11: an [[apt]] package outlives the root filesystem ------------------
+
+    def boot_fails(self, needle, **env):
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(needle, result.stderr)
+        self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
+        return result
+
+    def test_apt_packages_restart_and_image_change(self):
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **self.complete)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_OK package=hello generation=2 asked=yes "
+                      "findings=package_next_start\n", result.stdout)
+        calls = self.calls()
+        # The change went in through the container's Python, with the
+        # current generation as its base and packages.toml naming hello.
+        change = next(c for c in calls if " /usr/bin/python3 - /run/andromeda/andromedad.sock " in c)
+        _, base, content = change.rsplit(" ", 2)
+        self.assertEqual(base, "1")
+        self.assertEqual(base64.b64decode(content).decode(), 'schema = 1\n\n[[apt]]\nname = "hello"\n')
+        # Restarted, then an image of another BUILD_ID started on a's volumes.
+        build = next(c for c in calls if c.startswith("build "))
+        self.assertIn("--network none", build)
+        self.assertIn("BUILD_ID=20261213.1-item11-", build)
+        b = next(c for c in calls if c.startswith("run --detach --name unit-boot-") and "-b " in c)
+        self.assertIn("unit-boot-", b.split()[-1])
+        self.assertTrue(b.split()[-1].endswith("-updated"), b)
+        for volume in ("-a-state:/var/lib/andromeda", "-a-ws:/workspace"):
+            self.assertIn(volume, b)
+        # a stops after the build and before b starts: never two on the volumes.
+        built_at, b_at = calls.index(build), calls.index(b)
+        self.assertTrue(any(c.startswith("stop ") and c.endswith("-a") for c in calls[built_at:b_at]))
+
+    def test_apt_packages_keeps_the_manifest_it_finds(self):
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64",
+                                 FAKE_PACKAGES_TOML='schema = 1\n\n[[apt]]\nname = "jq"\n', **self.complete)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        change = next(c for c in self.calls() if " /usr/bin/python3 - " in c)
+        self.assertEqual(base64.b64decode(change.rsplit(" ", 1)[1]).decode(),
+                         'schema = 1\n\n[[apt]]\nname = "jq"\n\n[[apt]]\nname = "hello"\n')
+        self.boot_fails("cannot make item 11's packages.toml",
+                        FAKE_PACKAGES_TOML='schema = 1\n[[apt]]\nname = "hello"\n', **self.complete)
+
+    def test_apt_packages_pending_while_the_package_step_waits(self):
+        # The table before #287, #378 and #380, on a copy: both waiting, and
+        # the apply refused not_wired.
+        self.forget()
+        result = self.run_with_waiting({"PACKAGE_STEP": "T08-10", "APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="no-package-step applier")
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T08-10:no-package-step:applier\n", result.stdout)
+        self.forget()
+        result = self.run_with_waiting({"PACKAGE_STEP": "T08-10", "APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="no-package-step packages")
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T08-10:no-package-step:packages\n", result.stdout)
+        self.assertFalse(any(c.startswith("build ") for c in self.calls()))
+
+    def test_apt_packages_pending_while_the_approvals_wait(self):
+        self.forget()
+        result = self.run_with_waiting({"APPROVALS": "T04-10"}, "andromeda:cli-amd64",
+                                       FAKE_DAEMON="present", FAKE_APT_VERDICT="no-approvals-api")
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T04-10:no-approvals-api\n", result.stdout)
+
+    def test_apt_packages_entries_never_outlive_their_steps(self):
+        # On copies with the entries restored: the package step answered (the
+        # apply wanted only an approval) with WAITING_PACKAGE_STEP still set;
+        # then the change applied with both set.
+        self.forget()
+        result = self.run_with_waiting({"PACKAGE_STEP": "T08-10", "APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="no-approvals-api")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("yet WAITING_PACKAGE_STEP is set", result.stderr)
+        self.assertIn("clear WAITING_PACKAGE_STEP", result.stderr)
+        self.forget()
+        result = self.run_with_waiting({"PACKAGE_STEP": "T08-10", "APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="applied 2 yes -")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("the package change applied, yet WAITING_PACKAGE_STEP is set", result.stderr)
+        self.forget()
+        result = self.run_with_waiting({"APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="applied 2 yes -")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("yet WAITING_APPROVALS is set", result.stderr)
+        # Applied without asking anyone: the approvals were not used, so
+        # their entry is not judged.
+        self.forget()
+        result = self.run_with_waiting({"APPROVALS": "T04-10"}, "andromeda:cli-amd64", FAKE_DAEMON="present",
+                                       FAKE_APT_VERDICT="applied 2 no -")
+        self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_OK", result.stdout, result.stderr)
+
+    def test_apt_packages_fails_once_the_steps_are_cleared(self):
+        # Cleared in the script itself (#287, #378, #380), not only by
+        # ANDROMEDA_BOOT_WAITING=none.
+        self.boot_fails("andromedad has no package step", FAKE_DAEMON="present",
+                        FAKE_APT_VERDICT="no-package-step applier")
+        self.boot_fails("/v2/approvals is not served", FAKE_DAEMON="present", FAKE_APT_VERDICT="no-approvals-api")
+        self.boot_fails("andromedad has no package step", **dict(self.complete, FAKE_APT_VERDICT="no-package-step packages"))
+        self.boot_fails("/v2/approvals is not served", **dict(self.complete, FAKE_APT_VERDICT="no-approvals-api"))
+        self.boot_fails("item 11's change failed: POST /v2/approvals/x/decide answered 403",
+                        **dict(self.complete, FAKE_APT_VERDICT="problem POST /v2/approvals/x/decide answered 403"))
+        self.boot_fails("item 11's change gave no verdict", **dict(self.complete, FAKE_APT_VERDICT="huh"))
+
+    def test_apt_packages_adversarial(self):
+        self.boot_fails("hello is installed before item 11's change", FAKE_APT_BASELINE="installed", **self.complete)
+        self.boot_fails("hello is not installed after the restart", FAKE_APT_RESTART="missing", **self.complete)
+        self.boot_fails("already has hello: the image change would prove nothing",
+                        FAKE_APT_UPDATED="installed", **self.complete)
+        self.boot_fails("hello is not installed after starting", FAKE_APT_IMAGE="missing", **self.complete)
+        for report in ("stale", "failed"):
+            self.boot_fails("is not this start's install of hello", FAKE_APT_REPORT=report, **self.complete)
+        self.boot_fails("wrote no /run/andromeda/packages-apply.json", FAKE_APT_REPORT="absent", **self.complete)
+        self.boot_fails("build unit-boot-", FAKE_BUILD_FAIL="1", **self.complete)
 
     def test_boot_with_the_m2_commands(self):
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1", **self.complete)
@@ -1196,6 +1426,60 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("DOCTOR_POSTURE_PENDING", result.stdout)
         self.assertNotIn("OPERATOR_TTY", result.stdout + result.stderr)
         self.assertIn("exec unit-boot-", "\n".join(c for c in self.calls() if "audit verify" in c))
+        # Nothing closes LISA's owner port: its check fails until T11-10.
+        self.assertIn("ANDROMEDA_TEST_DOCTOR_POSTURE_LISA_WEB_PENDING reason=T11-10:lisa-web-loopback-trusted",
+                      result.stdout)
+
+    def test_a_closed_owner_port_clears_lisa_web(self):
+        # Q3 (release item 36): with the packet filter or Landlock's connect
+        # rule, T07 raises no lisa_web_loopback_trusted and doctor passes
+        # posture.lisa_web from explain.owner_isolation (T10-6, #458):
+        # nothing about it is pending.
+        cleared = ",".join("DOCTOR_" + name for name in ["APPROVALS", "DISK", "SANDBOX"])
+        for mechanism in ("nft", "landlock_port"):
+            with self.subTest(mechanism=mechanism):
+                self.forget()
+                result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1",
+                                         FAKE_OWNER_ISOLATION=mechanism, **self.complete)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending="
+                              + cleared + "\n", result.stdout)
+                self.assertNotIn("DOCTOR_POSTURE_LISA_WEB", result.stdout)
+                self.assertIn("/v2/posture", "\n".join(c for c in self.calls() if "curl" in c))
+
+    def test_the_generation_check_waits_for_the_generations_route(self):
+        """The CLI had `gen list` (#299) before andromedad served
+        /v2/generations; WAITING_GENERATIONS_ROUTE held the restart's
+        generation check pending while the route answered 404. The route
+        has landed (#464), so the entry is cleared and the check is a hard
+        one; the tripwire stays tested on a copy that restores the entry:
+        an answer fails the run, as does any other failure; cleared, a 404
+        fails too."""
+        landed = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1")
+        self.assertEqual(landed.returncode, 0, landed.stdout + landed.stderr)
+        self.assertNotIn("RESTART_GENERATION_PENDING", landed.stdout)
+        self.assertTrue([c for c in self.calls() if c.endswith("andromeda --json gen list")])
+        self.forget()
+        result = self.run_with_waiting({"GENERATIONS_ROUTE": "T08-11"}, "andromeda:cli-amd64",
+                                       FAKE_M2="1", FAKE_GEN_ROUTE="absent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout,
+                         r"(?m)^ANDROMEDA_TEST_RESTART_GENERATION_PENDING reason=T08-11:no-generations-route$")
+        self.assertFalse([c for c in self.calls() if c.endswith("andromeda --json gen list")])
+        waiting = lambda **env: self.run_with_waiting({"GENERATIONS_ROUTE": "T08-11"},
+                                                      "andromeda:cli-amd64", FAKE_M2="1", **env)
+        landed = lambda **env: self.run_script("test-container-boot.sh", "andromeda:cli-amd64",
+                                               FAKE_M2="1", **env)
+        for env, run, said in [
+            ({}, waiting, "andromedad serves /v2/generations, yet WAITING_GENERATIONS_ROUTE is set (T08-11)"),
+            ({"FAKE_GEN_ROUTE": "broken"}, waiting, "andromeda --json gen list --limit 1 failed with status 1"),
+            ({"FAKE_GEN_ROUTE": "absent"}, landed, "andromeda --json gen list failed"),
+        ]:
+            with self.subTest(env=env):
+                self.forget()
+                result = run(**env)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(said, result.stderr)
 
     def test_boot_failures_name_the_item(self):
         both = [
@@ -1288,14 +1572,20 @@ class ScriptTests(unittest.TestCase):
             ({"FAKE_DOCTOR": "check_failed"}, "waiting", waiting, "andromedad --check did not pass"),
             ({"FAKE_DOCTOR": "started_and_failed"}, "waiting", waiting, "a start failed"),
             ({"FAKE_DOCTOR": "unexplained_skip"}, "landed", landed, "skipped without a pending step: stopped"),
-            ({"FAKE_DOCTOR": "providers_served"}, "complete", complete,
-             "no longer skipped, clear PENDING_SKIPS: providers"),
+            ({"FAKE_DOCTOR": "providers_skipped"}, "complete", complete,
+             "providers: a new container has no key, so expected fail; got skip"),
+            ({"FAKE_DOCTOR": "providers_passed"}, "complete", complete,
+             "providers: a new container has no key, so expected fail; got pass"),
             # Step 7 has landed: a posture that is not served fails, and so
             # does a pending failure that no longer fails.
             ({"FAKE_DOCTOR": "posture_not_served"}, "complete", complete,
              "skipped without a pending step: posture"),
             ({"FAKE_DOCTOR": "egress_uncontrolled"}, "complete", complete,
              "failed: posture.egress"),
+            # Q3: with a mechanism, a doctor that still fails
+            # posture.lisa_web (the reason raised) fails the run.
+            ({"FAKE_DOCTOR": "lisa_web_reachable", "FAKE_OWNER_ISOLATION": "landlock_port"}, "complete", complete,
+             "failed: posture.lisa_web"),
         ]
         for env, name, run, message in cases:
             with self.subTest(env=env, run=name):
@@ -1526,6 +1816,133 @@ class ContainerStartGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "container-start wired to"):
             container_start_problem(self.script, enforced.replace('name = "container-start"', 'name = "start"'))
 
+
+
+class AptChangeTests(unittest.TestCase):
+    """Item 11's change as the container's Python makes it (APT_CHANGE in
+    test-container-boot.sh), against a fake control socket."""
+
+    CHANGE = {"id": "c1", "digest": "d1", "state": "awaiting_approval", "decision": {"approval": "a1"}}
+    APPLIED = {"change": {"state": "applied", "result": {"generation": 2},
+                          "validation": {"findings": [{"code": "package_next_start"}]}}}
+    NOT_WIRED = {"error": "apply_unavailable", "details": {"reason": "not_wired"}}
+    WANTS_APPROVAL = {"error": "approval_required"}
+
+    @classmethod
+    def setUpClass(cls):
+        script = (IMAGES / "test-container-boot.sh").read_text()
+        cls.code = re.search(r"(?ms)^APT_CHANGE='\n(.*?)\n'$", script).group(1)
+
+    def serve(self, routes):
+        """A control socket answering `routes`: {(method, path): (status,
+        body) or a list of them, one per call}; anything else is 404."""
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self):
+                length = int(self.headers.get("content-length") or 0)
+                seen.append((self.command, self.path, json.loads(self.rfile.read(length)) if length else None))
+                found = routes.get((self.command, self.path), (404, {"error": "not_found"}))
+                status, doc = found.pop(0) if isinstance(found, list) else found
+                data = json.dumps(doc).encode()
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = answer
+
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "s")
+        server = socketserver.ThreadingUnixStreamServer(path, Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(shutil.rmtree, tmp)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return path, seen
+
+    def change(self, routes):
+        path, seen = self.serve(routes)
+        content = base64.b64encode(b'schema = 1\n\n[[apt]]\nname = "hello"\n').decode()
+        out = subprocess.run([sys.executable, "-", path, "1", content], input=self.code, capture_output=True,
+                             text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.strip(), seen
+
+    def routes(self, **more):
+        routes = {("POST", "/v2/changes"): (201, {"change": self.CHANGE}),
+                  ("POST", "/v2/changes/c1/apply"): [(422, self.WANTS_APPROVAL), (200, self.APPLIED)],
+                  ("GET", "/v2/approvals"): (200, []),
+                  ("GET", "/v2/approvals/a1"): (200, {"id": "a1", "digest": "ad"}),
+                  ("POST", "/v2/approvals/a1/decide"): (200, {"id": "a1", "state": "approved"})}
+        routes.update({tuple(key.split(" ", 1)): value for key, value in more.items()})
+        return routes
+
+    def test_proposed_approved_and_applied(self):
+        verdict, seen = self.change(self.routes())
+        self.assertEqual(verdict, "applied 2 yes package_next_start")
+        self.assertEqual([(m, p) for m, p, _ in seen], [
+            ("POST", "/v2/changes"), ("POST", "/v2/changes/c1/apply"), ("GET", "/v2/approvals"),
+            ("GET", "/v2/approvals/a1"), ("POST", "/v2/approvals/a1/decide"), ("POST", "/v2/changes/c1/apply")])
+        proposal = seen[0][2]
+        self.assertEqual(proposal["base_generation"], 1)
+        self.assertEqual(proposal["operations"], [{
+            "op": "put", "domain": "andromeda", "path": "packages.toml", "mode": "0644",
+            "content_b64": base64.b64encode(b'schema = 1\n\n[[apt]]\nname = "hello"\n').decode()}])
+        self.assertEqual(seen[4][2], {"decision": "approve", "digest": "ad", "surface": "cli"})
+        # The apply route's field (change_routes::ApplyBody).
+        self.assertEqual(seen[1][2], {"expected_digest": "d1"})
+        self.assertEqual(seen[5][2], {"expected_digest": "d1"})
+
+    def test_allowed_outright(self):
+        verdict, seen = self.change(self.routes(**{
+            "POST /v2/changes": (201, {"change": dict(self.CHANGE, state="approved")}),
+            "POST /v2/changes/c1/apply": (200, {"change": {"state": "applied", "result": {"generation": 2}}})}))
+        self.assertEqual(verdict, "applied 2 no -")
+        self.assertEqual(len(seen), 2)
+
+    def test_no_package_step(self):
+        verdict, _ = self.change(self.routes(**{"POST /v2/changes/c1/apply": (503, self.NOT_WIRED)}))
+        self.assertEqual(verdict, "no-package-step applier")
+        part = dict(self.NOT_WIRED, details={"reason": "not_wired", "part": "packages"})
+        verdict, seen = self.change(self.routes(**{"POST /v2/changes/c1/apply": (503, part)}))
+        self.assertEqual(verdict, "no-package-step packages")
+        # Seen before any approval is looked at.
+        self.assertFalse(any(p.startswith("/v2/approvals") for _, p, _ in seen))
+
+    def test_the_record_unwrapped_or_not(self):
+        # The route wraps the record ({"change": ...}); a bare one is read too,
+        # and so is an approval wrapped as {"approval": ...}.
+        verdict, _ = self.change(self.routes(**{
+            "POST /v2/changes": (201, self.CHANGE),
+            "GET /v2/approvals/a1": (200, {"approval": {"id": "a1", "digest": "ad"}})}))
+        self.assertEqual(verdict, "applied 2 yes package_next_start")
+
+    def test_no_approvals_api(self):
+        verdict, _ = self.change(self.routes(**{"GET /v2/approvals": (404, {"error": "not_found"})}))
+        self.assertEqual(verdict, "no-approvals-api")
+
+    def test_problems(self):
+        for routes, needle in [
+            (self.routes(**{"POST /v2/changes": (422, {"error": "invalid_change"})}), "POST /v2/changes answered 422"),
+            (self.routes(**{"POST /v2/changes": (201, {"change": dict(self.CHANGE, state="rejected")})}),
+             "POST /v2/changes answered 201"),
+            (self.routes(**{"POST /v2/changes/c1/apply": (409, {"error": "recovery_pending"})}),
+             "POST /v2/changes/c1/apply before the approval answered 409"),
+            (self.routes(**{"POST /v2/approvals/a1/decide": (403, {"details": {"reason": "agent_surface"}})}),
+             "POST /v2/approvals/a1/decide answered 403"),
+            (self.routes(**{"GET /v2/approvals": (500, {})}), "GET /v2/approvals answered 500"),
+            (self.routes(**{"POST /v2/changes/c1/apply": [(422, self.WANTS_APPROVAL),
+                                                          (422, {"error": "invalid_change"})]}),
+             "POST /v2/changes/c1/apply answered 422"),
+        ]:
+            verdict, _ = self.change(routes)
+            self.assertTrue(verdict.startswith("problem "), verdict)
+            self.assertIn(needle, verdict)
 
 if __name__ == "__main__":
     unittest.main()

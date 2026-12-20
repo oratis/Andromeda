@@ -41,11 +41,15 @@
 | `sandbox` | `GET /v2/services` 的 `spawner` | `ready` | — | 不可用：执行类请求会得到 `sandbox_unavailable` |
 | `services` | `GET /v2/services` | 全部 `ready` | 非关键服务 `backoff`、`failed` | 关键服务 `failed`，或处于安全模式 |
 | `providers` | `GET /v2/models/providers` 的 `last_probe`（T05） | 全部 `ok` | 部分失败 | 没有任何 `ok` 的服务商 |
-| `generation` | `health.generation` | 当前代际已标记良好 | 未标记良好，或带“待复核” | — |
+| `generation` | `health.generation` | 当前代际已标记良好，`current_verified` 为 `true` 或 `null`（`null` 不附注：第 1 代、离线 `rescue rollback`、启动回退与漂移收编产生的代际从不验证，在线回滚经 settle 验证；启动时还在验证由 `drift.adoption` 报出） | 未标记良好，或带“待复核”；`current_verified` 没报告或既不是布尔也不是 `null`：守护进程没报告验证状态（可能较旧），不当作通过（ADR 0007，协调方 2026-12-20） | `current_verified` 为 `false`（任何来源，含被漂移收编盖住的失败，§3.2）：需要人处理，见 T04 §4.3 第 8 步；说明不猜来源，指向 `andromeda gen show N` 与标出失败代际的 `andromeda gen list`，并分别给出变更或回滚的代际与出厂层更新失败时的出路（后者回滚没用，`sudo andromeda rescue factory-reset --level harness`，F07 §4.1） |
 | `approvals` | `health.approvals` | 没有超过有效期一半的待定事项 | 有（F04 §6.1） | — |
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |
 | `disk` | `health.disk` | 剩余 ≥ 2 GiB | < 2 GiB | < 256 MiB |
+| `drift` | `health.drift`（T08 §4.9） | 最近一次扫描在两个扫描周期之内 | `escalated` 但没有还原不了的（`unreverted` 为 0 或没报告，例如只是扫描停下；列出开始时间与处数，个数没报告时写“未知”）；`checked_at` 为 `null`（启动以来还没完成过扫描），或没报告、读不出；没报告 `interval_seconds`（判断不了是否够新，不当作通过，ADR 0007）；或比 2 × `interval_seconds` 更旧 | `escalated` 且 `unreverted` > 0：受保护的内容改了又还原不了，需要人，与 `current_verified` 为 `false` 同类（协调方 2026-12-20，把 #372 对空值与过期扫描的裁决延伸到升级）。说明列出审计里最近记录到的失败（`drift.reverted` 带 `failed` 的路径或扫描的错误码，从开始时间往前一个扫描周期查起，多于 5 个时只列 5 个和余数，应答被截断时注明可能还有更多；读不到审计时只给个数）、查看它们的命令 `andromeda audit query --kind drift.reverted --since <起点>`，以及两条出路：手工改回去（内核走不了的目录用 `sudo andromeda rescue fix-perms`），下一次扫描即解除；或经 `andromeda change propose --from <DIR> --title <TEXT>` 把改动作为变更收编、经批准 |
+| `tool_home` | `health.executor.open`、`executor.tool_home`（发布清单第 57 项） | 执行器打开且 `tool_home` 为 `null`（证明是目录、属 agent、同组与其他账户不可写；不报告权限位） | 不认识的值；执行器没打开（`open: false`，没有运行能开始）；没有这个对象或字段、`open` 不是布尔（早于第 57 项的守护进程，不当作就绪，ADR 0007） | `missing`、`not_a_directory`、`unreadable`、`wrong_owner`、`insecure_mode`：守护进程拒绝执行器的每次运行（503 `tool_home_unavailable`）。说明按原因给出与 `andromeda-init` 一致的出路：“重启”指重启容器（VM 里重启 `andromeda-prepare.service` 或机器），只重启 andromedad 不会建；缺失重启（工作区挂上后以 agent、0700 创建；不运行 `andromeda-init` 时 `sudo -u agent mkdir -m 0700`，不用 root）；不是目录删掉或改名后重启；读不了查工作区卷的权限与挂载；属别的账户（协调方 2026-12-20）或同组、其他账户可写（`insecure_mode`，#495 评审）先检查，再挪开或删掉后重启，不要 chown 或 chmod |
+| `drift.adoption` | `health.drift.adoption_held`、`adoption_held_since`（T04 §4.6，发布项 37） | 没有扣住，或 `verify_pending` 不到 10 分钟 | `verify_pending` 超过 10 分钟（一直扣住，指向 rescue 回滚）、`current_unverified`、不认识的码 | — |
+| `factory_update` | `GET /v2/audit` 里最近一次镜像更新的 `generation.activated`（`source: factory_update`，T08 发布项 30；没有健康字段） | 覆盖没有压住新出厂层改过的文件，或没有镜像更新 | 有文件保留着覆盖的内容（`conflicts`；operator 另列出 `conflict_paths`），或覆盖因通不过检查被丢弃（`overlay: dropped`） | — |
 | `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读 | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2） |
 | `approval_no_new_privs` | 本地读 `/proc/self/status` 的 `NoNewPrivs` | 为 0 | 为 1 或没有这一行：从这个 shell 做出的每个批准决定都会被拒（F04 §6.2.2 第 4(a) 条），说明常见原因（`--security-opt no-new-privileges` 的容器、带 `NoNewPrivileges=` 的 systemd 单元）并请换一个 shell | — |
 | `operator_tty` | 本地 `fstat` 当前终端 | 组不可写 | 组可写（`mesg y`），建议 `mesg n` | — |
@@ -70,26 +74,31 @@
   "approvals": {"pending": 2, "oldest_pending_age_seconds": 79},
   "posture": {"kind": "disposable", "boundary": "container", "principal_separation": "full",
               "egress_control": "enforced", "degraded_count": 0, "digest": "a03c…"},
-  "executor": {"open": true},
+  "executor": {"open": true, "tool_home": null},
   "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
-            "checked_at": "2026-12-03T15:20:41Z", "interval_seconds": 30},
+            "checked_at": "2026-12-03T15:20:41Z", "interval_seconds": 30,
+            "adoption_held": null, "adoption_held_since": null},
   "audit": {"tail_seq": 48239, "tail_hash": "c1d9…", "writable": true},
   "disk": {"home_free_bytes": 44236001280, "home_total_bytes": 64424509440}
 }
 ```
 
 - `image` 取自 `/usr/lib/andromeda/image.json`（T12 §4.6），启动时读一次；文件不存在（开发环境）时为 `null`。
+- `executor.tool_home`：执行器打开时，工具账户的家目录为什么不能用（`missing`、`not_a_directory`、`wrong_owner`、`insecure_mode`（组或其他人可写）、`unreadable`；发布项 57），能用或执行器没打开时为 `null`。这时要用它的运行都以 503 `tool_home_unavailable` 拒绝（T06 §4.12.2），`andromeda doctor` 的 `tool_home` 检查失败。
+  修复按原因（“重启”指重启容器，VM 里 `systemctl restart andromeda-prepare.service` 或重启机器；只重启 andromedad 不会）：`missing` 重启，`andromeda-init` 在工作区挂上后以 agent、0700 建它，不运行 `andromeda-init` 时以工具账户 `sudo -u agent mkdir -m 0700 <工作区>/.home`；`not_a_directory` 删掉或改名那个路径上的东西再重启；`wrong_owner` 与 `insecure_mode` 检查后把它移开或删掉再重启，init 另建一个新的；`unreadable` 查工作区卷的权限与挂载（只重启没用）。从不 `chown`、`chmod`，消息对这两种明说不要（T04 §4.11，与 `andromeda doctor` 的 `tool_home` 一致）。它不改变 `status`。
 - `status` 取第一个成立的：`stopped`（紧急停止）→ `audit_unwritable`（T03 写者处于失败态）→ `safe_mode`（F07 §5.1 的标记存在）→
   `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、漂移升级（`drift.escalated`：还原失败、扫描截断等，T08 §4.9、T04 §4.6）、当前代际的验证失败（`generation.current_verified == false`）、或任一非关键服务 `failed`）→ `ok`。
 - `generation`：`current` 是当前代际，`good` 是 `good` 指向的代际（没有时为 `null`），`current_tainted` 是当前代际的待复核标记（T08 §4.9），`current_verified` 是当前代际记录的验证结果，不论它的来源（变更、回滚、出厂更新）（`true`、`false`，还没记录时为 `null`；在验证失败的代际（任何来源）上面做的漂移收编不验证，被盖住的失败仍生效，报 `false`）；只有代际编号与标志，没有变更内容与失败详情，所以 viewer 与 tool 得到同一个对象（§3.7）。存储读不了时为 `null`。
   `current_verified == false` 让 `status` 为 `degraded`，另一个代际成为当前代际时随之消失（同一个代际上后来记下的验证结果至多 2 秒后显示）；`null`（激活之后、验证记录之前的正常状态）不降级。
   这是守护进程运行中的“要人处理”状态（T04-16）：不写安全模式标记，也不自动回滚（T04 §4.6），由人回滚或批准修正。
-- `drift` 只含标志、计数、时间戳与配置的扫描间隔（`escalated`、`since`、`unreverted` 与 `truncated` 两个计数、`checked_at`、`interval_seconds`），不含路径、技能名或摘要：health 可读的范围比审计更广，哪些路径还原失败、扫描停在哪里只记在审计（`drift.reverted`）。
+- `drift` 只含标志、计数、时间戳、配置的扫描间隔与收编扣住的码（`escalated`、`since`、`unreverted` 与 `truncated` 两个计数、`checked_at`、`interval_seconds`、`adoption_held`、`adoption_held_since`），不含路径、技能名或摘要：health 可读的范围比审计更广，哪些路径还原失败、扫描停在哪里只记在审计（`drift.reverted`）。
   `escalated` 在还原或删除失败、视图修不好、扫描截断、出厂的系统技能缺失（`system_skills_missing`）时置位（`lisa` 启动前的 P4 遇到 `lisa_tree_unsafe` 也置位），`since` 是这一段升级里第一次的时间，之后失败的扫描不改它；
   **只有**一次看到全部、什么都没失败的扫描（定时扫描或 P4）清除它，待定的还原变更被批准、拒绝或撤回都不影响它（那是还原找到的内容的去留，不是树的状态）。
   扫描因其他原因跑不了（存储读不了、有未确认的应用日志）既不置位也不清除。所以原因还在就一直是 `degraded`，原因消失后下一次扫描（每 `[drift] scan_interval_seconds`）就清除，不会卡住，也不会在同一原因下来回跳。
   `checked_at` 是最近一次**跑完**的扫描（干净与否）的时间，被可重试的错误打断的不算：`escalated: false` 加零计数只表示截至 `checked_at` 是干净的，`checked_at: null` 表示还没核实过（ADR 0007）。
   `interval_seconds` 是这个守护进程实际用的 `drift.scan_interval_seconds`（T08 §4.9，默认 30，Android 5）。扫描过期不是 `degraded` 的触发条件；doctor 在 `checked_at` 为空或早于两个周期时告警（T10）。
+  `adoption_held` 是技能正文现在不被收编的原因码（`verify_pending`：生效的代际还在等启动时的验证；`current_unverified`：验证失败的代际在生效），没有扣住时为 `null`；`adoption_held_since` 是这次扣住开始的时间（换码算新的一次）。
+  取自漂移处理上一次的决定，不是每次请求重新判断，只在内存里，重启后为 `null`，直到下一次扣住（T04 §4.6 的“收编的闸门”，发布项 37）。扣住不让 `status` 降级；`verify_pending` 一直不结束时 doctor 告警（T10）。
 - 现状（T04-12，#336 review）：`safe_mode` 多一个 `needs_person`：安全模式要人回滚时（F07 §4.3，T08-11 的 `NeedsPerson`）为
   `{"generation": 17, "to": 15, "why": "…"}`（从哪一代回到哪一代、T08-11 给人的说明），否则为 `null`。`why` 是自由文本，可能带路径，viewer 与 tool 得到 `null`（§3.7；按白名单逐字段构造，不是去掉字段）；`to` 已是当前代际时（`rescue rollback` 之后还没 `clear-safe-mode`）不再报这一项，安全模式本身保留，
   这是"响应体对所有主体相同"唯一的例外。doctor 的 `services` 一项据此给出要执行的命令（T10）。
@@ -129,6 +138,7 @@ operator、host、viewer 可调（00 §4.3），三者看到的内容相同。
 | 字段 | 说明 |
 |---|---|
 | `state` | T04 §4.6 状态机：`stopped`、`starting`、`ready`、`backoff`、`exited`、`failed`、`stopping`；特权助手断开期间为 `unknown`（T04 §4.12） |
+| `detail` | 监督器给出的一行说明（字符串或 `null`），状态本身说不清时才有：在等哪个依赖、退避或崩溃循环的原因、启动被拒的原因、被紧急停止挡住、审计写不进而停下等。来自监督器与特权助手，不是服务自己的输出；三种调用者看到的相同（#266 评审后补入） |
 | `source` | `builtin`（`lisa`）或 `generation`（代际里的 `services/*.toml`） |
 | `groups` | 成员按 UID 划分，同 T17 §4.5：`kernel` = `andromeda`，`harness` = `lisa`，`base` = `root`（`andromeda-init`、特权助手），`tool` = `agent`；`gui` 另按 T13 的进程名清单从 `agent` 中分出 `desktop`、`console` |
 | `memory_bytes`、`source` | 守护进程以 `andromeda` 身份运行，读不到别的 UID 的 `smaps_rollup`，所以这里不是 PSS：该组或该服务有独立 cgroup（T06 §4.10.1）时取工作集（`memory.current − inactive_file`，`source = "cgroup"`），否则取 `/proc/<pid>/status` 的 `VmRSS` 之和（`source = "rss"`，共享页会重复计）。精确的 PSS 由 `doctor --footprint` 以 root 计算（§3.10） |
@@ -173,7 +183,7 @@ operator、host、viewer 可调（00 §4.3），三者看到的内容相同。
 
 ### 3.5 `audit verify`：按哈希链校验
 
-`audit verify` 只校验内核审计日志（`kernel/audit/`）。会话日志在启动恢复与每次完整读取时从创世起整条校验（关闭会话的载入或 `GET`、`find_newest`、冷路径的整条扫描回退），见 T03 §4.3.3；按需校验会话日志另行跟进。
+`audit verify` 只校验内核审计日志（`kernel/audit/`）。会话日志在启动恢复与每次完整读取时从创世起整条校验（关闭会话的载入或 `GET`、`find_newest`、冷路径的整条扫描回退），见 T03 §4.3.3；按需校验全部会话日志是 `sudo andromeda rescue audit-verify --sessions`，见本节末。
 
 依据（T03 §4.3.1、§4.4）：分段 `kernel/audit/<首序号,20 位补零>.jsonl` 按首序号排列，链跨分段连续；每条的 `prev` 是上一行**不含结尾换行符的原始字节**的 sha256，首条为 64 个 `0`；
 清理早期分段时先写 `audit.pruned`，再向 `audit/anchors.jsonl` 追加 `{"pruned_through_seq","last_hash","ts"}`，再删文件。
@@ -199,7 +209,7 @@ for 每一行 L（去掉结尾 \n 的字节）:
 | 模式 | 命令 | 读什么 | 尾部核对 |
 |---|---|---|---|
 | 在线 | `andromeda audit verify [--from-seq N] [--to-seq M]` | 对 `POST /v2/audit/export` 以 `ndjson`、不带 `kinds` 流式读取，边读边算，不落盘 | 见下 |
-| 直接 | `sudo andromeda rescue audit-verify` | 经 T03 的离线接口（`AuditLog::open_offline`、`verify`）直接读 `kernel/audit/` | 无（守护进程不在） |
+| 直接 | `sudo andromeda rescue audit-verify [--sessions]` | 经 T03 的离线接口（`AuditLog::open_offline`、`verify`）直接读 `kernel/audit/`；`--sessions` 另校验全部会话日志（本节末） | 无（守护进程不在，或在写也安全） |
 | 文件 | `andromeda audit verify --file <PATH>` | 一份导出的 NDJSON | 用首行的 `anchor_prev` 与末行的 `last_hash`、`sha256` |
 
 在线模式的额外检查：导出首行 `chain_verifiable` 必须为真（范围可能跨过隔离时为假，§3.6：隔离点两侧分开校验，或用认得隔离桥接的直接模式）；首条记录的 `prev` 等于首行的 `anchor_prev`；末行的 `records`、`last_seq`、`last_hash` 与读到的一致，`sha256` 等于此前全部行的 sha256；
@@ -215,6 +225,12 @@ for 每一行 L（去掉结尾 \n 的字节）:
 ```
 
 有任何 `problems` 即失败，退出码 8（T10 §4.4）。守护进程启动时的中段断裂处理（拒绝启动或隔离）见 T03 §4.4.3 与 F07 §3.5。
+在线的 `audit verify` 只校验 `kernel/audit/`（审计日志）：operator 读不了 `kernel/`（0700），会话日志不在它的范围里。
+会话日志由三处校验：启动恢复（每个打开的会话从创世起）、每次完整读取，以及按需的 `sudo andromeda rescue audit-verify --sessions`（v0.2.0 只在 rescue 里，守护进程起着或停着都行，没有端点；协调方裁定）。
+后者把每个会话日志（打开的与已关闭的）从头到尾校验一遍（T03 §4.3.5 的 `verify_session_logs`：链、折叠，以及每个信封与授权的签名，只读，守护进程写着时也安全），
+`--json` 在链的字段之外给 `sessions`：`{"sessions","records","intact","broken":[{"session","code"}],"torn_tails":[…],"sidecars_missing","index_mismatches":[{"session","code","block","expected","found"}]}`，`intact` 为假即失败（退出 8）
+（调用索引的附属文件只供参考：缺失只计数，不符报 `index_mismatch`，都不影响 `intact`，T03 §4.3.5）；日常查找不会顺带校验整条会话日志，所以要知道有没有坏的，就跑它。
+链先报告、先判定：链断时退出 8、报链的错误，不论会话日志如何；读不了内核密钥或列不出会话目录时 `sessions` 为 `{"intact": false, "error"}`，链完整则退出 1，链断则作为原因附在链的错误后（T10 §4.8）。
 **它证明不了什么**：拥有 root 或 `andromeda` 账户的人可以重写整条链（00 §7）；守护进程停止期间从尾部整条删除记录，离线校验发现不了。
 对后者的缓解是把在线校验输出的链尾（`last_seq` 与 `last_hash`）存到机器之外，下次核对它仍在链上。
 
@@ -256,6 +272,9 @@ CSV 会被电子表格打开：以 `=`、`+`、`-`、`@`、制表符、回车开
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
+| `change.refused` | `data` 的键只有 `code`、`ring`、`tainted`、`paths_count`（不是上面 `change.*` 那一行的键；`data` 里的 `paths`、`session`、`proposer` 从不给）；记录顶层的 `session` 与主体和每条记录一样照给 |
+| `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）、出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（是否确切）、`rederived`（之后的启动按元数据补写的记录为 `true`）；`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给（T08 发布项 30） |
+| `generation.pinned` | `generation`、`pinned`（只有这两个；不是上面 `generation.*` 那一行的键） |
 | `secret.*` | `name` |
 
 原则：viewer 是图形桌面里的面板，`agent` 也读得到，所以没有命令行、路径、主机、URL、备注、标题、理由与污点来源；白名单默认拒绝，新事件不登记就什么都不给。
@@ -375,7 +394,7 @@ andromeda audit verify（在线）
 | LISA 不回话 | `andromeda services list` | `lisa` 为 `backoff` 或 `failed`；`health.status = safe_mode` | `tail -n 100 /var/lib/andromeda/logs/lisa.log`；F07 §4.6 运行手册 A |
 | LISA 回话但每次都说模型出错 | `andromeda keys test` | 某服务商 401、404 或连不上 | 401：`andromeda keys add <服务商>`；路由坏了：F07 运行手册 B |
 | 模型请求被拦 429 | `andromeda usage` | 某维度用尽 | 调预算（Ring 1 放宽，需确认）或等下一周期（F05） |
-| 工具调用一直被拒 | `andromeda audit query --kind call.authorized --session <ID> --limit 5` | `data.reason_codes` | `deny_rule`：看拒绝原因里的规则 id；`posture_violation`：`andromeda doctor`；`budget_exhausted`：`andromeda usage`；`no_grant`：该来源的会话不可询问 |
+| 工具调用一直被拒 | `andromeda audit query --kind call.authorized --session <ID> --limit 5` | `data.reason_codes` | `deny_rule`：看拒绝原因里的规则 id；`posture_violation`：`andromeda doctor`；`budget_exhausted`：`andromeda usage`；`no_grant`：该来源的会话不可询问；或 LISA 自己的出网到它的列表外主机（T02 §4.11 第 9b 步），按原因消息里的补救做（个人姿态下只到得了清单主机；条目或模板要求确认；其余经变更把主机加进 `[[egress]]`） |
 | 工具调用一直卡住 | `andromeda approvals list` | 有待定事项 | 在 console 处理；无人处理时它按时过期并被拒（F04 §3.5） |
 | `sandbox_unavailable` | `andromeda services list` | `spawner` 不是 `ready` | 容器：看 `andromeda-init` 的输出；VM：`systemctl status andromeda-sandbox`；降级原因见 `andromeda doctor` |
 | `doctor` 报姿态降级 | `andromeda doctor --probe` | T07 的原始探测：缺哪项内核能力或权限 | 按 T07 的平台说明补权限，或接受降级 |

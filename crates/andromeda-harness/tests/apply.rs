@@ -1394,6 +1394,63 @@ fn the_observation_period_ends_in_due_unless_marked() {
     );
 }
 
+/// #475 review (T08-11, Track B agreed): andromedad's automatic mark
+/// decides outside the lock, so `mark_observed_if_current` marks only
+/// while the generation is current, checked under the lock. With another
+/// current it returns `Ok(false)` having changed nothing: generation 2's
+/// `marked_good_at` and review flag as they were, `good` unmoved. While it
+/// is current it marks it and moves `good` forward.
+#[test]
+fn an_observed_mark_is_made_only_while_the_generation_is_current() {
+    let applied = |home: &Home, tainted: bool| {
+        let p = home.propose(1, &[put("lisa", "skills/a/SKILL.md", b"a\n")]);
+        let change = ChangeId::new();
+        apply(
+            &home.store,
+            &home.layout,
+            &Request {
+                change: &change,
+                proposal: &p,
+                expected_digest: &p.digest,
+                tainted,
+                now: Utc::now(),
+            },
+            &NoPackages,
+        )
+        .unwrap();
+        acknowledge(&home.layout, &change).unwrap();
+    };
+    // Current 2: marked, `good` moves from 1 to 2.
+    let home = Home::new();
+    applied(&home, false);
+    assert_eq!(home.store.pointers().unwrap().good, Some(g(1)));
+    assert!(
+        andromeda_harness::apply::mark_observed_if_current(&home.store, g(2), Utc::now()).unwrap()
+    );
+    assert!(home.store.meta(g(2)).unwrap().marked_good_at.is_some());
+    assert_eq!(home.store.pointers().unwrap().good, Some(g(2)));
+
+    // Current 3 (a later change): a mark for 2 changes nothing.
+    let home = Home::new();
+    applied(&home, true);
+    home.apply(&home.propose(2, &[put("lisa", "skills/a/SKILL.md", b"b\n")]))
+        .unwrap();
+    assert_eq!(home.store.pointers().unwrap().current, Some(g(3)));
+    let before = home.store.meta(g(2)).unwrap();
+    assert!(
+        !andromeda_harness::apply::mark_observed_if_current(&home.store, g(2), Utc::now()).unwrap()
+    );
+    let after = home.store.meta(g(2)).unwrap();
+    assert_eq!(after.marked_good_at, None);
+    assert_eq!(after.tainted, before.tainted);
+    assert_eq!(after, before, "meta.json untouched");
+    assert_eq!(
+        home.store.pointers().unwrap().good,
+        Some(g(1)),
+        "good unmoved"
+    );
+}
+
 /// #244 review, blocker: the end of an observation period marks good but
 /// keeps the review flag; only a human (`mark_good`) clears it. A rollback
 /// to a generation still under review keeps its flag too (minor 2).
@@ -1508,6 +1565,64 @@ fn the_fallback_at_start_goes_back_to_good_once() {
     // A current generation marked good is not replaced.
     andromeda_harness::apply::mark_good(&home.store, g(4), Utc::now()).unwrap();
     assert_eq!(fallback(failing).unwrap(), Fallback::CurrentIsGood);
+}
+
+/// A gate that allows after moving `current` to `to` under the store's
+/// lock: another activation between the fallback's reads and its lock.
+struct Moving<'a> {
+    store: &'a GenerationStore,
+    to: GenerationId,
+}
+
+impl andromeda_harness::apply::FallbackGate for Moving<'_> {
+    fn auto_allowed(&self, _: &mut Proposal) -> bool {
+        let lock = self.store.lock().unwrap();
+        self.store.set_current(&lock, self.to).unwrap();
+        true
+    }
+}
+
+/// #467 review (Track B, 2026-12-14): the fallback decides about the
+/// `current` it read, so should another activation make another generation
+/// current before T08-11 takes the lock, it makes nothing:
+/// `generation_conflict`, no generation, no journal, `current` as the other
+/// activation left it.
+#[test]
+fn a_fallback_whose_current_moved_meanwhile_makes_nothing() {
+    use andromeda_harness::apply::{SafeMode, fallback_at_start};
+    let home = two_changes();
+    assert_eq!(home.current(), g(3));
+    let before = home.store.list().unwrap();
+    let moving = Moving {
+        store: &home.store,
+        to: g(2),
+    };
+    let err = fallback_at_start(
+        &home.store,
+        &home.layout,
+        Some(&SafeMode::default()),
+        Utc::now(),
+        &moving,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ApplyError::GenerationConflict {
+                base,
+                current: Some(now),
+            } if base == g(3) && now == g(2)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(home.store.list().unwrap(), before, "no generation made");
+    assert_eq!(home.current(), g(2));
+    let journals = fs::read_dir(&home.layout.changes).map_or(0, |entries| {
+        entries
+            .filter(|e| e.as_ref().unwrap().path().join(JOURNAL).exists())
+            .count()
+    });
+    assert_eq!(journals, 0, "no journal left");
 }
 
 /// #244 review, item 3 (owner's decision via the coordinator, 2026-12-06):

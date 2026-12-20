@@ -16,6 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use andromeda_core::audit::{GENESIS_HASH, previous_line_hash};
@@ -25,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::chain::{self, ChainError, ChainHead, ChainStart, ChainedLog, Recovery};
-use crate::writer::{Append, Durability, LogId, Txn, Writer, WriterError};
+use crate::writer::{Ack, Append, Durability, LogId, Txn, Writer, WriterError};
 
 /// The writer's name for the active audit segment.
 pub const AUDIT_LOG: &str = "audit";
@@ -60,9 +61,11 @@ pub const EVENT_KINDS: &[&str] = &[
     "change.rejected",
     "change.applied",
     "change.withdrawn",
+    "change.refused",
     "generation.activated",
     "generation.rolled_back",
     "generation.marked_good",
+    "generation.pinned",
     "generation.pruned",
     "drift.adopted",
     "drift.reverted",
@@ -77,10 +80,12 @@ pub const EVENT_KINDS: &[&str] = &[
     "state.imported",
     "packages.replayed",
     "model.request",
+    "token.revoke_failed",
     "budget.exceeded",
     "service.started",
     "service.exited",
     "service.restarted",
+    "service.restart_requested",
     "stop_all",
     "resume",
     "rescue.invoked",
@@ -1021,7 +1026,15 @@ impl AuditEvent {
 struct Rotation {
     active_first_seq: u64,
     opened_at: DateTime<Utc>,
-    since_head: u64,
+}
+
+/// What an append compares with the thresholds without the rotation lock
+/// (T03-18): appends since `head.json` was last saved, and when the active
+/// segment was opened (for age rotation), kept with [`Rotation`].
+#[derive(Debug)]
+struct Due {
+    since_head: AtomicU64,
+    opened_at_ms: AtomicI64,
 }
 
 /// Append handle for the audit log, cheap to clone.
@@ -1033,6 +1046,9 @@ pub struct AuditLog {
     /// Held across rotation, retention and the start of a query, so they
     /// see one active segment.
     rotation: Arc<Mutex<Rotation>>,
+    /// Read by every append; the lock is taken only when they cross a
+    /// threshold.
+    due: Arc<Due>,
 }
 
 impl std::fmt::Debug for AuditLog {
@@ -1062,8 +1078,11 @@ impl AuditLog {
             rotation: Arc::new(Mutex::new(Rotation {
                 active_first_seq,
                 opened_at,
-                since_head: 0,
             })),
+            due: Arc::new(Due {
+                since_head: AtomicU64::new(0),
+                opened_at_ms: AtomicI64::new(opened_at.timestamp_millis()),
+            }),
         }
     }
 
@@ -1100,26 +1119,78 @@ impl AuditLog {
                 durability,
             })
             .await?;
-        if let Err(e) = self.after_append(now).await {
+        if let Err(e) = self.after_ack(&ack, now).await {
             tracing::warn!(error = %e, "audit rotation or head.json update failed after an append");
         }
         Ok(ack.assigned[0].seq)
     }
 
+    /// [`AuditLog::after_append`] for a transaction the writer acknowledged
+    /// with `ack`: where the audit log ends after it is in `ack`, so an
+    /// append that crosses no threshold (`segment_max_bytes`,
+    /// `segment_max_age`, `head_every_records`) takes no lock and does not
+    /// ask the writer (T03-18). Concurrent appends then reach the writer
+    /// together and share its `fdatasync`. Call after appends made through
+    /// [`AuditLog::op`].
+    ///
+    /// # Errors
+    /// Writer failures or I/O errors.
+    pub async fn after_ack(&self, ack: &Ack, now: DateTime<Utc>) -> Result<(), AuditError> {
+        let audit = LogId::new(AUDIT_LOG);
+        let offset = ack
+            .assigned
+            .iter()
+            .filter(|a| a.log == audit)
+            .map(|a| a.offset)
+            .max();
+        self.check(offset, now).await
+    }
+
     /// Rotate when the active segment is too large or too old, and save the
-    /// head every `head_every_records`. Call after appends made through
-    /// [`AuditLog::op`]. Concurrent calls are serialized, so one threshold
-    /// crossing rotates once.
+    /// head every `head_every_records`, after an append made through
+    /// [`AuditLog::op`] whose acknowledgement is not at hand: the full
+    /// check, under the rotation lock with the writer's heads
+    /// ([`AuditLog::after_ack`] is the one appends use).
     ///
     /// # Errors
     /// Writer failures or I/O errors.
     pub async fn after_append(&self, now: DateTime<Utc>) -> Result<(), AuditError> {
+        self.check(None, now).await
+    }
+
+    /// Count the append toward `head.json`; with `offset` (where the audit
+    /// log ends after it), return at once when no threshold is crossed.
+    /// Otherwise the full check under the rotation lock, as before T03-18:
+    /// the heads read again there, so appends that cross together rotate
+    /// once and save the head once. The append is acknowledged (and synced,
+    /// if it asked) before this runs; rotation and `head.json` are not part
+    /// of the acknowledgement, and a start recovers both (T03 §4.4).
+    async fn check(&self, offset: Option<u64>, now: DateTime<Utc>) -> Result<(), AuditError> {
+        let every = self.settings.head_every_records;
+        let count = self.due.since_head.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(offset) = offset {
+            // An open time that cannot be represented is not "age 0": the
+            // full check decides (#449 review).
+            let age = DateTime::from_timestamp_millis(
+                self.due.opened_at_ms.load(Ordering::Acquire),
+            )
+            .map(|opened| {
+                now.signed_duration_since(opened)
+                    .to_std()
+                    .unwrap_or_default()
+            });
+            let crossed = count >= every
+                || offset >= self.settings.segment_max_bytes
+                || age.is_none_or(|age| age >= self.settings.segment_max_age);
+            if !crossed {
+                return Ok(());
+            }
+        }
         let mut r = self.rotation.lock().await;
         let heads = self.writer.heads().await?;
         let Some(head) = heads.get(&LogId::new(AUDIT_LOG)).cloned() else {
             return Ok(());
         };
-        r.since_head += 1;
         let age = now
             .signed_duration_since(r.opened_at)
             .to_std()
@@ -1127,11 +1198,16 @@ impl AuditLog {
         let rotate = head.offset > 0
             && (head.offset >= self.settings.segment_max_bytes
                 || age >= self.settings.segment_max_age);
-        if r.since_head >= self.settings.head_every_records {
-            r.since_head = 0;
+        // Only the lock holder takes from the count, so it never goes below
+        // what other appends added meanwhile.
+        if self.due.since_head.load(Ordering::Acquire) >= every {
+            self.due.since_head.fetch_sub(every, Ordering::AcqRel);
+            crash_point!(H1);
             self.save_head(r.active_first_seq).await?;
+            crash_point!(H2);
         }
         if rotate {
+            crash_point!(R1);
             let dir = self.dir.clone();
             let old = self
                 .writer
@@ -1146,8 +1222,12 @@ impl AuditLog {
                     )
                 })
                 .await?;
+            crash_point!(R2);
             r.active_first_seq = old.seq + 1;
             r.opened_at = now;
+            self.due
+                .opened_at_ms
+                .store(now.timestamp_millis(), Ordering::Release);
         }
         Ok(())
     }
