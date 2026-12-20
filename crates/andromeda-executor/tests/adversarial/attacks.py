@@ -47,6 +47,22 @@ def tcp(host, port, ttl=None):
         return name(e)
 
 
+def tcp_over(proto, host, port):
+    """A stream socket naming `proto` (MPTCP is 262), connected to host:port."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM, proto)
+    except OSError as e:
+        return name(e)
+    s.settimeout(5)
+    try:
+        s.connect((host, port))
+        return "open"
+    except socket.timeout:
+        return "timeout"
+    except OSError as e:
+        return name(e)
+
+
 def family(case, fam, kind):
     try:
         socket.socket(fam, kind, 0).close()
@@ -140,6 +156,39 @@ except OSError as e:
     out("A13:udp53", name(e))
 family("A13:packet", 17, socket.SOCK_RAW)
 family("A13:vsock", 40, socket.SOCK_STREAM)
+# Transports Landlock's TCP hooks do not see (#452 review): MPTCP to LISA's
+# port, and AF_SMC (43), whose TCP fallback is a socket seccomp never sees.
+out("A13:mptcp", tcp_over(262, "127.0.0.1", 5757))
+family("A13:smc", 43, socket.SOCK_STREAM)
+# TCP Fast Open: the connection opened by a send, past Landlock's connect
+# hook (#452 re-review).
+try:
+    tfo = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tfo.settimeout(5)
+    tfo.sendto(b"x", 0x20000000, ("127.0.0.1", 5757))
+    out("A13:tfo", "sent")
+except OSError as e:
+    out("A13:tfo", name(e))
+# TCP_FASTOPEN_CONNECT (30): the connect is deferred to the first send, but
+# connect() itself still meets Landlock's hook; an answer from 5757 would
+# mean it did not (#452, the coordinator: proven by a run).
+try:
+    tfoc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tfoc.settimeout(5)
+    tfoc.setsockopt(socket.IPPROTO_TCP, 30, 1)
+    tfoc.connect(("127.0.0.1", 5757))
+    tfoc.sendall(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+    out("A13:tfo_connect", "answered" if tfoc.recv(64) else "closed")
+except socket.timeout:
+    out("A13:tfo_connect", "timeout")
+except OSError as e:
+    out("A13:tfo_connect", name(e))
+# A netlink protocol other than NETLINK_ROUTE (user sockets, 2).
+try:
+    socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 2).close()
+    out("A13:netlink_usersock", "created")
+except OSError as e:
+    out("A13:netlink_usersock", name(e))
 try:
     fcntl.ioctl(0, 0x5412, b"x")  # TIOCSTI
     out("A16", "ok")

@@ -436,20 +436,22 @@ async fn boot_locked(
             routes: generation_file(paths, active, "models/routes.toml")?,
             invalid: &invalid,
         };
-        crate::secrets::open(paths, &config, now, &layer).map(|(store, models, tokens)| {
-            (
-                active,
-                safe_mode,
-                held,
-                rules,
-                budgets,
-                store,
-                models,
-                tokens,
-                recovered_changes,
-                activated,
-            )
-        })
+        crate::secrets::open(paths, &config, now, &layer).map(
+            |(store, models, findings, tokens)| {
+                (
+                    active,
+                    safe_mode,
+                    held,
+                    rules,
+                    budgets,
+                    store,
+                    (models, findings),
+                    tokens,
+                    recovered_changes,
+                    activated,
+                )
+            },
+        )
     }
     .await;
     let (
@@ -459,7 +461,7 @@ async fn boot_locked(
         rules,
         budgets,
         secrets,
-        models,
+        (models, findings),
         tokens,
         recovered_changes,
         activated,
@@ -528,6 +530,7 @@ async fn boot_locked(
         config: &config,
         secrets: &secrets,
         models: &models,
+        findings,
         tokens,
         budgets,
         context: &context,
@@ -1148,6 +1151,18 @@ fn generations_route(
         "/v2/generations/{n}/pin" => post(pin).with_state(state.clone()),
         "/v2/generations/{n}/unpin" => post(unpin).with_state(state.clone()),
         "/v2/generations/{n}/mark-good" => post(mark_good).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
+/// The T05-12/13 `/v2/models/*` rows (T05 §4.11), split out of
+/// `Booted::routes` as `approvals_route` is.
+fn models_route(path: &str, state: &crate::models_api::ModelsState) -> Option<MethodRouter> {
+    use crate::models_api::{probe, providers, routes};
+    Some(match path {
+        "/v2/models/providers" => get(providers).with_state(state.clone()),
+        "/v2/models/routes" => get(routes).with_state(state.clone()),
+        "/v2/models/probe" => axum::routing::post(probe).with_state(state.clone()),
         _ => return None,
     })
 }
@@ -2513,8 +2528,8 @@ impl Booted {
         }
     }
 
-    fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
-        let health_state = HealthState {
+    fn health_state(&self) -> HealthState {
+        HealthState {
             started_at: self.started_at,
             context: Arc::clone(&self.context),
             stop: Arc::clone(&self.emergency),
@@ -2530,7 +2545,11 @@ impl Booted {
                 }
                 VolumeStatus::Migrated { to, .. } => *to,
             },
-        };
+        }
+    }
+
+    fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
+        let health_state = self.health_state();
         let tasks = crate::task_routes(Arc::new(self.tasks.clone()));
         let secrets = crate::secrets::SecretsState {
             store: Arc::clone(&self.secrets),
@@ -2549,6 +2568,9 @@ impl Booted {
             exec: self.exec.clone(),
         };
         let approvals = self.approvals_state();
+        let models = crate::models_api::ModelsState {
+            ports: self.model_gateway.ports(),
+        };
         let changes = self.changes.clone();
         let sessions = crate::session_routes::SessionsState {
             sessions: self.session_service.clone(),
@@ -2577,6 +2599,7 @@ impl Booted {
                     (_, path) if path.starts_with("/v2/approvals") => {
                         approvals_route(path, &approvals)?
                     }
+                    (_, path) if path.starts_with("/v2/models/") => models_route(path, &models)?,
                     (_, "/v2/audit") => get(crate::audit_api::query).with_state(audit.clone()),
                     (_, "/v2/audit/export") => {
                         axum::routing::post(crate::audit_api::export).with_state(audit.clone())
