@@ -390,7 +390,7 @@ andromeda audit verify（在线）
 | LISA 不回话 | `andromeda services list` | `lisa` 为 `backoff` 或 `failed`；`health.status = safe_mode` | `tail -n 100 /var/lib/andromeda/logs/lisa.log`；F07 §4.6 运行手册 A |
 | LISA 回话但每次都说模型出错 | `andromeda keys test` | 某服务商 401、404 或连不上 | 401：`andromeda keys add <服务商>`；路由坏了：F07 运行手册 B |
 | 模型请求被拦 429 | `andromeda usage` | 某维度用尽 | 调预算（Ring 1 放宽，需确认）或等下一周期（F05） |
-| 工具调用一直被拒 | `andromeda audit query --kind call.authorized --session <ID> --limit 5` | `data.reason_codes` | `deny_rule`：看拒绝原因里的规则 id；`posture_violation`：`andromeda doctor`；`budget_exhausted`：`andromeda usage`；`no_grant`：该来源的会话不可询问 |
+| 工具调用一直被拒 | `andromeda audit query --kind call.authorized --session <ID> --limit 5` | `data.reason_codes` | `deny_rule`：看拒绝原因里的规则 id；`posture_violation`：`andromeda doctor`；`budget_exhausted`：`andromeda usage`；`no_grant`：该来源的会话不可询问；或 LISA 自己的出网到它的列表外主机（T02 §4.11 第 9b 步），按原因消息里的补救做（个人姿态下只到得了清单主机；条目或模板要求确认；其余经变更把主机加进 `[[egress]]`） |
 | 工具调用一直卡住 | `andromeda approvals list` | 有待定事项 | 在 console 处理；无人处理时它按时过期并被拒（F04 §3.5） |
 | `sandbox_unavailable` | `andromeda services list` | `spawner` 不是 `ready` | 容器：看 `andromeda-init` 的输出；VM：`systemctl status andromeda-sandbox`；降级原因见 `andromeda doctor` |
 | `doctor` 报姿态降级 | `andromeda doctor --probe` | T07 的原始探测：缺哪项内核能力或权限 | 按 T07 的平台说明补权限，或接受降级 |
