@@ -11,7 +11,13 @@
 //!
 //! `--json` prints the report (T10 §4.6.2's shape) even when the exit
 //! status is 8 or 3: the report is the answer, not an error.
+//!
+//! `--footprint` (T10-14, F06 §3.10) adds the footprint check of
+//! [`super::footprint`]: a table after the checks, `footprint` in
+//! `--json`, and every item over its budget as a failed `footprint.<name>`
+//! check.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -19,20 +25,31 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use andromeda_core::paths::{Executable, InstallLayout, Paths, install_layout};
+use chrono::Timelike as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::footprint::{self, Footprint};
 use super::{COMMIT, Context, VERSION};
+use crate::client::http::with_query;
 use crate::client::{API_VERSION, Client, ClientError, Method};
 use crate::failure::{CliError, exit, local_message};
 use crate::messages::{BasisSignal, DoctorMsg, Membership, Msg};
-use crate::output::{Output, sanitize_line};
+use crate::output::{Output, sanitize_line, table};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
     /// Count warnings as failures (exit 8).
     #[arg(long)]
     strict: bool,
+    /// Also measure memory, CPU, authorization latency and startup against
+    /// the image's footprint budgets (PSS needs root).
+    #[arg(long)]
+    footprint: bool,
+    /// Budgets to judge against instead of the image's (with --footprint;
+    /// for tests and development).
+    #[arg(long, value_name = "PATH", requires = "footprint")]
+    budgets: Option<PathBuf>,
     /// Print T07's environment report as andromedad collected it (operator
     /// and host only) instead of the checks; replaces `hardware probe`.
     #[arg(long, conflicts_with = "strict")]
@@ -51,14 +68,14 @@ pub(crate) enum Status {
 /// One check: its F06 §3.1 name, status and message.
 #[derive(Debug, Clone)]
 struct Check {
-    name: &'static str,
+    name: Cow<'static, str>,
     status: Status,
     message: DoctorMsg,
 }
 
 fn check(name: &'static str, status: Status, message: DoctorMsg) -> Check {
     Check {
-        name,
+        name: Cow::Borrowed(name),
         status,
         message,
     }
@@ -585,13 +602,37 @@ fn providers(answer: &Answer, principal: &str) -> Check {
 }
 
 /// The checks read from `GET /v2/health` (F06 §3.2): `generation`,
-/// `approvals`, `stopped`, `audit`, `disk`. A field this andromedad
-/// reports as `null` is skipped.
+/// `approvals`, `stopped`, `audit`, `disk`, `drift`. A field this
+/// andromedad reports as `null`, or does not report, is skipped.
 fn from_health(health: &Value) -> Vec<Check> {
     let skip = |name| check(name, Status::Skip, DoctorMsg::NotReported);
     let generation = &health["generation"];
     let generation = match generation["current"].as_u64() {
         None => skip("generation"),
+        // `current_verified: false`, whatever its source (#381 review): a
+        // change or rollback generation whose verification failed, a failed
+        // factory update (never rolled back), or drift adopted on top of
+        // one. Health does not say which, so the message points at `gen
+        // show` and the way out of each (F06 §3.2, T04 §4.3 step 8).
+        Some(current) if generation.get("current_verified") == Some(&Value::Bool(false)) => check(
+            "generation",
+            Status::Fail,
+            DoctorMsg::GenerationUnverified { current },
+        ),
+        // Not reported, or not a boolean or null: unknown is never a pass
+        // (ADR 0007, coordinator 2026-12-20), whatever the marks say.
+        Some(current)
+            if !matches!(
+                generation.get("current_verified"),
+                Some(Value::Bool(true) | Value::Null)
+            ) =>
+        {
+            check(
+                "generation",
+                Status::Warn,
+                DoctorMsg::GenerationUnreported { current },
+            )
+        }
         Some(current) => {
             let good = generation["good"].as_u64();
             let tainted = generation["current_tainted"] == true;
@@ -602,6 +643,11 @@ fn from_health(health: &Value) -> Vec<Check> {
                 } else {
                     Status::Warn
                 },
+                // `current_verified: null` says nothing (#381 review M1):
+                // generation 1, an offline rescue rollback, a start's
+                // fallback and adopted drift are never verified (an online
+                // rollback is, through settle), and a start still verifying
+                // is drift.adoption's `verify_pending`.
                 DoctorMsg::Generation {
                     current,
                     good,
@@ -661,7 +707,158 @@ fn from_health(health: &Value) -> Vec<Check> {
             DoctorMsg::Disk { free_bytes: free },
         ),
     };
-    vec![generation, approvals, stopped, audit, disk]
+    vec![
+        generation,
+        approvals,
+        stopped,
+        audit,
+        disk,
+        drift(&health["drift"], chrono::Utc::now()),
+    ]
+}
+
+/// A daemon time to the second, or the sanitized text when it is not one.
+fn seconds(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| {
+            at.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
+        .or_else(|| text(value))
+}
+
+/// `drift` from `health.drift` (T08 §4.9, F06 §3.2): escalated needs a
+/// person; a scan that never completed, or none for two scan periods, is
+/// not checked yet or stale. Unknown is never a pass (ADR 0007, #381
+/// review M3): no `checked_at`, or one this CLI cannot read, and no
+/// `interval_seconds` warn, and missing counts are shown as unknown.
+fn drift(drift: &Value, now: chrono::DateTime<chrono::Utc>) -> Check {
+    let Some(escalated) = drift["escalated"].as_bool() else {
+        return check("drift", Status::Skip, DoctorMsg::NotReported);
+    };
+    // Protected content changed and could not be put back: a person must
+    // act, like `current_verified: false` (coordinator 2026-12-20,
+    // extending #372). Unknown or none unreverted: a warning.
+    if escalated && drift["unreverted"].as_u64().is_some_and(|n| n > 0) {
+        // The round that escalated audits its failures just before `since`
+        // is set (#381 re-review S1), so the lookup, and the command the
+        // message gives, start one scan period earlier, to the second.
+        let back = drift["interval_seconds"]
+            .as_u64()
+            .and_then(|seconds| i64::try_from(seconds).ok())
+            .unwrap_or(0);
+        let from = drift["since"]
+            .as_str()
+            .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
+            .map(|since| {
+                let since = since.with_timezone(&chrono::Utc);
+                let since = since.with_nanosecond(0).unwrap_or(since);
+                since
+                    .checked_sub_signed(chrono::Duration::seconds(back))
+                    .unwrap_or(since)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            });
+        return check(
+            "drift",
+            Status::Fail,
+            DoctorMsg::DriftUnreverted {
+                since: seconds(&drift["since"]),
+                from,
+                count: drift["unreverted"].as_u64().unwrap_or_default(),
+                recorded: Vec::new(),
+                more: false,
+            },
+        );
+    }
+    if escalated {
+        return check(
+            "drift",
+            Status::Warn,
+            DoctorMsg::DriftEscalated {
+                since: seconds(&drift["since"]),
+                unreverted: drift["unreverted"].as_u64(),
+                truncated: drift["truncated"].as_u64(),
+            },
+        );
+    }
+    let checked = match drift.get("checked_at") {
+        Some(Value::Null) => return check("drift", Status::Warn, DoctorMsg::DriftNotVerified),
+        at => at
+            .and_then(Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc)),
+    };
+    let Some(checked) = checked else {
+        return check("drift", Status::Warn, DoctorMsg::DriftUnreadable);
+    };
+    let at = checked.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let Some(interval) = drift["interval_seconds"].as_u64() else {
+        return check("drift", Status::Warn, DoctorMsg::DriftPeriodUnknown { at });
+    };
+    let age = (now - checked).num_seconds();
+    if age > i64::try_from(interval.saturating_mul(2)).unwrap_or(i64::MAX) {
+        check(
+            "drift",
+            Status::Warn,
+            DoctorMsg::DriftStale {
+                since: at,
+                interval_seconds: interval,
+            },
+        )
+    } else {
+        check("drift", Status::Pass, DoctorMsg::DriftChecked { at })
+    }
+}
+
+/// The failed `drift` names what failed (coordinator 2026-12-20, #395):
+/// health only counts it, the audit keeps each failure, so the most recent
+/// `drift.reverted` records with `failed` from the lookup's start are read
+/// (a path, or the code of a scan that could not run), newest first; when
+/// the answer is cut short (a page full, a `next` cursor, the scan limit),
+/// the message says the audit may hold more. No readable start, or an
+/// audit not served or not visible: the count alone.
+fn name_unreverted(checks: &mut [Check], client: &Client, output: Output) {
+    const LIMIT: usize = 200;
+    let Some(DoctorMsg::DriftUnreverted {
+        from: Some(from),
+        recorded,
+        more,
+        ..
+    }) = checks
+        .iter_mut()
+        .find(|c| c.name == "drift")
+        .map(|c| &mut c.message)
+    else {
+        return;
+    };
+    let path = with_query(
+        "/v2/audit",
+        &[
+            ("kind", Some("drift.reverted")),
+            ("since", Some(from.as_str())),
+            ("limit", Some(&LIMIT.to_string())),
+        ],
+    );
+    let Answer::Body(body) = ask(client, output, &path) else {
+        return;
+    };
+    let records = body["records"].as_array().map_or(&[][..], Vec::as_slice);
+    *more = records.len() >= LIMIT
+        || body["next"]["before_seq"].is_u64()
+        || body["scanned_limit_hit"] == true;
+    for record in records {
+        let data = &record["data"];
+        if data.get("failed").is_none_or(Value::is_null) {
+            continue;
+        }
+        if let Some(name) = text(&data["path"]).or_else(|| text(&data["code"]))
+            && !recorded.contains(&name)
+        {
+            recorded.push(name);
+        }
+    }
 }
 
 /// `drift.adoption` (release item 37, T04 §4.6's adoption gate): why
@@ -995,7 +1192,7 @@ fn render_checks(output: Output, checks: &[Check]) -> Vec<Value> {
 fn print_checks(output: Output, checks: &[Check]) -> Result<(), CliError> {
     let width = checks
         .iter()
-        .map(|check| check.name.len())
+        .map(|check| check.name.chars().count())
         .max()
         .unwrap_or(0);
     let mut text = String::new();
@@ -1210,7 +1407,9 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     let client = context.client();
     let health = match client.send(Method::Get, "/v2/health", None) {
         Ok(health) => health,
-        Err(error) => return without_health(context, &client, error, args.strict),
+        Err(error) => {
+            return without_health(context, &client, error, args.strict, args.footprint);
+        }
     };
     let whoami = ask(&client, output, "/v2/whoami");
     let posture_answer = ask(&client, output, "/v2/posture");
@@ -1239,6 +1438,7 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
     checks.extend(from_health(&health));
+    name_unreverted(&mut checks, &client, output);
     checks.push(drift_adoption(&health, chrono::Utc::now()));
     checks.extend(local_checks());
     let mut bodies = Map::new();
@@ -1262,7 +1462,134 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
             _ => Value::Null,
         },
     );
-    report(output, &health, &bodies, &checks, args.strict)
+    let footprint = args
+        .footprint
+        .then(|| {
+            footprint_checks(
+                context,
+                &client,
+                args,
+                &health,
+                &services_answer,
+                &mut checks,
+            )
+        })
+        .flatten();
+    report(
+        output,
+        &health,
+        &bodies,
+        &checks,
+        args.strict,
+        match (&footprint, args.footprint) {
+            (_, false) => Part::NotAsked,
+            (Some(footprint), true) => Part::Measured(footprint),
+            (None, true) => Part::Unread,
+        },
+    )
+}
+
+/// `--footprint`: the check, and a failed `footprint.<name>` check for
+/// every item over its budget; unreadable budgets are a warning.
+fn footprint_checks(
+    context: &Context,
+    client: &Client,
+    args: &DoctorArgs,
+    health: &Value,
+    services: &Answer,
+    checks: &mut Vec<Check>,
+) -> Option<Footprint> {
+    let services = match services {
+        Answer::Body(body) => Some(body),
+        _ => None,
+    };
+    let path = args
+        .budgets
+        .clone()
+        .unwrap_or_else(|| paths().footprint_budgets());
+    match footprint::run(context.output, client, health, services, &path) {
+        Ok(result) => {
+            // A failed item fails; a skipped one is a skip, which
+            // `--strict` counts as a failure (#245; #285 review).
+            for item in &result.items {
+                let message = match item.status {
+                    Status::Fail => DoctorMsg::FootprintOver {
+                        item: item.what.clone(),
+                        measured: item.shown_measured(),
+                        budget: item.shown_budget(),
+                    },
+                    Status::Skip => DoctorMsg::FootprintSkipped {
+                        item: item.what.clone(),
+                        note: item.note.clone(),
+                    },
+                    Status::Pass | Status::Warn => continue,
+                };
+                checks.push(Check {
+                    name: Cow::Owned(format!("footprint.{}", item.what.name())),
+                    status: item.status,
+                    message,
+                });
+            }
+            Some(result)
+        }
+        Err(error) => {
+            checks.push(check(
+                "footprint",
+                Status::Warn,
+                DoctorMsg::FootprintBudgets {
+                    error: sanitize_line(&error),
+                },
+            ));
+            None
+        }
+    }
+}
+
+/// The footprint part of a report.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    NotAsked,
+    /// `--footprint`, but its budgets could not be read.
+    Unread,
+    Measured(&'a Footprint),
+}
+
+/// The footprint section: its header and table (F06 §3.10).
+fn print_footprint(output: Output, footprint: &Footprint) -> Result<(), CliError> {
+    let render = |message: DoctorMsg| output.render(&Msg::Doctor(message));
+    let mut rows = vec![
+        render(DoctorMsg::FootprintColumns)
+            .split('\t')
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    ];
+    for item in &footprint.items {
+        let mark = match item.status {
+            Status::Pass => "✔",
+            Status::Warn => "!",
+            Status::Fail => "✘",
+            Status::Skip => "-",
+        };
+        let result = match &item.note {
+            Some(note) => format!(
+                "{mark} ({})",
+                render(DoctorMsg::FootprintNoteText { note: note.clone() })
+            ),
+            None => mark.to_owned(),
+        };
+        rows.push(vec![
+            render(DoctorMsg::FootprintItemName {
+                item: item.what.clone(),
+            }),
+            item.shown_measured(),
+            item.shown_budget(),
+            result,
+        ]);
+    }
+    let mut text = format!("\n{}\n", render(footprint.header()));
+    text.push_str(&table(&rows).join("\n"));
+    text.push('\n');
+    Output::raw(text.as_bytes())
 }
 
 /// The endpoint bodies of a report none of which could be read: every key
@@ -1288,8 +1615,16 @@ fn without_health(
     client: &Client,
     error: ClientError,
     strict: bool,
+    footprint: bool,
 ) -> Result<(), CliError> {
     let output = context.output;
+    // Asked for and not measured: `footprint: null`, never a missing key
+    // (#285 review).
+    let part = if footprint {
+        Part::Unread
+    } else {
+        Part::NotAsked
+    };
     match error {
         error if error.may_be_restart() => offline(context, &error),
         ClientError::VersionMismatch { found, .. } => {
@@ -1311,7 +1646,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
         // It answered, but not to this caller: the daemon is up (F06 §3.1)
         // and the identity is the problem, explained as for any command
@@ -1336,7 +1671,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
         error => {
             let mut checks = vec![check(
@@ -1347,7 +1682,7 @@ fn without_health(
                 },
             )];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
     }
 }
@@ -1359,6 +1694,7 @@ fn report(
     bodies: &Map<String, Value>,
     checks: &[Check],
     strict: bool,
+    footprint: Part<'_>,
 ) -> Result<(), CliError> {
     let status = exit_status(checks, strict);
     if output.json {
@@ -1371,6 +1707,12 @@ fn report(
             document[key] = value.clone();
         }
         document["checks"] = Value::Array(render_checks(output, checks));
+        match footprint {
+            Part::NotAsked => {}
+            // Asked for but unread: `null`, every key kept (T10 §4.6.2).
+            Part::Unread => document["footprint"] = Value::Null,
+            Part::Measured(footprint) => document["footprint"] = footprint.json(),
+        }
         Output::data(&document)?;
         return finish(status, output);
     }
@@ -1384,6 +1726,9 @@ fn report(
         output.line(&Msg::Doctor(line))?;
     }
     print_checks(output, checks)?;
+    if let Part::Measured(footprint) = footprint {
+        print_footprint(output, footprint)?;
+    }
     finish(status, output)
 }
 
@@ -1781,14 +2126,18 @@ mod tests {
     fn statuses(checks: &[Check]) -> Vec<(&'static str, Status)> {
         checks
             .iter()
-            .map(|check| (check.name, check.status))
+            .map(|check| match check.name {
+                Cow::Borrowed(name) => (name, check.status),
+                Cow::Owned(ref name) => panic!("a footprint check here: {name}"),
+            })
             .collect()
     }
 
     #[test]
     fn health_fields_map_to_checks() {
         let health = json!({
-            "generation": {"current": 17, "good": 15, "current_tainted": false},
+            "generation": {"current": 17, "good": 15, "current_tainted": false,
+                "current_verified": true},
             "approvals": {"pending": 2, "oldest_pending_age_seconds": 301},
             "stopped": {"active": true, "since": null, "by": "operator"},
             "audit": {"writable": false},
@@ -1802,14 +2151,18 @@ mod tests {
                 ("stopped", Status::Warn),
                 ("audit", Status::Fail),
                 ("disk", Status::Fail),
+                ("drift", Status::Skip),
             ]
         );
         let quiet = json!({
-            "generation": {"current": 3, "good": 3, "current_tainted": false},
+            "generation": {"current": 3, "good": 3, "current_tainted": false,
+                "current_verified": true},
             "approvals": {"pending": 0, "oldest_pending_age_seconds": null},
             "stopped": {"active": false},
             "audit": {"writable": true},
             "disk": {"home_free_bytes": 1u64 << 31},
+            "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
+                      "checked_at": chrono::Utc::now().to_rfc3339(), "interval_seconds": 30},
         });
         assert!(
             from_health(&quiet)
@@ -1827,10 +2180,175 @@ mod tests {
                 ("stopped", Status::Pass),
                 ("audit", Status::Pass),
                 ("disk", Status::Skip),
+                ("drift", Status::Skip),
             ]
         );
         let low = json!({"disk": {"home_free_bytes": 1u64 << 30}});
         assert_eq!(from_health(&low)[4].status, Status::Warn);
+    }
+
+    /// `health.drift` (T08 §4.9, #372's shape): escalated warns with the
+    /// counts (unknown when missing) and `since` to the second; a null
+    /// `checked_at` (never scanned since the start) warns, and so do a
+    /// missing or unreadable one and a missing `interval_seconds` (unknown
+    /// is never a pass, #381 review M3); a scan older than two periods is
+    /// stale; a recent one passes. Not reported: skipped.
+    #[test]
+    fn drift_is_escalated_unverified_stale_or_checked() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-13T10:02:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let drift_of = |drift: Value| super::drift(&drift, now);
+        // Escalated with protected content not put back: a failure
+        // (coordinator 2026-12-20); its recorded paths are filled in by
+        // `name_unreverted` from the audit.
+        let unreverted = drift_of(
+            json!({"escalated": true, "since": "2026-12-13T09:00:00.123456789Z",
+            "unreverted": 2, "truncated": 1, "checked_at": "2026-12-13T10:01:50Z",
+            "interval_seconds": 30}),
+        );
+        assert_eq!(unreverted.status, Status::Fail);
+        assert_eq!(
+            unreverted.message,
+            DoctorMsg::DriftUnreverted {
+                since: Some("2026-12-13T09:00:00Z".to_owned()),
+                // One scan period before the start, to the second.
+                from: Some("2026-12-13T08:59:30Z".to_owned()),
+                count: 2,
+                recorded: Vec::new(),
+                more: false,
+            }
+        );
+        // Nothing unreverted (only a scan cut short), or not said: a warning.
+        let escalated = drift_of(
+            json!({"escalated": true, "since": "2026-12-13T09:00:00Z", "unreverted": 0,
+            "truncated": 1}),
+        );
+        assert_eq!(escalated.status, Status::Warn);
+        assert_eq!(
+            escalated.message,
+            DoctorMsg::DriftEscalated {
+                since: Some("2026-12-13T09:00:00Z".to_owned()),
+                unreverted: Some(0),
+                truncated: Some(1),
+            }
+        );
+        let bare = drift_of(json!({"escalated": true}));
+        assert_eq!(bare.status, Status::Warn);
+        assert_eq!(
+            bare.message,
+            DoctorMsg::DriftEscalated {
+                since: None,
+                unreverted: None,
+                truncated: None,
+            }
+        );
+        let never = drift_of(json!({"escalated": false, "since": null, "unreverted": 0,
+            "truncated": 0, "checked_at": null, "interval_seconds": 30}));
+        assert_eq!(never.status, Status::Warn);
+        assert_eq!(never.message, DoctorMsg::DriftNotVerified);
+        for unreadable in [
+            json!({"escalated": false, "interval_seconds": 30}),
+            json!({"escalated": false, "checked_at": "yesterday", "interval_seconds": 30}),
+            json!({"escalated": false, "checked_at": 5, "interval_seconds": 30}),
+        ] {
+            let found = drift_of(unreadable.clone());
+            assert_eq!(found.status, Status::Warn, "{unreadable}");
+            assert_eq!(found.message, DoctorMsg::DriftUnreadable, "{unreadable}");
+        }
+        // 61 s ago with a 30 s period: stale; 59 s ago: not.
+        let stale = drift_of(
+            json!({"escalated": false, "checked_at": "2026-12-13T10:00:59Z",
+            "interval_seconds": 30}),
+        );
+        assert_eq!(stale.status, Status::Warn);
+        assert!(matches!(
+            stale.message,
+            DoctorMsg::DriftStale {
+                interval_seconds: 30,
+                ..
+            }
+        ));
+        let fresh = drift_of(
+            json!({"escalated": false, "checked_at": "2026-12-13T10:01:01Z",
+            "interval_seconds": 30}),
+        );
+        assert_eq!(fresh.status, Status::Pass);
+        // The real period counts: 5 s (Android), 11 s ago is stale.
+        let android = drift_of(
+            json!({"escalated": false, "checked_at": "2026-12-13T10:01:49Z",
+            "interval_seconds": 5}),
+        );
+        assert_eq!(android.status, Status::Warn);
+        // No `interval_seconds`: even a scan a second ago is not a pass.
+        let unknown = drift_of(json!({"escalated": false, "checked_at": "2026-12-13T10:01:59Z"}));
+        assert_eq!(unknown.status, Status::Warn);
+        assert_eq!(
+            unknown.message,
+            DoctorMsg::DriftPeriodUnknown {
+                at: "2026-12-13T10:01:59Z".to_owned()
+            }
+        );
+        assert_eq!(drift_of(Value::Null).status, Status::Skip);
+    }
+
+    /// `generation.current_verified` (F06 §3.2): `false` fails (a person
+    /// must act), whatever its source; `true` and `null` say nothing
+    /// (generation 1, an offline rescue rollback, a start's fallback and
+    /// adopted drift are never verified, #381 review M1).
+    #[test]
+    fn an_unverified_generation_needs_a_person() {
+        let at = |generation: Value| from_health(&json!({"generation": generation})).remove(0);
+        let failed = at(json!({"current": 18, "good": 17, "current_tainted": false,
+            "current_verified": false}));
+        assert_eq!(failed.status, Status::Fail);
+        assert_eq!(
+            failed.message,
+            DoctorMsg::GenerationUnverified { current: 18 }
+        );
+        for verified in [json!(null), json!(true)] {
+            let found = at(json!({"current": 18, "good": 18, "current_tainted": false,
+                "current_verified": verified}));
+            assert_eq!(found.status, Status::Pass);
+            assert_eq!(
+                found.message,
+                DoctorMsg::Generation {
+                    current: 18,
+                    good: Some(18),
+                    tainted: false,
+                }
+            );
+        }
+    }
+
+    /// No `current_verified` (an older andromedad): a warning, never the
+    /// old pass (ADR 0007, coordinator 2026-12-20).
+    #[test]
+    fn a_generation_whose_verification_is_not_reported_warns() {
+        let found = from_health(
+            &json!({"generation": {"current": 18, "good": 18, "current_tainted": false}}),
+        )
+        .remove(0);
+        assert_eq!(found.status, Status::Warn);
+        assert_eq!(
+            found.message,
+            DoctorMsg::GenerationUnreported { current: 18 }
+        );
+    }
+
+    /// A `current_verified` that is neither a boolean nor null: a warning.
+    #[test]
+    fn a_generation_whose_verification_has_the_wrong_type_warns() {
+        for verified in [json!("false"), json!(0), json!({}), json!([])] {
+            let found = from_health(&json!({"generation": {"current": 18, "good": 18,
+                "current_tainted": false, "current_verified": verified}}))
+            .remove(0);
+            assert_eq!(found.status, Status::Warn, "{verified}");
+            assert_eq!(
+                found.message,
+                DoctorMsg::GenerationUnreported { current: 18 }
+            );
+        }
     }
 
     /// Release item 37: `drift.adoption` passes with no hold, and while the
