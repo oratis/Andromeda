@@ -4901,7 +4901,7 @@ mod tests {
             },
             StateMsg::Unfinished {
                 error: text(
-                    "the import is in place, but its leftovers in /var/lib/andromeda/.import-5e0c.done \
+                    "the import is in place, but its leftovers in /tmp/t/home/.import-5e0c.done \
                      could not be removed (busy); clear the cause, then run `sudo andromeda state \
                      import --resume`",
                 ),
