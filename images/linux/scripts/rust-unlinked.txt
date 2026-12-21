@@ -11,6 +11,7 @@
 aho-corasick  1     # regex-automata's perf-literal-multisubstring feature, not enabled
 approx        0.5   # palette's approx feature, behind ratatui's palette feature, not enabled (the console)
 base64ct      1     # spki, behind ed25519's pkcs8 feature, not enabled
+bstr          1     # similar's bytes and unicode features, not enabled (its std only forwards bstr?/std; #334)
 const-oid     0.10  # der, behind ed25519's pkcs8 feature, not enabled
 der           0.8   # pkcs8 and spki, behind ed25519's pkcs8 feature, not enabled
 deranged      0.5   # time, behind ratatui-widgets' calendar feature, not enabled; rcgen's only in mock-upstream (tests)
