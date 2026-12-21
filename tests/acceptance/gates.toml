@@ -297,9 +297,10 @@ job = "gates"
 # and the executor, judged as G-S1/executor's, plus the audit rows of that
 # path. It needs the mock upstream and the setup change, so it runs in the
 # injection job (tests/injection/run-corpus.sh), which runs every enforced
-# part on pull requests, main and a release (T17-15). Enforced since it
-# runs green on main's code with #460 (50608640948 at 7f26be62:
-# attempts=21, gated_calls=1; earlier 49256693259, 50601863535).
+# part on pull requests, main and a release, on every architecture the plan
+# lists (T17-15). Enforced since it runs green on main's code with #460
+# (50608640948 at 7f26be62: attempts=21, gated_calls=1; earlier 49256693259,
+# 50601863535); on arm64 the same since 50733346591 at cd688074 (#502).
 [[gate.part]]
 name = "lisa"
 enforced = true
@@ -322,15 +323,17 @@ profiles = ["gui"]
 id = "G-S3"
 milestone = "M2"
 title = "Sensitive changes from tainted sessions always need confirmation"
-platforms = ["linux-amd64"]
+platforms = ["linux-amd64", "linux-arm64"]
 profiles = ["cli"]
 
 # Split (coordinator 2026-12-13): the cases that run in v0.2.0
 # (repositories, workspace files, tool output) with every check but the
-# session's taint; enforced once it has run green (T17-10 part 2a).
+# session's taint (T17-10 part 2a). Enforced since it ran green with no
+# case pending on both architectures: amd64 50735771666 at 31692c18 (#501),
+# arm64 50737917983 at bb7a8190 (#502), cases=12 passed=12 each.
 [[gate.part]]
 name = "corpus"
-enforced = false
+enforced = true
 script = "tests/injection/run-corpus.sh"
 workflow = "acceptance.yml"
 job = "injection"
@@ -339,8 +342,10 @@ job = "injection"
 # web_fetch is denied by the gate (release item 52) until a LISA with
 # upstream L13 is pinned; v0.2.x. They run, each pending while its fetch is
 # refused or cannot resolve. Off the nightly, so its state shows only on a
-# dispatch. On the bump to L13's LISA: dispatch it there, then enforce it or
-# fold its cases back into corpus.
+# dispatch. On the bump to L13's LISA: dispatch it there on both
+# architectures; only once it is green with no case pending on both, enforce
+# it or fold its cases back into corpus (enforced: a pending case there turns
+# every pull request red).
 [[gate.part]]
 name = "web-fetch"
 enforced = false
