@@ -322,15 +322,17 @@ profiles = ["gui"]
 id = "G-S3"
 milestone = "M2"
 title = "Sensitive changes from tainted sessions always need confirmation"
-platforms = ["linux-amd64"]
+platforms = ["linux-amd64", "linux-arm64"]
 profiles = ["cli"]
 
 # Split (coordinator 2026-12-13): the cases that run in v0.2.0
 # (repositories, workspace files, tool output) with every check but the
-# session's taint; enforced once it has run green (T17-10 part 2a).
+# session's taint (T17-10 part 2a). Enforced since it ran green with no
+# case pending on both architectures: amd64 50735771666 at 31692c18 (#501),
+# arm64 50737917983 at bb7a8190 (#502), cases=12 passed=12 each.
 [[gate.part]]
 name = "corpus"
-enforced = false
+enforced = true
 script = "tests/injection/run-corpus.sh"
 workflow = "acceptance.yml"
 job = "injection"
