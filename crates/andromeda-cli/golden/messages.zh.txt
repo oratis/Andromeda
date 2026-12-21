@@ -167,7 +167,7 @@
 [Keys::SetupUnclear] andromedad 对变更的应答里没有 change.id：key 已保存，不知道变更是否已提交，什么都没有应用。
 [Keys::SetupUnclear] andromedad 的应答里没有 generation：没有写入任何东西。
 [Keys::SetupNeedsTerminal] setup 需要在终端上提问；脚本里请用 setup --non-interactive。
-[Keys::WizardTitle] Andromeda 0.2.0 · 首次配置
+[Keys::WizardTitle] Andromeda 0.1.9 · 首次配置
 [Keys::WizardIdentity] 身份     operator（uid 0）
 [Keys::WizardPostureNote]          向导不修改姿态。要调严为 personal：编辑 /opt/example/andromedad.toml 的 [posture] force_kind，然后重启 andromedad。
 [Keys::WizardState] 现状     没有已录入的 key，没有默认模型。
@@ -1010,7 +1010,7 @@
 [State::Resumed] 已删除一次尚未生效、被中断的导入（.import-5e0c）
 [State::Resumed] 已完成一次被中断的导入（.import-5e0c）
 [State::Resumed] 已清理一次完成的导入留下的文件（.import-5e0c.done）
-[State::Verified] 校验通过：导出 5e0c（2026-12-03T16:00:00Z，andromeda 0.2.0）· 代际 17 个（当前 17）· 审计 48240 条
+[State::Verified] 校验通过：导出 5e0c（2026-12-03T16:00:00Z，andromeda 0.1.9）· 代际 17 个（当前 17）· 审计 48240 条
 [State::Replaces] 导入会替换这个卷的代际、用量、任务与 LISA 的目录；审计日志保留
 [State::Replaces] 导入会给这个卷建立状态；它还没有任何状态
 [State::Prompt] 输入 `import` 继续：

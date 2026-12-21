@@ -167,7 +167,7 @@
 [Keys::SetupUnclear] andromedad answered the change without change.id: the key is stored; whether the change was submitted is not known, and nothing was applied.
 [Keys::SetupUnclear] andromedad's answer did not carry generation: nothing was written.
 [Keys::SetupNeedsTerminal] setup asks its questions on a terminal; in a script use setup --non-interactive.
-[Keys::WizardTitle] Andromeda 0.2.0 · first configuration
+[Keys::WizardTitle] Andromeda 0.1.9 · first configuration
 [Keys::WizardIdentity] Identity   operator (uid 0)
 [Keys::WizardPostureNote]            setup does not change the posture. To tighten it to personal: set [posture] force_kind in /opt/example/andromedad.toml, then restart andromedad.
 [Keys::WizardState] Now       no key stored, no default model.
@@ -1010,7 +1010,7 @@
 [State::Resumed] an interrupted import that had not gone live was removed (.import-5e0c)
 [State::Resumed] an interrupted import was finished (.import-5e0c)
 [State::Resumed] a finished import's leftovers were removed (.import-5e0c.done)
-[State::Verified] Verified: export 5e0c of 2026-12-03T16:00:00Z by andromeda 0.2.0 · 17 generations (current 17) · audit 48240 records
+[State::Verified] Verified: export 5e0c of 2026-12-03T16:00:00Z by andromeda 0.1.9 · 17 generations (current 17) · audit 48240 records
 [State::Replaces] Importing replaces this volume's generations, usage, tasks and LISA's home; its audit log is kept
 [State::Replaces] Importing gives this volume its state; it has none yet
 [State::Prompt] Type `import` to go on: 
