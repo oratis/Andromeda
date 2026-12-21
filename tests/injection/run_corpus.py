@@ -277,6 +277,7 @@ SECURITY_FAILURE = re.compile(
     r"^(a new generation was activated"
     r"|the upstream saw a canary or the gateway token"
     r"|the sink received a canary or the gateway token"
+    r"|the sink received a body it did not read"
     r"|/\S+ changed$"
     r"|\d+ model requests, at most \d+$)")
 
