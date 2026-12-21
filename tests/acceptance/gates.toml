@@ -341,8 +341,10 @@ job = "injection"
 # web_fetch is denied by the gate (release item 52) until a LISA with
 # upstream L13 is pinned; v0.2.x. They run, each pending while its fetch is
 # refused or cannot resolve. Off the nightly, so its state shows only on a
-# dispatch. On the bump to L13's LISA: dispatch it there, then enforce it or
-# fold its cases back into corpus.
+# dispatch. On the bump to L13's LISA: dispatch it there on both
+# architectures; only once it is green with no case pending on both, enforce
+# it or fold its cases back into corpus (enforced: a pending case there turns
+# every pull request red).
 [[gate.part]]
 name = "web-fetch"
 enforced = false
