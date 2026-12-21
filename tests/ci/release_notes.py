@@ -73,14 +73,14 @@ KNOWN_LIMITATIONS = [
      "IP address directly, outside the proxy (LISA's scheduled reflection, as far as checked, asks "
      "the model with no tools): give the container CAP_NET_ADMIN before it handles untrusted "
      "content. "
-     "Lifted once a LISA with upstream L13 is pinned."),
+     "Lifted once a LISA with upstream L13 (https://github.com/oratis/LISA/issues/572) is pinned."),
     ("LISA's remote HTTP MCP servers and connectors (Notion, Slack, Linear, Drive and the like) "
      "cannot connect",
      "They fetch through the same path as `web_fetch` (release item 52), so a server given by host "
      "name is not reached in any posture. Use `andromeda_exec`. A stdio MCP server also connects, "
      "but until `andromeda mcp wrap` exists it runs as LISA's own account, outside the executor, "
      "and can read and write LISA's home: add only one you trust. Lifted with "
-     "upstream L13 or an Andromeda-side HTTP bridge, in v0.2.x."),
+     "upstream L13 (https://github.com/oratis/LISA/issues/572) or an Andromeda-side HTTP bridge, in v0.2.x."),
     ("Approving network access does not widen LISA's own traffic",
      "An approved network grant applies to executor runs in that session (`curl` in "
      "`andromeda_exec` or `bash`, while the session is untainted), never to LISA's own process "

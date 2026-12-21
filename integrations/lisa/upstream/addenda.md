@@ -9,7 +9,9 @@ suggests…" is stated as the plain fact with the `src/web/server.ts:6081` and
 second comment rather than a new issue. The Chinese summary for Andromeda
 readers is in [README.md](./README.md) and
 [T11](../../../docs/v0.2/dev/T11-lisa-integration.md); upstream replies are
-tracked there.
+tracked there. L11–L13, drafted later, were posted as new issues on
+2026-12-21 with the user's go-ahead, each paragraph on one line; each section
+says how else its issue differs.
 
 They record what the M1 implementation (T11-4 to T11-9, #119–#134) found it
 could not verify from the LISA v0.34.0 sources, or found it needs from the
@@ -104,10 +106,12 @@ No new requirement; T11-16 (the Improve bridge) stays blocked on this issue.
 
 ---
 
-## L11 · path-scoped Warden rules (draft, **not posted**)
+## L11 · path-scoped Warden rules ([LISA #570](https://github.com/oratis/LISA/issues/570))
 
-> Draft only (T11 §4.10, coordinator 2026-12-13). Posting it on oratis/LISA is
-> an outward action that needs the user's own yes; it has not been posted.
+> Posted 2026-12-21 with the user's go-ahead as a new issue. It differs from
+> this draft in form only: the "Checked against" line is in the first
+> paragraph, and it ends with the downstream tracking line the L1–L10 issues
+> use.
 
 Checked against v0.34.0 (016c44c).
 
@@ -138,11 +142,14 @@ row exactly instead of leaving workspace deletes asking.
 
 ---
 
-## L12 · the proxy bootstrap honours `NO_PROXY` (draft, **not posted**)
+## L12 · the proxy bootstrap honours `NO_PROXY` ([LISA #571](https://github.com/oratis/LISA/issues/571))
 
-> Draft only (T11 §9 #13, coordinator 2026-12-13). Posting it on oratis/LISA
-> is an outward action that needs the user's own yes; it has not been posted.
-> (L11, path-scoped Warden rules, is drafted in #388.)
+> Posted 2026-12-21 with the user's go-ahead as a new issue, with the same
+> changes in form as L11 and one added paragraph on scope: L12 is about the
+> global dispatcher, LISA's own traffic such as provider and model calls, not
+> the guarded fetch path for model-chosen URLs, which L13 proposes to send
+> through the proxy for every hop and to keep off `NO_PROXY` under its opt-in.
+> It links L13 (#572).
 
 Checked against v0.34.0 (016c44c).
 
@@ -163,11 +170,11 @@ special case, and a loopback model endpoint is reached directly.
 Andromeda serves such requests itself until then: its listener treats an
 absolute-form request to its own origin as an ordinary gateway request.
 
-## L13 · LISA's guarded fetch path can go through a host's checking proxy (draft, **not posted**)
+## L13 · LISA's guarded fetch path can go through a host's checking proxy ([LISA #572](https://github.com/oratis/LISA/issues/572))
 
-> Draft only (Andromeda release item 52, coordinator 2026-12-20). Posting it
-> on oratis/LISA is an outward action that needs the user's own yes; it has
-> not been posted. (L11 and L12 above are drafts too.)
+> Posted 2026-12-21 with the user's go-ahead as a new issue. It differs from
+> this draft in form only: L12 is linked (#571), and it ends with the
+> downstream tracking line.
 
 Checked against v0.34.0 (016c44c).
 

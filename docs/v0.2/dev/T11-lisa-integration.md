@@ -391,7 +391,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
   所以另在 `andromeda_exec` 描述的末尾提一句（LISA 加上 `[mcp:andromeda]` 前缀原样转给模型，T09 §3；描述见 T09 §4.5.3），不写版本号；
   不改 LISA 的提示词。发布说明的“Known limitations”同样写明。
 - **之后（v0.2.x，协调方记录）**：L2（`LISA_DISABLED_TOOLS`）落地后在全局关掉 `web_fetch`，子代理与自主运行也一并覆盖，直到 L13；
-  上游 L13（底稿，**未发布**，[addenda.md](../../../integrations/lisa/upstream/addenda.md)）落地后改为按出网规则判定；
+  上游 L13（[LISA #572](https://github.com/oratis/LISA/issues/572)，2026-12-21 经用户确认发布；底稿与差别见 [addenda.md](../../../integrations/lisa/upstream/addenda.md)）落地后改为按出网规则判定；
   L13 的开关只在 Andromeda 签发 harness-* 凭据时设置（与 `HTTPS_PROXY` 一起，T05 §4.5.4），它断言代理在解析后检查地址；
   先补验收用例再解除此限制：允许的主机经 harness 代理成功；`deny_host` 目标被拒；解析到私有或元数据地址的名字被拒。
 
@@ -833,9 +833,9 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
   **残余风险**：导入的 `danger-full-access` 会话（F13）里 `bash` 绕过垫片、不受执行器约束；钩子表面拒绝它，无钩子表面（子代理）上只剩 Warden 的默认询问（不 `confined`），那不是 Andromeda 的控制点。
   而且放宽的规则只看来源列、不看 `sandboxed`（`policy.ts:317-323` 的 `ruleAppliesTo`）：`rules.json` 归 LISA、不跟踪，日后谁在其中加上 `tools.bash: auto`，这道询问也没了（§4.4 的表同一行）。
 - **工作区内的写入不用种子**：`write`、`edit`、`apply_patch` 的路径都在工作区内时 Warden 也算 `sandboxed`（`classify.ts:1182`），未带污点的对话里本来就自动放行（`policy.ts:158-163`，F02 第 ① 行）。
-- **不放宽 `write`、`delete` 类别**：Warden 的规则不能按路径限定（`targets` 是精确的收件人、主机或路径，`rules.ts:47-49`），类别规则会同样放行工作区外 `lisa` 能写的地方（LISA_HOME 的自由部分、`/tmp`）。LISA 自己的文件工具在它的进程里运行，不经执行器、不受 Landlock 写根约束（§4.9），只有 LISA 自己的沙箱与 DAC，所以无范围的放宽会比 §6.3 的“工作区内”宽。
+- **不放宽 `write`、`delete` 类别**：Warden 的规则不能按路径限定（`targets` 是精确的收件人、主机或路径，`rules.ts:47-49`），类别规则会同样放行工作区外 `lisa` 能写的地方（LISA_HOME 的自由部分、`/tmp`）。LISA 自己的文件工具在它的进程里运行，不经执行器、不受 Landlock 写根约束（§4.9），只有 LISA 自己的沙箱与 DAC，所以无范围的放宽会比 02 §6.3 的“工作区内”宽。
 - 不碰：`send`、`publish`（每次确认）、`purchase`、`credential`（Warden 锁定，交还给人）、污点（`floorFor`、`isTaintedEgress`）、远程来源与 Warden 自己的不变量。
-- **已知缺口**：工作区内的删除仍会询问（`delete` 没有沙箱捷径，Warden 不能只放行工作区内的，§6.3 的 `delete` 一行要上游支持按路径限定的规则，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md) 的 L11，未发布）；
+- **已知缺口**：工作区内的删除仍会询问（`delete` 没有沙箱捷径，Warden 不能只放行工作区内的，02 §6.3 的 `delete` 一行要上游支持按路径限定的规则，上游 L11 为 [LISA #570](https://github.com/oratis/LISA/issues/570)，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md)）；
   任务列里的 `bash` 与工作区内的写入都是“预先批准才做”，要有确认过的任务信封，否则询问。
 - **MCP**：`trustedMcpServers` 只决定结果是否污染（`classify.ts:871`），不放行调用：MCP 调用对 Warden 总是外发，名字里没有读词的（`andromeda_exec`、`andromeda_posture`……）算 `write`，没有对话策略时也询问；Web 对话里每个 MCP 工具都逐次批准（F8）。
   信任按服务器名认：LISA 取 `mcp__` 之后第一个 `__` 之前的部分（`classify.ts:849-851`），所以名为 `andromeda__x` 或 `andromeda_` 的 stdio 服务器（工具名 `mcp__andromeda__x__…`、`mcp__andromeda___…`）也被当作 `andromeda`，结果不污染。
@@ -1000,8 +1000,9 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 
 ## 5. 上游改动（issue 正文的要点，全文在 `integrations/lisa/upstream/`）
 
-[L1–L10 上游跟踪与 Improve 发布包验证记录](../../../integrations/lisa/upstream/README.md)。
+[L1–L13 上游跟踪与 Improve 发布包验证记录](../../../integrations/lisa/upstream/README.md)。
 现状（T11-17）：L1–L10 已在上游立项（LISA #554–#563）；M1 实现中新发现的问题写成跟进评论（底稿 [addenda.md](../../../integrations/lisa/upstream/addenda.md)），经用户确认于 2026-12-06 发布：L9 与 Warden 在 [#562](https://github.com/oratis/LISA/issues/562#issuecomment-7457830004)（[Warden](https://github.com/oratis/LISA/issues/562#issuecomment-7457830240)）、L2 在 [#555](https://github.com/oratis/LISA/issues/555#issuecomment-7457830491)、L10 在 [#563](https://github.com/oratis/LISA/issues/563#issuecomment-7457830770)、L5 在 [#558](https://github.com/oratis/LISA/issues/558#issuecomment-7457831003)。上游回复在 [upstream/README.md](../../../integrations/lisa/upstream/README.md) 跟踪。
+L11–L13 是后来发现的，2026-12-21 经用户确认在上游另开 issue：L11 按路径限定的 Warden 规则 [LISA #570](https://github.com/oratis/LISA/issues/570)；L12 启动代码遵守 `NO_PROXY` [LISA #571](https://github.com/oratis/LISA/issues/571)，只管 LISA 自己的流量（如模型与服务商请求）；L13 受控抓取经宿主的检查代理 [LISA #572](https://github.com/oratis/LISA/issues/572)，显式开关下每一跳都经代理、不看 `NO_PROXY`；L12 与 L13 互相链接，各自写明范围。
 
 | # | 动机 | 接口 | 验收 | 没有它时的退路 |
 |---|---|---|---|---|
@@ -1162,7 +1163,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-14 | G-E2 一致性测试（LISA 侧）。现状：已实现，见 §8 | T02-12 | M2 | 3 人日 |
 | T11-15 | `andromeda mcp wrap` 与 `mcp.json` 校验规则。**推迟到 v0.2.x**（协调方 2026-12-13），v0.2.0 的替代措施见 §4.4.4 末尾 | T06 stdin 流、T08-6 | v0.2.x | 约 6–7 人日（执行器侧 4–5，CLI 侧 1.5–2）加 T02 的决定 |
 | T11-16 | Improve 桥接（依赖 L5）。现状：**不在 v0.2.0**，上游 L5 落地后跟进（协调方 2026-12-13） | L5 | M2 | 2 人日 |
-| T11-17 | 上游 issue L1–L10 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头。现状：L1–L10 已立项、跟进评论已发布；**切到 `full` 档与终态路由不在 v0.2.0**，上游 L1/L2/L9 落地后跟进，L8 的头同样等上游（协调方 2026-12-13） | — | M0–M2 | 3 人日 |
+| T11-17 | 上游 issue L1–L13 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头。现状：L1–L10 已立项、跟进评论已发布，L11–L13 于 2026-12-21 立项（LISA #570–#572）；**切到 `full` 档与终态路由不在 v0.2.0**，上游 L1/L2/L9 落地后跟进，L8 的头同样等上游（协调方 2026-12-13） | — | M0–M2 | 3 人日 |
 | T11-18 | FreeBSD 与 Android 的启动差异。现状：方案 A 下属 v0.4，不在 v0.2.0 | T15、T16 | M4 | 3 人日 |
 
 合计约 47 人日。

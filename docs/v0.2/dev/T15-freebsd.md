@@ -462,7 +462,7 @@ nat-anchor "andromeda/*"
 **不能自动改管理员的 `/etc/pf.conf`**：那是系统配置。宿主安装时只在 pkg-message 与 `doctor` 里给出要加的两行。
 
 **跨平台问题**：LISA 的代理桥不读 `NO_PROXY`（§3），给 LISA 设了 `HTTPS_PROXY` 后，它发往 `127.0.0.1:7780` 的模型请求也会进代理。
-出网代理必须把“到网关”当作放行目标转发，或推动 LISA 上游支持 `NO_PROXY`。这不是 FreeBSD 独有的，由 T06 与 T11 统一处理。
+出网代理必须把“到网关”当作放行目标转发，或推动 LISA 上游支持 `NO_PROXY`（L12，[LISA #571](https://github.com/oratis/LISA/issues/571)）。这不是 FreeBSD 独有的，由 T06 与 T11 统一处理。
 
 ### 4.10 Node 与 LISA
 

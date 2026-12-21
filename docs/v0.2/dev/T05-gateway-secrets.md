@@ -683,7 +683,7 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
     `CONNECT` 到任何回环或未指定地址（含本监听口、`localhost`），以及绝对形式指向别的回环端口、`localhost` 的别的端口或未绑定的 `[::1]`，一律在这里 403，不交给代理，什么都绕不回本机的服务。
     其余照旧：别的绝对 URI 与 `CONNECT` 归出网代理。测试：`own_origin` 的单元测试；`tests/proxy.rs` 的 `lisas_proxied_model_call_is_the_gateways`（发 [`lisa-proxy-call.json`](../../../integrations/lisa/conformance/upgrade/lisa-proxy-call.json) 的请求行，
     升级检查用 LISA 016c44cf 的 `configureProxyFromEnv` 与 `proxyAwareFetch` 核对这一行）与 `loopback_destinations_never_reach_the_proxy`；把本源站交给代理的变异会失败。
-    上游修好之前一直需要（LISA 的启动代码遵守 `NO_PROXY`，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md) 的 L12，未发布）。
+    上游修好之前一直需要（LISA 的启动代码遵守 `NO_PROXY`，上游 L12 为 [LISA #571](https://github.com/oratis/LISA/issues/571)，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md)）。
   - **监听地址**：`Gateway::serve` 自己再查一次，不是回环地址就返回错误。
   - **头部时限**：请求行 10 秒，其余头部由 hyper 再计 10 秒，所以最坏约 20 秒（G1 表里的 10 秒指每一段）。
   - **审计归 T05-10**：§4.10 的两项——未认证请求每 60 秒聚合一条 `unauthenticated` 记录，以及在 G6–G9 被拒、到不了转发器的已认证请求的 `model.request`——由 T05-10 实现：
