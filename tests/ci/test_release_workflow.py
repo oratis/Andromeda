@@ -354,6 +354,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for name in names:
             self.assertTrue(name.startswith("${{ inputs.artifact_prefix }}"), name)
 
+    def test_every_acceptance_job_runs_its_parts_on_each_architecture_listed(self):
+        # G-P1 (T17-15): called with both architectures, every job that runs
+        # parts runs each on both, on that architecture's runner and image;
+        # the injection job included (G-S1/lisa, #500 review).
+        called = workflow(ACCEPTANCE)
+        jobs = [name for name, job in called["jobs"].items() if "tests/acceptance/run.sh" in runs(job)]
+        self.assertEqual(sorted(jobs), ["footprint", "gates", "injection"])
+        for name in jobs:
+            job = called["jobs"][name]
+            with self.subTest(job=name):
+                self.assertEqual(job["strategy"]["matrix"].get("arch"), "${{ fromJSON(needs.plan.outputs.arches) }}")
+                self.assertEqual(job["runs-on"],
+                                 "${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}")
+                self.assertEqual(job["env"]["ARCH"], "${{ matrix.arch }}")
+                images = [s["with"]["name"] for s in steps(job)
+                          if s.get("uses", "").startswith("actions/download-artifact@")]
+                self.assertEqual(images, ["${{ inputs.artifact_prefix }}image-cli-${{ matrix.arch }}"])
+
     def test_every_job_has_a_timeout_of_at_most_120_minutes(self):
         for name, job in self.jobs.items():
             if "uses" in job:
