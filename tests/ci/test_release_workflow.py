@@ -817,6 +817,8 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn("stdio MCP server", known)
         self.assertIn("web_fetch", known)
         self.assertIn("curl", known)
+        # Both name the upstream L13 issue they wait for (posted 2026-12-21).
+        self.assertEqual(known.count("upstream L13 (https://github.com/oratis/LISA/issues/572)"), 2)
         # Approved network grants never widen LISA's own traffic (release item 56,
         # coordinator 2026-12-20), with the way to let LISA reach a host.
         self.assertTrue(any("LISA's own traffic" in what for what, _ in release_notes.KNOWN_LIMITATIONS))
