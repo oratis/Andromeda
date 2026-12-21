@@ -514,7 +514,7 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 | `LISA_MODEL_SMALL` | small 档的 `lisa_model`；没有 small 路由时等于 `LISA_MODEL` | **必须显式设置**，否则 LISA 自动选小模型，会被白名单拒绝 |
 | `LISA_MODEL_FALLBACK` | `[fallback].strong` 各项的 `lisa_model`，逗号分隔 | 没有时不设 |
 | `NO_PROXY` | `127.0.0.1,localhost,::1` | 总是设置：网关的回环基址必须直连，不经代理 |
-| `HTTPS_PROXY`、`HTTP_PROXY` | T06 签发给 LISA 的 harness-* 出网凭据（`http://harness-<id>:<口令>@127.0.0.1:7780`） | **只在签发了这个凭据时设置**（T11 §9 第 13 条，协调方 2026-12-13，选项 a）：LISA 的 `web_fetch` 等经 T06 的出网代理，按信封与姿态放行。由 andromedad 在派生 `lisa` 时加入（`KernelRequests`，每次派生一个凭据），不在网关的 `set` 里、不进摘要；也不在 `unset` 里（`config.env` 由 andromedad 生成，不含它们） |
+| `HTTPS_PROXY`、`HTTP_PROXY` | T06 签发给 LISA 的 harness-* 出网凭据（`http://harness-<id>:<口令>@127.0.0.1:7780`） | **只在签发了这个凭据时设置**（T11 §9 第 13 条，协调方 2026-12-13，选项 a）：LISA 的 `web_search` 等走全局 fetch 的流量经 T06 的出网代理，按信封与姿态放行（`web_fetch` 自己解析并钉住地址连接，不经代理，v0.2.0 里 gate 拒绝它，已知限制，T11 §4.4.3）。由 andromedad 在派生 `lisa` 时加入（`KernelRequests`，每次派生一个凭据），不在网关的 `set` 里、不进摘要；也不在 `unset` 里（`config.env` 由 andromedad 生成，不含它们） |
 
 **为什么代理变量不会把令牌带出去**（选项 a 的依据）：令牌只发往回环基址 `127.0.0.1:7780`，`NO_PROXY` 让守规矩的客户端直连。固定版本的 LISA（016c44cf）不理会 `NO_PROXY`：它的全局 `ProxyAgent` 把模型请求以绝对 URI 形式（`POST http://127.0.0.1:7780/anthropic/v1/messages`，带 `Proxy-Authorization`）发给代理口。7780 的监听器把发往它自己源（`http://<监听地址>:<端口>`）的绝对 URI 请求还原成普通的网关请求，丢掉 `Proxy-Authorization`、照常校验网关令牌，从不转发（#403，协调方 2026-12-13 的第 1 种办法）；对其他回环目的地的 `CONNECT` 与绝对 URI 一律 403（`deny_host` 与禁止的地址段，T06 §4.9）。令牌因此到不了本机之外。`ALL_PROXY` 仍不设：它还会被 SOCKS 等别的协议采用，不在这次决定之内。
 
@@ -586,7 +586,20 @@ origin-form（`/…`）才进入本节的路径方案。为了不让 `andromeda-
   直接以十六进制写进会清零的缓冲区。与上面的 JSON 相比，每条记录多两个可选字段：`uid`（见上）与 `budget`（令牌预算，随令牌写进文件；用量只在内存里。T04-4 起 `andromedad` 每次启动都作废全部 LISA 与心跳令牌，
   所以它实际只在一次运行之内有效）。`heartbeat` 令牌必须带 TTL；TTL 大到无法表示时签发返回错误而不是 panic。启动时读回文件会去掉已过期记录并重写；文件不可解析或哈希不合法时
   按空表处理（`TokensLoad::Corrupt`，由 T04 告警），并立即以空表重写。吊销先在内存里生效再写盘：写盘失败时返回错误、内存里仍已吊销；文件里的旧记录在重启后会被读回，
-  所以 T04 收到错误要重试，仍失败则写日志与审计，并且不得认为吊销已持久。T04-4 的启动在接受连接之前作废全部令牌，于是没写进盘的吊销也活不过重启。`verify` 读内存快照，签发、吊销写盘时不阻塞它；哈希在载入时解码一次。
+  所以 T04 收到错误要重试，仍失败则写日志与审计（启动 LISA 前的那一次除外，见下），并且不得认为吊销已持久。T04-4 的启动在接受连接之前作废全部令牌，于是没写进盘的吊销也活不过重启。`verify` 读内存快照，签发、吊销写盘时不阻塞它；哈希在载入时解码一次。
+- **吊销没写进盘的记录 `token.revoke_failed`**（[`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `revoke_persisted`）：三次尝试（间隔 0、100、500 ms）都没写进盘时，
+  写一次日志，并经网关的审计管道记一条，主体 `kernel`，`data`：
+  - `what`：哪一次吊销。`start` 是第 10 步启动时作废全部 LISA 与心跳令牌（`revoke_at_start`）；`lisa` 是 LISA 的令牌（LISA 结束时、停止到来时刚签发的那个、计划关机时）；
+    `heartbeat` 是一次日程运行的令牌（运行结束时、停止到来时刚签发的那个）；`all` 是紧急停止作废全部令牌（包括停止期间启动时的再次作废）；
+  - `id`：只吊销一个令牌时，它的记录 id（`gateway_tokens.json` 的 `id`）；按标签或全部吊销时没有这个字段；
+  - `error`：最后一次尝试的错误，截到 256 字节，截断时加一个“…”（`clip`，所以至多约 259 字节）。
+
+  这条记录与网关的其他审计走同一条管道：它写不进去时，网关同样从此关闭（503 `storage_unavailable`，§4.10）。
+  **例外**：启动 LISA 之前作废它上一个令牌（`for_next_start` 的 `revoke_label`）写不进去时，不重试、不记这条：这次启动被拒绝
+  （`LisaEnvError`），按启动失败处理（T04 §4.3 第 10 步）。
+
+  含义：吊销在内存里已经生效，下一次启动的 `revoke_at_start` 会再作废每个 LISA 与心跳令牌。记录只排进审计管道、不等待写完，所以吊销不会卡在审计日志上；
+  管道在第 10 步作废令牌之前启动，启动时那次失败也会立即写入。没写进审计日志的（`andromedad` 在写完之前崩溃）只剩日志。
   `IssuedToken` 没有 `Serialize`、`Display`（编译期断言），`Debug` 遮蔽，明文只经 `value()` 交给派生请求，随 drop 清零；调用方复制出去的副本（如派生请求的环境）不在此列。
 
 各 SDK 把令牌放在哪里、网关从哪里取：
@@ -1067,7 +1080,7 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 
 ### 4.10 审计
 
-所有记录 `principal = harness`（探测为调用方主体），A 模式下 `session` 填会话号。**不记录任何请求或响应内容、提示词、工具参数、密钥或令牌。**
+网关自己的记录 `principal = harness`（探测为调用方主体），A 模式下 `session` 填会话号；`andromedad` 经同一条管道记的 `token.revoke_failed`（§4.6.2）主体是 `kernel`。**不记录任何请求或响应内容、提示词、工具参数、密钥或令牌。**
 
 `model.request`（每个通过 G4 的请求一条；未通过 G4 的按 60 秒聚合成一条，`outcome = "unauthenticated"`、带 `count`）：
 
@@ -1090,7 +1103,7 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 **现状（T05-10 审计，[`audit.rs`](../../../crates/andromeda-gateway/src/audit.rs)）**：
 - **接口**：`andromedad` 用 T03 的 `AuditLog::append` 实现 `GatewayAudit::record(AuditEntry { kind, principal, summary, data })`，交给网关一个 `AuditPipe`。
   `Gateway`（`GatewayParts.audit`）与 `Metering` 共用这个 `AuditPipe`。
-- **不阻塞**：`AuditPipe::send` 不阻塞、不 spawn，用量旁路可以在响应体的 `Drop` 里调用它。写入任务在 `serve` 或第一个计量请求时启动，每条记录各开一个任务写。
+- **不阻塞**：`AuditPipe::send` 不阻塞、不 spawn，用量旁路可以在响应体的 `Drop` 里调用它。写入任务在第 10 步建网关之前就启动（`AuditPipe::start`，先于启动时的作废，所以一次没写进盘的启动作废也能立即记下；之后 `serve` 与第一个计量请求再调用也只启动一次），每条记录各开一个任务写。
 - **写入失败**：写入出错或超过 10 秒（`WRITE_TIMEOUT`）后，`Metering` 从此回 503 `storage_unavailable`（`reason = "audit_unavailable"`，T04 §4.12 的 503），直到 `andromedad` 重启；第一条错误文本由 `AuditPipe::failure()` 给 `doctor`。
 - **必有审计**：`GatewayParts.audit` 是必填的 `Arc<AuditPipe>`，与 `Metering` 共用同一个，类型上就不能漏接。
 - **关闭时排空**：计划中的关闭由 `andromedad` 调 `AuditPipe::drain(上限)`，它先写出当前分钟的未认证聚合，再等排队的记录写完；崩溃时丢失排队与正在写的记录（以及不足一分钟的计数）。

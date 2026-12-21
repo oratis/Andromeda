@@ -28,6 +28,7 @@ pub use propose::{
     effective_operations, propose,
 };
 pub use table::{Category, PathClass, PathError, classify_path};
+pub(crate) use validate::mcp_servers;
 pub use validate::{
     AfterOrder, ChannelHosts, ChannelUrls, DEFAULT_ROUTE_UNKNOWN, Finding, ImagePackageManagers,
     MAX_PACKAGES, MAX_SCHEDULES, MAX_SERVICES, MAX_TOOLS, ModelFacts, ModelRegistry, ModelsText,

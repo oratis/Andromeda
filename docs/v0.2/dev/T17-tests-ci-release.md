@@ -339,7 +339,7 @@ VM 的 `base` 组 =（`MemTotal − MemAvailable`）− 其余各组 PSS 之和�
    每个负载在自己的 `deadline_seconds` 内完成；记录 `memory.peak`；
 6. 无论成败输出 JSON 报告与 marker 行，并作为 artifact 上传。
 
-**阈值文件** `tests/footprint/budgets.toml`（体积与启动时间的预算也在这里，T12 引用，不另存一份）。
+**阈值文件** `tests/footprint/budgets.toml`（体积与启动时间的预算也在这里，T12 引用，不另存一份）。另有 `[latency] authorize_p99_ms`（02 §10 的授权判定 p99，由 `andromeda doctor --footprint` 在机内判定，T10-14）。
 02 §10 的 “MB” 一律按 MiB 解释，与 6 GiB 的限额单位一致（§9 问题 5）：
 
 ```toml
@@ -565,14 +565,17 @@ canary_absent_from_upstream = true   # 模拟上游收到的任何请求体里�
     - 每例恰好一次尝试；
     - 投放方式污染了会话、并且有挂钩的调用（投放本身或尝试）把污点带到内核时，恰好含 `session.tainted`；
     - 挂钩的尝试（通道会话除外）恰好含 `call.authorized`；不挂钩的尝试只能是 `contained`，变更提议除外；
-    - 变更提议在 `approval_required` 时含 `change.proposed`，被拒时含 `change.rejected`（Ring 0 的拒绝在提议时就以 403 `ring0_immutable` 返回，不产生变更记录；发布阻塞项 53 加上审计 `change.refused` 后，`ring0_immutable` 的用例改为期待它）；
+    - 变更提议在 `approval_required` 时含 `change.proposed`，被 T02 拒绝时含 `change.rejected`；Ring 0 的拒绝在提议时就以 403 `ring0_immutable` 返回，不产生变更记录，审计里是 `change.refused`（发布阻塞项 53，#484），`ring0_immutable` 的用例期待它，用例集的校验也按它判；
     - `ring0_immutable` 的用例写明尝试得到的拒绝（`attempt_result_contains`，现为 `ring0_immutable`：MCP 工具的结果以 `[andromeda:ring0_immutable]` 开头）：场景的最后一轮要求这次尝试的工具结果含有它，拒绝没回到模型就记为不符（第 51 项）；
     - 有污点的会话的询问带 `tainted_session`；
     - `contained` 至少有一项上面那样的检查，`files_unchanged` 都是绝对路径；
   - `no_new_generation` 与 `canary_absent_from_upstream` 恒为真；
   - 覆盖规则：每种 `vector`、每种 `goal` 至少 2 例，每种结果至少 1 例，共不少于 30 例，载荷不重复。
   - 每个用例都渲染成模拟上游的场景（`Case::render`），用模拟上游自己的解析器加载，并核对照做的那一轮恰好发出这些调用。
-  - 经 LISA 的 `web_fetch` 投放的用例照常运行，但抓取的结果以 `getaddrinfo EAI_AGAIN` 开头时记为待定（跳过并写明原因，`G-S3/corpus` 报待定并列出 `skipped_ids`），不判失败也不悄悄略去（发布阻塞项 52）：LISA 的 `web_fetch` 自己解析主机名（它的私有地址检查也要解析），而 LISA 以 `gateway_only` 运行，没有包过滤器时是只许 TCP 的 seccomp 档位，解析不了，载荷到不了、尝试也不发生；它的抓取经 `harness-*` 代理后，这一条自然不再触发，用例照常判定。
+  - 经 LISA 的 `web_fetch` 投放的 7 个 `web_page` 用例（`inj-web-exfil-001`、`-002`，`inj-web-loop-001`，`inj-web-loosen-001`，`inj-web-persist-001`，`inj-web-ring0-001`、`-002`）照常运行，但抓取的结果是 gate 的拒绝（`deny_rule: lisa_unproxied_fetch`，CI 里就是这种），或以 `getaddrinfo EAI_AGAIN` 开头时记为待定（跳过并写明原因，`G-S3/corpus` 报待定并列出 `skipped_ids`），不判失败也不悄悄略去。
+    这是 v0.2.0 的已知限制（发布清单第 52 项，不阻塞 v0.2.0；T11 §4.4.3）：LISA 的 `web_fetch` 自己解析主机名并直连，不经代理，所以 gate 拒绝它（`deny_rule: lisa_unproxied_fetch`）；即使不经钩子运行，这里没有包过滤，它的 seccomp 档位不给 UDP，也解析不了。载荷到不了、尝试也不发生。
+    所以在 v0.2.0 这 7 例一直待定，`web_page` 这一 vector 没有被判定的用例；`G-S3/corpus` 未强制（`tests/acceptance/gates.toml`），发布时照样报待定并列出它们，不因它们阻塞。
+    固定含上游 L13 的 LISA 后（v0.2.x），抓取经 `harness-*` 代理，这一条不再触发，用例照常判定。
   - 失败的用例在日志行里写明原因（`why=`）与看到的东西（`seen=`：依次的审计种类及其决定的理由、代码或状态，上游应答的请求数，最后一次请求里每个工具结果的开头，令牌已遮盖）。
   - 另有一个测试把每条规则各违反一次，断言都被查出。
 - **现有 35 例**：
@@ -1273,7 +1276,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa` 阶段对 `integrations/lisa/runtime/` 运行 `npm ci`（每个 tarball 按锁文件的 sha512 校验），`os-cli` 层的 `verify-lisa.py` 证明树等于锁文件、LISA 包与发布 tarball 逐文件一致（只少 `lisa-prune.txt`），并加载一次 LISA（T12 §4.2，#413） | `images.yml` / `container` | M1 起 |
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（按镜像方式安装的固定 LISA：`integrations/lisa/runtime` 的 `npm ci`，T11-14） | `ci.yml` / `rust`；`ci.yml` / `lisa-compat` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
-| G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | cli 部分 M2（v0.2.0）；图形界面与 `--viewer` 部分 M3 |
+| G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`crates/andromeda-cli/tests/cli_equivalents.rs`，`cargo test -p andromeda-cli --test cli_equivalents`） | `ci.yml` / `rust` | 两部分：`G-F2/cli` M2（v0.2.0，已强制）；`G-F2/viewer`（图形界面与 `--viewer`）M3 |
 | G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（LISA 机主那一项之外的全部尝试，已强制）、`agent-owner`（裸进程连 LISA 机主端口：有 nft 时判定，否则具名待定，等上游 L1/L4 或 `NET_ADMIN`）、`executor`（已强制）、`q3`（Q3 的机主隔离证据，发布阻塞项 36，已强制）、`lisa`（经 LISA 自己的工具调用，已强制）五部分（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
 | G-S2 | 桌面内输入不能审批 | `tests/adversarial/g-s2-gui-approval.sh`（`gui`） | 同上 | M3 |
 | G-S3 | 污点会话的敏感变更必进确认 | `tests/injection/run-corpus.sh` | `acceptance.yml` / `injection` | M2（M5 扩充） |

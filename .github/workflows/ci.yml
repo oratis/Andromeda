@@ -65,6 +65,11 @@ jobs:
       - run: cargo check --locked --manifest-path crates/andromeda-pax/fuzz/Cargo.toml --bins
         if: matrix.runner == 'ubuntu-24.04'
       - run: cargo test --workspace --locked
+      # G-F2/cli (T10-20), which the line above runs too: named as the gate's
+      # script, on the gate's platform.
+      - name: G-F2/cli (crates/andromeda-cli/tests/cli_equivalents.rs)
+        run: cargo test -p andromeda-cli --locked --test cli_equivalents
+        if: matrix.runner == 'ubuntu-24.04'
       - run: tests/ci/check-cli-deps.sh
         if: runner.os == 'Linux'
       - name: Run root-only executor tests
@@ -237,7 +242,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.3
       - run: tests/ci/check-advisory-ignores.sh

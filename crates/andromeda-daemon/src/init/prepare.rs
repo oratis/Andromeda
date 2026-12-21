@@ -232,6 +232,7 @@ pub fn prepare(
     if layout.place_workspace {
         workspace(layout, owners, &mut done)?;
     }
+    tool_home(layout, owners, &mut done)?;
     Ok(done)
 }
 
@@ -529,6 +530,155 @@ fn workspace(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
         Err(e) => return Err(io_fail(ws, "inspect", &e)),
     }
     link(ws, &in_home, done)
+}
+
+/// How to start again after a tool-home refusal, in `andromeda doctor`'s
+/// and the executor's words (#494, #495 re-review): andromeda-init runs at
+/// the container's start (in a VM, andromeda-prepare.service), never at
+/// andromedad's.
+const RESTART: &str = "restart the container (in a VM, `systemctl restart \
+                       andromeda-prepare.service`, or reboot)";
+const ALONE: &str = "restarting andromedad alone does not";
+
+/// The tool account's home, `<workspace>/.home` (`${agent_home}`, 00 §2.2,
+/// T06 §10 #6; release item 57). The image creates the account without it
+/// (`--no-create-home`, T12) and a fresh workspace is empty, so without this
+/// every execution and package query that runs there fails at the
+/// launcher's `chdir`. Created owned by the tool account, mode 0700, in the
+/// workspace's real directory opened without following a link (the
+/// workspace is group-writable, so another principal could plant a link
+/// there); `None` from [`real_workspace`] (a VM whose workspace is not on
+/// the state volume yet) creates nothing, and andromedad then refuses the
+/// runs that need it (`tool_home_unavailable`, T06).
+///
+/// An existing one is judged on one descriptor opened without following a
+/// link: anything but a directory stops the start. The tool account's own
+/// is left as it is unless its group or others may write to it
+/// ([`andromeda_executor::TOOL_HOME_INSECURE_MODE`]:
+/// another principal could plant rc files there), which stops the start and
+/// is never chmod-ed. Someone else's is taken over only when empty (no
+/// `lost+found` exception: a home is never a volume root), with fchown and
+/// fchmod 0700 on that same descriptor, checked again after; otherwise it
+/// stops the start (its files would become the tool account's, or stay
+/// someone else's in the tool account's home). The remedy is never chown or
+/// chmod: inspect, move aside, and a fresh one is made (coordinator).
+fn tool_home(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<(), PrepareError> {
+    use rustix::fs::{Mode, fstat, open};
+    use rustix::io::Errno;
+    let Some(real) = real_workspace(layout)? else {
+        return Ok(());
+    };
+    let path = real.join(".home");
+    let (uid, gid) = owners.tool;
+    // Moved aside, never chown-ed or chmod-ed (`never`): either would keep
+    // what another account may have planted (coordinator, release item 57).
+    let move_aside = |never: &str| {
+        format!(
+            "inspect {0}, move it aside (or remove it), then {RESTART}: andromeda-init makes a \
+             fresh one ({ALONE}). Do not {never} it: that would keep any files planted inside",
+            path.display()
+        )
+    };
+    let fd = match open(&path, dir_flags(), Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            create(&path, uid, gid, 0o700)?;
+            done.created.push(path);
+            return Ok(());
+        }
+        // A link (`O_NOFOLLOW`) or a file (`O_DIRECTORY`).
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            return Err(fail(
+                format!(
+                    "the tool account's home {} exists but is not a directory",
+                    path.display()
+                ),
+                format!(
+                    "remove or rename what is at {} (a file or a link), then {RESTART}; {ALONE}",
+                    path.display()
+                ),
+            ));
+        }
+        Err(e) => return Err(io_fail(&path, "open", &e.into())),
+    };
+    let st = fstat(&fd).map_err(|e| io_fail(&path, "inspect", &e.into()))?;
+    // `st_mode` is u32 on Linux and u16 on macOS: read through rustix's
+    // `Mode` (and masked with a literal, which takes either type), never
+    // converted, as `HomesDir::open` does (#495 re-review).
+    if st.st_uid == uid {
+        if Mode::from_raw_mode(st.st_mode).intersects(Mode::WGRP | Mode::WOTH) {
+            return Err(fail(
+                format!(
+                    "the tool account's home {} is writable by its group or others (mode {:o}): {}",
+                    path.display(),
+                    st.st_mode & 0o7777,
+                    andromeda_executor::TOOL_HOME_INSECURE_MODE,
+                ),
+                move_aside("chmod"),
+            ));
+        }
+        return Ok(());
+    }
+    let owner = st.st_uid;
+    if !dir_fd_is_empty(&fd, &path)? {
+        return Err(fail(
+            format!(
+                "the tool account's home {} belongs to uid {owner}, not {uid}, and is not empty",
+                path.display(),
+            ),
+            // Not chown: that would turn the checks green and keep what
+            // another account may have planted (coordinator, release item
+            // 57). A fresh one is made at the next start.
+            move_aside("chown"),
+        ));
+    }
+    own_fd(&fd, &path, uid, gid, 0o700)?;
+    // Checked again on the same descriptor: still empty, and now the tool
+    // account's with mode 0700 (only it and root can write there now).
+    let after = fstat(&fd).map_err(|e| io_fail(&path, "inspect", &e.into()))?;
+    if after.st_uid != uid || after.st_mode & 0o777 != 0o700 || !dir_fd_is_empty(&fd, &path)? {
+        return Err(fail(
+            format!(
+                "the tool account's home {} changed while it was taken over",
+                path.display()
+            ),
+            move_aside("chown or chmod"),
+        ));
+    }
+    done.adopted.push(path);
+    Ok(())
+}
+
+/// Whether the directory open at `fd` has no entries, read through that
+/// descriptor (never by path): `.` and `..` aside, anything at all, a
+/// `lost+found` included, makes it not empty.
+fn dir_fd_is_empty(fd: &rustix::fd::OwnedFd, path: &Path) -> Result<bool, PrepareError> {
+    let dir = rustix::fs::Dir::read_from(fd).map_err(|e| io_fail(path, "list", &e.into()))?;
+    for entry in dir {
+        let entry = entry.map_err(|e| io_fail(path, "list", &e.into()))?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The workspace's real directory (T12 §4.5): `/workspace` when it is a
+/// volume of its own, otherwise `$ANDROMEDA_HOME/workspace` (in the VM, the
+/// directory `workspace.mount` binds after this step). `None` when that is
+/// not a directory (not there yet): never a link.
+fn real_workspace(layout: &Layout) -> Result<Option<PathBuf>, PrepareError> {
+    if is_mount(&layout.workspace)? {
+        return Ok(Some(layout.workspace.clone()));
+    }
+    let in_home = layout.home.join("workspace");
+    match fs::symlink_metadata(&in_home) {
+        Ok(m) if m.is_dir() => Ok(Some(in_home)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_fail(&in_home, "inspect", &e)),
+    }
 }
 
 /// `at` is a symbolic link to `to`: created when missing, accepted when it

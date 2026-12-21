@@ -25,6 +25,22 @@ enum WirePattern {
     Suffix { suffix: String },
 }
 
+/// The port a URL of `scheme` names when it names none: `http` 80, `https`
+/// 443, nothing for another scheme. The one place the default is decided:
+/// the gate fills it when it translates a URL, the egress proxy for an
+/// absolute URI, and policy for a port-less request it checks against
+/// LISA's list, so the three agree (release item 56, #492 review).
+#[must_use]
+pub fn default_port(scheme: &str) -> Option<u16> {
+    if scheme.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else if scheme.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else {
+        None
+    }
+}
+
 /// An exact hostname or IP address, or a dot-prefixed DNS suffix.
 ///
 /// Construction and deserialization apply the same validation. Neither
