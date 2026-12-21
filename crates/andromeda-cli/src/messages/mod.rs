@@ -7547,7 +7547,7 @@ mod tests {
                 to: 2,
                 migration: text("sessions_v2"),
                 committed: Some(text("2026-12-03 15:02 UTC")),
-                by: text("0.3.0"),
+                by: text("0.1.9"),
                 files: 12,
             },
             RescueMsg::BackupListed {
@@ -7555,7 +7555,7 @@ mod tests {
                 to: 2,
                 migration: text("sessions_v2"),
                 committed: None,
-                by: text("0.3.0"),
+                by: text("0.1.9"),
                 files: 0,
             },
             RescueMsg::BackupUnfinished {

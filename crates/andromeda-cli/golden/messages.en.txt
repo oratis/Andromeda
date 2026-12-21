@@ -925,8 +925,8 @@
 [Rescue::PermsCancelled] Nothing was changed.
 [Rescue::PermsApplied] 3 changes made.
 [Rescue::PermsOnline] andromedad is running, so kernel/ passed its own check: nothing to fix while it runs.
-[Rescue::BackupListed] Backup: schema 1 → 2 (sessions_v2), committed 2026-12-03 15:02 UTC, by 0.3.0, 12 files
-[Rescue::BackupListed] Backup: schema 1 → 2 (sessions_v2), committed not yet (unfinished), by 0.3.0, 0 files
+[Rescue::BackupListed] Backup: schema 1 → 2 (sessions_v2), committed 2026-12-03 15:02 UTC, by 0.1.9, 12 files
+[Rescue::BackupListed] Backup: schema 1 → 2 (sessions_v2), committed not yet (unfinished), by 0.1.9, 0 files
 [Rescue::BackupUnfinished] An unfinished migration 1 → 2 (stopped in commit): the undo restores it first
 [Rescue::NoBackups] There is no migration to undo: it was never migrated, or the backup is older than 7 days. Only a `state export` made before the upgrade can help now.
 [Rescue::RestorePrompt] Undo schema 2 back to 1? Type restore to go on: 

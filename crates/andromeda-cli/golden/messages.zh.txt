@@ -925,8 +925,8 @@
 [Rescue::PermsCancelled] 什么都没有改动。
 [Rescue::PermsApplied] 已做 3 处改动。
 [Rescue::PermsOnline] andromedad 在运行，说明 kernel/ 通过了它自己的检查：运行期间没有要修的。
-[Rescue::BackupListed] 备份：schema 1 → 2（sessions_v2），提交于 2026-12-03 15:02 UTC，由 0.3.0 创建，12 个文件
-[Rescue::BackupListed] 备份：schema 1 → 2（sessions_v2），提交于 尚未提交（未完成），由 0.3.0 创建，0 个文件
+[Rescue::BackupListed] 备份：schema 1 → 2（sessions_v2），提交于 2026-12-03 15:02 UTC，由 0.1.9 创建，12 个文件
+[Rescue::BackupListed] 备份：schema 1 → 2（sessions_v2），提交于 尚未提交（未完成），由 0.1.9 创建，0 个文件
 [Rescue::BackupUnfinished] 有一次未完成的迁移 1 → 2（停在 commit）：撤销会先还原它
 [Rescue::NoBackups] 没有可撤销的迁移：从未迁移过，或备份已超过 7 天。现在只能用升级前做的 `state export`。
 [Rescue::RestorePrompt] 把 schema 2 撤销回 1？输入 restore 继续：
