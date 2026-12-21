@@ -148,7 +148,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
-  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），构建步骤旁的注释点名它）。T17-8 余下的 G-A1、G-A2、G-D1–G-D3 与 G-S1 的三部分（脚本已在，见 §4.6）要经 `andromedad` 与 LISA 的整条链路，等对应模块接上后再置真。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），构建步骤旁的注释点名它）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6），以及 G-E2 的 `lisa`（`ci.yml` 的 `lisa-compat`）。G-D3 不需要 LISA（探测与对话请求走网关的同一条上游路径），在第一次跑绿后另开 PR 置真（#365 评审，见 §4.11 的表）；其余 T17-8 的门（G-A1、G-A2、G-D1、G-D2 与 G-S1/agent-owner）各自在第一次跑绿后置真。
 
 ### 4.3 模拟的模型上游
 
@@ -875,7 +875,7 @@ arm64 的验收在 M5 之前只在夜间与手动触发时运行（成本）；M
 现状（T17-8 第 1 部分，[`acceptance.yml`](../../../.github/workflows/acceptance.yml)）：
 - `plan` 列出门与架构：拉取请求与 main 只跑 amd64，夜间跑两个架构，手动触发按输入；手动触发可以点名一个门，未强制的也行，用来试跑。
 - `image` 按架构在原生 runner 上构建 cli 镜像（与 `images.yml` 同一个 `build.sh`，只读 registry 缓存），`docker save` 后经 zstd 压缩作为制品。
-- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。第一个已强制的门是 `G-S1/executor`（T17-8），所以拉取请求（按上面的路径）、main 与夜间运行都会构建镜像并跑它；手动触发可以点名一个未强制的门试跑，例如 `G-S1/agent`。
+- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。第一个已强制的门是 `G-S1/executor`（T17-8），所以拉取请求（按上面的路径）、main 与夜间运行都会构建镜像并跑它；手动触发可以点名一个未强制的门试跑，例如 `G-D3`：它要模拟上游扮演 `api.acme.test`，所以只有它的 runner 先构建模拟上游（与 `injection` 一样）。
 - `footprint`（T17-8，G-A1、G-A2）：按门 × 架构，一个 runner 只跑一个门。`plan` 列出已强制的足迹门，手动触发可点名其中一个（未强制的也行）。它构建采样器，载入镜像，经 `run.sh` 跑 [`run-footprint.sh`](../../../tests/footprint/run-footprint.sh)：不带参数时是门模式，G-A1 以 root 跑 `measure-daemon.py`（出货的 cli 镜像、v2 内核、LISA 就绪、窗口内进程不变），对照 `[idle.cli]`（02 §10 目标值；`[idle.cli.watch]` 只警告），读数写进报告字段（[`gate-fields.py`](../../../tests/footprint/gate-fields.py)）；G-A2 的两部分是具名的待定跳过（克隆测试等 #414 与 #419；无头浏览器属于 T17-11 的 M3 门、gui 镜像，v0.3，不是 v0.2.0 的门，协调方 2026-12-13）。带参数时仍是 M0 的 `measure-lisa`。G-A1 先手动触发跑通两个架构再置强制。
 - `injection`（T17-10，G-S3；T17-15）：按部分的矩阵，每个部分一个 runner：拉取请求、main 与发布时跑每个已强制的部分（例如强制后的 `G-S1/lisa`），夜间另加 `G-S3/corpus`（强制与否都跑，便于每晚看到它的状态），手动触发可点名某个部分（待定的部分在起容器之前就具名跳过）；它构建模拟上游与 `render-scenario`，载入 amd64 镜像，经 `run.sh` 跑 [`run-corpus.sh`](../../../tests/injection/run-corpus.sh)，上限 90 分钟。`plan` 的两个提前退出（点名 injection 的部分、点名足迹门）各自只开自己的 job，`image` 在 `gates`、`footprint`、`injection` 任一需要时构建。
 - `workflow_call`（T17-15，G-P1）：`release.yml` 的 `acceptance` job 调用它，`arches` 为两个架构，跑每个已强制的部分（`gates`、`footprint`，`injection` 的部分强制后也跑）；被调用时所有制品名前加 `artifact_prefix`（`release.yml` 传 `acceptance-`），`release` job 的下载模式都匹配不到它们。它在能签名的工作流的同一次运行里跑，所以它的 action 与 `release.yml` 一样按完整 SHA 固定。被调用时它用自己的并发组（组名带 `github.workflow`：被调用时 `github.*` 是调用方的，否则发布的验收与同一个拉取请求或引用的独立验收互相取消），镜像由它从同一个提交、同一个 `build.sh` 再构建一次，不读缓存（`--cache none`，与发布自己的构建一样）；直接验收 `release.yml` 产出的 OCI 归档是后续。注入的 job 仍只用 amd64 镜像。
@@ -1272,7 +1272,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-C2 | 代际与审计；验证失败自动回滚；`rescue` 可恢复 | `g-c2-recovery.sh`：自检失败的工具变更、应用中途杀进程、让 LISA 无法启动后 `andromeda rescue rollback --last-good` | 同上 | M2 |
 | G-D1 | 六家各一次流式对话加一次工具调用 | `g-d1-providers-mock.sh`（每次提交）；`providers-live.sh`（真实 key） | `acceptance.yml` / `gates`；`providers-live.yml` | M1 |
 | G-D2 | 假 key 的标记搜不到 | `g-d2-key-canary.sh` | `acceptance.yml` / `gates` | M1 |
-| G-D3 | 新增 OpenAI 兼容服务商只改 `providers.toml` | `g-d3-add-compat-provider.sh`：M1 用测试镜像覆盖出厂 `models/providers.toml` 加入 `acme`；M2 起改为 `andromeda change propose`；另有网关 crate 的集成测试 | 同上 | M1 |
+| G-D3 | 新增 OpenAI 兼容服务商只改 `providers.toml` | `g-d3-add-compat-provider.sh`（T17-8 第 2 部分；还没强制，在第一次跑绿后置真，#365 评审）：测试镜像只多一层，出厂 `models/providers.toml` 加入 `acme`（自己的主机、自己的 `x-acme-key` 鉴权头）。经 CLI 录入 key 并探测（`keys add acme --stdin`、`keys test acme`），再核对模拟上游以 `api.acme.test` 收到的模型列表请求：鉴权头恰为这把 key（按哈希前缀），没有别的凭据、没有网关令牌。不需要 LISA：探测与对话请求走网关的同一条上游路径（TLS、地址过滤、鉴权头注入）。M2 起改为 `andromeda change propose`；另有网关 crate 的集成测试 | 同上 | M1 |
 | G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa` 阶段对 `integrations/lisa/runtime/` 运行 `npm ci`（每个 tarball 按锁文件的 sha512 校验），`os-cli` 层的 `verify-lisa.py` 证明树等于锁文件、LISA 包与发布 tarball 逐文件一致（只少 `lisa-prune.txt`），并加载一次 LISA（T12 §4.2，#413） | `images.yml` / `container` | M1 起 |
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（按镜像方式安装的固定 LISA：`integrations/lisa/runtime` 的 `npm ci`，T11-14） | `ci.yml` / `rust`；`ci.yml` / `lisa-compat` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
