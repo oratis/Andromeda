@@ -361,9 +361,13 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
   - 连接器：GitHub、Google、飞书、workspace、Notion、Slack、Linear、Drive，以及远程 HTTP MCP，按 #489 评审与复审对发布包的阅读，
     直接用同一套钉住地址的传输与解析；所以 v0.2.0 里 manifest 配置的 HTTP MCP 服务器按名字同样连不上；
   - gate 的失败放行一例：被 SIGKILL 或 OOM 杀死时 LISA 记为 0，即放行（§4.8.3）；
-  - 定时反思（`serve --web` 在 `policy.reflection = "scheduled"` 时的定时器，`src/web/server.ts:1987` 起）**尚未核对**：
-    它若调用工具，那些调用同样不经钩子。核对它要读 LISA 的 `src/reflect.ts` 与 `src/runtime-policy.ts`，等用户同意（协调方 2026-12-20）；
-    没有它会去抓取的证据之前不加 `--no-reflect`。
+  - 定时反思：`serve --web` 下 LISA 在 `args.reflect` 为真时把反思设为 scheduled，否则为 off（0.34.0 发布包 `dist/runtime-policy.js:34-46`，`:35-36`）。
+    Andromeda 启动 LISA 时不传 `--no-reflect`（`integrations/lisa/src/launch.rs:101-115` 的 `argv`）；`args.reflect` 的默认值在 LISA 的参数解析里，**未读**，
+    但定时一次性提示另加 `--no-reflect`（`integrations/lisa/src/schedule.rs:182`）说明默认开启，所以按开启处理。计时器只判断何时反思，不调用别的
+    （`dist/web/reflect-scheduler.js:16-29`）；LISA 的反思 `reflectOnSession`（`dist/reflect.js:148`）调用模型时一律 `tools: []`（`:305-308`、`:645-648`），
+    只取回复里的文字（`:326`、`:654`），只写本地的记忆、技能、愿望与身份（`:20-36`），不抓取；它写下的可执行 desire 由上面的 desire 心跳处理。
+    计时器是否就调用 `reflectOnSession`（`src/web/server.ts:1987`）**未读**。不加 `--no-reflect`：没有它会去抓取的证据，读到的都指向相反（协调方 2026-12-21）。
+    v0.2.x：下次在获准的范围内读 LISA 源码时（如升级 LISA 版本的评审），补上这两处未读的再改这一条。
   不拒绝 `task`、`task_create`、`task_update`：丢掉子代理与任务的代价太大，而这些残余只在没有包过滤时存在（协调方 2026-12-20）。
   `task` 的询问文字是 LISA（Warden）的，不是 Andromeda 生成的，所以没有在那里加说明。处理不可信内容的部署应给容器 `CAP_NET_ADMIN`
   （有包过滤）；`doctor` 的 `posture.egress` 在 cooperative 时就这样说。
