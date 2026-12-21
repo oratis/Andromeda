@@ -1310,7 +1310,7 @@ async fn scripted_statuses_and_faults() {
 
 /// `arrived` counts a request as it comes in; `requests` records it once
 /// it is answered. A request held in a minute's stall is counted, not yet
-/// recorded.
+/// recorded. A reset clears the record, not the count.
 #[tokio::test]
 async fn a_request_is_counted_on_arrival_and_recorded_once_answered() {
     let mock = mock_with(&[&one_turn(
@@ -1340,6 +1340,13 @@ async fn a_request_is_counted_on_arrival_and_recorded_once_answered() {
     assert_eq!(answered.status, StatusCode::OK);
     assert_eq!(mock.arrived(), 2);
     assert_eq!(mock.requests().len(), 1);
+    let reset = control(mock.clone())
+        .oneshot(Request::post("/_mock/reset").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), StatusCode::NO_CONTENT);
+    assert_eq!(mock.arrived(), 2);
+    assert!(mock.requests().is_empty(), "a reset clears the record");
 }
 
 #[tokio::test]

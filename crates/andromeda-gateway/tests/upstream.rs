@@ -39,7 +39,7 @@ const GEMINI_KEY: &str = "AIza-ANDROMEDA-CANARY-0123456789abcdef";
 /// Test-only scenarios: a stream that breaks after its first events, a
 /// slow one, one held after its first event, a head held back, an error
 /// that echoes the key, and an oversized one. The held ones outlast the
-/// 30 s `send` allows, so only the gateway can end them.
+/// 30 s the client's reads allow, so only the gateway can end them.
 const EXTRA_SCENARIOS: [(&str, &str); 6] = [
     (
         "late_break.toml",
@@ -1347,9 +1347,9 @@ async fn the_emergency_stop_ends_a_stream_in_flight() {
 }
 
 /// T05 §4.9: a request the provider has but has not answered gets 503
-/// `stopped` in the provider's shape at once, metered as stopped. The stop
-/// comes once the request has reached the provider, which holds its head
-/// for a minute.
+/// `stopped` in the provider's shape before the provider answers, metered
+/// as stopped. The stop comes once the request has reached the provider,
+/// which holds its head for a minute.
 #[tokio::test]
 async fn the_emergency_stop_answers_a_request_waiting_for_its_head() {
     let (seen, taps) = recording();
