@@ -59,6 +59,8 @@ class PlanTests(unittest.TestCase):
         got = self.plan("schedule")
         self.assertEqual(got["gates"], self.enforced("gates"))
         self.assertEqual(got["injection"], sorted(set(self.enforced("injection")) | {"G-S3/corpus"}))
+        # The web_fetch cases' part stays off it while unenforced (item 59).
+        self.assertNotIn("G-S3/web-fetch", got["injection"])
         self.assertEqual(got["arches"], ["amd64", "arm64"])
 
     def test_a_release_runs_every_enforced_part_on_what_it_names(self):
@@ -76,6 +78,8 @@ class PlanTests(unittest.TestCase):
         got = self.plan("workflow_dispatch", gate="G-S3/corpus", arch="arm64")
         self.assertEqual((got["gates"], got["footprint"], got["injection"], got["arches"]),
                          ([], [], ["G-S3/corpus"], ["arm64"]))
+        got = self.plan("workflow_dispatch", gate="G-S3/web-fetch")
+        self.assertEqual((got["gates"], got["footprint"], got["injection"]), ([], [], ["G-S3/web-fetch"]))
         footprint = select(self.gates, False, "acceptance.yml", "footprint")[0]
         got = self.plan("workflow_dispatch", gate=footprint, arch="arm64")
         self.assertEqual((got["gates"], got["footprint"], got["injection"], got["arches"]),
