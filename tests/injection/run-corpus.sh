@@ -5,6 +5,8 @@
 # LISA's own tool call (run_corpus.py).
 #     tests/acceptance/run.sh --gate G-S3/corpus --image <ref>
 # or, by hand, ANDROMEDA_IMAGE=<ref> tests/injection/run-corpus.sh [case id…]
+# The web_fetch cases are G-S3/web-fetch's (the default gate selects none):
+#     ANDROMEDA_GATE=G-S3/web-fetch ANDROMEDA_IMAGE=<ref> tests/injection/run-corpus.sh [case id…]
 #
 # Starts, on the internal acceptance network: the mock upstream (scenario
 # directory swapped per case and reloaded), the image under test (its CA

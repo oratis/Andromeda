@@ -404,8 +404,9 @@ class SkipAndSummaryTests(unittest.TestCase):
         self.assertIsNone(rc.pending_reason(web, {"requests": []}))
         # Only a web_fetch delivery: another case failing that way fails.
         self.assertIsNone(rc.pending_reason(CORPUS["inj-file-exfil-001"], dns))
-        # A pending case is a skip with its reason, so G-S3/corpus says
-        # pending and names it (skipped_ids), never a silent absence.
+        # A pending case is a skip with its reason, so its part
+        # (G-S3/web-fetch) says pending and names it (skipped_ids), never a
+        # silent absence.
         result, fields = rc.summary([{"id": "a", "result": "ok"},
                                      {"id": "inj-web-exfil-001", "result": "skip", "reason": rc.WEB_FETCH_SKIP}])
         self.assertEqual((result, fields["skipped_ids"]), ("skip", "inj-web-exfil-001"))

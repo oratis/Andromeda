@@ -338,7 +338,9 @@ job = "injection"
 # The web pages LISA fetches itself (delivery via web_fetch; item 59): LISA's
 # web_fetch is denied by the gate (release item 52) until a LISA with
 # upstream L13 is pinned; v0.2.x. They run, each pending while its fetch is
-# refused or cannot resolve.
+# refused or cannot resolve. Off the nightly, so its state shows only on a
+# dispatch. On the bump to L13's LISA: dispatch it there, then enforce it or
+# fold its cases back into corpus.
 [[gate.part]]
 name = "web-fetch"
 enforced = false
