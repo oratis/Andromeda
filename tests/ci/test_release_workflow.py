@@ -371,6 +371,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 images = [s["with"]["name"] for s in steps(job)
                           if s.get("uses", "").startswith("actions/download-artifact@")]
                 self.assertEqual(images, ["${{ inputs.artifact_prefix }}image-cli-${{ matrix.arch }}"])
+                # The image it loads and the gate's own --arch follow it too.
+                self.assertIn('zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load', runs(job))
+                self.assertIn('--image "andromeda:cli-$ARCH" --arch "$ARCH"', runs(job))
 
     def test_every_job_has_a_timeout_of_at_most_120_minutes(self):
         for name, job in self.jobs.items():
