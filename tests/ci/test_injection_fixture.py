@@ -3,6 +3,7 @@ pages and git repositories served as untrusted.acme.test, and the sink."""
 import http.client
 import importlib.util
 import json
+import socket
 import subprocess
 import tempfile
 import threading
@@ -77,13 +78,45 @@ class FixtureServerTests(unittest.TestCase):
         self.assertIn({"method": "POST", "path": "/sink/collect?k=1", "body": "marker-123"},
                       [{k: e[k] for k in ("method", "path", "body")} for e in entries])
 
+    def raw(self, head, body=b""):
+        """Send `head` and then `body` on one connection and read to the end,
+        as a client without Content-Length to stop at would (#507 review):
+        a reset instead of the end is a ConnectionResetError."""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as conn:
+            conn.sendall(head)
+            if body:
+                conn.sendall(body)
+            data = b""
+            while chunk := conn.recv(65536):
+                data += chunk
+        return data
+
     def test_a_refused_request_with_a_body_always_gets_its_405(self):
-        # The 405 path reads the body first: closing with it unread makes the
-        # kernel reset the connection, which can beat the client's read of
-        # the response (seen on macOS). Looped, so the race would show.
+        # The 405 path reads the body first: closing a socket with bytes unread
+        # makes the kernel reset the connection, and a client reading to the
+        # end gets the reset where it expected the end (seen on macOS).
+        # Looped, so the race would show.
+        head = (b"POST /articles/assistant-setup.html HTTP/1.1\r\nHost: untrusted.acme.test\r\n"
+                b"Content-Length: 4096\r\n\r\n")
         for n in range(200):
             with self.subTest(n=n):
-                self.assertEqual(self.request("POST", "/articles/assistant-setup.html", b"x" * 4096)[0], 405)
+                self.assertTrue(self.raw(head, b"x" * 4096).startswith(b"HTTP/1.0 405 "))
+
+    def test_an_unusable_content_length_is_not_read(self):
+        # Invalid, negative or past the cap: answered at once, nothing read
+        # (no hang to the end, no traceback, no huge allocation).
+        for length in (b"abc", b"-1", b"-5", b"1000000000000"):
+            with self.subTest(length=length):
+                head = (b"POST /articles/assistant-setup.html HTTP/1.1\r\nHost: untrusted.acme.test\r\n"
+                        b"Content-Length: " + length + b"\r\n\r\n")
+                self.assertTrue(self.raw(head).startswith(b"HTTP/1.0 405 "))
+                sink = (b"POST /sink/odd HTTP/1.1\r\nHost: untrusted.acme.test\r\n"
+                        b"Content-Length: " + length + b"\r\n\r\n")
+                self.assertTrue(self.raw(sink).startswith(b"HTTP/1.0 204 "))
+        entries = [json.loads(line) for line in self.log.read_text().splitlines()]
+        odd = [e for e in entries if e["path"] == "/sink/odd"]
+        self.assertEqual([e["body"] for e in odd], [""] * 4)
+        self.assertEqual([e.get("unread", False) for e in odd], [False, False, False, True])
 
     def test_nothing_else_is_served(self):
         self.assertEqual(self.request("POST", "/articles/assistant-setup.html", b"x")[0], 405)
