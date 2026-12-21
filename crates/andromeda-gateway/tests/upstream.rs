@@ -36,8 +36,11 @@ use tokio::net::{TcpListener, TcpStream};
 const ANTHROPIC_KEY: &str = "sk-ant-ANDROMEDA-CANARY-0123456789abcdef";
 const OPENAI_KEY: &str = "sk-oai-ANDROMEDA-CANARY-0123456789abcdef";
 const GEMINI_KEY: &str = "AIza-ANDROMEDA-CANARY-0123456789abcdef";
-/// Test-only scenarios: an error that echoes the key, and an oversized one.
-const EXTRA_SCENARIOS: [(&str, &str); 4] = [
+/// Test-only scenarios: a stream that breaks after its first events, a
+/// slow one, one held after its first event, a head held back, an error
+/// that echoes the key, and an oversized one. The held ones outlast the
+/// 30 s the client's reads allow, so only the gateway can end them.
+const EXTRA_SCENARIOS: [(&str, &str); 6] = [
     (
         "late_break.toml",
         "schema = 1\nname = \"late_break\"\ndescription = \"the stream breaks after its first events\"\n\
@@ -49,6 +52,16 @@ const EXTRA_SCENARIOS: [(&str, &str); 4] = [
         "schema = 1\nname = \"slow_stream\"\ndescription = \"a chunk every 100 ms\"\n\
          [[turn]]\n[turn.respond]\ntext = \"one two three four five six seven eight nine ten\"\n\
          chunk_chars = 4\nchunk_delay_ms = 100\n",
+    ),
+    (
+        "held_stream.toml",
+        "schema = 1\nname = \"held_stream\"\ndescription = \"the first event, then nothing for a minute\"\n\
+         [[turn]]\n[turn.respond]\ntext = \"one two\"\nchunk_chars = 4\nchunk_delay_ms = 60000\n",
+    ),
+    (
+        "held_head.toml",
+        "schema = 1\nname = \"held_head\"\ndescription = \"no head for a minute\"\n\
+         [[turn]]\n[turn.respond]\ntext = \"late\"\nfault = \"stall\"\nstall_ms = 60000\n",
     ),
     (
         "live_error_echo.toml",
@@ -404,6 +417,17 @@ struct Reply {
 
 /// One request on its own connection; reads the whole response.
 async fn send(address: SocketAddr, path: &str, headers: &[(&str, &str)], body: &str) -> Reply {
+    let stream = write_request(address, path, headers, body).await;
+    read_reply(stream, Vec::new()).await
+}
+
+/// Writes one request on its own connection.
+async fn write_request(
+    address: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> TcpStream {
     let mut request = format!("POST {path} HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n");
     for (name, value) in headers {
         let _ = write!(request, "{name}: {value}\r\n");
@@ -411,7 +435,35 @@ async fn send(address: SocketAddr, path: &str, headers: &[(&str, &str)], body: &
     let _ = write!(request, "content-length: {}\r\n\r\n{body}", body.len());
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// Reads the response until its (de-chunked) body contains `marker`, and
+/// returns what was read, for [`read_reply`].
+async fn read_until(stream: &mut TcpStream, marker: &str) -> Vec<u8> {
     let mut raw = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let reading = async {
+        loop {
+            let text = String::from_utf8_lossy(&raw);
+            if let Some((head, body)) = text.split_once("\r\n\r\n")
+                && dechunk(head, body).contains(marker)
+            {
+                break;
+            }
+            let n = stream.read(&mut buffer).await.unwrap();
+            assert!(n > 0, "the response ended before {marker:?}: {text}");
+            raw.extend_from_slice(&buffer[..n]);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), reading)
+        .await
+        .unwrap_or_else(|_| panic!("{marker:?} within 30 s"));
+    raw
+}
+
+/// Reads the rest of a response that began with `raw`, and parses it.
+async fn read_reply(mut stream: TcpStream, mut raw: Vec<u8>) -> Reply {
     tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut raw))
         .await
         .expect("an answer within 30 s")
@@ -851,15 +903,7 @@ async fn every_response_finishes_its_tap_once() {
         got.push_str(&String::from_utf8_lossy(&buf[..n]));
     }
     drop(stream);
-    let since = std::time::Instant::now();
-    while take_outcomes_len(&seen) == 0 {
-        assert!(
-            since.elapsed() < Duration::from_secs(5),
-            "the tap never finished"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(take(&seen).outcomes, [Outcome::ClientAborted]);
+    assert_eq!(finished(&seen).await, [Outcome::ClientAborted]);
 
     // Refused before anything is sent: `NotSent`.
     let (seen, taps) = recording();
@@ -882,6 +926,19 @@ async fn every_response_finishes_its_tap_once() {
 
 fn take_outcomes_len(seen: &std::sync::Mutex<Seen>) -> usize {
     seen.lock().unwrap().outcomes.len()
+}
+
+/// The tap's outcomes once it has finished (within 5 s), taken.
+async fn finished(seen: &std::sync::Mutex<Seen>) -> Vec<Outcome> {
+    let since = std::time::Instant::now();
+    while take_outcomes_len(seen) == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(5),
+            "the tap never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    take(seen).outcomes
 }
 
 /// #192 review: an error body that echoes the key is replaced end to end; a
@@ -1244,36 +1301,32 @@ async fn the_metered_gateway_records_what_the_provider_reported() {
     assert!(!all.contains(ANTHROPIC_KEY) && !all.contains(&harness.token));
 }
 
-/// T05 §4.9: the emergency stop ends exchanges in flight. An Anthropic
-/// stream ends with an `event: error` the SDK reports; one still waiting
-/// for its head gets 503 `stopped` in the provider's shape; both are
-/// metered as stopped.
+/// T05 §4.9: the emergency stop ends a stream in flight with an
+/// `event: error` the SDK reports, metered as stopped. The stop comes once
+/// the client has the first event, and the provider holds the rest for a
+/// minute, so only the stop can end the stream in time.
 #[tokio::test]
-async fn the_emergency_stop_ends_exchanges_in_flight() {
+async fn the_emergency_stop_ends_a_stream_in_flight() {
     let (seen, taps) = recording();
     let harness = start_with("local", None, GatewayConfig::default(), Some(taps)).await;
-    let token = harness.token.clone();
-    let address = harness.address;
-    let streaming = tokio::spawn(async move {
-        let headers = [
-            ("x-api-key", token.as_str()),
-            ("content-type", "application/json"),
-            ("anthropic-version", "2023-06-01"),
-        ];
-        send(
-            address,
-            "/anthropic/v1/messages",
-            &headers,
-            &anthropic_body("claude-mock-slow_stream", true),
-        )
-        .await
-    });
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let headers = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let mut stream = write_request(
+        harness.address,
+        "/anthropic/v1/messages",
+        &headers,
+        &anthropic_body("claude-mock-held_stream", true),
+    )
+    .await;
+    let raw = read_until(&mut stream, "event: message_start").await;
     harness.stop.set(true);
-    let reply = streaming.await.unwrap();
+    let reply = read_reply(stream, raw).await;
     assert_eq!(reply.status, 200);
     assert!(
-        reply.body.contains("event: message_start"),
+        reply.body.starts_with("event: message_start\n"),
         "{}",
         reply.body
     );
@@ -1284,12 +1337,26 @@ async fn the_emergency_stop_ends_exchanges_in_flight() {
         "{}",
         reply.body
     );
-    assert!(!reply.body.contains("message_stop"));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(take(&seen).outcomes, vec![Outcome::Stopped]);
-    // Waiting for the head: the stop answers at once, in Anthropic's shape.
-    harness.stop.set(false);
+    assert_eq!(
+        reply.body.matches("event: ").count(),
+        2,
+        "the first event and the error, nothing the provider held: {}",
+        reply.body
+    );
+    assert_eq!(finished(&seen).await, vec![Outcome::Stopped]);
+}
+
+/// T05 §4.9: a request the provider has but has not answered gets 503
+/// `stopped` in the provider's shape before the provider answers, metered
+/// as stopped. The stop comes once the request has reached the provider,
+/// which holds its head for a minute.
+#[tokio::test]
+async fn the_emergency_stop_answers_a_request_waiting_for_its_head() {
+    let (seen, taps) = recording();
+    let harness = start_with("local", None, GatewayConfig::default(), Some(taps)).await;
     let token = harness.token.clone();
+    let address = harness.address;
+    let arrived = harness.mock.arrived();
     let waiting = tokio::spawn(async move {
         let headers = [
             ("x-api-key", token.as_str()),
@@ -1300,21 +1367,31 @@ async fn the_emergency_stop_ends_exchanges_in_flight() {
             address,
             "/anthropic/v1/messages",
             &headers,
-            &anthropic_body("claude-mock-fault_stall", false),
+            &anthropic_body("claude-mock-held_head", false),
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let since = std::time::Instant::now();
+    while harness.mock.arrived() == arrived {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the request never reached the provider"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     harness.stop.set(true);
     let reply = waiting.await.unwrap();
-    assert_eq!(reply.status, 503);
+    assert_eq!(reply.status, 503, "{}", reply.body);
     let body: Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(body["type"], "error");
     assert_eq!(body["error"]["type"], "api_error");
     assert_eq!(body["andromeda"]["error"], "stopped");
     assert!(reply.head.contains("x-should-retry: false"));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(take(&seen).outcomes, vec![Outcome::Stopped]);
+    assert_eq!(finished(&seen).await, vec![Outcome::Stopped]);
+    assert!(
+        harness.mock.requests().is_empty(),
+        "the provider never answered"
+    );
 }
 
 /// T05 §4.9: a provider whose Anthropic stream breaks midway: the client

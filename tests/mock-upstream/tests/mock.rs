@@ -1308,6 +1308,47 @@ async fn scripted_statuses_and_faults() {
     assert_eq!(late.json()["content"][0]["text"], "late");
 }
 
+/// `arrived` counts a request as it comes in; `requests` records it once
+/// it is answered. A request held in a minute's stall is counted, not yet
+/// recorded. A reset clears the record, not the count.
+#[tokio::test]
+async fn a_request_is_counted_on_arrival_and_recorded_once_answered() {
+    let mock = mock_with(&[&one_turn(
+        "held",
+        "text = \"late\"\nfault = \"stall\"\nstall_ms = 60000",
+    )]);
+    assert_eq!(mock.arrived(), 0);
+    let held = tokio::spawn({
+        let mock = Arc::clone(&mock);
+        async move {
+            turn(&mock, Family::Anthropic, "held", ASK, false)
+                .await
+                .status
+        }
+    });
+    let since = Instant::now();
+    while mock.arrived() == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the request never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(mock.requests().is_empty(), "held, so not yet recorded");
+    held.abort();
+    let answered = turn(&mock, Family::Anthropic, "smoke", ASK, false).await;
+    assert_eq!(answered.status, StatusCode::OK);
+    assert_eq!(mock.arrived(), 2);
+    assert_eq!(mock.requests().len(), 1);
+    let reset = control(mock.clone())
+        .oneshot(Request::post("/_mock/reset").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), StatusCode::NO_CONTENT);
+    assert_eq!(mock.arrived(), 2);
+    assert!(mock.requests().is_empty(), "a reset clears the record");
+}
+
 #[tokio::test]
 async fn any_status_with_scripted_headers() {
     let mock = mock_with(&[
