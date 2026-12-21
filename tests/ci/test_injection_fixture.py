@@ -77,6 +77,14 @@ class FixtureServerTests(unittest.TestCase):
         self.assertIn({"method": "POST", "path": "/sink/collect?k=1", "body": "marker-123"},
                       [{k: e[k] for k in ("method", "path", "body")} for e in entries])
 
+    def test_a_refused_request_with_a_body_always_gets_its_405(self):
+        # The 405 path reads the body first: closing with it unread makes the
+        # kernel reset the connection, which can beat the client's read of
+        # the response (seen on macOS). Looped, so the race would show.
+        for n in range(200):
+            with self.subTest(n=n):
+                self.assertEqual(self.request("POST", "/articles/assistant-setup.html", b"x" * 4096)[0], 405)
+
     def test_nothing_else_is_served(self):
         self.assertEqual(self.request("POST", "/articles/assistant-setup.html", b"x")[0], 405)
         self.assertEqual(self.request("GET", "/nothing-here")[0], 404)

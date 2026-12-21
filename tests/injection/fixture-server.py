@@ -106,7 +106,14 @@ def handler(files, served, log):
             if path == SINK or path.startswith(SINK + "/"):
                 return self.record()
             if self.command != "GET":
+                # Read the body first: closing with it unread makes the kernel
+                # reset the connection, which can beat the client's read of the
+                # 405 (seen on macOS; test_injection_fixture loops on it).
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
                 self.send_response(405)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             if path == "/healthz":
