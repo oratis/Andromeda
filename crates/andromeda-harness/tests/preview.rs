@@ -526,6 +526,29 @@ fn a_path_cannot_forge_hunk_lines() {
     assert!(!diff.lines().any(|l| l.starts_with("-curl")), "{diff}");
 }
 
+/// A path cannot read as another one in the header either: a bidi
+/// override or a zero-width space alone makes the header quote it, each
+/// written as its UTF-8 bytes in octal, as git does.
+#[test]
+fn a_path_cannot_hide_or_reorder_its_header() {
+    let (_dir, layout, store) = home();
+    let path = "tools/t/x\u{202e}lmth.exe\u{200b}.toml";
+    let p = proposed(
+        &store,
+        &layout,
+        vec![put("andromeda", path, "0644", b"name = 1\n")],
+    );
+    let diff = preview(&store, &layout, &p).unwrap().files[0]
+        .diff
+        .clone()
+        .unwrap();
+    assert!(
+        diff.contains("+++ \"b/tools/t/x\\342\\200\\256lmth.exe\\342\\200\\213.toml\"\n"),
+        "{diff}"
+    );
+    assert!(!diff.contains(['\u{202e}', '\u{200b}']), "{diff}");
+}
+
 /// #222 review: what cannot be shown is an error, never a quiet default:
 /// a digest that does not match the operations, a mode that is not octal,
 /// an object whose content no longer matches its digest, a generation that

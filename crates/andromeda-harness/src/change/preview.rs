@@ -200,14 +200,15 @@ fn is_text(bytes: &[u8]) -> bool {
 }
 
 /// A path as a diff header shows it: quoted as git does when it holds a
-/// control character, a quote or a backslash, so that a path cannot
-/// write lines of its own (a forged hunk) into what an approver reads
-/// (#222 review).
+/// control character, a character that hides or reorders text
+/// ([`andromeda_core::text::is_invisible`]), a quote or a backslash, so
+/// that a path cannot write lines of its own (a forged hunk) into what an
+/// approver reads (#222 review), nor read as another path (a bidi or
+/// zero-width spoof). The control and invisible characters are written as
+/// their UTF-8 bytes in octal, as git's `core.quotePath` does.
 fn header_path(path: &str) -> String {
-    if !path
-        .chars()
-        .any(|c| c.is_control() || c == '"' || c == '\\')
-    {
+    let hidden = |c: char| c.is_control() || andromeda_core::text::is_invisible(c);
+    if !path.chars().any(|c| hidden(c) || c == '"' || c == '\\') {
         return path.to_owned();
     }
     let mut out = String::from('"');
@@ -218,7 +219,7 @@ fn header_path(path: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            c if c.is_control() => {
+            c if hidden(c) => {
                 let mut bytes = [0; 4];
                 for b in c.encode_utf8(&mut bytes).bytes() {
                     let _ = write!(out, "\\{b:03o}");

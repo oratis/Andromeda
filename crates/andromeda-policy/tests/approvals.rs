@@ -10,6 +10,13 @@ use andromeda_policy::{
 use common::*;
 use serde_json::{Value, json};
 
+/// The shared fixture with `example.org` on LISA's list
+/// ([`LISA_REACHES_EXAMPLE`]): the network requests here stand for calls
+/// that ask (release item 56).
+fn fixture() -> Fixture {
+    common::fixture().lisa_reaches_example()
+}
+
 /// Canonical bytes and digest, cross-checked with Python's `json.dumps(sort_keys=True,
 /// separators=(",", ":"), ensure_ascii=False)` encoded as UTF-8 and `hashlib.sha256`.
 /// (`ensure_ascii` must be off: `serde_json` writes non-ASCII text as raw UTF-8.)

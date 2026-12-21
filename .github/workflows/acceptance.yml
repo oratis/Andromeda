@@ -13,6 +13,8 @@ name: Acceptance
 # under a prefix none of release.yml's downloads match. Called from a
 # workflow that can sign, every action is pinned to a commit, as there.
 # arm64 runs nightly, on dispatch and for a release only until M5 (cost).
+# The gates job builds the mock upstream for G-D3, the one gate that runs
+# it (as api.acme.test), on that gate's runners only, as injection does.
 on:
   pull_request:
     paths:
@@ -221,6 +223,17 @@ jobs:
         with:
           name: ${{ inputs.artifact_prefix }}image-cli-${{ matrix.arch }}
           path: out
+      # G-D3 runs the mock upstream (tests/lib/container.sh); no other gate
+      # in this job does, so only its runners build it.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        if: matrix.gate == 'G-D3'
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.gate == 'G-D3'
+      - name: Build the mock upstream
+        if: matrix.gate == 'G-D3'
+        run: cargo build --release --locked -p andromeda-mock-upstream
       - name: Load the image
         run: zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load
       - name: Run the gate

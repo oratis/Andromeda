@@ -102,13 +102,14 @@ pub(crate) enum Code {
     BudgetExhausted,
     LimitExceeded,
     SandboxUnavailable,
+    ToolHomeUnavailable,
     ApplyUnavailable,
     StorageUnavailable,
     InternalError,
 }
 
 impl Code {
-    pub(crate) const ALL: [Self; 27] = [
+    pub(crate) const ALL: [Self; 28] = [
         Self::BadRequest,
         Self::ExecNotAuthorized,
         Self::HostManaged,
@@ -133,6 +134,7 @@ impl Code {
         Self::BudgetExhausted,
         Self::LimitExceeded,
         Self::SandboxUnavailable,
+        Self::ToolHomeUnavailable,
         Self::ApplyUnavailable,
         Self::StorageUnavailable,
         Self::InternalError,
@@ -165,6 +167,7 @@ impl Code {
             Self::BudgetExhausted => "budget_exhausted",
             Self::LimitExceeded => "limit_exceeded",
             Self::SandboxUnavailable => "sandbox_unavailable",
+            Self::ToolHomeUnavailable => "tool_home_unavailable",
             Self::ApplyUnavailable => "apply_unavailable",
             Self::StorageUnavailable => "storage_unavailable",
             Self::InternalError => "internal_error",
@@ -650,6 +653,50 @@ pub(crate) enum RescueMsg {
     AuditBroken {
         error: String,
     },
+    /// `audit-verify --sessions`: how many session logs and records were
+    /// verified, and how many logs are broken.
+    SessionsChecked {
+        sessions: u64,
+        records: u64,
+        broken: usize,
+    },
+    /// One broken session log, by its stable code (T03 §4.3.5).
+    SessionBroken {
+        session: String,
+        code: andromeda_runtime::sessions::BrokenLogCode,
+    },
+    /// Logs ending with an incomplete record: a write in progress or a
+    /// torn tail startup recovery cuts (informational).
+    SessionsTorn {
+        sessions: Vec<String>,
+    },
+    /// Call-index files missing (informational: an open session's are
+    /// rewritten at its next start or on a lookup fallback, a closed
+    /// session's never).
+    SidecarsMissing {
+        count: u64,
+    },
+    /// A call-index file that does not match its log (informational: the
+    /// log is intact; an open session's file is rewritten at its next start
+    /// or on a lookup fallback, a closed session's never, and a file for no
+    /// block is never removed).
+    IndexMismatch {
+        session: String,
+        block: u64,
+        expected: u64,
+        found: Option<u64>,
+    },
+    SessionsKeyUnreadable {
+        error: String,
+    },
+    SessionsUnreadable {
+        error: String,
+    },
+    /// The error `--sessions` ends with when a log is broken.
+    SessionsNotIntact {
+        broken: usize,
+        sessions: u64,
+    },
     NothingToClear {
         target: RescueTarget,
     },
@@ -764,7 +811,11 @@ pub(crate) enum RescueMsg {
     RoutesOnlineNeedsApproval {
         change: String,
         reasons: String,
-        withdrawn: bool,
+        /// The approval to approve, when andromedad named it.
+        approval: Option<String>,
+        /// An equivalent change was already waiting; this run's copy was
+        /// withdrawn.
+        again: bool,
     },
     RoutesOnlineMoved {
         view: Option<u64>,
@@ -1161,6 +1212,16 @@ pub(crate) enum SessionMsg {
     MessageTooLong,
     /// The answer has no `session` object.
     NoSession,
+    /// `list`'s column titles, tab-separated.
+    ListHeader,
+    /// `list`: no session is open.
+    NoneOpen,
+    /// `list`'s answer has no `sessions` array.
+    NoSessionList,
+    /// `list`'s taint cell: tainted, clean, or not said (`None`).
+    TaintCell {
+        tainted: Option<bool>,
+    },
 }
 
 /// Where a generation came from (T08 §4.4 `meta.json`).
@@ -1190,6 +1251,20 @@ pub(crate) enum ViewMsg {
         since: String,
         attribution: String,
         pricing: bool,
+    },
+    /// `--by session` or `--session`: andromedad keeps no per-session
+    /// history in this version (400 `per_session_usage_not_recorded`).
+    UsagePerSessionUnrecorded,
+    /// A cost cell with no price for any of its requests (T05 §4.11.4,
+    /// release item 48): never `$0.00`.
+    CostUnknown {
+        unpriced: u64,
+    },
+    /// A cost that leaves requests out: a lower bound, with how many
+    /// (`None`: the ledger does not record it).
+    CostAtLeast {
+        cost: String,
+        unpriced: Option<u64>,
     },
     /// The budgets' header, tab-separated.
     BudgetsHeader,
@@ -1341,6 +1416,10 @@ pub(crate) enum ApprovalsMsg {
     },
     Denied {
         seq: Option<u64>,
+    },
+    /// `cancel`: the item withdrawn without a decision (T10 §4.6.3).
+    Withdrawn {
+        id: String,
     },
     Replaced,
     AgentSurface {
@@ -2071,7 +2150,11 @@ pub(crate) enum KeysMsg {
     SetupNeedsApproval {
         change: String,
         reasons: String,
-        withdrawn: bool,
+        /// The approval to approve, when andromedad named it.
+        approval: Option<String>,
+        /// An equivalent change was already waiting; this run's copy was
+        /// withdrawn.
+        again: bool,
         /// A key was stored by this command.
         stored: bool,
         /// The provider the change enables too, when it does.
@@ -2329,7 +2412,7 @@ pub(crate) struct BasisSignal {
 
 /// The lines and check messages of `andromeda doctor`. Daemon text is
 /// sanitized by the caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DoctorMsg {
     /// The posture block (T07 §4.10), six lines: the posture itself. In
     /// every line, `None` is a value the body did not carry, or carried in
@@ -2496,6 +2579,13 @@ pub(crate) enum DoctorMsg {
     SafeMode {
         service: Option<String>,
     },
+    /// Safe mode's rollback waits for a person (`safe_mode.needs_person`).
+    SafeModeNeedsPerson {
+        service: Option<String>,
+        from: Option<u64>,
+        to: Option<u64>,
+        why: Option<String>,
+    },
     ProvidersOk {
         providers: Vec<String>,
     },
@@ -2511,6 +2601,129 @@ pub(crate) enum DoctorMsg {
         good: Option<u64>,
         tainted: bool,
     },
+    /// `mcp_servers`: no third-party MCP server is configured for LISA.
+    McpServersNone,
+    /// Third-party MCP servers (`name` or `name (plugin p)`) and the
+    /// configurations whose servers are not named, by path: not sandboxed
+    /// by the executor in v0.2.0 (T11-15, `mcp wrap`, is v0.2.x).
+    McpServersUnsandboxed {
+        servers: Vec<String>,
+        unnamed: Vec<String>,
+        /// Plugins the answer does not say about.
+        unreported: Vec<String>,
+    },
+    /// Plugins andromedad does not say about, and nothing else to warn of.
+    McpServersUnreported {
+        plugins: Vec<String>,
+    },
+    /// `factory_update` (release item 30): the latest image update kept
+    /// the overlay's content in `count` files it also changed.
+    FactoryPinned {
+        generation: Option<u64>,
+        count: u64,
+        paths: Vec<String>,
+        unlisted: u64,
+        /// The current generation, when it is a later one than the update's.
+        since: Option<u64>,
+        /// `false` when the update had no earlier factory list (#410).
+        exact: bool,
+    },
+    /// The same counted, for a principal not shown the paths (a viewer).
+    FactoryCounted {
+        generation: Option<u64>,
+        count: u64,
+        since: Option<u64>,
+        exact: bool,
+    },
+    /// The image update dropped the overlay: it did not pass the check on
+    /// the new factory layer, so every overlay file is the factory's.
+    FactoryOverlayDropped {
+        generation: Option<u64>,
+        previous: Option<u64>,
+        /// The operator's only.
+        reason: Option<String>,
+    },
+    /// The latest factory layer activated kept no overlay over a file it
+    /// changed.
+    FactoryKept {
+        generation: Option<u64>,
+    },
+    FactoryNoUpdate,
+    /// No image update and no first start in what the log still holds.
+    FactoryPruned,
+    /// Not among the latest `looked` generation activations.
+    FactoryNotRecent {
+        looked: u64,
+    },
+    /// The image update's record does not say what it kept (an
+    /// andromedad before release item 30).
+    FactoryNotRecorded,
+    /// `current_verified: false`, from any source (a change or rollback
+    /// generation whose verification failed, a failed factory update, or
+    /// drift adopted on top of one): a person must act.
+    GenerationUnverified {
+        current: u64,
+    },
+    /// `current_verified` not reported, or neither a boolean nor null.
+    GenerationUnreported {
+        current: u64,
+    },
+    /// `health.drift.escalated` with `unreverted > 0`: protected content
+    /// that could not be put back (a fail); `from`, where the audit lookup
+    /// and the command start; `recorded`, the most recent failures the audit
+    /// holds from there (paths, or a scan's code), newest first; `more`, when
+    /// that answer was cut short.
+    DriftUnreverted {
+        since: Option<String>,
+        from: Option<String>,
+        count: u64,
+        recorded: Vec<String>,
+        more: bool,
+    },
+    /// `health.drift.escalated` with nothing unreverted, or not said (T08
+    /// §4.9); a count is `None` when andromedad does not report it.
+    DriftEscalated {
+        since: Option<String>,
+        unreverted: Option<u64>,
+        truncated: Option<u64>,
+    },
+    /// `checked_at: null`: no drift scan has completed since the start.
+    DriftNotVerified,
+    /// `checked_at` not reported, or not a time this CLI reads.
+    DriftUnreadable,
+    /// `interval_seconds` not reported: the last scan's age cannot be judged.
+    DriftPeriodUnknown {
+        at: String,
+    },
+    /// The last scan is older than two scan periods.
+    DriftStale {
+        since: String,
+        interval_seconds: u64,
+    },
+    DriftChecked {
+        at: String,
+    },
+    /// `health.executor.tool_home` null with the executor open.
+    ToolHomeReady,
+    /// The tool account's home is `missing`, `not_a_directory` or
+    /// `unreadable` (release item 57): every executor run is refused.
+    ToolHomeUnusable {
+        reason: String,
+    },
+    /// The tool account's home is owned by another account.
+    ToolHomeWrongOwner,
+    /// The tool account's home is group- or other-writable (#495 review).
+    ToolHomeInsecureMode,
+    /// A `tool_home` this CLI does not know, shown as given.
+    ToolHomeUnknown {
+        code: String,
+    },
+    /// `executor.open: false`: no executor run can start, and the home was
+    /// not checked.
+    ToolHomeExecutorClosed,
+    /// No `executor.tool_home` (or a strange `open`): an andromedad older
+    /// than release item 57.
+    ToolHomeNotReported,
     Approvals {
         pending: u64,
         oldest_seconds: Option<u64>,
@@ -2599,6 +2812,155 @@ pub(crate) enum DoctorMsg {
         principal: String,
     },
     ProbeNotCollected,
+    /// `--footprint` (F06 §3.10): sampling for this long (a note).
+    FootprintSampling {
+        seconds: u64,
+    },
+    /// The footprint section's first line.
+    FootprintHeader {
+        profile: String,
+        form: String,
+        cpus: f64,
+        /// The budgets' `[limits]` memory.
+        memory: String,
+        /// The machine's own memory limit, when andromedad tells it.
+        machine: Option<String>,
+        /// `None`: could not be told.
+        idle: Option<bool>,
+        window_seconds: u64,
+        calibrated: bool,
+    },
+    /// The footprint table's column names, tab-separated.
+    FootprintColumns,
+    /// An item's name in the table.
+    FootprintItemName {
+        item: FootprintItem,
+    },
+    /// Why a result is what it is, after its mark.
+    FootprintNoteText {
+        note: FootprintNote,
+    },
+    /// The check of an item over its budget (`footprint.<name>`).
+    FootprintOver {
+        item: FootprintItem,
+        measured: String,
+        budget: String,
+    },
+    /// The budgets could not be read: nothing was measured.
+    FootprintBudgets {
+        error: String,
+    },
+    /// An item not judged, and why (a skip `--strict` counts).
+    FootprintSkipped {
+        item: FootprintItem,
+        note: Option<FootprintNote>,
+    },
+}
+
+// `cpus` is a budget read from a file: never NaN.
+impl Eq for DoctorMsg {}
+
+/// What `doctor --footprint` judges (F06 §3.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FootprintItem {
+    /// A group's PSS: `kernel`, `harness`, `base`, `tool`.
+    Pss(String),
+    WorkingSet,
+    IdleCpu,
+    AuthorizeP99,
+    Startup,
+}
+
+impl FootprintItem {
+    /// The name in `--json` and in `footprint.<name>` checks.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Pss(group) => format!("{group}_pss"),
+            Self::WorkingSet => "working_set".to_owned(),
+            Self::IdleCpu => "idle_cpu".to_owned(),
+            Self::AuthorizeP99 => "authorize_p99".to_owned(),
+            Self::Startup => "startup".to_owned(),
+        }
+    }
+
+    pub(crate) fn unit(&self) -> &'static str {
+        match self {
+            Self::Pss(_) | Self::WorkingSet => "bytes",
+            Self::IdleCpu => "percent",
+            Self::AuthorizeP99 => "ms",
+            Self::Startup => "seconds",
+        }
+    }
+}
+
+/// Why a footprint item is skipped, or what to know about its result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FootprintNote {
+    /// PSS of other accounts needs root.
+    NeedsRoot,
+    /// The VM form's PSS is not measured yet.
+    VmNotMeasured,
+    /// A tool process or a recent model request.
+    NotIdle,
+    /// Up for less than the settle time.
+    Settling,
+    /// andromedad does not report it.
+    NotReported,
+    /// `budgets.toml` has no budget for it.
+    NoBudget,
+    /// Too few authorizations for a p99.
+    FewSamples { count: u64 },
+    /// How many authorizations the p99 is of.
+    Samples { count: u64 },
+    /// Memory limit minus working set.
+    Headroom { bytes: u64 },
+    /// Startup does not count the container runtime.
+    ExcludesRuntime,
+    /// Whether the machine is idle could not be told.
+    IdleUnknown,
+    /// lisa restarted: its first ready time is gone.
+    Restarted,
+    /// The cgroup sample failed.
+    Unreadable { error: String },
+}
+
+impl FootprintNote {
+    /// The note's code in `--json`.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::NeedsRoot => "needs_root",
+            Self::VmNotMeasured => "vm_not_measured",
+            Self::NotIdle => "not_idle",
+            Self::Settling => "settling",
+            Self::NotReported => "not_reported",
+            Self::NoBudget => "no_budget",
+            Self::FewSamples { .. } => "few_samples",
+            Self::Samples { .. } => "samples",
+            Self::Headroom { .. } => "headroom",
+            Self::ExcludesRuntime => "excludes_runtime",
+            Self::IdleUnknown => "idle_unknown",
+            Self::Restarted => "restarted",
+            Self::Unreadable { .. } => "unreadable",
+        }
+    }
+}
+
+/// A broken session log's stable code as `--json` writes it (T03 §4.3.5).
+/// Exhaustive, so a new code does not compile until it is named here and
+/// explained in both languages (#457 review).
+pub(crate) fn broken_log_code(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "chain_break",
+        C::SeqGap => "seq_gap",
+        C::InvalidRecord => "invalid_record",
+        C::UnreadableLine => "unreadable_line",
+        C::FoldError => "fold_error",
+        C::MissingLog => "missing_log",
+        C::SetAside => "set_aside",
+        C::Unreadable => "unreadable",
+        C::SignatureInvalid => "signature_invalid",
+    }
 }
 
 /// `41.2 GiB`, `512.0 MiB`: one decimal, binary units.
@@ -2700,6 +3062,10 @@ mod tests {
                 SessionMsg::ClosedNow { .. } => "Session::ClosedNow",
                 SessionMsg::MessageTooLong => "Session::MessageTooLong",
                 SessionMsg::NoSession => "Session::NoSession",
+                SessionMsg::ListHeader => "Session::ListHeader",
+                SessionMsg::NoneOpen => "Session::NoneOpen",
+                SessionMsg::NoSessionList => "Session::NoSessionList",
+                SessionMsg::TaintCell { .. } => "Session::TaintCell",
             },
             Msg::Change(message) => match message {
                 ChangeMsg::ListColumns => "Change::ListColumns",
@@ -2795,6 +3161,9 @@ mod tests {
             },
             Msg::View(view) => match view {
                 ViewMsg::UsageHeader { .. } => "View::UsageHeader",
+                ViewMsg::UsagePerSessionUnrecorded => "View::UsagePerSessionUnrecorded",
+                ViewMsg::CostUnknown { .. } => "View::CostUnknown",
+                ViewMsg::CostAtLeast { .. } => "View::CostAtLeast",
                 ViewMsg::BudgetsHeader => "View::BudgetsHeader",
                 ViewMsg::BudgetToday => "View::BudgetToday",
                 ViewMsg::BudgetMonth => "View::BudgetMonth",
@@ -2846,6 +3215,7 @@ mod tests {
                 ApprovalsMsg::ChangeNotAwaiting { .. } => "Approvals::ChangeNotAwaiting",
                 ApprovalsMsg::Approved { .. } => "Approvals::Approved",
                 ApprovalsMsg::Denied { .. } => "Approvals::Denied",
+                ApprovalsMsg::Withdrawn { .. } => "Approvals::Withdrawn",
                 ApprovalsMsg::Replaced => "Approvals::Replaced",
                 ApprovalsMsg::AgentSurface { .. } => "Approvals::AgentSurface",
                 ApprovalsMsg::AgentSurfaceNoNewPrivs { .. } => "Approvals::AgentSurfaceNoNewPrivs",
@@ -3266,6 +3636,7 @@ mod tests {
         "Approvals::Tool",
         "Approvals::Untrusted",
         "Approvals::WatchHeader",
+        "Approvals::Withdrawn",
         "Approvals::Yes",
         "Audit::ExportExists",
         "Audit::ExportIncomplete",
@@ -3601,9 +3972,13 @@ mod tests {
         "Session::Envelope",
         "Session::Head",
         "Session::Lineage",
+        "Session::ListHeader",
         "Session::MessageTooLong",
         "Session::NoSession",
+        "Session::NoSessionList",
+        "Session::NoneOpen",
         "Session::Taint",
+        "Session::TaintCell",
         "Session::Times",
         "Session::Usage",
         "SocketMissing",
@@ -3626,6 +4001,8 @@ mod tests {
         "View::BudgetToday",
         "View::BudgetUnattributedToday",
         "View::BudgetsHeader",
+        "View::CostAtLeast",
+        "View::CostUnknown",
         "View::Exhausted",
         "View::Generation",
         "View::HarnessHeader",
@@ -3636,6 +4013,7 @@ mod tests {
         "View::RowsTitle",
         "View::Total",
         "View::UsageHeader",
+        "View::UsagePerSessionUnrecorded",
         "WhoamiLine",
     ];
 
@@ -3970,6 +4348,16 @@ mod tests {
                 },
                 SessionMsg::MessageTooLong,
                 SessionMsg::NoSession,
+                SessionMsg::ListHeader,
+                SessionMsg::NoneOpen,
+                SessionMsg::NoSessionList,
+                SessionMsg::TaintCell {
+                    tainted: Some(true),
+                },
+                SessionMsg::TaintCell {
+                    tainted: Some(false),
+                },
+                SessionMsg::TaintCell { tainted: None },
             ]
             .into_iter()
             .map(Msg::Session),
@@ -4151,6 +4539,9 @@ mod tests {
                 },
                 ApprovalsMsg::Denied { seq: Some(48232) },
                 ApprovalsMsg::Denied { seq: None },
+                ApprovalsMsg::Withdrawn {
+                    id: "a1b2c3d4".into(),
+                },
                 ApprovalsMsg::Replaced,
                 ApprovalsMsg::AgentSurface {
                     evidence: "controlling tty /dev/pts/3 owned by agent".into(),
@@ -4325,6 +4716,16 @@ mod tests {
             })
         }));
         let mut views = vec![
+            ViewMsg::UsagePerSessionUnrecorded,
+            ViewMsg::CostUnknown { unpriced: 14 },
+            ViewMsg::CostAtLeast {
+                cost: "$3.12".into(),
+                unpriced: Some(14),
+            },
+            ViewMsg::CostAtLeast {
+                cost: "$3.12".into(),
+                unpriced: None,
+            },
             ViewMsg::UsageHeader {
                 since: "2026-12-03 00:00 UTC".into(),
                 attribution: "unattributed".into(),
@@ -5588,21 +5989,24 @@ mod tests {
             KeysMsg::SetupNeedsApproval {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
-                withdrawn: true,
+                approval: Some("7d1e".into()),
+                again: false,
                 stored: true,
                 enabling: None,
             },
             KeysMsg::SetupNeedsApproval {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
-                withdrawn: false,
+                approval: None,
+                again: true,
                 stored: true,
                 enabling: None,
             },
             KeysMsg::SetupNeedsApproval {
                 change: "0b6f2c1e".into(),
                 reasons: "ring1_loosen".into(),
-                withdrawn: true,
+                approval: Some("7d1e".into()),
+                again: false,
                 stored: false,
                 enabling: Some("local".into()),
             },
@@ -5811,6 +6215,7 @@ mod tests {
     }
 
     /// The doctor variant's name, for the coverage test.
+    #[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
             DoctorMsg::ProbeUnreachable { .. } => "ProbeUnreachable",
@@ -5867,11 +6272,39 @@ mod tests {
             DoctorMsg::ServicesNotReady { .. } => "ServicesNotReady",
             DoctorMsg::ServicesFailed { .. } => "ServicesFailed",
             DoctorMsg::SafeMode { .. } => "SafeMode",
+            DoctorMsg::SafeModeNeedsPerson { .. } => "SafeModeNeedsPerson",
             DoctorMsg::ProvidersOk { .. } => "ProvidersOk",
             DoctorMsg::ProvidersFailed { .. } => "ProvidersFailed",
             DoctorMsg::ProvidersNotProbed { .. } => "ProvidersNotProbed",
             DoctorMsg::ProvidersNoKey => "ProvidersNoKey",
             DoctorMsg::Generation { .. } => "Generation",
+            DoctorMsg::McpServersNone => "McpServersNone",
+            DoctorMsg::McpServersUnsandboxed { .. } => "McpServersUnsandboxed",
+            DoctorMsg::McpServersUnreported { .. } => "McpServersUnreported",
+            DoctorMsg::FactoryPinned { .. } => "FactoryPinned",
+            DoctorMsg::FactoryCounted { .. } => "FactoryCounted",
+            DoctorMsg::FactoryOverlayDropped { .. } => "FactoryOverlayDropped",
+            DoctorMsg::FactoryKept { .. } => "FactoryKept",
+            DoctorMsg::FactoryNoUpdate => "FactoryNoUpdate",
+            DoctorMsg::FactoryPruned => "FactoryPruned",
+            DoctorMsg::FactoryNotRecent { .. } => "FactoryNotRecent",
+            DoctorMsg::FactoryNotRecorded => "FactoryNotRecorded",
+            DoctorMsg::GenerationUnverified { .. } => "GenerationUnverified",
+            DoctorMsg::GenerationUnreported { .. } => "GenerationUnreported",
+            DoctorMsg::DriftUnreverted { .. } => "DriftUnreverted",
+            DoctorMsg::ToolHomeReady => "ToolHomeReady",
+            DoctorMsg::ToolHomeUnusable { .. } => "ToolHomeUnusable",
+            DoctorMsg::ToolHomeWrongOwner => "ToolHomeWrongOwner",
+            DoctorMsg::ToolHomeInsecureMode => "ToolHomeInsecureMode",
+            DoctorMsg::ToolHomeUnknown { .. } => "ToolHomeUnknown",
+            DoctorMsg::ToolHomeExecutorClosed => "ToolHomeExecutorClosed",
+            DoctorMsg::ToolHomeNotReported => "ToolHomeNotReported",
+            DoctorMsg::DriftEscalated { .. } => "DriftEscalated",
+            DoctorMsg::DriftNotVerified => "DriftNotVerified",
+            DoctorMsg::DriftUnreadable => "DriftUnreadable",
+            DoctorMsg::DriftPeriodUnknown { .. } => "DriftPeriodUnknown",
+            DoctorMsg::DriftStale { .. } => "DriftStale",
+            DoctorMsg::DriftChecked { .. } => "DriftChecked",
             DoctorMsg::Approvals { .. } => "Approvals",
             DoctorMsg::NotStopped => "NotStopped",
             DoctorMsg::Stopped { .. } => "Stopped",
@@ -5902,6 +6335,14 @@ mod tests {
             DoctorMsg::OfflineVolume { .. } => "OfflineVolume",
             DoctorMsg::OfflineStartupFailure { .. } => "OfflineStartupFailure",
             DoctorMsg::OfflineCheck { .. } => "OfflineCheck",
+            DoctorMsg::FootprintSampling { .. } => "FootprintSampling",
+            DoctorMsg::FootprintHeader { .. } => "FootprintHeader",
+            DoctorMsg::FootprintColumns => "FootprintColumns",
+            DoctorMsg::FootprintItemName { .. } => "FootprintItemName",
+            DoctorMsg::FootprintNoteText { .. } => "FootprintNoteText",
+            DoctorMsg::FootprintOver { .. } => "FootprintOver",
+            DoctorMsg::FootprintBudgets { .. } => "FootprintBudgets",
+            DoctorMsg::FootprintSkipped { .. } => "FootprintSkipped",
         }
     }
 
@@ -5933,8 +6374,33 @@ mod tests {
         "DaemonUnreachable",
         "DegradedMissing",
         "Disk",
+        "DriftChecked",
+        "DriftEscalated",
+        "DriftNotVerified",
+        "DriftPeriodUnknown",
+        "DriftStale",
+        "DriftUnreadable",
+        "DriftUnreverted",
         "Egress",
+        "FactoryCounted",
+        "FactoryKept",
+        "FactoryNoUpdate",
+        "FactoryNotRecent",
+        "FactoryNotRecorded",
+        "FactoryOverlayDropped",
+        "FactoryPinned",
+        "FactoryPruned",
+        "FootprintBudgets",
+        "FootprintColumns",
+        "FootprintHeader",
+        "FootprintItemName",
+        "FootprintNoteText",
+        "FootprintOver",
+        "FootprintSampling",
+        "FootprintSkipped",
         "Generation",
+        "GenerationUnreported",
+        "GenerationUnverified",
         "HarnessSandboxed",
         "HarnessUnknown",
         "HarnessUnsandboxed",
@@ -5946,6 +6412,9 @@ mod tests {
         "LisaWebClosed",
         "LisaWebNotReported",
         "LisaWebReachable",
+        "McpServersNone",
+        "McpServersUnreported",
+        "McpServersUnsandboxed",
         "NoNewPrivsClear",
         "NoNewPrivsSet",
         "NoNewPrivsUnknown",
@@ -5985,6 +6454,7 @@ mod tests {
         "RequestFailed",
         "Resources",
         "SafeMode",
+        "SafeModeNeedsPerson",
         "Sandbox",
         "SandboxReady",
         "SandboxUnavailable",
@@ -5997,6 +6467,13 @@ mod tests {
         "Summary",
         "TerminalGroupWritable",
         "TerminalPrivate",
+        "ToolHomeExecutorClosed",
+        "ToolHomeInsecureMode",
+        "ToolHomeNotReported",
+        "ToolHomeReady",
+        "ToolHomeUnknown",
+        "ToolHomeUnusable",
+        "ToolHomeWrongOwner",
         "Unreachable",
     ];
 
@@ -6004,6 +6481,18 @@ mod tests {
     fn doctor_samples() -> Vec<DoctorMsg> {
         let names = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         vec![
+            DoctorMsg::SafeModeNeedsPerson {
+                service: Some("lisa".into()),
+                from: Some(17),
+                to: Some(15),
+                why: Some("generation 17 was proposed by the operator".into()),
+            },
+            DoctorMsg::SafeModeNeedsPerson {
+                service: None,
+                from: None,
+                to: None,
+                why: None,
+            },
             DoctorMsg::ProbeUnreachable {
                 detail: "cannot connect to /srv/andromeda/andromedad.sock".to_owned(),
             },
@@ -6302,6 +6791,68 @@ mod tests {
                 good: None,
                 tainted: false,
             },
+            DoctorMsg::GenerationUnverified { current: 18 },
+            DoctorMsg::GenerationUnreported { current: 18 },
+            DoctorMsg::DriftUnreverted {
+                since: Some("2026-12-13T10:00:00Z".into()),
+                from: Some("2026-12-13T09:59:30Z".into()),
+                count: 2,
+                recorded: names(&["mcp.json", "plugins/x/.mcp.json"]),
+                more: false,
+            },
+            DoctorMsg::DriftUnreverted {
+                since: Some("2026-12-13T10:00:00Z".into()),
+                from: Some("2026-12-13T09:59:30Z".into()),
+                count: 7,
+                recorded: names(&["a", "b", "c", "d", "e", "f", "g"]),
+                more: true,
+            },
+            DoctorMsg::DriftUnreverted {
+                since: None,
+                from: None,
+                count: 1,
+                recorded: Vec::new(),
+                more: false,
+            },
+            DoctorMsg::DriftEscalated {
+                since: Some("2026-12-13T10:00:00Z".into()),
+                unreverted: Some(0),
+                truncated: Some(1),
+            },
+            DoctorMsg::DriftEscalated {
+                since: None,
+                unreverted: None,
+                truncated: None,
+            },
+            DoctorMsg::DriftNotVerified,
+            DoctorMsg::DriftUnreadable,
+            DoctorMsg::DriftPeriodUnknown {
+                at: "2026-12-13T10:00:00Z".into(),
+            },
+            DoctorMsg::DriftStale {
+                since: "2026-12-13T10:00:00Z".into(),
+                interval_seconds: 30,
+            },
+            DoctorMsg::DriftChecked {
+                at: "2026-12-13T10:00:00Z".into(),
+            },
+            DoctorMsg::ToolHomeReady,
+            DoctorMsg::ToolHomeUnusable {
+                reason: "missing".into(),
+            },
+            DoctorMsg::ToolHomeUnusable {
+                reason: "not_a_directory".into(),
+            },
+            DoctorMsg::ToolHomeUnusable {
+                reason: "unreadable".into(),
+            },
+            DoctorMsg::ToolHomeWrongOwner,
+            DoctorMsg::ToolHomeInsecureMode,
+            DoctorMsg::ToolHomeUnknown {
+                code: "gone".into(),
+            },
+            DoctorMsg::ToolHomeExecutorClosed,
+            DoctorMsg::ToolHomeNotReported,
             DoctorMsg::Approvals {
                 pending: 0,
                 oldest_seconds: None,
@@ -6310,6 +6861,73 @@ mod tests {
                 pending: 2,
                 oldest_seconds: Some(301),
             },
+            DoctorMsg::McpServersNone,
+            DoctorMsg::McpServersUnsandboxed {
+                servers: vec!["github".into(), "notes-db (plugin notes)".into()],
+                unnamed: vec![],
+                unreported: vec![],
+            },
+            DoctorMsg::McpServersUnsandboxed {
+                servers: vec!["github".into()],
+                unnamed: vec!["plugins/broken".into()],
+                unreported: vec!["plugins/old".into()],
+            },
+            DoctorMsg::McpServersUnsandboxed {
+                servers: vec![],
+                unnamed: vec!["mcp.json".into()],
+                unreported: vec![],
+            },
+            DoctorMsg::McpServersUnreported {
+                plugins: vec!["plugins/notes".into(), "plugins/quiet".into()],
+            },
+            DoctorMsg::FactoryPinned {
+                generation: Some(7),
+                count: 34,
+                paths: vec![
+                    "andromeda:models/routes.toml".into(),
+                    "lisa:skills/demo/SKILL.md".into(),
+                ],
+                unlisted: 2,
+                since: None,
+                exact: true,
+            },
+            DoctorMsg::FactoryPinned {
+                generation: Some(7),
+                count: 1,
+                paths: vec!["andromeda:models/routes.toml".into()],
+                unlisted: 0,
+                since: Some(9),
+                exact: false,
+            },
+            DoctorMsg::FactoryCounted {
+                generation: Some(7),
+                count: 3,
+                since: None,
+                exact: true,
+            },
+            DoctorMsg::FactoryCounted {
+                generation: Some(7),
+                count: 3,
+                since: Some(9),
+                exact: false,
+            },
+            DoctorMsg::FactoryOverlayDropped {
+                generation: Some(7),
+                previous: Some(6),
+                reason: Some("harness.toml: unknown key `loop.max`".into()),
+            },
+            DoctorMsg::FactoryOverlayDropped {
+                generation: Some(7),
+                previous: None,
+                reason: None,
+            },
+            DoctorMsg::FactoryKept {
+                generation: Some(7),
+            },
+            DoctorMsg::FactoryNoUpdate,
+            DoctorMsg::FactoryPruned,
+            DoctorMsg::FactoryNotRecent { looked: 5000 },
+            DoctorMsg::FactoryNotRecorded,
             DoctorMsg::NotStopped,
             DoctorMsg::Stopped {
                 since: Some("2026-12-04T10:00:00Z".into()),
@@ -6398,7 +7016,89 @@ mod tests {
                 exit_code: None,
                 output: String::new(),
             },
+            DoctorMsg::FootprintSampling { seconds: 120 },
+            DoctorMsg::FootprintHeader {
+                profile: "cli".into(),
+                form: "container".into(),
+                cpus: 2.0,
+                memory: "6.0 GiB".into(),
+                machine: Some("2.0 GiB".into()),
+                idle: Some(true),
+                window_seconds: 120,
+                calibrated: false,
+            },
+            DoctorMsg::FootprintHeader {
+                profile: "cli".into(),
+                form: "vm".into(),
+                cpus: 1.5,
+                memory: "4.0 GiB".into(),
+                machine: None,
+                idle: Some(false),
+                window_seconds: 0,
+                calibrated: true,
+            },
+            DoctorMsg::FootprintHeader {
+                profile: "cli".into(),
+                form: "container".into(),
+                cpus: 2.0,
+                memory: "6.0 GiB".into(),
+                machine: Some("6.0 GiB".into()),
+                idle: None,
+                window_seconds: 120,
+                calibrated: true,
+            },
+            DoctorMsg::FootprintColumns,
+            DoctorMsg::FootprintOver {
+                item: FootprintItem::Pss("harness".into()),
+                measured: "402.0 MiB".into(),
+                budget: "≤ 350.0 MiB".into(),
+            },
+            DoctorMsg::FootprintBudgets {
+                error: "No such file or directory (os error 2)".into(),
+            },
+            DoctorMsg::FootprintSkipped {
+                item: FootprintItem::Pss("kernel".into()),
+                note: Some(FootprintNote::NeedsRoot),
+            },
+            DoctorMsg::FootprintSkipped {
+                item: FootprintItem::Startup,
+                note: None,
+            },
         ]
+        .into_iter()
+        .chain(
+            [
+                FootprintItem::Pss("kernel".into()),
+                FootprintItem::WorkingSet,
+                FootprintItem::IdleCpu,
+                FootprintItem::AuthorizeP99,
+                FootprintItem::Startup,
+            ]
+            .map(|item| DoctorMsg::FootprintItemName { item }),
+        )
+        .chain(
+            [
+                FootprintNote::NeedsRoot,
+                FootprintNote::VmNotMeasured,
+                FootprintNote::NotIdle,
+                FootprintNote::Settling,
+                FootprintNote::NotReported,
+                FootprintNote::NoBudget,
+                FootprintNote::FewSamples { count: 12 },
+                FootprintNote::Samples { count: 9822 },
+                FootprintNote::Headroom {
+                    bytes: 6_140_461_056,
+                },
+                FootprintNote::ExcludesRuntime,
+                FootprintNote::IdleUnknown,
+                FootprintNote::Restarted,
+                FootprintNote::Unreadable {
+                    error: "/sys/fs/cgroup/memory.peak: No such file or directory".into(),
+                },
+            ]
+            .map(|note| DoctorMsg::FootprintNoteText { note }),
+        )
+        .collect()
     }
 
     /// The rescue variant's name, for the coverage test.
@@ -6458,6 +7158,14 @@ mod tests {
             RescueMsg::AuditUnreadable { .. } => "AuditUnreadable",
             RescueMsg::AuditIntact { .. } => "AuditIntact",
             RescueMsg::AuditBroken { .. } => "AuditBroken",
+            RescueMsg::SessionsChecked { .. } => "SessionsChecked",
+            RescueMsg::SessionBroken { .. } => "SessionBroken",
+            RescueMsg::SessionsTorn { .. } => "SessionsTorn",
+            RescueMsg::SidecarsMissing { .. } => "SidecarsMissing",
+            RescueMsg::IndexMismatch { .. } => "IndexMismatch",
+            RescueMsg::SessionsKeyUnreadable { .. } => "SessionsKeyUnreadable",
+            RescueMsg::SessionsUnreadable { .. } => "SessionsUnreadable",
+            RescueMsg::SessionsNotIntact { .. } => "SessionsNotIntact",
             RescueMsg::NothingToClear { .. } => "NothingToClear",
             RescueMsg::Cleared { .. } => "Cleared",
             RescueMsg::FileFailed { .. } => "FileFailed",
@@ -6531,6 +7239,7 @@ mod tests {
         "Generations",
         "Header",
         "Hung",
+        "IndexMismatch",
         "KernelDir",
         "LisaCleared",
         "LisaLeft",
@@ -6561,6 +7270,7 @@ mod tests {
         "ResetEmpties",
         "ResetHarnessDone",
         "ResetHarnessPrompt",
+        "ResetImportPending",
         "ResetKeepIgnored",
         "ResetKeeps",
         "ResetLeft",
@@ -6574,7 +7284,6 @@ mod tests {
         "RestoreNeedsYes",
         "RestoreNext",
         "RestoreOnline",
-        "ResetImportPending",
         "RestorePrompt",
         "Restored",
         "RollbackAlready",
@@ -6602,6 +7311,13 @@ mod tests {
         "SafeModeNoService",
         "SafeModeStays",
         "SafeModeUnknown",
+        "SessionBroken",
+        "SessionsChecked",
+        "SessionsKeyUnreadable",
+        "SessionsNotIntact",
+        "SessionsTorn",
+        "SessionsUnreadable",
+        "SidecarsMissing",
         "StartupFailure",
         "Stopped",
         "StoreLeaves",
@@ -6699,12 +7415,14 @@ mod tests {
             RescueMsg::RoutesOnlineNeedsApproval {
                 change: text("0b6f2c1e"),
                 reasons: text("adds_egress"),
-                withdrawn: true,
+                approval: Some(text("7d1e")),
+                again: false,
             },
             RescueMsg::RoutesOnlineNeedsApproval {
                 change: text("0b6f2c1e"),
                 reasons: text("adds_egress"),
-                withdrawn: false,
+                approval: None,
+                again: true,
             },
             RescueMsg::RoutesOnlineMoved {
                 view: Some(17),
@@ -6930,6 +7648,50 @@ mod tests {
             RescueMsg::AuditBroken {
                 error: text("hash mismatch at seq 812"),
             },
+            RescueMsg::SessionsChecked {
+                sessions: 14,
+                records: 9_412,
+                broken: 0,
+            },
+            RescueMsg::SessionsChecked {
+                sessions: 14,
+                records: 9_412,
+                broken: 2,
+            },
+            RescueMsg::SessionBroken {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0001"),
+                code: andromeda_runtime::sessions::BrokenLogCode::ChainBreak,
+            },
+            RescueMsg::SessionBroken {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0002"),
+                code: andromeda_runtime::sessions::BrokenLogCode::SignatureInvalid,
+            },
+            RescueMsg::SessionsTorn {
+                sessions: vec![text("7979a783-3202-4c37-81e0-5504bb5f0003")],
+            },
+            RescueMsg::SidecarsMissing { count: 3 },
+            RescueMsg::IndexMismatch {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0004"),
+                block: 2,
+                expected: 4_096,
+                found: Some(4_090),
+            },
+            RescueMsg::IndexMismatch {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0004"),
+                block: 3,
+                expected: 120,
+                found: None,
+            },
+            RescueMsg::SessionsKeyUnreadable {
+                error: text("not a regular file"),
+            },
+            RescueMsg::SessionsUnreadable {
+                error: text("permission denied"),
+            },
+            RescueMsg::SessionsNotIntact {
+                broken: 2,
+                sessions: 14,
+            },
             RescueMsg::NothingToClear {
                 target: RescueTarget::Stop,
             },
@@ -6977,6 +7739,35 @@ mod tests {
     fn every_rescue_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = rescue_samples().iter().map(rescue_variant).collect();
         assert_eq!(sampled, name_set(RESCUE_NAMES));
+    }
+
+    /// #457 review: every broken-log code is named as `--json` writes it and
+    /// explained in both languages, each differently.
+    #[test]
+    fn every_broken_log_code_is_named_and_explained() {
+        use andromeda_runtime::sessions::BrokenLogCode as C;
+        let all = [
+            C::ChainBreak,
+            C::SeqGap,
+            C::InvalidRecord,
+            C::UnreadableLine,
+            C::FoldError,
+            C::MissingLog,
+            C::SetAside,
+            C::Unreadable,
+            C::SignatureInvalid,
+        ];
+        let mut en = BTreeSet::new();
+        let mut zh = BTreeSet::new();
+        for code in all {
+            assert_eq!(
+                serde_json::to_value(code).unwrap(),
+                serde_json::Value::from(broken_log_code(code)),
+                "{code:?}"
+            );
+            assert!(en.insert(super::en::session_code_en(code)), "{code:?}");
+            assert!(zh.insert(super::zh::session_code_zh(code)), "{code:?}");
+        }
     }
 
     #[test]
@@ -7073,7 +7864,9 @@ mod tests {
                             | GenMsg::Source(GenSource::Other { .. })
                     )
                     | Msg::Change(ChangeMsg::Operation { .. } | ChangeMsg::Digest { .. })
-                    | Msg::Session(SessionMsg::Call { .. })
+                    | Msg::Session(
+                        SessionMsg::Call { .. } | SessionMsg::TaintCell { tainted: None }
+                    )
                     // andromedad's own wording of a key, under a translated title.
                     | Msg::Approvals(ApprovalsMsg::ConfirmsForSessionKey { .. })
                     // A file's operation, path and mode, above its diff;
