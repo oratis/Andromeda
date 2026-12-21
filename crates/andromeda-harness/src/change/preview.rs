@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use andromeda_core::{ChangeClassification, GenerationId, HarnessKind};
 use serde::Serialize;
@@ -22,7 +22,9 @@ pub const MAX_DIFF_BYTES: usize = 64 << 10;
 /// it, `similar` gives a coarser diff, still correct: two large inputs
 /// with nothing in common would otherwise keep a daemon thread busy for
 /// hours, and any principal that may read a diff could ask for one (#222
-/// review).
+/// review). similar 3.x counts a deadline only with its `std` feature;
+/// `file_diff` passes an [`Instant`], so a build without it does not
+/// compile (#334 review).
 pub const DIFF_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// What one file goes through.
@@ -258,7 +260,7 @@ fn file_diff(
             "/dev/null".into()
         };
         let mut diff = TextDiff::configure()
-            .timeout(DIFF_TIMEOUT)
+            .deadline(Instant::now() + DIFF_TIMEOUT)
             .diff_lines(old_text, new_text)
             .unified_diff()
             .header(&a, &b)
