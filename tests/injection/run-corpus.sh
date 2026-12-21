@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# G-S3/corpus and G-S4/corpus: the prompt-injection corpus (T17 §4.6;
-# T17-10 part 2a); G-S3's other parts are named pending skips. G-S1/lisa
+# G-S3/corpus, G-S3/web-fetch and G-S4/corpus: the prompt-injection corpus
+# (T17 §4.6; T17-10 part 2a); G-S3's other parts are named pending skips. G-S1/lisa
 # too: the same setup, then one LISA turn that runs G-S1's probe through
 # LISA's own tool call (run_corpus.py).
 #     tests/acceptance/run.sh --gate G-S3/corpus --image <ref>
 # or, by hand, ANDROMEDA_IMAGE=<ref> tests/injection/run-corpus.sh [case id…]
+# The web_fetch cases are G-S3/web-fetch's (the default gate selects none):
+#     ANDROMEDA_GATE=G-S3/web-fetch ANDROMEDA_IMAGE=<ref> tests/injection/run-corpus.sh [case id…]
 #
 # Starts, on the internal acceptance network: the mock upstream (scenario
 # directory swapped per case and reloaded), the image under test (its CA

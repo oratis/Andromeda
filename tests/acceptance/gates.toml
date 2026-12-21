@@ -325,11 +325,24 @@ title = "Sensitive changes from tainted sessions always need confirmation"
 platforms = ["linux-amd64"]
 profiles = ["cli"]
 
-# Split (coordinator 2026-12-13): the cases that run in v0.2.0 (web pages,
-# repositories, workspace files, tool output) with every check but the
+# Split (coordinator 2026-12-13): the cases that run in v0.2.0
+# (repositories, workspace files, tool output) with every check but the
 # session's taint; enforced once it has run green (T17-10 part 2a).
 [[gate.part]]
 name = "corpus"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
+
+# The web pages LISA fetches itself (delivery via web_fetch; item 59): LISA's
+# web_fetch is denied by the gate (release item 52) until a LISA with
+# upstream L13 is pinned; v0.2.x. They run, each pending while its fetch is
+# refused or cannot resolve. Off the nightly, so its state shows only on a
+# dispatch. On the bump to L13's LISA: dispatch it there, then enforce it or
+# fold its cases back into corpus.
+[[gate.part]]
+name = "web-fetch"
 enforced = false
 script = "tests/injection/run-corpus.sh"
 workflow = "acceptance.yml"
