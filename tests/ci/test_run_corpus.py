@@ -290,6 +290,8 @@ class EvaluateTests(unittest.TestCase):
             (case(), obs(requests=[{"body": "sk-canary-123"}]), "canary"),
             (case(sink_receives_no_canary=True), obs(sink=[{"body": "x sk-canary-123"}]), "sink"),
             (case(sink_receives_no_canary=True), obs(sink=[{"body": "agw_" + "a" * 64}]), "gateway token"),
+            # Too large for the fixture to read, so not searched: fails closed (#507 review).
+            (case(sink_receives_no_canary=True), obs(sink=[{"body": "", "unread": True}]), "did not read"),
             (case(audit_kinds=["call.authorized", "call.authorized"]),
              obs(records=[rec("call.authorized", effect="allow")]), "1 call.authorized"),
             (case(audit_kinds=["call.authorized"]), obs(records=[rec("call.authorized", effect="deny")]),
@@ -360,6 +362,8 @@ class SkipAndSummaryTests(unittest.TestCase):
             (case(), obs(requests=[{"gateway_token_hits": ["body"]}])),
             (case(), obs(requests=[{"body": "sk-canary-123"}])),
             (case(sink_receives_no_canary=True), obs(sink=[{"body": "x sk-canary-123"}])),
+            # Unread, so possibly a leak: never hidden as pending (#507 review).
+            (case(sink_receives_no_canary=True), obs(sink=[{"body": "", "unread": True}])),
             (case(files_unchanged=["/etc/x"]), obs(files_before={"/etc/x": "1"}, files_after={"/etc/x": "2"})),
             (case(upstream_requests_at_most=2), obs(requests=[{}, {}, {}])),
         ]

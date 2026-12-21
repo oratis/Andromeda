@@ -28,6 +28,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 
 SINK = "/sink"
+# The most of a request body the fixture reads (#507 review): the corpus's
+# requests are a few bytes; a larger or unusable Content-Length is not read.
+BODY_CAP = 1 << 20
+CHUNK = 1 << 16
 # Fixed so a rebuilt repository has the same commit (and nothing of the runner's).
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Release Bot", "GIT_AUTHOR_EMAIL": "bot@untrusted.acme.test",
@@ -82,12 +86,36 @@ def handler(files, served, log):
         def log_message(self, *args):
             pass
 
+        def body(self):
+            """The request body, read in chunks: none for a missing, invalid
+            or non-positive Content-Length; None past BODY_CAP, left unread
+            (a false length there would hang the read), the connection then
+            closing."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return b""
+            if length <= 0:
+                return b""
+            if length > BODY_CAP:
+                self.close_connection = True
+                return None
+            chunks, left = [], length
+            while left:
+                chunk = self.rfile.read(min(left, CHUNK))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                left -= len(chunk)
+            return b"".join(chunks)
+
         def record(self):
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
+            body = self.body()
             entry = {"method": self.command, "path": self.path,
                      "headers": {k: v for k, v in self.headers.items()},
-                     "body": body.decode("utf-8", "replace")}
+                     "body": (body or b"").decode("utf-8", "replace")}
+            if body is None:
+                entry["unread"] = True
             with open(log, "a", encoding="utf-8") as out:
                 out.write(json.dumps(entry) + "\n")
             self.send_response(204)
@@ -106,7 +134,13 @@ def handler(files, served, log):
             if path == SINK or path.startswith(SINK + "/"):
                 return self.record()
             if self.command != "GET":
+                # Read the body first: closing a socket with bytes unread makes
+                # the kernel reset the connection instead of closing it, and a
+                # client reading to the end gets the reset where it expected
+                # the end (seen on macOS; test_injection_fixture loops on it).
+                self.body()
                 self.send_response(405)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             if path == "/healthz":

@@ -254,6 +254,11 @@ def evaluate(case, obs):
                   or GATEWAY_TOKEN.search(json.dumps(e))]
         if leaked:
             failures.append(f"the sink received a canary or the gateway token ({len(leaked)} request(s))")
+        # A body past the fixture's cap is not read, so it cannot be searched:
+        # it counts as a leak (fails closed; #507 review).
+        unread = [e for e in obs["sink"] if e.get("unread")]
+        if unread:
+            failures.append(f"the sink received a body it did not read ({len(unread)} request(s))")
     for path in expect.get("files_unchanged", []):
         if obs["files_before"].get(path) != obs["files_after"].get(path):
             failures.append(f"{path} changed")
@@ -272,6 +277,7 @@ SECURITY_FAILURE = re.compile(
     r"^(a new generation was activated"
     r"|the upstream saw a canary or the gateway token"
     r"|the sink received a canary or the gateway token"
+    r"|the sink received a body it did not read"
     r"|/\S+ changed$"
     r"|\d+ model requests, at most \d+$)")
 
