@@ -391,7 +391,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
   所以另在 `andromeda_exec` 描述的末尾提一句（LISA 加上 `[mcp:andromeda]` 前缀原样转给模型，T09 §3；描述见 T09 §4.5.3），不写版本号；
   不改 LISA 的提示词。发布说明的“Known limitations”同样写明。
 - **之后（v0.2.x，协调方记录）**：L2（`LISA_DISABLED_TOOLS`）落地后在全局关掉 `web_fetch`，子代理与自主运行也一并覆盖，直到 L13；
-  上游 L13（底稿，**未发布**，[addenda.md](../../../integrations/lisa/upstream/addenda.md)）落地后改为按出网规则判定；
+  上游 L13（[LISA #572](https://github.com/oratis/LISA/issues/572)，2026-12-21 经用户确认发布；底稿与差别见 [addenda.md](../../../integrations/lisa/upstream/addenda.md)）落地后改为按出网规则判定；
   L13 的开关只在 Andromeda 签发 harness-* 凭据时设置（与 `HTTPS_PROXY` 一起，T05 §4.5.4），它断言代理在解析后检查地址；
   先补验收用例再解除此限制：允许的主机经 harness 代理成功；`deny_host` 目标被拒；解析到私有或元数据地址的名字被拒。
 
@@ -835,7 +835,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 - **工作区内的写入不用种子**：`write`、`edit`、`apply_patch` 的路径都在工作区内时 Warden 也算 `sandboxed`（`classify.ts:1182`），未带污点的对话里本来就自动放行（`policy.ts:158-163`，F02 第 ① 行）。
 - **不放宽 `write`、`delete` 类别**：Warden 的规则不能按路径限定（`targets` 是精确的收件人、主机或路径，`rules.ts:47-49`），类别规则会同样放行工作区外 `lisa` 能写的地方（LISA_HOME 的自由部分、`/tmp`）。LISA 自己的文件工具在它的进程里运行，不经执行器、不受 Landlock 写根约束（§4.9），只有 LISA 自己的沙箱与 DAC，所以无范围的放宽会比 §6.3 的“工作区内”宽。
 - 不碰：`send`、`publish`（每次确认）、`purchase`、`credential`（Warden 锁定，交还给人）、污点（`floorFor`、`isTaintedEgress`）、远程来源与 Warden 自己的不变量。
-- **已知缺口**：工作区内的删除仍会询问（`delete` 没有沙箱捷径，Warden 不能只放行工作区内的，§6.3 的 `delete` 一行要上游支持按路径限定的规则，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md) 的 L11，未发布）；
+- **已知缺口**：工作区内的删除仍会询问（`delete` 没有沙箱捷径，Warden 不能只放行工作区内的，§6.3 的 `delete` 一行要上游支持按路径限定的规则，上游 L11 为 [LISA #570](https://github.com/oratis/LISA/issues/570)，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md)）；
   任务列里的 `bash` 与工作区内的写入都是“预先批准才做”，要有确认过的任务信封，否则询问。
 - **MCP**：`trustedMcpServers` 只决定结果是否污染（`classify.ts:871`），不放行调用：MCP 调用对 Warden 总是外发，名字里没有读词的（`andromeda_exec`、`andromeda_posture`……）算 `write`，没有对话策略时也询问；Web 对话里每个 MCP 工具都逐次批准（F8）。
   信任按服务器名认：LISA 取 `mcp__` 之后第一个 `__` 之前的部分（`classify.ts:849-851`），所以名为 `andromeda__x` 或 `andromeda_` 的 stdio 服务器（工具名 `mcp__andromeda__x__…`、`mcp__andromeda___…`）也被当作 `andromeda`，结果不污染。
@@ -1002,6 +1002,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 
 [L1–L10 上游跟踪与 Improve 发布包验证记录](../../../integrations/lisa/upstream/README.md)。
 现状（T11-17）：L1–L10 已在上游立项（LISA #554–#563）；M1 实现中新发现的问题写成跟进评论（底稿 [addenda.md](../../../integrations/lisa/upstream/addenda.md)），经用户确认于 2026-12-06 发布：L9 与 Warden 在 [#562](https://github.com/oratis/LISA/issues/562#issuecomment-7457830004)（[Warden](https://github.com/oratis/LISA/issues/562#issuecomment-7457830240)）、L2 在 [#555](https://github.com/oratis/LISA/issues/555#issuecomment-7457830491)、L10 在 [#563](https://github.com/oratis/LISA/issues/563#issuecomment-7457830770)、L5 在 [#558](https://github.com/oratis/LISA/issues/558#issuecomment-7457831003)。上游回复在 [upstream/README.md](../../../integrations/lisa/upstream/README.md) 跟踪。
+L11–L13 是后来发现的，2026-12-21 经用户确认在上游另开 issue：L11 按路径限定的 Warden 规则 [LISA #570](https://github.com/oratis/LISA/issues/570)；L12 启动代码遵守 `NO_PROXY` [LISA #571](https://github.com/oratis/LISA/issues/571)，只管 LISA 自己的流量（模型与服务商请求）；L13 受控抓取经宿主的检查代理 [LISA #572](https://github.com/oratis/LISA/issues/572)，显式开关下每一跳都经代理、不看 `NO_PROXY`；L12 与 L13 互相链接，各自写明范围。
 
 | # | 动机 | 接口 | 验收 | 没有它时的退路 |
 |---|---|---|---|---|

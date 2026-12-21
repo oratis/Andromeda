@@ -14,6 +14,11 @@
 | L8 | [LISA #561](https://github.com/oratis/LISA/issues/561) | 多会话服务使用未归属预算。上游提供请求级归属后，以并发会话、子代理、压缩与反思流量核对计量。 |
 | L9 | [LISA #562](https://github.com/oratis/LISA/issues/562) | M1 使用宿主侧执行与策略控制。上游对正常调用面提供同一明确的钩子契约后，复核接口覆盖范围及失败语义。 |
 | L10 | [LISA #563](https://github.com/oratis/LISA/issues/563) | 系统技能按已支持的技能目录部署；工具集修改后重启服务。待上游提供动态刷新及类型化图像结果后切换。 |
+| L11 | [LISA #570](https://github.com/oratis/LISA/issues/570) | Warden 种子不放宽 `write`、`delete`，工作区内的删除仍询问（T11 §6.3 的已知缺口）。上游支持按路径限定的规则后，按工作区根放行，并复验污点与远程来源的下限。 |
+| L12 | [LISA #571](https://github.com/oratis/LISA/issues/571) | 7780 监听器把发往本源站的绝对 URI 请求当作普通网关请求（T05 §4.5.4）。上游的启动代码遵守 `NO_PROXY` 后复验，再决定这一处理是否保留。 |
+| L13 | [LISA #572](https://github.com/oratis/LISA/issues/572) | v0.2.0 的 gate 拒绝 `web_fetch`、`kb_ingest`、`watch_create`（发布清单第 52 项，T11 §4.4.3）。固定含 L13 的 LISA 后改为按出网规则判定，先补三条验收用例再解除。 |
+
+L11–L13 于 2026-12-21 经用户确认发布为新 issue，L12 与 L13 互相链接、各自写明范围；底稿与发布版的差别见 [addenda.md](./addenda.md)。
 
 ## 跟进评论（2026-12-06 已发布）
 
