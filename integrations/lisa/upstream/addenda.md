@@ -10,7 +10,8 @@ second comment rather than a new issue. The Chinese summary for Andromeda
 readers is in [README.md](./README.md) and
 [T11](../../../docs/v0.2/dev/T11-lisa-integration.md); upstream replies are
 tracked there. L11–L13, drafted later, were posted as new issues on
-2026-12-21 with the user's go-ahead; each section says how its issue differs.
+2026-12-21 with the user's go-ahead, each paragraph on one line; each section
+says how else its issue differs.
 
 They record what the M1 implementation (T11-4 to T11-9, #119–#134) found it
 could not verify from the LISA v0.34.0 sources, or found it needs from the
@@ -146,9 +147,9 @@ row exactly instead of leaving workspace deletes asking.
 > Posted 2026-12-21 with the user's go-ahead as a new issue, with the same
 > changes in form as L11 and one added paragraph on scope: L12 is about the
 > global dispatcher, LISA's own traffic such as provider and model calls, not
-> the guarded fetch path for model-chosen URLs, which L13 sends through the
-> proxy for every hop and keeps off `NO_PROXY` under its opt-in. It links L13
-> (#572).
+> the guarded fetch path for model-chosen URLs, which L13 proposes to send
+> through the proxy for every hop and to keep off `NO_PROXY` under its opt-in.
+> It links L13 (#572).
 
 Checked against v0.34.0 (016c44c).
 
@@ -172,8 +173,8 @@ absolute-form request to its own origin as an ordinary gateway request.
 ## L13 · LISA's guarded fetch path can go through a host's checking proxy ([LISA #572](https://github.com/oratis/LISA/issues/572))
 
 > Posted 2026-12-21 with the user's go-ahead as a new issue. It differs from
-> this draft in form only: each paragraph is one line, L12 is linked (#571),
-> and it ends with the downstream tracking line.
+> this draft in form only: L12 is linked (#571), and it ends with the
+> downstream tracking line.
 
 Checked against v0.34.0 (016c44c).
 
