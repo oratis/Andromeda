@@ -278,6 +278,14 @@ impl Mock {
             .push(record);
     }
 
+    /// Requests that have arrived since the mock started, counted before
+    /// they are answered: a request still in its `stall` is counted here
+    /// but not yet in [`Mock::requests`]. A reset does not zero it.
+    #[must_use]
+    pub fn arrived(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed)
+    }
+
     /// Every request since the last reset.
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.log

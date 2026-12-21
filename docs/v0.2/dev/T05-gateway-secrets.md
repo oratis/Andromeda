@@ -1074,7 +1074,8 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
   - `a_stream_cut_mid_event_still_ends_with_an_error_the_sdk_sees`（按 SSE 规则解析，截在 `event:` 行、`data:` 行、事件之间，以及停止时）与 `other_streams_cut_mid_event_end_in_an_error`；去掉空行这一修复，前一个测试就失败；
   - `a_request_stopped_before_it_is_sent_is_not_charged`；
   - `refusals_take_the_shape_of_the_route_asked_for`：G4 之前的 401 也用 Gemini、Anthropic 的形状；
-  - `the_emergency_stop_ends_exchanges_in_flight`：流中途停止时追加 `event: error`，等待头的请求得到 503，两者都记 `Stopped`；
+  - `the_emergency_stop_ends_a_stream_in_flight`：流中途停止时追加 `event: error`，记 `Stopped`；客户端读到第一个事件才停止，服务商把其余事件扣一分钟，所以流只能被停止结束；
+  - `the_emergency_stop_answers_a_request_waiting_for_its_head`：等待头的请求得到服务商形状的 503，记 `Stopped`；请求到了服务商（模拟服务商的 `arrived` 计数）才停止，服务商把头扣一分钟；
   - `a_broken_anthropic_stream_ends_with_an_error_event`；
   - 停止之后旧令牌失效。
 
