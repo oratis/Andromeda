@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "andromeda-daemon",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "andromeda-env",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-env"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "chrono",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-executor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "chrono",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "andromeda-lisa",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-harness"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "andromeda-executor",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-injection"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "andromeda-mcp",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-lisa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "andromeda-harness",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "chrono",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-mock-upstream"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -258,11 +258,11 @@ dependencies = [
 
 [[package]]
 name = "andromeda-pax"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "andromeda-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "chrono",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "andromeda-policy",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-state"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-core",
  "andromeda-harness",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "andromeda-testtools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "andromeda-env",
  "serde_json",

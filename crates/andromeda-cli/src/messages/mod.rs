@@ -5344,7 +5344,9 @@ mod tests {
             StateMsg::Verified {
                 export_id: text("5e0c"),
                 created_at: text("2026-12-03T16:00:00Z"),
-                version: text("0.2.0"),
+                // Below the workspace version, so never the crate's own:
+                // the golden's version mask leaves it alone.
+                version: text("0.1.9"),
                 generations: 17,
                 current: Some(17),
                 audit: Some(48_240),
@@ -6069,7 +6071,8 @@ mod tests {
             },
             KeysMsg::SetupNeedsTerminal,
             KeysMsg::WizardTitle {
-                version: "0.2.0".into(),
+                // As for State::Verified: never the crate's own version.
+                version: "0.1.9".into(),
                 first: true,
             },
             KeysMsg::WizardIdentity {
@@ -7544,7 +7547,7 @@ mod tests {
                 to: 2,
                 migration: text("sessions_v2"),
                 committed: Some(text("2026-12-03 15:02 UTC")),
-                by: text("0.3.0"),
+                by: text("0.1.9"),
                 files: 12,
             },
             RescueMsg::BackupListed {
@@ -7552,7 +7555,7 @@ mod tests {
                 to: 2,
                 migration: text("sessions_v2"),
                 committed: None,
-                by: text("0.3.0"),
+                by: text("0.1.9"),
                 files: 0,
             },
             RescueMsg::BackupUnfinished {
