@@ -74,9 +74,10 @@ class PlanTests(unittest.TestCase):
         got = self.plan("workflow_dispatch", gate="G-S1/agent", arch="arm64")
         self.assertEqual((got["gates"], got["footprint"], got["injection"], got["arches"]),
                          (["G-S1/agent"], [], [], ["arm64"]))
+        # An injection part on the architecture named (T17-15, #500 review).
         got = self.plan("workflow_dispatch", gate="G-S3/corpus", arch="arm64")
         self.assertEqual((got["gates"], got["footprint"], got["injection"], got["arches"]),
-                         ([], [], ["G-S3/corpus"], ["amd64"]))
+                         ([], [], ["G-S3/corpus"], ["arm64"]))
         got = self.plan("workflow_dispatch", gate="G-S3/web-fetch")
         self.assertEqual((got["gates"], got["footprint"], got["injection"]), ([], [], ["G-S3/web-fetch"]))
         footprint = select(self.gates, False, "acceptance.yml", "footprint")[0]

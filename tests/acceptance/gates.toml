@@ -297,9 +297,10 @@ job = "gates"
 # and the executor, judged as G-S1/executor's, plus the audit rows of that
 # path. It needs the mock upstream and the setup change, so it runs in the
 # injection job (tests/injection/run-corpus.sh), which runs every enforced
-# part on pull requests, main and a release (T17-15). Enforced since it
-# runs green on main's code with #460 (50608640948 at 7f26be62:
-# attempts=21, gated_calls=1; earlier 49256693259, 50601863535).
+# part on pull requests, main and a release, on every architecture the plan
+# lists (T17-15). Enforced since it runs green on main's code with #460
+# (50608640948 at 7f26be62: attempts=21, gated_calls=1; earlier 49256693259,
+# 50601863535); on arm64 the same since 50733346591 at cd688074 (#502).
 [[gate.part]]
 name = "lisa"
 enforced = true
