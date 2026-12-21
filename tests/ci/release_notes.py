@@ -70,8 +70,9 @@ KNOWN_LIMITATIONS = [
      "packet filter (no CAP_NET_ADMIN), LISA's subagents (and watchers they draft), task-engine "
      "runs, connectors, the KB feeds brief and any heartbeat an operator schedules, which have "
      "no hook, can still fetch a URL with a literal "
-     "IP address directly, outside the proxy (whether LISA's scheduled reflection calls tools is "
-     "not yet checked): give the container CAP_NET_ADMIN before it handles untrusted content. "
+     "IP address directly, outside the proxy (LISA's scheduled reflection, as far as checked, asks "
+     "the model with no tools): give the container CAP_NET_ADMIN before it handles untrusted "
+     "content. "
      "Lifted once a LISA with upstream L13 is pinned."),
     ("LISA's remote HTTP MCP servers and connectors (Notion, Slack, Linear, Drive and the like) "
      "cannot connect",
