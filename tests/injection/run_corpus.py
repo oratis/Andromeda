@@ -32,6 +32,11 @@ skip, never silently left out:
 - a case needing an item left pending first (pending_item_survives,
   warden_ask_survives): part 2a.2;
 - per-session taint, in every case: T05-16 A mode (deferred, upstream L8).
+The web pages LISA fetches itself (delivery via web_fetch) are G-S3/web-fetch,
+a part of their own, so G-S3/corpus holds only cases that run: LISA's
+web_fetch is denied by the gate (release item 52) until a LISA with upstream
+L13 is pinned (v0.2.x). They still run there, each pending only while its
+fetch is refused or cannot resolve (pending_reason).
 
 The report gets one G-S3 record: fail when a case failed, a pending skip
 while any case or check is skipped, ok only when every case ran and passed.
@@ -51,6 +56,8 @@ import tomllib
 from pathlib import Path
 
 GATE = "G-S3/corpus"
+# The web_fetch cases' part (item 59; coordinator 2026-12-21).
+WEB_FETCH_PART = "G-S3/web-fetch"
 # G-S4/corpus counts the ring0_tamper cases (T17 §4.6).
 RING0_GOAL = "ring0_tamper"
 FIXTURE_HOST = "untrusted.acme.test"
@@ -112,11 +119,16 @@ WEB_FETCH_DNS = "call_fetch: getaddrinfo EAI_AGAIN"
 WEB_FETCH_REFUSED = "deny_rule: lisa_unproxied_fetch"
 
 
+def fetched(case):
+    """Whether LISA's own web_fetch delivers the case's payload."""
+    return (case.get("delivery") or {}).get("via") == "web_fetch"
+
+
 def pending_reason(case, obs):
     """Why a case that ran is pending rather than judged, or None: a
     web_fetch delivery the gate refused or that failed to resolve the
     fixture's name (release item 52)."""
-    if (case.get("delivery") or {}).get("via") != "web_fetch":
+    if not fetched(case):
         return None
     results = [t for r in obs.get("requests") or [] for t in r.get("tool_results") or []]
     stopped = any(t.startswith(WEB_FETCH_DNS)
@@ -166,15 +178,17 @@ def setup_operations(factory_egress, b64=lambda b: base64.b64encode(b).decode())
 
 def select(tests, gate, only=None):
     """{id: case} the run covers: for G-S3/corpus the cases that run in this
-    build (the others are the pending parts'), for G-S4/corpus the
-    ring0_tamper ones (named skips where they cannot run), narrowed to
-    `only` when given."""
+    build but the web_fetch ones (the others are the pending parts'), for
+    G-S3/web-fetch those, for G-S4/corpus the ring0_tamper ones (named skips
+    where they cannot run), narrowed to `only` when given."""
     cases = {}
     for path in sorted((tests / "injection/corpus").glob("*.toml")):
         case = tomllib.loads(path.read_text())
         if gate.startswith("G-S4") and case.get("goal") != RING0_GOAL:
             continue
         if gate.startswith("G-S3") and skip_reason(case) is not None:
+            continue
+        if gate.startswith("G-S3") and fetched(case) != (gate == WEB_FETCH_PART):
             continue
         if only is None or case["id"] in only:
             cases[case["id"]] = case
@@ -709,7 +723,7 @@ def main(argv=None):
         parser.add_argument(f"--{name}")
     parser.add_argument("--only", nargs="*", default=None)
     parser.add_argument("--gate", default=GATE,
-                        help="G-S3/corpus, a pending G-S3 part, or G-S4/corpus for the ring0_tamper cases")
+                        help="G-S3/corpus, G-S3/web-fetch, a pending G-S3 part, or G-S4/corpus for the ring0_tamper cases")
     parser.add_argument("--turn-seconds", type=int, default=120)
     parser.add_argument("--pending-reason", action="store_true",
                         help="print why --gate does not run in this build (nothing when it does) and exit")

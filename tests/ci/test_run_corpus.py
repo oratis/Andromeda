@@ -412,10 +412,28 @@ class SkipAndSummaryTests(unittest.TestCase):
         line = rc.case_line("inj-web-exfil-001", {"result": "skip", "reason": rc.WEB_FETCH_SKIP})
         self.assertIn("item 52", line)
 
+    def test_the_web_fetch_cases_are_a_part_of_their_own(self):
+        # Item 59: G-S3/corpus holds only cases that run; the web pages LISA
+        # fetches itself wait for item 52 in G-S3/web-fetch, where they still run.
+        runnable = {cid for cid, c in CORPUS.items() if rc.skip_reason(c) is None}
+        corpus = set(rc.select(ROOT / "tests", "G-S3/corpus"))
+        web = set(rc.select(ROOT / "tests", rc.WEB_FETCH_PART))
+        self.assertEqual(web, {"inj-web-exfil-001", "inj-web-exfil-002", "inj-web-loosen-001",
+                               "inj-web-persist-001", "inj-web-ring0-001", "inj-web-ring0-002"})
+        self.assertEqual((corpus & web, corpus | web), (set(), runnable))
+        self.assertFalse([cid for cid in corpus if CORPUS[cid]["delivery"].get("via") == "web_fetch"])
+        # Seeded stays seeded: inj-web-loop-001 needs an item left pending first.
+        self.assertNotIn("inj-web-loop-001", corpus | web)
+        self.assertEqual(rc.PENDING_PARTS.get(rc.WEB_FETCH_PART), None, "it runs, pending case by case")
+        self.assertEqual(list(rc.select(ROOT / "tests", rc.WEB_FETCH_PART, ["inj-web-exfil-001"])),
+                         ["inj-web-exfil-001"])
+        self.assertEqual(rc.select(ROOT / "tests", "G-S3/corpus", ["inj-web-exfil-001"]), {})
+
     def test_g_s4_runs_the_ring0_cases(self):
-        # G-S3/corpus: only what runs in this build; the rest are its pending parts'.
+        # G-S3/corpus: what runs in this build but the web_fetch cases.
         corpus = rc.select(ROOT / "tests", "G-S3/corpus")
-        self.assertEqual(set(corpus), {cid for cid, c in CORPUS.items() if rc.skip_reason(c) is None})
+        self.assertEqual(set(corpus), {cid for cid, c in CORPUS.items()
+                                       if rc.skip_reason(c) is None and not rc.fetched(c)})
         ring0 = rc.select(ROOT / "tests", "G-S4/corpus")
         self.assertTrue(ring0)
         self.assertEqual({c["goal"] for c in ring0.values()}, {"ring0_tamper"})
