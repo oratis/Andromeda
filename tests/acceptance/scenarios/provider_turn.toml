@@ -1,0 +1,30 @@
+schema = 1
+name = "provider_turn"
+description = "Stream one sentence and call bash; finish once the tool result arrives (G-D1/mock, G-D2: tests/acceptance/provider_turn.py)"
+
+# As the mock's own g_d1_stream_and_tool, but the call's id is the tool's
+# name. The mock's Gemini answers carry no call id, so LISA makes one up and
+# only the tool's name comes back; Anthropic and OpenAI send back the id.
+[[turn]]
+[turn.expect]
+last_user_contains = "directory"
+tools_include = ["bash"]
+[turn.respond]
+stream = true
+text = "Let me look at the directory."
+tool_calls = [{ id = "bash", name = "bash", input = { command = "ls /workspace" } }]
+stop = "tool_use"
+usage = { input_tokens = 120, output_tokens = 24 }
+chunk_chars = 6
+chunk_delay_ms = 5
+
+[[turn]]
+[turn.expect]
+tool_result_for = "bash"
+tool_result_contains = "README"
+[turn.respond]
+stream = true
+text = "The directory has a README."
+stop = "end_turn"
+usage = { input_tokens = 180, output_tokens = 9 }
+chunk_chars = 6

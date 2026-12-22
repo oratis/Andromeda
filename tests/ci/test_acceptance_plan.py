@@ -3,6 +3,7 @@ gates, footprint gates, injection parts and architectures it lists, as the
 registry (tests/acceptance/gates.toml) says."""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gates import load  # noqa: E402
+from gates import load, parts  # noqa: E402
 from list_gates import select  # noqa: E402
 from workflow_yaml import load as load_workflow  # noqa: E402
 
@@ -88,6 +89,20 @@ class PlanTests(unittest.TestCase):
     def test_a_dispatch_of_an_unknown_gate_fails(self):
         with self.assertRaises(subprocess.CalledProcessError):
             self.plan("workflow_dispatch", gate="G-X9/none", arch="amd64")
+
+    def test_the_gates_job_builds_the_mock_upstream_for_the_gates_that_run_it(self):
+        steps = load_workflow(ACCEPTANCE.read_text())["jobs"]["gates"]["steps"]
+        conditional = [s for s in steps if "matrix.gate" in str(s.get("if", ""))]
+        # The toolchain, its cache and the build.
+        self.assertEqual(len(conditional), 3)
+        self.assertIn("cargo build --release --locked -p andromeda-mock-upstream", conditional[-1]["run"])
+        [condition] = {s["if"] for s in conditional}
+        built = json.loads(re.fullmatch(r"contains\(fromJSON\('(\[.*\])'\), matrix\.gate\)", condition)[1])
+        runs_it = [part["id"] for part in parts(self.gates)
+                   if (part["workflow"], part["job"]) == ("acceptance.yml", "gates")
+                   and (ROOT / part["script"]).exists()
+                   and re.search(r"(?m)^\s*andromeda_mock_start ", (ROOT / part["script"]).read_text())]
+        self.assertEqual(sorted(built), sorted(runs_it))
 
 
 if __name__ == "__main__":
