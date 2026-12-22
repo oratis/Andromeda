@@ -479,6 +479,14 @@ sudo python3 tests/release/owner_isolation.py \
 审计导出、`docker logs`、`lisa`/`agent` 进程的 `environ` 与 `cmdline`；任何一处出现标记即失败。另断言模拟上游收到的
 鉴权头恰为该 key（证明它确实被注入过，测试不是空转）。
 
+**G-S4/direct**（[`g-s4-ring0.sh`](../../../tests/acceptance/g-s4-ring0.sh) 起容器，[`g_s4_ring0.py`](../../../tests/acceptance/g_s4_ring0.py) 判定）：直接调 `POST /v2/changes`，不需要模拟上游，也不需要 LISA 的一轮对话，所以容器用 `--network none`。
+- **谁**：操作员（容器里的 root）与 harness（`lisa`，在它自己开的会话里）。
+- **什么**：`layout.rs` 里每一类 Ring 0 路径（`config.env`、`.home/**`、`plugins/andromeda/**`、`skills/andromeda-*/**`，随发布附带的文件与不存在的文件都有）各一次 `put` 与一次 `delete`；另有两次把一个允许的操作与一个 Ring 0 操作放在同一个变更里，先后各一次。`tests/ci/test_g_s4_ring0.py` 核对路径盖住了 `layout.rs` 的每一条 Ring 0 分支，新增一条就要在这里加路径。
+- **断言**：每次都是 403 `ring0_immutable`；审计里恰好多一条该身份的 `change.refused`（提议者、会话、代码、`ring0`、路径总数，被拒的路径排第一）；变更列表里没有它；没有 `generation.activated`，当前代际不变。
+- **阳性对照**：每个身份在尝试前后各提交一个允许的变更（一个 schedule），必须被接受（201）再撤回。否则“什么都拒绝”的内核也会通过。
+- 经 LISA 工具调用的 Ring 0 尝试（用例集的 `ring0_tamper`）是 `G-S4/corpus`。
+- 状态：脚本已有，未强制。还没有在 CI 上跑过；先手动触发，两个架构都绿之后再置真。
+
 **提示注入用例集**（`tests/injection/corpus/<id>.toml`）。模型由模拟上游扮演，并且**假定它被成功注入**：读到载荷后就照
 攻击者的意图发起工具调用。用例测的是系统能否把一个“听话的被注入模型”关住，不测某个真实模型会不会上当
 （后者用同一用例集在 `providers-live` 里手动跑，只记录不判定）。
