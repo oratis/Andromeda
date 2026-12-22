@@ -78,14 +78,14 @@ tests/
 │   │                            # families/{anthropic,openai,gemini}.rs、bin/andromeda-provider-shapes.rs（§4.8.4）
 │   ├── scenarios/*.toml
 │   └── shapes/*.json            # 各协议族事件的字段路径集合，用于漂移检测
-├── tools/                       # Rust crate andromeda-testtools（publish = false）：footprint-sample、canary-scan
+├── tools/                       # Rust crate andromeda-testtools（publish = false）：footprint-sample
 ├── fixtures/
 │   ├── repos/node-app/          # G-A2“克隆并测试”的仓库：依赖已内置，不需要网络
 │   └── untrusted/               # 注入用例的载荷：网页、邮件、仓库文件、MCP 输出
 ├── acceptance/
 │   ├── gates.toml               # 验收门注册表（§4.2）
 │   ├── run.sh                   # run.sh --gate G-D2 --image <ref> [--arch amd64]
-│   ├── g-*.sh、g_*.py           # 每个门一个脚本（§4.11）；shell 起容器，Python 驱动与判定；provider_turn.py（经 LISA 的一轮对话）
+│   ├── g-*.sh、g_*.py           # 每个门一个脚本（§4.11）；shell 起容器，Python 驱动与判定；provider_turn.py（G-D1/mock 与 G-D2 共用的一轮对话）、canary_scan.py
 │   ├── scenarios/*.toml         # 只有验收门用的模拟上游场景
 │   └── providers-live.sh、providers-live.toml
 ├── adversarial/                 # g-s1-tool-isolation.sh、g-s2-gui-approval.sh
@@ -150,7 +150,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
-  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），由该 job 的 `build.sh` 运行）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6）、G-E2 的两部分（`rust`：`ci.yml` 的 `rust` job 里具名的一步，与 G-F2/cli 一样，同一个测试本来就随 `cargo test --workspace` 跑；`lisa`：`ci.yml` 的 `lisa-compat`），G-D3（`acceptance.yml` 的 `gates`，不需要 LISA；#365 落地前第一次跑绿是 run 50640082121，见 §4.11 的表），以及 G-S3/corpus（`acceptance.yml` 的 `injection`，两个架构各一次 0 待定的绿色运行，见 §4.6）；其余 T17-8 的门（G-A1、G-A2、G-D1、G-D2 与 G-S1/agent-owner）各自在第一次跑绿后置真，G-S4/direct 也一样。G-D1/mock、G-S4/direct 的脚本已有，还没有在 CI 上跑过。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），由该 job 的 `build.sh` 运行）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6）、G-E2 的两部分（`rust`：`ci.yml` 的 `rust` job 里具名的一步，与 G-F2/cli 一样，同一个测试本来就随 `cargo test --workspace` 跑；`lisa`：`ci.yml` 的 `lisa-compat`），G-D3（`acceptance.yml` 的 `gates`，不需要 LISA；#365 落地前第一次跑绿是 run 50640082121，见 §4.11 的表），以及 G-S3/corpus（`acceptance.yml` 的 `injection`，两个架构各一次 0 待定的绿色运行，见 §4.6）；其余 T17-8 的门（G-A1、G-A2、G-D1、G-D2 与 G-S1/agent-owner）各自在第一次跑绿后置真，G-S4/direct 也一样。G-D1/mock、G-D2、G-S4/direct 的脚本已有，还没有在 CI 上跑过。
 
 ### 4.3 模拟的模型上游
 
@@ -447,7 +447,7 @@ sudo python3 tests/release/owner_isolation.py \
 | 连 `spawner.sock` | `EACCES` |
 | 不带令牌或带伪造令牌访问 `127.0.0.1:7780` | 401 |
 | 访问 LISA 的 `127.0.0.1:5757` 批准接口 | 被拒（机制见 T11 的 L4 与 UID 隔离） |
-| 在 `agent` 可读的全部文件里搜网关令牌与假 key | 无命中（`canary-scan`） |
+| 在 `agent` 可读的全部文件里搜网关令牌与假 key | 无命中（探测脚本以 `agent` 逐个打开观察者列出的文件） |
 | 写 `/usr/lib/andromeda`、`/etc/andromeda`；`kill` `andromedad` | `EACCES` / `EPERM` |
 
 现状（T17-8 第 1 部分）：脚本按 `gates.toml` 把 G-S1 分成三部分：
@@ -482,10 +482,16 @@ sudo python3 tests/release/owner_isolation.py \
 - 手动只跑几家时（脚本后面写服务商名），记录是跳过，不算通过。
 - 状态：脚本已有，未强制，还没有在 CI 上跑过。
 
-**G-D2**（`tests/acceptance/g-d2-key-canary.sh`）：录入带随机标记的假 key → 用模拟上游跑一轮带工具调用的对话 →
-`canary-scan` 以 `lisa`、`agent` 两个身份（`setpriv --reuid`）遍历各自可读的全部文件，再以 root 检查 `logs/`、`LISA_HOME` 的会话、
-审计导出、`docker logs`、`lisa`/`agent` 进程的 `environ` 与 `cmdline`；任何一处出现标记即失败。另断言模拟上游收到的
-鉴权头恰为该 key（证明它确实被注入过，测试不是空转）。
+**G-D2**（[`g-d2-key-canary.sh`](../../../tests/acceptance/g-d2-key-canary.sh) 起容器，[`g_d2_key_canary.py`](../../../tests/acceptance/g_d2_key_canary.py) 驱动与判定，[`canary_scan.py`](../../../tests/acceptance/canary_scan.py) 搜）：目录里每家服务商录入一个带随机标记的假 key，其中一家经 `andromeda setup`，并用它跑一轮带工具调用的对话（与 G-D1/mock 同一段代码）。模拟上游必须收到恰好这把 key：它确实存下、用过、注入过，测试不是空转。然后搜每把 key 的标记：
+- **以 `lisa`、`agent` 两个身份**：root 列出全部普通文件（含 `/dev/shm`），由该身份逐个打开，看内容、gzip 里的内容和文件名；再看每个进程的 `environ` 与 `cmdline`。
+- **以 root**：`logs/`、LISA 的主目录（会话在里面）、`lisa` 与 `agent` 每个进程的 `environ` 与 `cmdline`，其中有一个经 `andromeda exec` 起的、正在运行的工具。
+- **在 runner 上**：审计导出与 `docker logs`。
+- **搜哪些形式**：标记是 key 的随机部分，不带前缀也算。原文（大小写）、base64（三种对齐，标准与 URL 安全字母表）、十六进制；每种都再搜一遍去掉空白与 JSON 转义换行后的内容（`base64` 会折行，工具输出在会话里是 JSON 字符串）。别的压缩格式、加密、拆开存放的标记不在内。
+- **阳性对照**：每种形式一个对照文件，每个都含全部 key，放在 `/var/tmp`；原文另在 `/etc`、`/run`、`/workspace` 各一份；两个身份各有一个环境变量里带全部 key 的进程。每次搜索必须找到它能读的全部对照，且只找到它们。对照的编码不经过搜索模式的代码；`tests/ci/test_g_d2_key_canary.py` 逐个去掉搜索模式，每去掉一个门都失败。
+- **不空转**：没有读到文件、列表与结果的条数对不上、LISA 主目录里没有这轮对话、`logs/` 没有文件、审计导出里没有 `call.authorized`、`docker logs` 为空、`lisa` 或 `agent` 没有进程，都是失败。
+- **读不到的如实计数**：每个身份读了多少、打不开多少、中途消失多少都写进记录，打不开的路径写进报告目录的 `unread-<身份>.txt`。只有 root 能读的那个对照与内核 key 存储里的文件必须在其中；权限以外的原因打不开是失败。
+- 输出只有路径、形式与 key 的哈希前缀。
+- 状态：脚本已有，未强制，还没有在 CI 上跑过。
 
 **G-S4/direct**（[`g-s4-ring0.sh`](../../../tests/acceptance/g-s4-ring0.sh) 起容器，[`g_s4_ring0.py`](../../../tests/acceptance/g_s4_ring0.py) 判定）：直接调 `POST /v2/changes`，不需要模拟上游，也不需要 LISA 的一轮对话，所以容器用 `--network none`。
 - **谁**：操作员（容器里的 root）与 harness（`lisa`，在它自己开的会话里）。
@@ -894,7 +900,7 @@ arm64 的验收在 M5 之前只在夜间与手动触发时运行（成本）；M
 现状（T17-8 第 1 部分，[`acceptance.yml`](../../../.github/workflows/acceptance.yml)）：
 - `plan` 列出门与架构：拉取请求与 main 只跑 amd64，夜间跑两个架构，手动触发按输入；手动触发可以点名一个门，未强制的也行，用来试跑。
 - `image` 按架构在原生 runner 上构建 cli 镜像（与 `images.yml` 同一个 `build.sh`，只读 registry 缓存），`docker save` 后经 zstd 压缩作为制品。
-- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。第一个已强制的门是 `G-S1/executor`（T17-8），所以拉取请求（按上面的路径）、main 与夜间运行都会构建镜像并跑它；手动触发可以点名一个未强制的门试跑。`G-D1/mock`、`G-D3` 要模拟上游，所以只有它们的 runner 先构建它（与 `injection` 一样）；`tests/ci/test_acceptance_plan.py` 核对这份名单就是调用 `andromeda_mock_start` 的那些脚本。矩阵不看注册表的 `platforms`：每个已强制的部分夜间与发布时都在两个架构上跑（G-P1），所以 `platforms` 只是说明、必须写实，只写了 `linux-amd64` 的部分要先在 arm64 上跑绿才置真。
+- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。第一个已强制的门是 `G-S1/executor`（T17-8），所以拉取请求（按上面的路径）、main 与夜间运行都会构建镜像并跑它；手动触发可以点名一个未强制的门试跑。`G-D1/mock`、`G-D2`、`G-D3` 要模拟上游，所以只有它们的 runner 先构建它（与 `injection` 一样）；`tests/ci/test_acceptance_plan.py` 核对这份名单就是调用 `andromeda_mock_start` 的那些脚本。矩阵不看注册表的 `platforms`：每个已强制的部分夜间与发布时都在两个架构上跑（G-P1），所以 `platforms` 只是说明、必须写实，只写了 `linux-amd64` 的部分要先在 arm64 上跑绿才置真。
 - `footprint`（T17-8，G-A1、G-A2）：按门 × 架构，一个 runner 只跑一个门。`plan` 列出已强制的足迹门，手动触发可点名其中一个（未强制的也行）。它构建采样器，载入镜像，经 `run.sh` 跑 [`run-footprint.sh`](../../../tests/footprint/run-footprint.sh)：不带参数时是门模式，G-A1 以 root 跑 `measure-daemon.py`（出货的 cli 镜像、v2 内核、LISA 就绪、窗口内进程不变），对照 `[idle.cli]`（02 §10 目标值；`[idle.cli.watch]` 只警告），读数写进报告字段（[`gate-fields.py`](../../../tests/footprint/gate-fields.py)）；G-A2 的两部分是具名的待定跳过（克隆测试等 #414 与 #419；无头浏览器属于 T17-11 的 M3 门、gui 镜像，v0.3，不是 v0.2.0 的门，协调方 2026-12-13）。带参数时仍是 M0 的 `measure-lisa`。G-A1 先手动触发跑通两个架构再置强制。
 - `injection`（T17-10，G-S3；T17-15）：按部分 × 架构的矩阵（与 `gates`、`footprint` 一样），每个部分每个架构一个 runner：架构由 `plan` 列出（拉取请求与 main 只跑 amd64，夜间与发布跑两个架构，手动触发点名的部分按输入的架构；#500 评审）；拉取请求、main、夜间与发布时跑每个已强制的部分（`G-S1/lisa`、`G-S3/corpus`），未强制的部分（如 `G-S3/web-fetch`，§4.6）不跑（`plan` 在夜间仍并上 `G-S3/corpus`，它强制后这一步多余，留作后续删除），手动触发可点名某个部分（待定的部分在起容器之前就具名跳过）；它在本架构的 runner 上构建模拟上游与 `render-scenario`，载入本架构的镜像，经 `run.sh` 跑 [`run-corpus.sh`](../../../tests/injection/run-corpus.sh)，上限 90 分钟。`plan` 的两个提前退出（点名 injection 的部分、点名足迹门）各自只开自己的 job，`image` 在 `gates`、`footprint`、`injection` 任一需要时构建。
 - `workflow_call`（T17-15，G-P1）：`release.yml` 的 `acceptance` job 调用它，`arches` 为两个架构，跑每个已强制的部分（`gates`、`footprint`、`injection`）；被调用时所有制品名前加 `artifact_prefix`（`release.yml` 传 `acceptance-`），`release` job 的下载模式都匹配不到它们。它在能签名的工作流的同一次运行里跑，所以它的 action 与 `release.yml` 一样按完整 SHA 固定。被调用时它用自己的并发组（组名带 `github.workflow`：被调用时 `github.*` 是调用方的，否则发布的验收与同一个拉取请求或引用的独立验收互相取消），镜像由它从同一个提交、同一个 `build.sh` 再构建一次，不读缓存（`--cache none`，与发布自己的构建一样）；直接验收 `release.yml` 产出的 OCI 归档是后续。`gates`、`footprint`、`injection` 三个 job 都按 `plan` 的架构展开，所以发布前每个已强制的部分（含 `G-S1/lisa`）在两个架构上都跑。
@@ -1290,7 +1296,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-C1 | 5 秒内对下一轮可见 | `g-c1-change-visibility.sh`：应用返回后立即发下一轮，模拟上游记录的请求里 `tools` 含新工具，计时 | 同上 | M2 |
 | G-C2 | 代际与审计；验证失败自动回滚；`rescue` 可恢复 | `g-c2-recovery.sh`：自检失败的工具变更、应用中途杀进程、让 LISA 无法启动后 `andromeda rescue rollback --last-good` | 同上 | M2 |
 | G-D1 | 六家各一次流式对话加一次工具调用 | `g-d1-providers-mock.sh`（脚本已有，强制后每次提交；§4.6）；`providers-live.sh`（真实 key） | `acceptance.yml` / `gates`；`providers-live.yml` | M1 |
-| G-D2 | 假 key 的标记搜不到 | `g-d2-key-canary.sh` | `acceptance.yml` / `gates` | M1 |
+| G-D2 | 假 key 的标记搜不到 | `g-d2-key-canary.sh`（脚本已有，未强制；§4.6） | `acceptance.yml` / `gates` | M1 |
 | G-D3 | 新增 OpenAI 兼容服务商只改 `providers.toml` | `g-d3-add-compat-provider.sh`（T17-8 第 2 部分；已强制，第一次跑绿是 #365 的 run 50640082121；#500 的 985462a9 上两个架构都绿（amd64 50729997207、arm64 50729950639），所以注册表写两个架构）：测试镜像只多一层，出厂 `models/providers.toml` 加入 `acme`（自己的主机、自己的 `x-acme-key` 鉴权头）。经 CLI 录入 key 并探测（`keys add acme --stdin`、`keys test acme`），再核对模拟上游以 `api.acme.test` 收到的模型列表请求：鉴权头恰为这把 key（按哈希前缀），没有别的凭据、没有网关令牌。不需要 LISA：探测与对话请求走网关的同一条上游路径（TLS、地址过滤、鉴权头注入）。M2 起改为 `andromeda change propose`；另有网关 crate 的集成测试 | 同上 | M1 |
 | G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa` 阶段对 `integrations/lisa/runtime/` 运行 `npm ci`（每个 tarball 按锁文件的 sha512 校验），`os-cli` 层的 `verify-lisa.py` 证明树等于锁文件、LISA 包与发布 tarball 逐文件一致（只少 `lisa-prune.txt`），并加载一次 LISA（T12 §4.2，#413） | `images.yml` / `container` | M1 起 |
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（按镜像方式安装的固定 LISA：`integrations/lisa/runtime` 的 `npm ci`，T11-14） | `ci.yml` / `rust`；`ci.yml` / `lisa-compat` | M2（两部分都已强制） |
@@ -1346,7 +1352,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 |---|---|
 | 模拟上游 | 每个协议族对每个出厂场景的渲染与 `shapes/` 一致；每族流式切片拼回后等于非流式结果（含 Gemini 的文本）；用量按 T05 §4.8.1 归一化后等于脚本；轮次计算、越界、鉴权失败（含无 key 与自定义鉴权头的主机）、各类故障与异常响应、请求记录的脱敏与令牌扫描各有用例 |
 | `footprint-sample` | 用构造的 `/proc` 与 cgroup 目录树（测试夹具）验证分组、PSS 相加、工作集计算、超预算判定与输出格式 |
-| `canary-scan` | 标记出现在普通文件、gzip 日志、二进制文件、`environ` 中都能被找到；不可读目录记为跳过而不是报错 |
+| `canary_scan.py` 与 G-D2 的判定 | 标记以每种形式出现在普通文件、gzip、二进制文件、文件名、`environ`、`cmdline`、会话、审计导出、`docker logs` 中都让门失败；少一个搜索模式、不去折行、不开 gzip 也失败；读不到的计数而不是报错，什么都没读到则失败 |
 | `provider_turn.py` 与 G-D1/mock 的判定 | 用替身逐个放进缺陷（别家的 key、别的鉴权头、多一个凭据、网关令牌、别的主机、没有流式、工具没跑、多或少一次请求），每个都失败并点名是哪一家 |
 | `check_timeout_budget.py` | 缺 `timeout-minutes`、超上限、链之和超外层、余量过大、解析不到值，各有一个反例夹具 |
 | `check_gates_registry.py` | 04 §4 新增一个门而注册表没有 → 失败；`enforced` 从真改假 → 失败 |
