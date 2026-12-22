@@ -364,11 +364,15 @@ impl Clock for TestClock {
         *self.0.borrow()
     }
 
+    /// The system's sleeps for a duration, so a clock set back does not
+    /// keep it asleep: this one wakes then too.
     fn sleep_until(&self, at: DateTime<Utc>) -> BoxFut<'_, ()> {
         let mut rx = self.0.subscribe();
+        let from = *rx.borrow();
         Box::pin(async move {
             loop {
-                if *rx.borrow_and_update() >= at {
+                let now = *rx.borrow_and_update();
+                if now >= at || now < from {
                     return;
                 }
                 if rx.changed().await.is_err() {
@@ -807,6 +811,103 @@ async fn a_due_time_runs_once_and_never_during_a_stop() {
         "{:?}",
         last(&scheduler)
     );
+    assert_eq!(helper.spawned().len(), 1);
+    scheduler.stop(Duration::from_secs(5)).await;
+    kernel.stop("test").await;
+}
+
+/// A clock that was a year ahead when the kernel started, and was then
+/// corrected: the schedule goes by the corrected clock at the next look
+/// instead of waiting a year. A due time already run is not run again when
+/// the clock is set back within the interval, its run still going (so not
+/// recorded yet).
+#[tokio::test]
+async fn a_clock_set_back_does_not_hold_a_schedule() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let runs = Arc::new(Runs::default());
+    let helper = Helper::new(Script::Hang);
+    let clock = TestClock::at("2027-12-06T12:00:30Z");
+    let scheduler = Scheduler::start(
+        runner(
+            &kernel,
+            &runs,
+            &helper,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ),
+        Loaded {
+            schedules: vec![manifest("beat", "skip_if_running = false", "")],
+            refused: vec![],
+        },
+    );
+    let next = |at: &str| {
+        let (at, scheduler) = (t(at), &scheduler);
+        move || scheduler.status()[0].next == Some(at)
+    };
+    wait_for("a year ahead", next("2027-12-06T12:01:00Z")).await;
+    clock.set("2026-12-06T12:00:30Z");
+    wait_for("the right year", next("2026-12-06T12:01:00Z")).await;
+    assert_eq!(helper.spawned().len(), 0);
+    clock.set("2026-12-06T12:01:00Z");
+    wait_for("its run", || helper.spawned().len() == 1).await;
+
+    wait_for("the one after", next("2026-12-06T12:02:00Z")).await;
+    clock.set("2026-12-06T12:00:50Z");
+    wait_for("12:01 again", next("2026-12-06T12:01:00Z")).await;
+    clock.set("2026-12-06T12:01:00Z");
+    wait_for("12:02 again", next("2026-12-06T12:02:00Z")).await;
+    assert_eq!(scheduler.status()[0].running, 1, "12:01 is still running");
+    clock.set("2026-12-06T12:02:00Z");
+    wait_for("the second run", || helper.spawned().len() == 2).await;
+    scheduler.stop(Duration::from_secs(5)).await;
+    kernel.stop("test").await;
+}
+
+/// A step back of a few seconds while a due time waits out its jitter does
+/// not drop it: it still runs, at the same time.
+#[tokio::test]
+async fn a_clock_set_back_during_the_jitter_keeps_the_run() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let runs = Arc::new(Runs::default());
+    let helper = Helper::new(Script::Exit(0));
+    let due = t("2026-12-06T12:01:00Z");
+    // A name whose jitter leaves room for the steps below.
+    let name = (0..100)
+        .map(|n| format!("beat{n}"))
+        .find(|name| jitter(name, due, 30) >= 20)
+        .unwrap();
+    let at = due + chrono::TimeDelta::seconds(i64::try_from(jitter(&name, due, 30)).unwrap());
+    // The scheduler looks again after a minute: at 12:01:10, then earlier.
+    let clock = TestClock::at("2026-12-06T12:00:00Z");
+    let scheduler = Scheduler::start(
+        runner(
+            &kernel,
+            &runs,
+            &helper,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ),
+        Loaded {
+            schedules: vec![manifest(&name, "jitter_seconds = 30", "")],
+            refused: vec![],
+        },
+    );
+    wait_for("its time", || scheduler.status()[0].next == Some(at)).await;
+    for now in ["2026-12-06T12:01:10Z", "2026-12-06T12:01:05Z"] {
+        clock.set(now);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(scheduler.status()[0].next, Some(at), "at {now}");
+    }
+    clock.0.send_replace(at);
+    wait_for("the run", || {
+        scheduler.status()[0]
+            .last
+            .as_ref()
+            .is_some_and(|last| last.due == due && last.outcome == Outcome::Ran)
+    })
+    .await;
     assert_eq!(helper.spawned().len(), 1);
     scheduler.stop(Duration::from_secs(5)).await;
     kernel.stop("test").await;

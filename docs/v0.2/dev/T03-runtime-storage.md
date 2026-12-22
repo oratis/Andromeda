@@ -1397,7 +1397,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 | 审计中段断裂 | §4.4.3 |
 | 写者队列满（1024） | 调用方最多等待 1 秒，仍满则 `Backpressure`（503 `storage_unavailable`）。T04 的按 UID 限速先挡住洪水 |
 | `ApprovalPort::request` 失败（如 T04 的 `too_many_pending`） | 不写判定，返回 `SessionError::Approval`（503 `storage_unavailable`，§4.7.3）；harness 稍后重试。原设计的“改判 `Deny too_many_pending`”不采用：确认代理暂时拒收不是策略拒绝，记成 Deny 会让重放返回一个永久的拒绝 |
-| 时钟回拨 | `ts` 照实记录，`seq` 单调；过期判断用 T04 提供的单调时钟换算 |
+| 时钟回拨 | `ts` 照实记录，`seq` 单调；过期按调用方给的墙钟时刻判断，回拨会让信封晚过期（原设计用 T04 提供的单调时钟换算，尚未实现，见 T04 §4.12） |
 
 ### 4.11 并发与持久化
 
