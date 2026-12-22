@@ -3,18 +3,22 @@
 # decides which direction a change is).
 schema = 1
 
+# Not read yet: a session's mode and lifetime come from the policy's
+# templates (T02). Changing a value here has no effect, and the change says so.
 [session]
 default_mode = "ask_mutating"      # read_only | ask_mutating | auto
 interactive_ttl_hours = 12
 autonomous_ttl_hours = 1
 
-[loop]                             # passed to LISA at start (T11)
+# Not passed to LISA yet (T11): changing a value restarts LISA and has no
+# other effect.
+[loop]
 max_iterations = 32
 compact = true
 
 [generations]
-keep = 50                          # generations kept by cleanup
-keep_days = 90
+keep = 50                          # for the cleanup (T08-15), not run yet
+keep_days = 90                     # the same
 auto_mark_good_after_minutes = 30  # quiet time after activation before "good"
 
 [drift]

@@ -1230,6 +1230,52 @@ fn v11_lists_the_package_difference() {
     assert_eq!(p.classification.packages, ["jq"]);
 }
 
+/// A change of keys nothing reads (`[session]`, `[loop]`, the cleanup's)
+/// is applied without an effect, so its validation says which. Keys that
+/// are read, or that keep their value, are not named.
+#[test]
+fn a_setting_nothing_reads_is_warned_of() {
+    let (_dir, layout, store) = home();
+    let w = World::default();
+    let unused = |text: &str| -> Vec<String> {
+        let ops = vec![put("harness.toml", "0644", text.as_bytes())];
+        let mut p = proposal(&store, &layout, ops);
+        let v = validate(&store, &layout, &mut p, &w.validators()).unwrap();
+        assert!(v.ok, "a warning, not a refusal: {v:?}");
+        v.findings
+            .into_iter()
+            .filter(|f| f.code == "unused_setting")
+            .map(|f| f.message)
+            .collect()
+    };
+    let all = unused(
+        "schema = 1\n[session]\ndefault_mode = \"read_only\"\ninteractive_ttl_hours = 2\n\
+         autonomous_ttl_hours = 2\n[loop]\nmax_iterations = 8\ncompact = false\n\
+         [generations]\nkeep = 5\nkeep_days = 5\n",
+    );
+    assert_eq!(all.len(), 1, "one finding: {all:?}");
+    for key in [
+        "session.default_mode",
+        "session.interactive_ttl_hours",
+        "session.autonomous_ttl_hours",
+        "loop.max_iterations",
+        "loop.compact",
+        "generations.keep",
+        "generations.keep_days",
+    ] {
+        assert!(all[0].contains(key), "{key}: {all:?}");
+    }
+    let one = unused("schema = 1\n[loop]\nmax_iterations = 8\n");
+    assert!(one[0].contains("loop.max_iterations") && !one[0].contains("session"));
+    assert_eq!(
+        unused(
+            "schema = 1\n[loop]\nmax_iterations = 32\n[drift]\nscan_interval_seconds = 29\n\
+             [generations]\nauto_mark_good_after_minutes = 40\n",
+        ),
+        Vec::<String>::new()
+    );
+}
+
 /// V12: the Ring 1 direction from harness.toml (here), the policy layer
 /// (T02) and the model files (T05).
 #[test]

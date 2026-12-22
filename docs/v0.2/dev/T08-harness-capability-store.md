@@ -142,17 +142,17 @@ Ring 0 的范围：`/usr/lib/andromeda/**`、`/etc/andromeda/**`、`$ANDROMEDA_H
 ```toml
 schema = 1
 
-[session]
+[session]                          # 尚未接线，见下
 default_mode = "ask_mutating"      # read_only | ask_mutating | auto
 interactive_ttl_hours = 12
 autonomous_ttl_hours = 1
 
-[loop]                             # 注入 LISA 的启动参数，映射见 T11
+[loop]                             # 拟注入 LISA 的启动参数（T11），尚未接线，见下
 max_iterations = 32
 compact = true
 
 [generations]
-keep = 50                          # 保留的代际数
+keep = 50                          # 保留的代际数（清理 T08-15 尚无调用方，见下）
 keep_days = 90
 auto_mark_good_after_minutes = 30  # 生效后无故障多久自动标记良好
 
@@ -165,6 +165,9 @@ lisa_health_timeout_seconds = 30
 ```
 
 预算相关的段落见 [F05](./F05-budgets-usage.md)。哪些字段的哪种改法算放宽，由 T02 的比较器规定。
+
+**尚未接线的键**：`[session]` 三个键（会话的模式与有效期目前来自 T02 的模板）、`[loop]` 两个键（改动会重启 `lisa`，但值没有交给它）、`[generations]` 的 `keep` 与 `keep_days`（`GenerationStore::prune` 在生产中没有调用方）。
+改动这些键的变更照常校验、归类、应用，但没有效果，所以校验给出警告 `unused_setting`（`HarnessToml::unused_changes`），写明是哪些键；它随预览与审批事项的 `warnings` 给人看到。是否接线会改变默认行为，留给项目负责人决定；接上一个键时把它从 `unused_changes` 里去掉。
 
 #### `tools/<name>/tool.toml`
 
@@ -660,7 +663,7 @@ approved（策略放行、没有事项）─提出它的会话关闭，或过期
 
 - **`validate(store, layout, &mut proposal, &validators)`**：对提案生效后的内容按序跑 V5–V12。
   - **看的是树，不是操作**：旧树是基础代际；新树是基础代际的覆盖按应用（T08-8）的规则叠上各操作，再按物化（T08-4）的规则展开。被检查的文件 = 提案 put 的路径 ∪ 两棵树里内容或权限位不同的路径（删除一个覆盖文件可能让出厂目录重新出现）。
-  - **结果**：`Validation { ok, findings }`，即 §4.5 的 `validation`。遇到第一个 error 级发现即停，`ok = false`，提案原样不动，由 T08-7 转 `rejected`；全部通过时补全归类并调用 `seal()`。警告（`secret_missing`、`cost_budget_without_pricing`、T05 的发现）不影响 `ok`。
+  - **结果**：`Validation { ok, findings }`，即 §4.5 的 `validation`。遇到第一个 error 级发现即停，`ok = false`，提案原样不动，由 T08-7 转 `rejected`；全部通过时补全归类并调用 `seal()`。警告（`secret_missing`、`cost_budget_without_pricing`、`unused_setting`（§4.3）、T05 的发现）不影响 `ok`。
 - **V5**：
   - `harness.toml`、`packages.toml`、`tools/<name>/tool.toml` 用本模块的解析器；`entry.argv`、`selftest.argv` 各自合计不超过 core 的 `MAX_ARGV_BYTES`；`packages.toml` 至多 1024 项。
   - `models/*`、`policy/*.toml`、`services/*.toml` 任一文件变化时，整层交给接缝检查。
