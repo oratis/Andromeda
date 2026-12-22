@@ -6,7 +6,7 @@
 
 Andromeda 是一个小型 Linux 容器，用来运行一个能改动自身系统、但拿不到系统钥匙的 AI agent。Rust 写的内核服务保管模型 API key，用单独的账户运行 agent 的命令，在有风险的操作前征求你的同意，并记录发生过的事。里面的 agent 是同一作者的开源项目 [LISA](https://github.com/oratis/LISA)，没有打补丁。
 
-> **状态：v0.2.0，这套设计的第一个正式版本。** 它交付 Linux CLI 容器，面向一台机器一个所有者的用法。在让它接触不可信内容或重要凭据之前，请先读[已知限制](#已知限制)。
+> **状态：v0.2.0，这套设计的第一个正式版本。** 它交付 Linux CLI 容器，面向一台机器一个所有者的用法。LISA 在容器里运行，但还没有受支持的方式从容器外与它对话。在让它接触不可信内容或重要凭据之前，请先读[已知限制](#已知限制)。
 
 ## 为什么需要它
 
@@ -52,27 +52,15 @@ docker exec andromeda andromeda doctor        # 查看实际生效的隔离
 
 让 agent 处理不可信内容之前，请给 `docker run` 加上 `--cap-add NET_ADMIN`。Andromeda 会据此在容器自己的网络命名空间里装载包过滤，直接丢弃绕过代理的连接，而不只是依靠程序自觉走代理。`doctor` 会报告当前是哪一种。
 
-### 3. 与 LISA 对话
-
-LISA 的网页对话只监听容器内的回环地址，`docker run -p` 到不了它。在宿主机上用 `socat` 转发：
+### 3. 在沙箱里运行命令
 
 ```sh
-cat > lisa-relay.sh <<'EOF'
-#!/bin/sh
-exec docker exec -i andromeda bash -c \
-  'exec 3<>/dev/tcp/127.0.0.1/5757 4<&0; (cat <&4 >&3; kill 0) & cat <&3; kill 0'
-EOF
-chmod +x lisa-relay.sh
-socat TCP-LISTEN:5757,bind=127.0.0.1,reuseaddr,fork EXEC:./lisa-relay.sh
+docker exec andromeda andromeda exec --cwd /workspace -- id -un   # 输出 agent
+docker exec andromeda andromeda audit tail                        # 这次运行的记录
+docker exec -it andromeda andromeda console                       # 待批准的事项
 ```
 
-然后打开 <http://127.0.0.1:5757>。Kubernetes 上改用 `kubectl port-forward pod/<pod> 5757:5757`。**LISA 把能连上这个端口的人都当作机主**：只绑定回环地址，用完就停掉 `socat`。
-
-另开一个终端处理批准事项，它们不会在对话里决定：
-
-```sh
-docker exec -it andromeda andromeda console
-```
+目前受支持的用法到这里为止。**v0.2.0 还没有受支持的方式从容器外与 LISA 对话**，见[已知限制](#已知限制)。
 
 ### 独立的 CLI
 
@@ -121,7 +109,7 @@ flowchart TB
     net["白名单内的主机"]
 
     you -- "CLI：key、批准、停止" --> kernel
-    you -- "网页对话" --> lisa
+    you -- "网页对话，仅容器内回环" --> lisa
     lisa -- "提议操作与修改" --> kernel
     lisa -- "模型请求" --> gateway
     kernel -- "已授权的操作" --> spawner --> tool
@@ -148,6 +136,8 @@ CI 在 amd64 和 arm64 上强制执行的验收门包括：
 
 ### 已知限制
 
+- **还没有受支持的对话入口。** LISA 的网页对话只监听容器内的 `127.0.0.1:5757`，`docker run -p` 到不了，CLI 也没有对话命令。
+- **不要自己在容器里运行 `lisa`。** 那会以调用者的身份另起一个 LISA，不经过网关、策略门和执行器。
 - **没有 `NET_ADMIN` 时，网络边界有一部分靠程序配合。** LISA 的子代理、任务引擎和连接器此时能绕过代理，直接抓取用 IP 地址写成的 URL。
 - **内核低于 6.7 且没有 `NET_ADMIN` 时**，命令可能连到 LISA 的网页端口并以机主身份操作。`doctor` 会以 `lisa_web_loopback_trusted` 报失败。
 - **LISA 的 `web_fetch`、`kb_ingest`、`watch_create` 会被拒绝**，它的远程 HTTP MCP 服务器也连不上。agent 改用执行器里的 `curl` 读网页。

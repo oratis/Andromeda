@@ -12,8 +12,9 @@ asks you before risky actions and records what happened. The agent inside is
 author, used without patches.
 
 > **Status: v0.2.0, the first release of this design.** It ships the Linux
-> CLI container and is meant for one owner per machine. Read
-> [Known limitations](#known-limitations) before giving it untrusted
+> CLI container and is meant for one owner per machine. LISA runs inside, but
+> there is no supported way to chat with it from outside the container yet.
+> Read [Known limitations](#known-limitations) before giving it untrusted
 > content or credentials that matter.
 
 ## Why
@@ -74,31 +75,17 @@ content. It lets Andromeda install a packet filter in the container's own
 network namespace, so that direct connections are dropped and not only
 discouraged. `doctor` reports which of the two you have.
 
-### 3. Talk to LISA
-
-LISA's web chat listens on the container's loopback only, so `docker run -p`
-cannot reach it. Forward it with `socat` on the host:
+### 3. Run something in the sandbox
 
 ```sh
-cat > lisa-relay.sh <<'EOF'
-#!/bin/sh
-exec docker exec -i andromeda bash -c \
-  'exec 3<>/dev/tcp/127.0.0.1/5757 4<&0; (cat <&4 >&3; kill 0) & cat <&3; kill 0'
-EOF
-chmod +x lisa-relay.sh
-socat TCP-LISTEN:5757,bind=127.0.0.1,reuseaddr,fork EXEC:./lisa-relay.sh
+docker exec andromeda andromeda exec --cwd /workspace -- id -un   # prints: agent
+docker exec andromeda andromeda audit tail                        # the record of that run
+docker exec -it andromeda andromeda console                       # pending approvals
 ```
 
-Then open <http://127.0.0.1:5757>. On Kubernetes, use
-`kubectl port-forward pod/<pod> 5757:5757`. **LISA treats whoever reaches this
-port as its owner**: keep it on loopback and stop `socat` when you are done.
-
-Keep a second terminal open for approvals, which are never decided in the
-chat:
-
-```sh
-docker exec -it andromeda andromeda console
-```
+This is as far as the supported path goes today. **v0.2.0 has no supported way
+to open a conversation with LISA from outside the container**; see
+[Known limitations](#known-limitations).
 
 ### Standalone CLI
 
@@ -153,7 +140,7 @@ flowchart TB
     net["Allowed hosts"]
 
     you -- "CLI: keys, approvals, stop" --> kernel
-    you -- "web chat" --> lisa
+    you -- "web chat, container loopback only" --> lisa
     lisa -- "proposes actions and changes" --> kernel
     lisa -- "model requests" --> gateway
     kernel -- "authorized actions" --> spawner --> tool
@@ -194,6 +181,12 @@ taint tracking, and injection through MCP and channels. The
 
 ### Known limitations
 
+- **There is no supported way to start a conversation yet.** LISA's web chat
+  listens only on `127.0.0.1:5757` inside the container, which
+  `docker run -p` cannot reach. The CLI has no chat command.
+- **Do not run `lisa` inside the container yourself.** That starts a second
+  LISA as the calling user, outside the gateway, the policy gate and the
+  executor.
 - **Without `NET_ADMIN`, the network boundary is partly cooperative.**
   LISA's subagents, task engine and connectors can then fetch a URL with a
   literal IP address directly, past the proxy.
