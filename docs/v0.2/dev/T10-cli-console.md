@@ -424,7 +424,7 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 ✔ posture.lisa_web              工具账户（agent）连不到 LISA 的机主端口：数据包过滤（nft）拒绝它的连接
 ✔ posture.package_channel       包管理通道报告正常
 ✔ sandbox                       linux-landlock 就绪
-✔ services                      1 个服务就绪
+✔ services                      1 个服务就绪（与 LISA 对话：andromeda chat）
 ✔ providers                     最近一次探测通过：anthropic
 ✔ generation                    3（已标记良好）
 ✔ approvals                     没有待确认事项

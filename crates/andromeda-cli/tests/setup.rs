@@ -196,6 +196,7 @@ fn setup_stores_the_key_probes_it_and_writes_the_routes() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let out = text(&output.stdout);
     assert!(out.contains("Generation 4 is active"), "{out}");
+    assert!(out.contains("Talk to LISA: andromeda chat "), "{out}");
     assert!(out.contains("anthropic claude-x"), "{out}");
     for stream in [&output.stdout, &output.stderr] {
         assert!(!text(stream).contains(KEY));
@@ -1018,7 +1019,7 @@ fn the_wizard_stores_a_key_and_writes_the_routes_chosen() {
     terminal.expect("Continue? [Y/n]: ");
     terminal.type_line("y");
     terminal.expect("Generation 4 is active");
-    terminal.expect("Done.");
+    terminal.expect("Done. Talk to LISA: andromeda chat ");
     let (code, shown) = terminal.finish();
     assert_eq!(code, Some(0), "{shown}");
     assert!(!shown.contains(KEY), "echoed: {shown}");

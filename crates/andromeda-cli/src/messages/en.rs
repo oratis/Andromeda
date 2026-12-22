@@ -999,7 +999,7 @@ fn keys(message: &KeysMsg) -> String {
             .to_owned(),
         KeysMsg::WizardConfirm => "Continue? [Y/n]: ".to_owned(),
         KeysMsg::WizardActivated { generation, change } => format!("Generation {} is active (change {change}); it passed its verification.", generation.map_or_else(|| "?".to_owned(), |g| g.to_string())),
-        KeysMsg::WizardDone => "Done. Model usage: andromeda usage. Keys: andromeda keys list.".to_owned(),
+        KeysMsg::WizardDone => "Done. Talk to LISA: andromeda chat says how to open the conversation. Model usage: andromeda usage. Keys: andromeda keys list.".to_owned(),
         KeysMsg::WizardEnded { stored } => if stored.is_empty() { "Stopped: nothing was stored and no routes were written. Run andromeda setup again to continue.".to_owned() } else { format!("Stopped: the keys stored stay ({}); no routes were written. Run andromeda setup again to choose the default model.", stored.join(", ")) },
         KeysMsg::WizardCannotEnablePriced { provider } => format!(
             "{provider} cannot be enabled here: models/providers.toml turns pricing on \
@@ -1938,7 +1938,7 @@ fn doctor(message: &DoctorMsg) -> String {
             format!("the sandbox is not ready ({state}): commands get sandbox_unavailable")
         }
         DoctorMsg::ServicesReady { count } => format!(
-            "{count} {} ready",
+            "{count} {} ready (to talk to LISA: andromeda chat)",
             if *count == 1 { "service" } else { "services" }
         ),
         DoctorMsg::ServicesNotReady { services } => format!("not ready: {}", list(services)),

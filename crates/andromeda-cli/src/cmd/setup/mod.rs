@@ -158,7 +158,8 @@ pub(crate) fn run(context: &Context, args: &SetupArgs) -> Result<(), CliError> {
         provider: provider.to_string(),
         model: sanitize_line(&model),
         change,
-    }))
+    }))?;
+    output.line(&Msg::Keys(KeysMsg::WizardDone))
 }
 
 /// The key, as `keys add` takes it, stored under `secret`; whether it is

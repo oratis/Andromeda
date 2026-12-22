@@ -201,7 +201,7 @@
 [Keys::WizardPlanRestart] LISA 会重启一次以使用新路由；进行中的对话由 LISA 自行恢复。
 [Keys::WizardConfirm] 继续？[Y/n]: 
 [Keys::WizardActivated] 已激活代际 2（变更 0b6f2c1e），验证通过。
-[Keys::WizardDone] 完成。查看用量：andromeda usage。管理 key：andromeda keys list。
+[Keys::WizardDone] 完成。与 LISA 对话：andromeda chat 告诉你怎样打开对话。查看用量：andromeda usage。管理 key：andromeda keys list。
 [Keys::WizardEnded] 已中止：已录入的 key 保留（anthropic_api_key）；没有写路由。再运行 andromeda setup 选择默认模型。
 [Keys::WizardCannotEnable] 无法在这里启用 local：models/providers.toml 已有别的覆盖，向导不改写它们。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。
 [Keys::WizardCannotEnablePriced] 无法在这里启用 local：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。
@@ -636,7 +636,7 @@
 [Doctor::SandboxReady] linux-landlock 就绪
 [Doctor::SandboxReady] 就绪
 [Doctor::SandboxUnavailable] 沙箱未就绪（unknown）：执行类请求会得到 sandbox_unavailable
-[Doctor::ServicesReady] 3 个服务就绪
+[Doctor::ServicesReady] 3 个服务就绪（与 LISA 对话：andromeda chat）
 [Doctor::ServicesNotReady] 未就绪：notes backoff
 [Doctor::ServicesFailed] 关键服务失败：lisa
 [Doctor::SafeMode] 处于安全模式（因 lisa）

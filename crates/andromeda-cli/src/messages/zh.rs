@@ -848,7 +848,7 @@ fn keys(message: &KeysMsg) -> String {
         }
         KeysMsg::WizardConfirm => "继续？[Y/n]: ".to_owned(),
         KeysMsg::WizardActivated { generation, change } => format!("已激活代际 {}（变更 {change}），验证通过。", generation.map_or_else(|| "?".to_owned(), |g| g.to_string())),
-        KeysMsg::WizardDone => "完成。查看用量：andromeda usage。管理 key：andromeda keys list。".to_owned(),
+        KeysMsg::WizardDone => "完成。与 LISA 对话：andromeda chat 告诉你怎样打开对话。查看用量：andromeda usage。管理 key：andromeda keys list。".to_owned(),
         KeysMsg::WizardEnded { stored } => if stored.is_empty() { "已中止：什么都没有录入，也没有写路由。再运行 andromeda setup 继续。".to_owned() } else { format!("已中止：已录入的 key 保留（{}）；没有写路由。再运行 andromeda setup 选择默认模型。", stored.join("、")) },
         KeysMsg::WizardCannotEnablePriced { provider } => format!(
             "无法在这里启用 {provider}：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。"
@@ -1674,7 +1674,7 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::SandboxUnavailable { state } => {
             format!("沙箱未就绪（{state}）：执行类请求会得到 sandbox_unavailable")
         }
-        DoctorMsg::ServicesReady { count } => format!("{count} 个服务就绪"),
+        DoctorMsg::ServicesReady { count } => format!("{count} 个服务就绪（与 LISA 对话：andromeda chat）"),
         DoctorMsg::ServicesNotReady { services } => format!("未就绪：{}", list(services)),
         DoctorMsg::ServicesFailed { services } => format!("关键服务失败：{}", list(services)),
         DoctorMsg::SafeModeNeedsPerson {

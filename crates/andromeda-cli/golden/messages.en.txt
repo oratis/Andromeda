@@ -201,7 +201,7 @@
 [Keys::WizardPlanRestart] LISA restarts once to use the new routes; conversations in progress are resumed by LISA.
 [Keys::WizardConfirm] Continue? [Y/n]: 
 [Keys::WizardActivated] Generation 2 is active (change 0b6f2c1e); it passed its verification.
-[Keys::WizardDone] Done. Model usage: andromeda usage. Keys: andromeda keys list.
+[Keys::WizardDone] Done. Talk to LISA: andromeda chat says how to open the conversation. Model usage: andromeda usage. Keys: andromeda keys list.
 [Keys::WizardEnded] Stopped: the keys stored stay (anthropic_api_key); no routes were written. Run andromeda setup again to choose the default model.
 [Keys::WizardCannotEnable] local cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite. Enable it with a change to models/providers.toml instead (`andromeda change propose`).
 [Keys::WizardCannotEnablePriced] local cannot be enabled here: models/providers.toml turns pricing on ([pricing]), and setup would replace that whole file. Enable it with a change to models/providers.toml instead (`andromeda change propose`).
@@ -636,7 +636,7 @@
 [Doctor::SandboxReady] linux-landlock ready
 [Doctor::SandboxReady] ready
 [Doctor::SandboxUnavailable] the sandbox is not ready (unknown): commands get sandbox_unavailable
-[Doctor::ServicesReady] 3 services ready
+[Doctor::ServicesReady] 3 services ready (to talk to LISA: andromeda chat)
 [Doctor::ServicesNotReady] not ready: notes backoff
 [Doctor::ServicesFailed] critical services failed: lisa
 [Doctor::SafeMode] in safe mode (because of lisa)

@@ -24,6 +24,7 @@ lisa：没有启动。直接运行会以当前账户另起一个 LISA，它不�
 还会向你要真实的 API key 并写进它自己的配置。这里只能用 lisa --version 与 lisa --help。
 机器上的 LISA 由 andromedad 启动和监督：
   andromeda setup           录入服务商的 key，选默认模型
+  andromeda chat            怎样打开与 LISA 的对话
   andromeda services list   查看 LISA 是否就绪
   andromeda exec --cwd /workspace -- <命令>
                             在沙箱里以 agent 身份运行一条命令
@@ -36,6 +37,7 @@ Andromeda's model gateway, policy gate and executor, and it would ask for a real
 it in its own configuration. Only `lisa --version` and `lisa --help` work here.
 The machine's LISA is started and supervised by andromedad:
   andromeda setup           store a provider's key, choose the default model
+  andromeda chat            how to open the conversation with LISA
   andromeda services list   see whether LISA is ready
   andromeda exec --cwd /workspace -- <command>
                             run one command as agent in the sandbox
