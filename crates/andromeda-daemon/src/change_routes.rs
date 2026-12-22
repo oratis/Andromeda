@@ -982,6 +982,32 @@ async fn synced(s: &ChangesState) {
     }
 }
 
+/// Follow the generation in force: a pending change on an older one is
+/// superseded ([`ChangeService::supersede`]), so it does not wait for a
+/// decision that can only end in `generation_conflict`. For the
+/// activations that are no change's own: a rollback (asked for, or after a
+/// failed verification) and a drift adoption. Best effort: [`maintain`]
+/// tries again.
+pub(crate) async fn follow_generation(service: &ChangeService, store: &GenerationStore) {
+    let store = store.clone();
+    let current = match tokio::task::spawn_blocking(move || store.pointers()).await {
+        Ok(Ok(pointers)) => pointers.current,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "changes could not follow the current generation");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "changes could not follow the current generation");
+            return;
+        }
+    };
+    if let Some(current) = current
+        && let Err(e) = service.supersede(current, Utc::now()).await
+    {
+        tracing::warn!(error = %e, "changes on an older generation are not all superseded yet");
+    }
+}
+
 fn blocking_failed(e: &tokio::task::JoinError) -> Response {
     error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1428,6 +1454,8 @@ pub async fn apply(
                 .apply(id, &body.expected_digest, by, Utc::now())
                 .await;
             synced(&s).await;
+            // A failed verification rolled back to a new generation too.
+            follow_generation(&s.service, &s.store).await;
             applied
         })
         .await
@@ -1546,9 +1574,14 @@ pub async fn settle_stuck(
 
 /// The changes' upkeep while the kernel serves, until `stop`: follow the
 /// broker every [`SYNC_EVERY`] (decisions, expiries, items cancelled by a
-/// closed session), and remove finished records past their keep every
-/// [`RETAIN_EVERY`] (once at the start).
-pub async fn maintain(service: ChangeService, stop: impl std::future::Future<Output = ()>) {
+/// closed session) and the generation in force ([`follow_generation`]),
+/// and remove finished records past their keep every [`RETAIN_EVERY`]
+/// (once at the start).
+pub async fn maintain(
+    service: ChangeService,
+    store: GenerationStore,
+    stop: impl std::future::Future<Output = ()>,
+) {
     tokio::pin!(stop);
     let mut retained: Option<DateTime<Utc>> = None;
     loop {
@@ -1556,6 +1589,7 @@ pub async fn maintain(service: ChangeService, stop: impl std::future::Future<Out
         if let Err(e) = service.sync(now).await {
             tracing::warn!(error = %e, "changes could not follow the approval broker");
         }
+        follow_generation(&service, &store).await;
         if retained.is_none_or(|at| now - at >= RETAIN_EVERY) {
             match service.retain(now).await {
                 Ok(_) => retained = Some(now),

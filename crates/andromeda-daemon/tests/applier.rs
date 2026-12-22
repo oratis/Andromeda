@@ -301,16 +301,23 @@ async fn the_model_views_name_the_generation_an_activation_settled() {
 /// not running, so reloading the schedules fails. The change is
 /// `rolled_back` with `verification_failed`; the previous content is
 /// current again as a rollback generation (proposer `system`), audited
-/// `generation.rolled_back`.
+/// `generation.rolled_back`. Another change that waited on the previous
+/// generation is superseded when the apply answers: its base is gone.
 #[tokio::test]
 async fn a_failed_verification_rolls_the_change_back() {
     let mut k = kernel!();
     k.serve_parts(false);
     let before = k.generation();
+    let other = BEAT.replace("\"beat\"", "\"other\"");
+    let waiting = k.submit("schedules/other.toml", &other).await;
+    assert_eq!(waiting["state"], "approved", "{waiting}");
     let change = k.submit(SCHEDULE, BEAT).await;
     let (status, answer) = k.apply(&change).await;
     assert_eq!(status, 422, "{answer}");
     assert_eq!(answer["details"]["reason"], "verification_failed");
+    let waiting: ChangeId = waiting["id"].as_str().unwrap().parse().unwrap();
+    let waiting = k.booted.changes.service.get(waiting).unwrap();
+    assert_eq!(waiting.state.as_str(), "superseded");
     let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
     let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
     assert_eq!(record["state"], "rolled_back", "{record}");

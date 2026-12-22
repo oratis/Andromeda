@@ -504,7 +504,7 @@ approved（策略放行、没有事项）─提出它的会话关闭，或过期
 ```
 
 - 策略判定为放行的变更停在 `approved`，**仍需显式调用 apply**。提案和生效分两步，是为了让 LISA 先把预览讲给用户听。
-- `superseded`：别的变更先生效了。提出者需要基于新代际重新提交。
+- `superseded`：别的变更先生效了，或回滚、漂移采纳造出了新代际。提出者需要基于新代际重新提交。
 - 终态：`applied`、`rolled_back`、`rejected`、`withdrawn`、`superseded`。终态的暂存内容保留 7 天后清理。
 
 **实现（T08-7 第一部分）**：[`changes.rs`](../../../crates/andromeda-daemon/src/changes.rs) 的 `ChangeService`，测试在 [`tests/changes.rs`](../../../crates/andromeda-daemon/tests/changes.rs)。HTTP 端点与守护进程接线是第二部分（第二部分 a 已做，见本节末尾），`verifying` 与 `applied` 之间的验证是 T08-9。
@@ -541,7 +541,9 @@ approved（策略放行、没有事项）─提出它的会话关闭，或过期
     或自创建起过了 `[approvals] change_ttl_seconds` 仍没人应用（`change_expired`，提出者重新提交），都转 `rejected`。会话已关闭的变更本来就没有 harness 能应用（应用要求提出它的会话仍打开）。
   这样每个待定变更都有东西推进，不会一直占着 64 个名额。
 - **撤回**（`withdraw`）：提出者自己的会话或 operator，且变更仍待定；事项一并取消（`change_withdrawn`）；`change.withdrawn` 记下是谁。终态返回 409。
-- **取代**（`supersede`）：每次生效后，基础代际不是当前代际的待定变更都转 `superseded`，事项取消（`change_superseded`）；`apply` 成功后自动运行。
+- **取代**（`supersede`）：每次生效后，基础代际早于当前代际的待定变更都转 `superseded`，事项取消（`change_superseded`）；`apply` 成功后自动运行。
+  不是由变更造成的生效也一样（`change_routes::follow_generation`）：在线回滚与验证失败后的自动回滚在请求答复之前运行，漂移采纳之后由 `DriftProposals::adopted` 运行，其余（启动时的回滚、自动回退、上面没做成的）由 `maintain` 每 30 秒补上。
+  否则它们留在审批队列里，人批准了也只会得到 `generation_conflict`。只取代“更早”的：每次生效都造出更大的代际号，基础比所读的 `current` 还新的变更是读取之后提出的，不算过期。
 - **应用**（`apply(id, expected_digest, by)`）：状态必须是 `approved`（否则 422 `approval_required`，终态 409）。**用存储的内容重新计算 `content_digest()`**，必须同时等于封好的摘要、调用方的 `expected_digest`，
   以及人批准的事项的摘要；事项必须是本变更自己的、类型为 `change`、已批准且未用掉。所以批准绑定的是内容而不是变更 ID：批准后在磁盘上换内容、或把别的变更的事项挂过来，都在调用 T08-8 之前被拒（有测试）。
   事项已不再有效（被取消、已用掉、已删除）或不是本变更自己的（`foreign`）时变更就地转 `rejected` 并返回 409，而不是让它停在 `approved`、每次 apply 都得到一个误导的 422；

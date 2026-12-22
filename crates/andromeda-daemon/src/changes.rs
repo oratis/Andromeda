@@ -1478,9 +1478,16 @@ impl ChangeService {
         self.end(rec, ChangeState::Withdrawn, Some(by), now).await
     }
 
-    /// The current generation is `current`: every pending change on
-    /// another base is `superseded` and its live item cancelled
-    /// (`change_superseded`, T08 §4.6). Run after every activation.
+    /// The current generation is `current`: every pending change on an
+    /// older base can only be refused now (`generation_conflict`), so it is
+    /// `superseded` and its live item cancelled (`change_superseded`, T08
+    /// §4.6). Run after every activation: a change's own
+    /// ([`Self::apply`]), and through `change_routes::follow_generation`
+    /// after a rollback and a drift adoption, and periodically.
+    ///
+    /// Older, not other: every activation makes a new, higher generation,
+    /// so a change on a higher base than `current` was proposed after the
+    /// caller read it, and is not stale.
     ///
     /// # Errors
     /// A record could not be stored or audited, or an item cancelled.
@@ -1502,7 +1509,7 @@ impl ChangeService {
             .book
             .records()
             .values()
-            .filter(|r| r.state.pending() && r.proposal.base_generation != current)
+            .filter(|r| r.state.pending() && r.proposal.base_generation < current)
             .cloned()
             .collect();
         let mut out = Vec::new();

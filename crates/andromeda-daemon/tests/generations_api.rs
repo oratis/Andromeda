@@ -95,24 +95,7 @@ impl Kernel {
     /// The beat schedule, added by the operator's change and applied:
     /// generation 2.
     async fn with_schedule(&self) -> u64 {
-        let body = json!({
-            "base_generation": self.generation(),
-            "title": "a heartbeat",
-            "rationale": "release item 41",
-            "operations": [{"op": "put", "domain": "andromeda", "path": SCHEDULE,
-                            "mode": "0644", "content_b64": b64(BEAT.as_bytes())}],
-        });
-        let (status, answer) = call(
-            &self.router,
-            self.operator(),
-            "POST",
-            "/v2/changes",
-            &body.to_string(),
-        )
-        .await;
-        assert_eq!(status, 201, "{answer}");
-        let change = &answer["change"];
-        assert_eq!(change["state"], "approved", "{change}");
+        let change = self.propose(SCHEDULE, BEAT).await;
         let (status, answer) = call(
             &self.router,
             self.operator(),
@@ -124,6 +107,37 @@ impl Kernel {
         assert_eq!(status, 200, "{answer}");
         assert_eq!(answer["change"]["state"], "applied", "{answer}");
         answer["change"]["result"]["generation"].as_u64().unwrap()
+    }
+
+    /// The operator's change putting `text` at `path`, on the generation
+    /// in force: allowed, not applied.
+    async fn propose(&self, path: &str, text: &str) -> Value {
+        let body = json!({
+            "base_generation": self.generation(),
+            "title": "a heartbeat",
+            "rationale": "release item 41",
+            "operations": [{"op": "put", "domain": "andromeda", "path": path,
+                            "mode": "0644", "content_b64": b64(text.as_bytes())}],
+        });
+        let (status, answer) = call(
+            &self.router,
+            self.operator(),
+            "POST",
+            "/v2/changes",
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(status, 201, "{answer}");
+        assert_eq!(answer["change"]["state"], "approved", "{answer}");
+        answer["change"].clone()
+    }
+
+    /// The change as `GET /v2/changes/{id}` shows it now.
+    async fn change(&self, change: &Value) -> Value {
+        let path = format!("/v2/changes/{}", change["id"].as_str().unwrap());
+        let (status, answer) = self.get(&path).await;
+        assert_eq!(status, 200, "{answer}");
+        answer["change"].clone()
     }
 
     /// Steps 13 and 14 as `serve` leaves them, with a launcher that only
@@ -1529,6 +1543,61 @@ impl andromeda_daemon::changes::Applier for HeldRollback {
             })
         })
     }
+}
+
+/// T08 §4.6: a rollback makes a new generation, so what was proposed on
+/// the one it left can only be refused: it is superseded before the
+/// rollback answers, not left for a person to decide. One made without the
+/// route is followed by the changes' upkeep. A
+/// change on the generation in force stays, also when a slower reader still
+/// names an older one.
+#[tokio::test]
+async fn a_rollback_supersedes_the_changes_on_the_generation_it_left() {
+    use andromeda_daemon::changes::Applier as _;
+    let mut k = kernel!();
+    k.serve_parts(true);
+    k.with_schedule().await;
+    let other = BEAT.replace("\"beat\"", "\"other\"");
+    let stale = k.propose("schedules/other.toml", &other).await;
+    let (status, answer) = k.roll_back(r#"{"to": 1}"#).await;
+    assert_eq!(status, 200, "{answer}");
+    let ended = k.change(&stale).await;
+    assert_eq!(ended["state"], "superseded", "{ended}");
+    assert_eq!(ended["result"]["code"], "generation_conflict", "{ended}");
+    assert_eq!(ended["result"]["current"], 3, "{ended}");
+
+    let next = k.propose("schedules/other.toml", &other).await;
+    assert_eq!(next["base_generation"], 3);
+    let service = k.booted.changes.service.clone();
+    let left = GenerationId::new(2).unwrap();
+    assert_eq!(
+        service.supersede(left, chrono::Utc::now()).await.unwrap(),
+        vec![]
+    );
+    let upkeep = || {
+        andromeda_daemon::change_routes::maintain(
+            service.clone(),
+            k.store(),
+            std::future::ready(()),
+        )
+    };
+    upkeep().await;
+    assert_eq!(k.change(&next).await["state"], "approved");
+    let made = k
+        .booted
+        .applier
+        .roll_back(
+            left,
+            andromeda_core::Principal::Operator,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(made.generation.get(), 4);
+    assert_eq!(k.change(&next).await["state"], "approved", "nobody told it");
+    upkeep().await;
+    assert_eq!(k.change(&next).await["state"], "superseded");
+    k.booted.stop("test").await;
 }
 
 /// As an apply: a rollback whose request is dropped (the client gave up)

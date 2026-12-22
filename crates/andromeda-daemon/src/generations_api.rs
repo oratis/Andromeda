@@ -64,10 +64,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::activation_tasks::Activations;
-use crate::change_routes::ApplierSlot;
+use crate::change_routes::{ApplierSlot, follow_generation};
 use crate::changes::{
-    APPLY_NOT_WIRED, Applier as _, ApplyFailure, COMPONENTS_NOT_READY, START_VERIFICATION_PENDING,
-    VERIFICATION_FAILED, VERIFICATION_UNRECOVERED,
+    APPLY_NOT_WIRED, Applier as _, ApplyFailure, COMPONENTS_NOT_READY, ChangeService,
+    START_VERIFICATION_PENDING, VERIFICATION_FAILED, VERIFICATION_UNRECOVERED,
 };
 use crate::endpoints::error;
 use crate::listen::Caller;
@@ -79,7 +79,8 @@ pub const MAX_LIMIT: usize = 1000;
 /// What the routes read, the applier a rollback goes through, the audit
 /// log a mark is recorded in, where activation journals are
 /// (`kernel/changes`), the kernel's parts cell (whether the start's
-/// verification runs), and the activations running (a rollback is one).
+/// verification runs), the activations running (a rollback is one), and
+/// the changes a rollback supersedes.
 #[derive(Clone)]
 pub struct GenerationsState {
     pub store: GenerationStore,
@@ -89,6 +90,7 @@ pub struct GenerationsState {
     pub changes: std::path::PathBuf,
     pub parts: crate::applier::PartsCell,
     pub activations: Activations,
+    pub service: ChangeService,
 }
 
 impl std::fmt::Debug for GenerationsState {
@@ -272,7 +274,8 @@ fn refused(code: &str, message: String) -> Response {
 
 /// `POST /v2/generations/rollback`. The rollback runs to its end in a task
 /// of its own, as an apply does ([`Activations`]), whatever becomes of the
-/// request.
+/// request; the pending changes on the generation it left are superseded
+/// before it answers.
 pub async fn rollback(
     State(s): State<GenerationsState>,
     Extension(caller): Extension<Caller>,
@@ -283,10 +286,14 @@ pub async fn rollback(
         Err(e) => return bad_request(format!("the body is not {{\"to\": N}}: {e}")),
     };
     let by: Principal = caller.principal;
-    let applier = s.applier.clone();
+    let (applier, service, store) = (s.applier.clone(), s.service.clone(), s.store.clone());
     let done = s
         .activations
-        .run(async move { applier.roll_back(to, by, Utc::now()).await })
+        .run(async move {
+            let done = applier.roll_back(to, by, Utc::now()).await;
+            follow_generation(&service, &store).await;
+            done
+        })
         .await
         .unwrap_or_else(|e| {
             Err(ApplyFailure {

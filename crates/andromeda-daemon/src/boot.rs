@@ -2710,6 +2710,7 @@ impl Booted {
             changes: self.paths.changes_dir(),
             parts: self.parts_cell.clone(),
             activations: self.changes.activations.clone(),
+            service: self.changes.service.clone(),
         }
     }
 
@@ -3177,6 +3178,7 @@ impl Booted {
         let mut stop = stop.clone();
         tokio::spawn(crate::change_routes::maintain(
             self.changes.service.clone(),
+            self.changes.store.clone(),
             async move {
                 let _ = stop.wait_for(|s| *s).await;
             },
