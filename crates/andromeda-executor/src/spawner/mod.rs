@@ -25,6 +25,8 @@ mod pty;
 mod selftest;
 #[cfg(target_os = "linux")]
 pub mod server;
+#[cfg(any(target_os = "linux", test))]
+mod tail;
 
 pub use client::{
     ClientError, ControlEvent, ProcessConnection, ProcessControl, ProcessEvent, SpawnerClient,

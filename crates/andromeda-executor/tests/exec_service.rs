@@ -16,7 +16,7 @@ use andromeda_executor::backend::{BackendError, BoxFut, NoneBackend, SandboxBack
 use andromeda_executor::profile::builtin::FACTORY;
 use andromeda_executor::profile::{PathContext, ProfileSet};
 use andromeda_executor::proto::{
-    Account, Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, Exit, ExitUsage,
+    self, Account, Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, Exit, ExitUsage,
     HelperCapabilities, HelperMessage, InetRule, KillAllOk, LandlockStatus, LiveSpawn, ProfileName,
     PtySize, Signal, SignalTarget, SpawnFailed, SpawnId, SpawnRequest, Spawned, Started,
 };
@@ -178,6 +178,7 @@ fn exit(id: SpawnId, code: Option<i32>, signal: Option<&str>, oom: bool) -> Proc
     })
 }
 
+#[allow(clippy::too_many_lines)] // one arm per scripted program
 async fn script(
     request: SpawnRequest,
     events: mpsc::Sender<ProcessEvent>,
@@ -237,6 +238,20 @@ async fn script(
                 let _ = events.send(ProcessEvent::Stdout(vec![b'x'; 8])).await;
             }
             let _ = events.send(ProcessEvent::Stderr(vec![0xff, 0xfe])).await;
+            let _ = events.send(exit(id, Some(0), None, false)).await;
+        }
+        // The helper could not keep the end of the output.
+        "cut" => {
+            let _ = events
+                .send(ProcessEvent::Stdout(b"the first part".to_vec()))
+                .await;
+            let _ = events
+                .send(ProcessEvent::Rejected(proto::ErrorMessage {
+                    code: proto::ErrorCode::OutputDropped,
+                    rule: None,
+                    message: "dropped".into(),
+                }))
+                .await;
             let _ = events.send(exit(id, Some(0), None, false)).await;
         }
         "oom" => {
@@ -1548,6 +1563,47 @@ async fn a_client_stuck_for_client_stall_is_disconnected() {
         .cloned()
         .unwrap();
     assert_eq!(finished.data["reason"], "client_disconnected");
+}
+
+/// The helper dropped the end of the output (T06 §4.3.6): the client hears
+/// `truncated` before the exit, and the exit, which is the process's own,
+/// and the audit say so too.
+#[tokio::test]
+async fn output_the_helper_dropped_counts_as_truncated() {
+    let w = world().await;
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, request(execute(&w, "cut", &[]), None))
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    let [
+        ..,
+        ExecEvent::Stdout(out),
+        ExecEvent::Truncated {
+            streamed_bytes,
+            spill,
+            ..
+        },
+        ExecEvent::Exit(exit),
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(out.data.as_deref(), Some("the first part"));
+    assert_eq!((*streamed_bytes, spill), (14, &None));
+    assert_eq!((exit.reason, exit.exit_code), (ExitReason::Exited, Some(0)));
+    assert!(exit.truncated && exit.error.is_none(), "{exit:?}");
+    let finished = w
+        .audit
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.kind == "exec.finished")
+        .cloned()
+        .unwrap();
+    assert_eq!(finished.data["truncated"], true);
 }
 
 /// Keepalives follow what the client received, not what the process

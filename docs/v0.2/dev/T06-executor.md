@@ -324,15 +324,15 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | `capabilities` / `capabilities_ok` | → / ← | `{refresh}`（缺省 `false`）；回 `{capabilities}`，形状同 §4.3.3 |
 | `ping` / `pong` | → / ← | 无字段 |
 | `capabilities_changed` | ← | `{capabilities}`：控制连接上的主动推送 |
-| `error` | ← | `{code, rule?, message}`；`code` 取 §4.3.5 的错误码，另有 `internal` |
+| `error` | ← | `{code, rule?, message}`；`code` 取 §4.3.5 的错误码，另有 `internal` 与 `output_dropped`（不是拒绝：执行末尾的输出丢了一部分，`exit` 随后照常发出） |
 
 `exit.exit_code` 在被信号终止时为 `null`；`exit.signal` 是去掉 `SIG` 前缀的信号名（如 `KILL`、`SEGV`），可以是上表 `signal` 取值以外的信号。`oom_kill` 为布尔值：本次执行的 cgroup `oom_kill` 计数是否增加。
 
 消息方向写死在类型里：`andromedad` 一侧只解码助手的消息，助手只解码客户端的消息。收到属于反方向的 `type` 按“方向错误”回 `bad_frame`；其余解码失败（未知 `type`、未知字段、非法取值）回 `invalid_request`，`rule = "H1"`。标量枚举只接受字符串形式。实现与 golden 测试：[`proto.rs`](../../../crates/andromeda-executor/src/proto.rs)、[`tests/proto.rs`](../../../crates/andromeda-executor/tests/proto.rs)。
 
-`spawn_failed` 与 `exit` 一样是进程连接上的最后一条消息：发出 `spawn_failed` 之后不再补发 `exit`。助手读状态 FIFO 时，没有任何写端的 FIFO 读到的也是 EOF，所以在收到第一个字节之前，空读只表示启动器还没打开写端，除非启动器已经退出；启动器 10 秒内没有报告即按失败处理。`started` 只在 `applied.launch_digest` 与助手自己算出的摘要相等时发出，否则按组 KILL 并以 `step = "launch_digest"` 报告 `spawn_failed`。主进程退出后，同一进程组或同一会话里残留的成员一律 KILL（§4.10.2），个数记入 `leftovers_killed`，随后最多再等 2 秒把管道里剩余的输出转发完，`exit` 本身也最多等 2 秒。`andromedad` 一侧的客户端是 [`spawner/client.rs`](../../../crates/andromeda-executor/src/spawner/client.rs) 的 `SpawnerClient`（控制连接，按序应答，`capabilities_changed` 经广播推送，30 秒一次 `ping`）与 `ProcessConnection`（每个进程一条连接，丢弃即断开）。
+`spawn_failed` 与 `exit` 一样是进程连接上的最后一条消息：发出 `spawn_failed` 之后不再补发 `exit`。助手读状态 FIFO 时，没有任何写端的 FIFO 读到的也是 EOF，所以在收到第一个字节之前，空读只表示启动器还没打开写端，除非启动器已经退出；启动器 10 秒内没有报告即按失败处理。`started` 只在 `applied.launch_digest` 与助手自己算出的摘要相等时发出，否则按组 KILL 并以 `step = "launch_digest"` 报告 `spawn_failed`。主进程退出后，同一进程组或同一会话里残留的成员一律 KILL（§4.10.2），个数记入 `leftovers_killed`，随后收尾（[`spawner/tail.rs`](../../../crates/andromeda-executor/src/spawner/tail.rs)）：先在 2 秒内把管道读完，客户端在读就边读边发，来不及发的留在 256 KiB 的缓冲里；读完即登记进程已结束，所以 `kill_all`（§4.12.8）只等这 2 秒，不等客户端；然后把缓冲与 `exit` 按客户端的速度发完，每帧至多等 300 秒，比 `andromedad` 对它自己的客户端的耐心（`client_stall` 120 秒，一帧至多变成两个事件）更长，所以总是 `andromedad` 先放弃。2 秒到了管道里还有数据（客户端不读而进程把管道调得很大，或逃逸的进程仍在写），才丢弃它们，并在 `exit` 之前发 `error{code: "output_dropped"}`；只对 `exec` 发，服务的丢弃只记在助手的日志里。`andromedad` 一侧的客户端是 [`spawner/client.rs`](../../../crates/andromeda-executor/src/spawner/client.rs) 的 `SpawnerClient`（控制连接，按序应答，`capabilities_changed` 经广播推送，30 秒一次 `ping`）与 `ProcessConnection`（每个进程一条连接，丢弃即断开）。
 
-**对端不读时不能卡住监管。** 监管循环里没有任何对客户端的等待：输出以 16 KiB 为单位读取，上一块交给连接之后才读下一块，最多一块在等客户端；等的同时信号、`child.wait()` 与兜底照常运行。客户端不读时管道写满，目标进程自然阻塞在写上，直到 `andromedad` 按墙钟终止它或兜底触发。标准输入由单独的任务写入，队列 4 帧；目标不读输入导致队列写满时，助手关闭它的标准输入（目标读到 EOF），而不是阻塞，因为信号与输入走同一条连接。每条进程连接发往客户端的队列 4 帧、收自客户端的队列 8 帧，使 256 个进程的最坏占用保持在几十 MiB 以内（§4.16）。
+**对端不读时不能卡住监管。** 监管循环里没有任何对客户端的等待：输出以 16 KiB 为单位读取，上一块交给连接之后才读下一块，最多一块在等客户端；等的同时信号、`child.wait()` 与兜底照常运行。客户端不读时管道写满，目标进程自然阻塞在写上，直到 `andromedad` 按墙钟终止它或兜底触发。墙钟算到输出交完为止：进程已退出、末尾输出还在等慢客户端时墙钟到点，`exit.reason` 仍是 `timeout`，退出码与输出是完整的。标准输入由单独的任务写入，队列 4 帧；目标不读输入导致队列写满时，助手关闭它的标准输入（目标读到 EOF），而不是阻塞，因为信号与输入走同一条连接。每条进程连接发往客户端的队列 4 帧、收自客户端的队列 8 帧，使 256 个进程的最坏占用保持在几十 MiB 以内（§4.16）。
 
 **客户端的超时。** 连接加 `hello` 交换 5 秒；控制连接上的请求按序应答，每个请求从轮到它（前面的请求都已应答）开始计时，`capabilities{refresh:true}` 180 秒（要重跑自检），其他请求与 30 秒一次的 `ping` 都是 30 秒。超时即认为助手卡住：断开控制连接、向订阅者发 `Disconnected`、所有未决请求以 `Timeout` 失败（应答已无法再与请求对应），由 T04 的监管重连。帧在单独的任务里整帧读取，等待超时不会丢弃读了一半的帧。
 
@@ -1187,6 +1187,7 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 #### 4.12.7 截断与落盘
 
 - `limits.output_bytes` 是 stdout 与 stderr 合计**进入响应**的上限。达到后发一次 `truncated`，之后两路输出分别追加到 `$ANDROMEDA_HOME/cache/exec/<id>/{stdout,stderr}`。目录 0750、文件 0640，属主 `andromeda`、组 `lisa`：harness 与操作员可读，`agent` 读不到其他执行的输出。落盘文件只含截断点之后的部分。有终端的执行只有一路输出，计入同一上限，截断后追加到 `…/<id>/pty`，`truncated.spill` 为 `{"pty": …}`；同时挂断终端，以 `output_limit` 结束（§4.12.10）：操作员看不到的终端不再接受输入。
+- 助手报告 `output_dropped`（§4.3.6）时，执行同样算截断：还没发过 `truncated` 就发一次（`spill` 为 `null`），`exit.truncated` 与审计里的 `truncated` 为真；丢了多少不知道，不计入任何字节数。退出原因仍是进程自己的。
 - 单次执行落盘上限 `spill_max_bytes`（256 MiB），超出部分丢弃并计入 `spill_dropped_bytes`；目录在 `spill_retention_hours`（24 小时）后清理；磁盘写满时停止落盘，不影响进程。
 - 背压：响应写不出去时 `andromedad` 停止读该进程连接，进程最终阻塞在写管道上；每个执行在内存里的输出缓冲 ≤ 1 MiB。实现上，每个执行的循环从不等待客户端：事件先进一个小的待发队列，响应通道有空位时才交出一条；队列里有事件等待时不读进程连接。墙钟、宽限后的 KILL、`/signal` 转发与保活照常运行（发往助手的信号也经队列，在连接有空位时发出）。保活按“上一次交给客户端的时间”计，截断之后进程仍在打印、却没有行发出时照样发保活。客户端保持连接却 `client_stall`（120 秒，与 T10-2 的空闲超时一致）不取走任何事件时，按 `client_disconnected` 结束：断开进程连接，助手杀进程组。响应通道容量 8。
 
