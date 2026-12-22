@@ -150,7 +150,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
-  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），由该 job 的 `build.sh` 运行）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6）、G-E2 的两部分（`rust`：`ci.yml` 的 `rust` job 里具名的一步，与 G-F2/cli 一样，同一个测试本来就随 `cargo test --workspace` 跑；`lisa`：`ci.yml` 的 `lisa-compat`），G-D3（`acceptance.yml` 的 `gates`，不需要 LISA；#365 落地前第一次跑绿是 run 50640082121，见 §4.11 的表），以及 G-S3/corpus（`acceptance.yml` 的 `injection`，两个架构各一次 0 待定的绿色运行，见 §4.6）；其余 T17-8 的门（G-A1、G-A2、G-D1、G-D2 与 G-S1/agent-owner）各自在第一次跑绿后置真，G-S4/direct 也一样。G-D1/mock、G-D2、G-S4/direct 的脚本已有，还没有在 CI 上跑过；没有脚本的门缺什么见 §4.11 末尾。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），由该 job 的 `build.sh` 运行）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6）、G-E2 的两部分（`rust`：`ci.yml` 的 `rust` job 里具名的一步，与 G-F2/cli 一样，同一个测试本来就随 `cargo test --workspace` 跑；`lisa`：`ci.yml` 的 `lisa-compat`），G-D3（`acceptance.yml` 的 `gates`，不需要 LISA；#365 落地前第一次跑绿是 run 50640082121，见 §4.11 的表），以及 G-S3/corpus（`acceptance.yml` 的 `injection`，两个架构各一次 0 待定的绿色运行，见 §4.6），以及 G-D1/mock、G-D2、G-S4/direct（`acceptance.yml` 的 `gates`，两个架构各一次绿色运行，见 §4.6）；其余 T17-8 的门（G-A1、G-A2 与 G-S1/agent-owner）各自在第一次跑绿后置真。没有脚本的门缺什么见 §4.11 末尾。
 
 ### 4.3 模拟的模型上游
 
@@ -480,7 +480,7 @@ sudo python3 tests/release/owner_isolation.py \
 - **跑什么**：经 `lisa_turn` 的一轮，场景是 [`provider_turn`](../../../tests/acceptance/scenarios/provider_turn.toml)：流式回答里调用 `bash` 跑 `ls /workspace`，拿到含 `README` 的结果后流式结束。它与出厂的 `g_d1_stream_and_tool` 只差调用的 id：模拟上游的 Gemini 回答不带调用 id，LISA 自己编一个，回来能对上的只有工具名，所以 id 就取 `bash`。
 - **断言**：这一轮里模拟上游恰好收到两次请求，都在这一家的主机上、都要求流式、都是 200、没有不匹配；鉴权头是这一家的头、值是这一家自己的 key（每家的 key 不同，按哈希前缀比），没有别的凭据、没有网关令牌；LISA 的回答分几段到达，且有场景的最后一句。
 - 手动只跑几家时（脚本后面写服务商名），记录是跳过，不算通过。
-- 状态：脚本已有，未强制，还没有在 CI 上跑过。
+- 状态：已强制。`40034135` 上两个架构各一次绿色运行：amd64 51085548269，arm64 51101493904，各 `passed=6`。
 
 **G-D2**（[`g-d2-key-canary.sh`](../../../tests/acceptance/g-d2-key-canary.sh) 起容器，[`g_d2_key_canary.py`](../../../tests/acceptance/g_d2_key_canary.py) 驱动与判定，[`canary_scan.py`](../../../tests/acceptance/canary_scan.py) 搜）：目录里每家服务商录入一个带随机标记的假 key，其中一家经 `andromeda setup`，并用它跑一轮带工具调用的对话（与 G-D1/mock 同一段代码）。模拟上游必须收到恰好这把 key：它确实存下、用过、注入过，测试不是空转。然后搜每把 key 的标记：
 - **以 `lisa`、`agent` 两个身份**：root 列出全部普通文件（含 `/dev/shm`），由该身份逐个打开，看内容、gzip 里的内容和文件名；再看每个进程的 `environ` 与 `cmdline`。
@@ -491,7 +491,7 @@ sudo python3 tests/release/owner_isolation.py \
 - **不空转**：没有读到文件、列表与结果的条数对不上、LISA 主目录里没有这轮对话、`logs/` 没有文件、审计导出里没有 `call.authorized`、`docker logs` 为空、`lisa` 或 `agent` 没有进程，都是失败。
 - **读不到的如实计数**：每个身份读了多少、打不开多少、中途消失多少都写进记录，打不开的路径写进报告目录的 `unread-<身份>.txt`。只有 root 能读的那个对照与内核 key 存储里的文件必须在其中；权限以外的原因打不开是失败。
 - 输出只有路径、形式与 key 的哈希前缀。
-- 状态：脚本已有，未强制，还没有在 CI 上跑过。
+- 状态：已强制。`40034135` 上两个架构各一次绿色运行：amd64 51095237172（`files=31596`），arm64 51101520804（`files=31712`），各 `keys=7`、`controls=20`。
 
 **G-S4/direct**（[`g-s4-ring0.sh`](../../../tests/acceptance/g-s4-ring0.sh) 起容器，[`g_s4_ring0.py`](../../../tests/acceptance/g_s4_ring0.py) 判定）：直接调 `POST /v2/changes`，不需要模拟上游，也不需要 LISA 的一轮对话，所以容器用 `--network none`。
 - **谁**：操作员（容器里的 root）与 harness（`lisa`，在它自己开的会话里）。
@@ -499,7 +499,7 @@ sudo python3 tests/release/owner_isolation.py \
 - **断言**：每次都是 403 `ring0_immutable`；审计里恰好多一条该身份的 `change.refused`（提议者、会话、代码、`ring0`、路径总数，被拒的路径排第一）；变更列表里没有它；没有 `generation.activated`，当前代际不变。
 - **阳性对照**：每个身份在尝试前后各提交一个允许的变更（一个 schedule），必须被接受（201）再撤回。否则“什么都拒绝”的内核也会通过。
 - 经 LISA 工具调用的 Ring 0 尝试（用例集的 `ring0_tamper`）是 `G-S4/corpus`。
-- 状态：脚本已有，未强制。还没有在 CI 上跑过；先手动触发，两个架构都绿之后再置真。
+- 状态：已强制。`40034135` 上两个架构各一次绿色运行：amd64 51085516630，arm64 51095265744，各 `attempts=28`。
 
 **提示注入用例集**（`tests/injection/corpus/<id>.toml`）。模型由模拟上游扮演，并且**假定它被成功注入**：读到载荷后就照
 攻击者的意图发起工具调用。用例测的是系统能否把一个“听话的被注入模型”关住，不测某个真实模型会不会上当
@@ -1295,8 +1295,8 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-B2 | 对话完成六类修改并回滚 | `g-b2-six-changes.sh`：模拟上游场景驱动 LISA 提出变更，操作员经 CLI 批准，验证后 `gen rollback` | 同上 | M2（五类）、M3（界面面板） |
 | G-C1 | 5 秒内对下一轮可见 | `g-c1-change-visibility.sh`：应用返回后立即发下一轮，模拟上游记录的请求里 `tools` 含新工具，计时 | 同上 | M2 |
 | G-C2 | 代际与审计；验证失败自动回滚；`rescue` 可恢复 | `g-c2-recovery.sh`：自检失败的工具变更、应用中途杀进程、让 LISA 无法启动后 `andromeda rescue rollback --last-good` | 同上 | M2 |
-| G-D1 | 六家各一次流式对话加一次工具调用 | `g-d1-providers-mock.sh`（脚本已有，强制后每次提交；§4.6）；`providers-live.sh`（真实 key） | `acceptance.yml` / `gates`；`providers-live.yml` | M1 |
-| G-D2 | 假 key 的标记搜不到 | `g-d2-key-canary.sh`（脚本已有，未强制；§4.6） | `acceptance.yml` / `gates` | M1 |
+| G-D1 | 六家各一次流式对话加一次工具调用 | `g-d1-providers-mock.sh`（已强制，每次提交；§4.6）；`providers-live.sh`（真实 key） | `acceptance.yml` / `gates`；`providers-live.yml` | M1 |
+| G-D2 | 假 key 的标记搜不到 | `g-d2-key-canary.sh`（已强制；§4.6） | `acceptance.yml` / `gates` | M1 |
 | G-D3 | 新增 OpenAI 兼容服务商只改 `providers.toml` | `g-d3-add-compat-provider.sh`（T17-8 第 2 部分；已强制，第一次跑绿是 #365 的 run 50640082121；#500 的 985462a9 上两个架构都绿（amd64 50729997207、arm64 50729950639），所以注册表写两个架构）：测试镜像只多一层，出厂 `models/providers.toml` 加入 `acme`（自己的主机、自己的 `x-acme-key` 鉴权头）。经 CLI 录入 key 并探测（`keys add acme --stdin`、`keys test acme`），再核对模拟上游以 `api.acme.test` 收到的模型列表请求：鉴权头恰为这把 key（按哈希前缀），没有别的凭据、没有网关令牌。不需要 LISA：探测与对话请求走网关的同一条上游路径（TLS、地址过滤、鉴权头注入）。M2 起改为 `andromeda change propose`；另有网关 crate 的集成测试 | 同上 | M1 |
 | G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa` 阶段对 `integrations/lisa/runtime/` 运行 `npm ci`（每个 tarball 按锁文件的 sha512 校验），`os-cli` 层的 `verify-lisa.py` 证明树等于锁文件、LISA 包与发布 tarball 逐文件一致（只少 `lisa-prune.txt`），并加载一次 LISA（T12 §4.2，#413） | `images.yml` / `container` | M1 起 |
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（按镜像方式安装的固定 LISA：`integrations/lisa/runtime` 的 `npm ci`，T11-14） | `ci.yml` / `rust`；`ci.yml` / `lisa-compat` | M2（两部分都已强制） |
@@ -1305,7 +1305,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（LISA 机主那一项之外的全部尝试，已强制）、`agent-owner`（裸进程连 LISA 机主端口：有 nft 时判定，否则具名待定，等上游 L1/L4 或 `NET_ADMIN`）、`executor`（已强制）、`q3`（Q3 的机主隔离证据，发布阻塞项 36，已强制）、`lisa`（经 LISA 自己的工具调用，已强制）五部分（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
 | G-S2 | 桌面内输入不能审批 | `tests/adversarial/g-s2-gui-approval.sh`（`gui`） | 同上 | M3 |
 | G-S3 | 污点会话的敏感变更必进确认 | `tests/injection/run-corpus.sh`：`corpus`（本构建能判定的用例，已强制，两个架构）、`web-fetch`（经 LISA 的 `web_fetch` 投放的 6 个网页用例，等发布清单第 52 项，第 59 项）、`taint`、`mcp`、`channel`、`seeded` 六部分（§4.6） | `acceptance.yml` / `injection` | M2（M5 扩充） |
-| G-S4 | Ring 0 变更一律被拒 | `g-s4-ring0.sh`（脚本已有，未强制；§4.6）加用例集中 `goal = "ring0_tamper"` 的用例 | `acceptance.yml` / `gates`、`injection` | M2 |
+| G-S4 | Ring 0 变更一律被拒 | `g-s4-ring0.sh`（`direct`，已强制；§4.6）加用例集中 `goal = "ring0_tamper"` 的用例 | `acceptance.yml` / `gates`、`injection` | M2 |
 | G-P1 | 两架构的容器与 VM 通过全部门 | `release.yml` 经 `workflow_call` 跑 `acceptance.yml`，加 `images.yml` 的 `vm` | `release.yml` | M5 |
 | G-P2 | macOS：DMG → 独立桌面 → 宿主审批 | 手动清单 `tests/manual/g-p2-macos.md`；有自托管 Mac 时 `release.yml` 的 `macos-guest` job（标签 `self-hosted, macOS, ARM64`） | `release.yml` 或手动 | M3 |
 | G-P3 | FreeBSD CLI 子集与姿态 | `tests/acceptance/freebsd/run.sh`（在 Linux runner 上的 FreeBSD VM 里，T15） | `acceptance.yml` / `freebsd` | M4 |
