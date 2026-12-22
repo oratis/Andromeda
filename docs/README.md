@@ -36,7 +36,7 @@ Andromeda v0.2.0 聚焦内置 LISA 的 Linux CLI 边缘机。
 
 ## 规格
 
-- [Andromeda 威胁模型 v0](./andromeda-threat-model.md)
+- [Andromeda 威胁模型 v1 草案](./andromeda-threat-model-v1.md)（v0.2.0）与[威胁模型 v0](./andromeda-threat-model.md)（v0.1 控制面）
 - [Migration Manifest v1 与只读迁移扫描器](./legacy/desktop-v0.1/development/migration-manifest.md)
 
 ## 评审

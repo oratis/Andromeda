@@ -1,149 +1,283 @@
 # Andromeda
 
+[![CI](https://github.com/oratis/Andromeda/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oratis/Andromeda/actions/workflows/ci.yml)
+
 [简体中文](./README.zh-CN.md)
 
-Andromeda is developing a Linux CLI edge machine with LISA as its agent
-harness. The Rust control plane records tasks, evaluates capability-based
-policy and serves a local API. Operators can use these components today
-while integration of the model gateway, executor and LISA proceeds.
+Andromeda is a small Linux container for running an AI agent that can work
+on its own system without holding the keys to it. A Rust kernel service
+keeps the model API keys, runs the agent's commands under a separate account,
+asks you before risky actions and records what happened. The agent inside is
+[LISA](https://github.com/oratis/LISA), an open-source agent from the same
+author, used without patches.
 
-## Run the control plane
+> **Status: v0.2.0, the first release of this design.** It ships the Linux
+> CLI container and is meant for one owner per machine. Read
+> [Known limitations](#known-limitations) before giving it untrusted
+> content or credentials that matter.
 
-Use a Linux or macOS development host, Git and the Rust toolchain selected
-by `rust-toolchain.toml`. Run these commands from the repository root.
+## Why
 
-```sh
-cargo build --workspace --locked
-cargo run --locked --bin andromeda -- --help
-```
+An agent that can run commands usually runs them as itself. The process that
+reads a web page also holds the API key, can edit its own permission rules,
+and answers its own approval prompts. A sandbox around that process protects
+the host. By itself it does not protect the key, the rules or the approvals
+inside.
 
-### Work with a local task store
+Andromeda puts a boundary inside the machine instead:
 
-A task has a plan, a revision and a history of events. Create a read-only
-inspection plan for the current directory and list it in the same store:
+- The agent process never receives a model provider key. It gets a token that
+  is only good for the local gateway.
+- Commands run as a third account that cannot read the kernel's state or the
+  agent's home directory.
+- The agent can propose changes to its own tools, skills and policy.
+  Loosening a rule takes a person, in a separate terminal.
 
-```sh
-cargo run --locked --bin andromeda -- --state-dir .andromeda/state \
-  task create-inspection . --requested-by local-user
-cargo run --locked --bin andromeda -- --state-dir .andromeda/state task list
-```
+## Quick start
 
-The first command records a task and its file capability. It does not run a
-tool or inspect the directory contents. Use the returned task ID for
-`task show`, `task evaluate`, `task transition` and `task record-outcome`.
-Transitions require the expected revision so a stale writer can retry
-after reading the current record.
+You need a Linux container host (x86-64 or arm64) with Docker, 2 CPUs and
+6 GB of memory for the container, and an API key for a supported model
+provider. Linux 6.7 or newer is recommended
+([why](#known-limitations)).
 
-### Connect to the daemon
+### 1. Verify the image
 
-Run the daemon in its own terminal. The state and token share a private
-directory in this development example.
-
-```sh
-mkdir -p .andromeda
-chmod 700 .andromeda
-cargo run --locked --bin andromedad
-```
-
-The development defaults are `127.0.0.1:7777` for the listener,
-`.andromeda/state` for task data and `.andromeda/taskd-token` for the local
-bearer token. From a second terminal in the repository:
+Needs [cosign](https://github.com/sigstore/cosign) 3 or newer. The digest is
+the multi-architecture index of `0.2.0-cli`.
 
 ```sh
-cargo run --locked --bin andromeda -- \
-  --connect http://127.0.0.1:7777 \
-  --auth-token-file .andromeda/taskd-token task list
+IMAGE=ghcr.io/oratis/andromeda@sha256:f75d3a534e332e7be35d708342e3e09147339920e6368b0fc189c4759ca7d2f8
+
+cosign verify "$IMAGE" \
+  --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-`--connect` selects the HTTP service. `--state-dir` accesses a file store
-directly. Select one for each task command. Connected lists contain
-summaries. Connected `task show` returns a single task with a bounded
-event history and accepts `--events` to select a larger window.
-[Task API and storage](./docs/development/task-control-plane.md)
-
-### Inspect the environment
+### 2. Start it and add a key
 
 ```sh
-cargo run --locked --bin andromeda -- doctor --probe
+docker volume create andromeda-state
+docker volume create andromeda-ws
+
+docker run -d --name andromeda \
+  --cpus 2 --memory 6g --memory-swap 6g --stop-timeout 45 \
+  --tmpfs /run:rw,nosuid,nodev,mode=0755,size=16m \
+  -v andromeda-state:/var/lib/andromeda -v andromeda-ws:/workspace \
+  "$IMAGE"
+
+docker exec -it andromeda andromeda setup     # provider, key (not echoed), default model
+docker exec andromeda andromeda doctor        # what isolation is actually in effect
 ```
 
-With andromedad running and serving `GET /v2/posture` (it arrives with
-startup step 7), `doctor --probe` prints the environment report
-andromedad collected (operator and host only): the boundary, mounts,
-cgroup limits, kernel facts and the sandbox's facts as its privileged
-helper reports them. Missing observations are explicit nulls. The report
-omits serial numbers and stable device identifiers. `andromeda doctor`
-without `--probe` runs the checks. `hardware probe` now points here; the
-v0.1 hardware certification and profile migration tools are available
-from the desktop archive.
+Add `--cap-add NET_ADMIN` to `docker run` before the agent handles untrusted
+content. It lets Andromeda install a packet filter in the container's own
+network namespace, so that direct connections are dropped and not only
+discouraged. `doctor` reports which of the two you have.
 
-## Implementation status
+### 3. Talk to LISA
 
-| Available on main | Current behavior |
+LISA's web chat listens on the container's loopback only, so `docker run -p`
+cannot reach it. Forward it with `socat` on the host:
+
+```sh
+cat > lisa-relay.sh <<'EOF'
+#!/bin/sh
+exec docker exec -i andromeda bash -c \
+  'exec 3<>/dev/tcp/127.0.0.1/5757 4<&0; (cat <&4 >&3; kill 0) & cat <&3; kill 0'
+EOF
+chmod +x lisa-relay.sh
+socat TCP-LISTEN:5757,bind=127.0.0.1,reuseaddr,fork EXEC:./lisa-relay.sh
+```
+
+Then open <http://127.0.0.1:5757>. On Kubernetes, use
+`kubectl port-forward pod/<pod> 5757:5757`. **LISA treats whoever reaches this
+port as its owner**: keep it on loopback and stop `socat` when you are done.
+
+Keep a second terminal open for approvals, which are never decided in the
+chat:
+
+```sh
+docker exec -it andromeda andromeda console
+```
+
+### Standalone CLI
+
+The image already contains the `andromeda` CLI. The
+[v0.2.0 release](https://github.com/oratis/Andromeda/releases/tag/v0.2.0)
+also has it as a binary for Linux (x86-64, arm64, static) and macOS (arm64).
+These archives hold only the CLI, not the kernel service.
+
+```sh
+gh release download v0.2.0 --repo oratis/Andromeda \
+  --pattern 'andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz' --pattern 'SHA256SUMS*'
+
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
+```
+
+The release notes also cover build provenance (`gh attestation verify`),
+SBOMs and the image with the corresponding sources.
+
+## What it does
+
+| Capability | How it works | Try it |
+|---|---|---|
+| Key custody and model gateway | Keys stay with the kernel service, which adds them to outgoing requests. Built-in providers: Anthropic, OpenAI, Gemini, xAI, Moonshot (Kimi), OpenRouter, DeepSeek, or a local OpenAI-compatible endpoint. | `andromeda keys list` |
+| Isolated execution | Commands run as the `agent` account with resource limits, `no_new_privs`, Landlock and seccomp. Network access goes through a proxy with an allowlist. | `andromeda exec --cwd /workspace -- id -un` |
+| Out-of-band approval | Risky actions such as `git push` or a package install wait for a person. An approval is bound to a digest of the exact action. | `andromeda approvals list` |
+| Changes with rollback | The agent proposes changes to tools, skills, models and policy. Each applied change is a new generation that you can diff or roll back. | `andromeda gen list` |
+| Audit and usage | Decisions, executions and model requests go to a hash-chained log. Usage is counted by provider, model, session and day, with daily and monthly budgets. | `andromeda audit verify` |
+| Stop and recovery | An emergency stop, offline rescue commands, and export and import of the state volume. | `andromeda stop`, then `andromeda resume` |
+
+Run these with `docker exec -it andromeda …`. LISA reaches some of the same
+functions through a built-in MCP server, with fewer rights than you have.
+`andromeda --help` lists all commands.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    you["You<br/>root or the andromeda-operators group"]
+
+    subgraph box["Container (Debian, no display packages)"]
+        kernel["andromedad: trust kernel<br/>account andromeda<br/>policy · keys · approvals · generations · audit"]
+        gateway["Model gateway and egress proxy<br/>127.0.0.1:7780, part of andromedad"]
+        lisa["LISA: agent harness<br/>account lisa<br/>holds a gateway token only"]
+        spawner["Privileged spawner"]
+        tool["Commands<br/>account agent<br/>Landlock · seccomp · limits"]
+    end
+
+    providers["Model providers"]
+    net["Allowed hosts"]
+
+    you -- "CLI: keys, approvals, stop" --> kernel
+    you -- "web chat" --> lisa
+    lisa -- "proposes actions and changes" --> kernel
+    lisa -- "model requests" --> gateway
+    kernel -- "authorized actions" --> spawner --> tool
+    tool -- "network access" --> gateway
+    gateway -- "adds the real key" --> providers
+    gateway -- "allowlist" --> net
+```
+
+The kernel identifies callers by the credentials of their Unix socket
+connection, not by what they claim. What the agent may change is split into
+three rings: the kernel itself (never through chat), rules and parameters
+(loosening needs your confirmation), and content such as skills and tools.
+[Target architecture](./docs/v0.2/02-target-architecture.md) (Chinese)
+
+## Security model
+
+**In scope.** An agent that was talked into something harmful, by a web page,
+a repository or a tool result, should not be able to read provider keys,
+approve its own requests, rewrite the kernel or its policy, or erase the
+record.
+
+**Out of scope.** A malicious container host or root administrator, container
+escapes, and several users sharing one machine. The audit chain shows
+truncation and edits, but does not stop someone with root.
+
+CI enforces these acceptance gates, among others, on amd64 and arm64:
+
+- isolation attempts from the tool account, directly and through the executor
+  ([G-S1](./tests/adversarial/g-s1-tool-isolation.sh));
+- 12 prompt-injection cases with a scripted model
+  ([G-S3 corpus](./tests/injection/corpus));
+- a compressed image of at most 350 MiB, and a container start within 5 seconds.
+
+Several gates are not enforced yet, including the ones for key canaries,
+taint tracking, and injection through MCP and channels. The
+[gate registry](./tests/acceptance/gates.toml) lists the state of each.
+[Threat model v1 draft](./docs/andromeda-threat-model-v1.md) (Chinese)
+
+### Known limitations
+
+- **Without `NET_ADMIN`, the network boundary is partly cooperative.**
+  LISA's subagents, task engine and connectors can then fetch a URL with a
+  literal IP address directly, past the proxy.
+- **On kernels older than 6.7 without `NET_ADMIN`**, commands may reach LISA's
+  web port and act as its owner. `doctor` fails with
+  `lisa_web_loopback_trusted`.
+- **LISA's `web_fetch`, `kb_ingest` and `watch_create` are refused**, and its
+  remote HTTP MCP servers cannot connect. The agent reads pages with `curl` in
+  the executor instead.
+- **Local (stdio) MCP servers run as LISA's account**, outside the executor.
+  Add only ones you trust.
+- **Not every tool call passes the policy gate.** LISA's own file tools run in
+  its process and are not decided or recorded one by one. Subagents and
+  scheduled runs do not trigger the hook; their commands still go through
+  the executor, but may be attributed to the wrong session. A hook killed by
+  the system lets its call through.
+- **Per-session model budgets do not work yet.** Daily and monthly ones do.
+- **Providers are tested against mock servers.** The live-provider workflow has
+  not run with real keys yet.
+
+The [release notes](https://github.com/oratis/Andromeda/releases/tag/v0.2.0)
+and the [residual risks](./docs/v0.2/dev/README.md#8-已知残余风险) (Chinese) have
+the details.
+
+## Status and roadmap
+
+| Version | Scope |
 |---|---|
-| Task contracts | Validate action plans, risk floors and evidence-bearing outcomes |
-| Policy evaluation | Evaluate proposed actions against capabilities and denials |
-| Task runtime | Persist revisions and serialize concurrent updates |
-| Local API | Bearer-authenticated health and task endpoints, including `/v1/tasks` |
-| Developer CLI | Operate a task store directly or through the daemon |
-| Host probe | Read platform information on Linux and macOS |
+| **v0.2.0** (released 2026-12-21) | Linux CLI container for amd64 and arm64, standalone CLI |
+| v0.2.x (planned) | `web_fetch` through the proxy, sandboxed MCP servers, per-session network access for LISA |
+| v0.3 (planned) | Graphical desktop and a macOS app |
+| v0.4 (planned) | FreeBSD and Android |
 
-The M1 Linux CLI milestone adds the model gateway, key custody, tool
-execution, environment posture, LISA integration and a distributable
-Linux image. Until those components pass their gates, isolation supplied
-to the policy evaluator is an input assertion. Task creation and policy
-evaluation alone do not execute an action.
-[Milestones and acceptance gates](./docs/v0.2/04-roadmap.md)
+[Roadmap and acceptance gates](./docs/v0.2/04-roadmap.md) (Chinese)
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `crates/andromeda-core` | Action, capability and task contracts |
-| `crates/andromeda-policy` | Deterministic policy evaluator |
-| `crates/andromeda-runtime` | Task service and file store |
-| `crates/andromeda-daemon` | Local HTTP service and `andromedad` binary |
-| `crates/andromeda-cli` | CLI and loopback client |
-| `crates/andromeda-env` | Host probe and report types |
-| `images/linux/` | Linux image inputs |
-| `tests/` | Documentation checks, shell helpers and CI scripts |
-| `docs/adr/` | Architecture decisions |
+| `crates/andromeda-daemon` | `andromedad` and the container's init process |
+| `crates/andromeda-policy`, `-gateway`, `-executor` | Policy decisions, model gateway and keys, sandboxed execution |
+| `crates/andromeda-harness`, `-runtime`, `-state` | Changes and generations, durable records, state export and import |
+| `crates/andromeda-cli`, `-mcp` | The `andromeda` CLI and the MCP server for LISA |
+| `crates/andromeda-core`, `-env`, `-pax` | Shared contracts, environment detection, archive reader |
+| `integrations/lisa` | LISA plugin, skills, launch settings and version pin |
+| `images/linux` | Container image build |
+| `tests` | Acceptance gates, adversarial and injection tests, image, footprint and CI checks |
+| `docs` | Design documents, architecture decisions, development guides |
 
-## Verify a checkout
+## Build from source
+
+The Rust workspace builds on Linux and macOS with the toolchain pinned in
+`rust-toolchain.toml`:
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
 cargo test --workspace --locked
-python3 tests/docs/check_links.py
 ```
 
-The JSON report fixture protects probe compatibility. The daemon's wire
-tests cover task and summary serialization and the event window on reads.
-[Contributing guide](./CONTRIBUTING.md)
+Building the image needs Docker with buildx and Python 3.11 or newer:
 
-## Documentation
+```sh
+images/linux/build.sh --target cli --arch amd64   # or arm64
+```
 
-- [Development quick start](./docs/development/getting-started.md)
-- [v0.2 product scope and design decisions](./docs/v0.2/README.md)
-- [Target architecture](./docs/v0.2/02-target-architecture.md)
-- [Shared conventions and interface registry](./docs/v0.2/dev/00-conventions.md)
+[Developer guide](./docs/development/getting-started.md) (Chinese)
+
+## Contributing and documentation
+
+Start with [CONTRIBUTING.md](./CONTRIBUTING.md). Report vulnerabilities
+privately through GitHub Security Advisories, as described in
+[SECURITY.md](./SECURITY.md). Most design documents are in Chinese:
+
+- [Documentation index](./docs/README.md)
+- [v0.2 scope and decisions](./docs/v0.2/README.md)
 - [Module designs and work items](./docs/v0.2/dev/README.md)
 - [Architecture decision records](./docs/adr/README.md)
+- [Supply chain](./docs/development/supply-chain.md)
 
-## History
+## History and license
 
-The v0.1 line delivered a Fedora bootc and KDE desktop preview. The
-`desktop-v0.1-final` tag preserves the last desktop baseline and the
-protected `legacy/desktop` branch keeps the installer, migration tools,
-hardware manifests and their tests available for inspection.
-[Archived documentation and path index](./docs/legacy/desktop-v0.1/README.md)
+v0.1 was a desktop operating system preview based on Fedora bootc and KDE. It
+is archived in the `desktop-v0.1-final` tag and the `legacy/desktop` branch.
+[Archive index](./docs/legacy/desktop-v0.1/README.md)
 
-## Security and license
-
-The daemon requires a local token, and the policy engine evaluates only
-the information supplied to it. Read the current trust boundaries before
-using the development build. Report vulnerabilities through GitHub
-Security Advisories. [Security policy](./SECURITY.md)
-
-Andromeda is distributed under the [Apache License 2.0](./LICENSE).
+Andromeda is distributed under the [Apache License 2.0](./LICENSE). LISA is
+distributed under the MIT License.
