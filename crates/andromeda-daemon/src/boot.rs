@@ -2875,6 +2875,7 @@ impl Booted {
         let services = crate::services::ServicesState {
             supervisor: self.supervisor.clone(),
             audit: self.audit.clone(),
+            safe_mode: self.safe_mode.clone(),
         };
         let audit = crate::audit_api::AuditState {
             audit: self.audit.clone(),

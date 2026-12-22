@@ -740,7 +740,7 @@ Stopped ──start──► Starting ──ready──► Ready
     列表按 F06 §3.3 的形状给出监督器知道的字段，运行中的服务另给 `uptime_seconds`；`memory_bytes`、`memory_source`、`cpu_seconds`、`cpu_millis`、`cpu_interval_ms`、`limits`、`latency` 暂为 `null`，
     `components`、`groups` 暂为空，随 cgroup 读取与其他部件的状态补上；在 `spawner` 出现在 `components` 里之前，doctor 的 `sandbox` 一项照旧跳过，镜像测试仍把它列为待做（`T04-6:spawner-not-reported`）。重启是人的操作：请求先以调用者的主体同步写一条 `service.restart_requested{service}`（00 §7，#266 评审后新增的事件类型），再交给监督器；
     重启本身只有监督器写的那一条 `service.restarted{reason:"operator"}`（评审前路由另写一条 `service.restarted{reason:"requested"}`，每次重启出现两条，已改）。
-    写不进审计时答 503 `storage_unavailable` 且不重启；名字不存在时答 404 且不写审计；监督器已不再接受命令（正在停止）时答 503 `sandbox_unavailable`；请求体只能为空或 `{}`。
+    写不进审计时答 503 `storage_unavailable` 且不重启；安全模式拉住的服务先放开再拉起，放不开时同样答 503 且不拉起（T04-12，见下文的“退出”）；名字不存在时答 404 且不写审计；监督器已不再接受命令（正在停止）时答 503 `sandbox_unavailable`；请求体只能为空或 `{}`。
     列表另有监督器的 `detail`（F06 §3.3）。两种应答的完整形状锁在 `crates/andromeda-daemon/tests/golden/services-*.json`。
 
 **现状（T04-12 第一部分：安全模式）**：[`safe_mode.rs`](../../../crates/andromeda-daemon/src/safe_mode.rs)，测试在 [`tests/safe_mode.rs`](../../../crates/andromeda-daemon/tests/safe_mode.rs)、
@@ -756,8 +756,11 @@ Stopped ──start──► Starting ──ready──► Ready
 - **启动时**（第 8 步之后、第 9 步之前，`boot_with` 的 `StartRollback`：生产中 `boot` 用 T08-11 的回退，见下面的第二部分，测试可换闸门或整个端口）：有标记且第 2 步的条件成立时回滚，然后重新读当前代际，第 9 步的规则是回滚后代际的。
   回滚做成不等于结束：LISA 还没运行，标记保留（`rolled_back`），`Booted.held` 为 `AtStart::Recovered`，第 13 步在 `lisa` 就绪后调用 `safe_mode.lisa_ready()` 才删除；在那之前重启，仍是 `Recovered`、不再回滚。
   否则第 13 步不得拉起标记拉住的全部服务（`AtStart::Held(Some(services))`）。发现 `started` 说明回滚中途停了，记为 `failed`（`interrupted`）。标记读不了（损坏、版本不认识、未知字段）时按处于安全模式处理，所有关键服务都不拉起，也不据此回滚（fail closed）。
-- **退出**：`SafeMode::clear(service, critical)`（`services restart <名>` 调用）放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`。内核在自己的启动循环之后稳定时，`SafeMode::settled("andromedad")` 同样放开，审计 `how: "settled"`（第 8 步的启动计数，#345）。标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
-- **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
+- **退出**：`SafeMode::clear(service, critical)` 放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`。`POST /v2/services/{name}/restart` 在交给监督器**之前**调用它（`critical` 取清单里的值），
+  所以再次崩溃循环写的是新标记，不会被迟到的清除删掉。以前这条路由没有调用它：LISA 被拉起，标记却留着，健康状态一直是 `safe_mode`，调度器一直暂停，下次启动又拉住 LISA。
+  标记写不了、删不掉，或 `safe_mode.cleared` 写不进审计时，放开不算数（内存与文件都保持原样，已删的标记放回），路由答 503 `storage_unavailable`，不拉起，可以再试。
+  清除与拉起在一个独立的任务里做，调用方断开不会只做一半。没被拉住的服务照常重启，也不等回滚。只有这个请求会放开服务：重载、挂载变化与紧急停止的恢复直接找监督器，什么都不清除。内核在自己的启动循环之后稳定时，`SafeMode::settled("andromedad")` 同样放开，审计 `how: "settled"`（第 8 步的启动计数，#345）。标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
+- **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间对被拉住的服务的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
 - **`GET /v2/health`**：`safe_mode` 为 `{active, since, service, needs_person}`（`service` 是仍被拉住的第一个服务），状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态。
   `needs_person` 是给人的待处理项（#336 review 阻塞）：标记的 `auto_rollback.result = needs_person` 时为 `{generation, to, why}`（`generation` 是 `attempted_for`，`to` 是 `good`，`why` 是 T08-11 的原话），否则为 `null`。
   `why` 是自由文本（错误里可能有路径），viewer 看到的是 `null`（F06 §3.7 不给 viewer 理由文本）；其余主体相同。golden 在 `tests/golden/health_safe_mode.json`（`needs_person`、`needs_person_viewer`）。
