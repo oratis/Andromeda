@@ -284,7 +284,8 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ChainError + '_ {
 
 impl ChainedLog {
     /// Create a new, empty file with mode 0600 and sync its directory entry.
-    /// Fails if it exists.
+    /// Fails if it exists; leaves none behind when it fails, so the caller
+    /// can try again.
     ///
     /// # Errors
     /// The file exists or cannot be created, or the directory cannot be synced.
@@ -293,7 +294,11 @@ impl ChainedLog {
             .create_new(true)
             .open(path)
             .map_err(io_error(path))?;
-        sync_parent(path).map_err(io_error(path))?;
+        if let Err(source) = sync_parent(path) {
+            // Ours, and empty: `create_new` just made it.
+            let _ = std::fs::remove_file(path);
+            return Err(io_error(path)(source));
+        }
         Ok(Self {
             path: path.to_owned(),
             file,

@@ -284,6 +284,38 @@ async fn events_chain_across_rotated_segments_and_reopen_clean() {
     assert_eq!(report.segments, segments.len());
 }
 
+/// A rotation whose new segment could not be made (the directory not
+/// synced) is made by a later append: the file of the failed one is not in
+/// its way. Until then records go to the old segment.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rotation_that_failed_is_made_by_a_later_append() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let audit_dir = dir.path().join("audit");
+    fs::create_dir(&audit_dir).unwrap();
+    let mode = |m: u32| fs::set_permissions(&audit_dir, fs::Permissions::from_mode(m)).unwrap();
+    let (audit, writer, _) = start(&audit_dir, &small());
+    fill(&audit, 1).await;
+    mode(0o300);
+    fill(&audit, 11).await;
+    mode(0o700);
+    assert_eq!(list_segments(&audit_dir).unwrap().len(), 1);
+    fill(&audit, 1).await;
+    let segments = list_segments(&audit_dir).unwrap();
+    assert_eq!(
+        segments.iter().map(|(first, _)| *first).collect::<Vec<_>>(),
+        [1, 14]
+    );
+    fill(&audit, 1).await;
+    audit.settle().await.unwrap();
+    writer.shutdown().unwrap();
+    assert_eq!(verify_all(&audit_dir).unwrap().last_seq, 14);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_appends_rotate_once_per_crossing() {
     let dir = tempfile::tempdir().unwrap();

@@ -569,6 +569,34 @@ fn an_overlong_tail_is_not_read_into_memory_as_a_record() {
     assert!(matches!(recovery, Recovery::TornTail { .. }));
 }
 
+/// A creation whose directory cannot be synced leaves no file, so the next
+/// try is not refused because the last one's file exists. Root opens any
+/// directory: there is nothing to see as root.
+#[cfg(unix)]
+#[test]
+fn a_creation_that_fails_leaves_no_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir(&logs).unwrap();
+    let path = logs.join("log.jsonl");
+    let mode = |m: u32| fs::set_permissions(&logs, fs::Permissions::from_mode(m)).unwrap();
+    // A file can be made in it, the directory itself cannot be opened.
+    mode(0o300);
+    let failed = ChainedLog::create(&path, &ChainStart::genesis(), any_record);
+    mode(0o700);
+    assert!(matches!(failed, Err(ChainError::Io { .. })), "{failed:?}");
+    assert!(!path.exists());
+    let mut log = ChainedLog::create(&path, &ChainStart::genesis(), any_record).unwrap();
+    assert_eq!(append(&mut log, "one").seq, 1);
+    // A file that was there is never touched.
+    assert!(ChainedLog::create(&path, &ChainStart::genesis(), any_record).is_err());
+    assert_eq!(open(&path).unwrap().0.head().seq, 1);
+}
+
 #[test]
 fn recover_to_discards_everything_after_a_synced_head() {
     let dir = tempfile::tempdir().unwrap();
