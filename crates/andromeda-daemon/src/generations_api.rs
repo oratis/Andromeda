@@ -63,6 +63,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::activation_tasks::Activations;
 use crate::change_routes::ApplierSlot;
 use crate::changes::{
     APPLY_NOT_WIRED, Applier as _, ApplyFailure, COMPONENTS_NOT_READY, START_VERIFICATION_PENDING,
@@ -77,8 +78,8 @@ pub const MAX_LIMIT: usize = 1000;
 
 /// What the routes read, the applier a rollback goes through, the audit
 /// log a mark is recorded in, where activation journals are
-/// (`kernel/changes`), and the kernel's parts cell (whether the start's
-/// verification runs).
+/// (`kernel/changes`), the kernel's parts cell (whether the start's
+/// verification runs), and the activations running (a rollback is one).
 #[derive(Clone)]
 pub struct GenerationsState {
     pub store: GenerationStore,
@@ -87,6 +88,7 @@ pub struct GenerationsState {
     pub audit: AuditLog,
     pub changes: std::path::PathBuf,
     pub parts: crate::applier::PartsCell,
+    pub activations: Activations,
 }
 
 impl std::fmt::Debug for GenerationsState {
@@ -268,7 +270,9 @@ fn refused(code: &str, message: String) -> Response {
     error(status, wire, message, details)
 }
 
-/// `POST /v2/generations/rollback`.
+/// `POST /v2/generations/rollback`. The rollback runs to its end in a task
+/// of its own, as an apply does ([`Activations`]), whatever becomes of the
+/// request.
 pub async fn rollback(
     State(s): State<GenerationsState>,
     Extension(caller): Extension<Caller>,
@@ -279,7 +283,18 @@ pub async fn rollback(
         Err(e) => return bad_request(format!("the body is not {{\"to\": N}}: {e}")),
     };
     let by: Principal = caller.principal;
-    let done = s.applier.roll_back(to, by, Utc::now()).await;
+    let applier = s.applier.clone();
+    let done = s
+        .activations
+        .run(async move { applier.roll_back(to, by, Utc::now()).await })
+        .await
+        .unwrap_or_else(|e| {
+            Err(ApplyFailure {
+                code: e.code().into(),
+                message: e.message().into(),
+                activated: None,
+            })
+        });
     let (activated, unverified) = match done {
         Ok(activated) => (activated, None),
         // Current although not verified: done all the same, and said so,

@@ -1120,6 +1120,7 @@ impl ChangesStart<'_> {
             layout: Layout::of(self.paths),
             checks: Arc::new(checks),
             staging: Arc::default(),
+            activations: crate::activation_tasks::Activations::default(),
             _follower: follower,
         })
     }
@@ -2704,6 +2705,7 @@ impl Booted {
             audit: self.audit.clone(),
             changes: self.paths.changes_dir(),
             parts: self.parts_cell.clone(),
+            activations: self.changes.activations.clone(),
         }
     }
 
@@ -3093,12 +3095,17 @@ impl Booted {
                 servers.abort_all();
             }
         };
-        // The drift scan's pass and proposals finish alongside, within the
-        // same 5 s.
+        // The drift scan's pass and proposals, and the applies and rollbacks
+        // running, finish alongside, within the same 5 s. An activation cut
+        // short must have ended before the services stop: its verification
+        // would find `lisa` gone and roll the generation back.
         tokio::join!(
             self.stop_scheduler(SCHEDULER_SHUTDOWN),
             requests,
-            self.stop_drift(drift, SHUTDOWN_GRACE)
+            self.stop_drift(drift, SHUTDOWN_GRACE),
+            self.changes
+                .activations
+                .finish(tokio::time::Instant::now() + SHUTDOWN_GRACE)
         );
         // TERM, then KILL after each service's grace, in reverse start
         // order (T04 §4.6, shutdown), within SERVICES_SHUTDOWN.

@@ -200,7 +200,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 | 段 | 上限 | 说明 |
 |---|---|---|
 | 停调度器 | 5 秒（`SCHEDULER_SHUTDOWN`） | 与下一段**同时**进行：不再触发，在跑的运行收到 `KILL`，撤令牌、关会话；还剩 1 秒（`scheduler::ABANDON_WAIT`）时仍没结束的运行被放弃，由调度器自己撤它们的令牌、关会话、记 `killed`，进程在守护进程断开时由助手杀掉（`kind = exec`，断开即杀） |
-| 进行中的请求 | 5 秒（`SHUTDOWN_GRACE`） | 到时中止 |
+| 进行中的请求 | 5 秒（`SHUTDOWN_GRACE`） | 到时中止；进行中的应用与回滚（各在自己的任务里）同在这 5 秒内等，到时在停服务之前切断，由下次启动第 8 步收尾 |
 | 被管服务 | 15 秒（`SERVICES_SHUTDOWN`） | 按启动顺序的逆序，见 §4.6 |
 | LISA 的令牌、网关排空 | 约 0.6 秒加至多 2 × 2 秒（`gateway::DRAIN_LIMIT`） | 吊销的重试、用量与审计的排空 |
 | 删 pid 文件、写 `daemon.stopping` | — | |
@@ -501,9 +501,10 @@ change_ttl_seconds = 86400              # 变更类（F04）
   读不出（存储、`harness` 链接后的树，或没有当前代际）答 503 `storage_unavailable`、`details.reason` 为 `harness_view`，原始错误只进日志（含内核路径）。测试 `get_harness_serves_the_view_to_every_principal_but_tool`。
   `/v2/changes` 的服务（`Booted.changes`）在第 10 步末尾、会话服务之后打开，读不出的变更记录让启动以 `sessions_unavailable` 失败；`serve` 期间每 30 秒跟随一次确认代理、每天清理一次结束的变更；确认代理的决定、取消、过期与会话关闭在回答之前就推进对应的变更（`ChangeFollower`，T08 §4.6 的现状）。
   全部监听口共用 `limits.max_connections`（默认 256，§4.13）个连接，每个对端 UID 最多占其中四分之一（至少 1），超出的连接一接受就关闭；
-  所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接 30 秒内两个方向都没有字节即关闭
-  （[`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs) 的 `ConnLimits` 与 `LimitedListener`）。这个超时也会切断一个 30 秒内不读不写的正在处理的请求
-  （hyper 在处理期间仍读连接以发现客户端挂断），而对方从不读取导致阻塞的写不会超时；等待确认之类的慢端点与长轮询、流式端点落地时都需要豁免。`GET /v2/health` 按 F06 §3.2 的键给出，本版填不了的（`build`、`image`、`posture`、`approvals`、`disk` 等）为 `null`（`generation` 见 T04-16 的现状）。
+  所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接轮到客户端动作时 30 秒内两个方向都没有字节即关闭
+  （[`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs) 的 `ConnLimits` 与 `LimitedListener`）：不发请求、请求头或请求体发到一半停住、拿到回答后不再发、不取走回答的客户端都算。
+  内核正在处理请求时轮不到客户端，不计时（`Activity`）：从请求头收齐到给出回答的头，等待请求体的时间除外；流式回答暂时没有内容可发时也不计。所以应用变更、等待确认、长轮询与流都不会被它切断，
+  测试在 [`tests/listen_limits.rs`](../../../crates/andromeda-daemon/tests/listen_limits.rs)。`GET /v2/health` 按 F06 §3.2 的键给出，本版填不了的（`build`、`image`、`posture`、`approvals`、`disk` 等）为 `null`（`generation` 见 T04-16 的现状）。
   绑定成功后删除 `logs/startup-failure.json`。
 - **失败**：取得 `kernel/.lock` 之后的失败写 `logs/startup-failure.json`（F07 §3.5 的形状，0600，尽力而为），写完才释放锁（同一打开文件的第二个句柄）。第 1、2 步与锁本身的失败只打到 stderr、不碰状态卷：
   以 root 或别的账户误启动不会在卷上留下内核账户无法替换的文件，第二个实例也不会覆盖正在运行的实例的记录。`daemon.started` 之后的失败（第 8、9、10、12 步）
@@ -1352,7 +1353,7 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 |---|---|---|
 | 工作线程 | 2 | 设计 |
 | 同时连接数 | 256，超出直接拒绝 | 设计 |
-| 单连接读超时 | 30 秒（流式执行除外） | 设计 |
+| 单连接空闲超时 | 30 秒，只计轮到客户端动作的时间；内核处理请求期间不计（§4.3 的现状） | 设计 |
 | 每个 UID 的请求速率 | 令牌桶，默认每秒 200，突发 400；`tool` 主体每秒 20，突发 40 | 设计 |
 | 空闲常驻内存 | ≤ 50 MB（含网关） | 目标值 |
 | 空闲 CPU | 无轮询；仅定时器与事件驱动 | 设计 |

@@ -3,6 +3,7 @@
 #[cfg(unix)]
 pub mod accounts;
 pub mod activation;
+pub mod activation_tasks;
 pub mod applier;
 pub mod approvals;
 #[cfg(unix)]

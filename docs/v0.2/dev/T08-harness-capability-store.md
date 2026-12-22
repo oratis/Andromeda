@@ -581,6 +581,11 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
     - 结果对照：验证通过答 `Ok`；回滚了答 `verification_failed`（回滚自己验证也失败时如实说明，那个回滚代际留在当前等人处理）；没验证也没回滚答 `verification_unrecovered`（带代际，内核上下文指向它）；被别的激活抢先答 `generation_conflict`；T08-8 拒绝时答它自己的代码，什么都没切换。
     - 留在当前、验证失败的代际就是给人的待处理项（T04-12，见 T04 §4.6“代际激活后的重载”的已知限制）：下次启动时变更代际会被回滚，但变更记录仍是 `applied`（已知缺口，第 8 步的 PR 补上）；验证失败的回滚代际留在当前，在 Track A 的健康检查之前看不到。
     - 第 13、14 步的部件经 `PartsCell` 交给它（`Booted::set_parts`，`serve` 在拉起服务与调度器之后调用）。在那之前答 `components_not_ready`，变更退回 `approved`。
+  - **请求断开不影响应用与回滚**：`POST /v2/changes/{id}/apply` 与 `POST /v2/generations/rollback` 各在自己的任务里跑到结束（[`activation_tasks.rs`](../../../crates/andromeda-daemon/src/activation_tasks.rs) 的 `Activations`），请求只是等它的结果。
+    客户端放弃、连接超时、或者变更重启的正是发起请求的 `lisa`，切换之后的重载、验证、回滚与日志确认照样做完；从前这些随请求一起丢掉，变更停在 `applying`，之后的每次应用都答 `recovery_pending`，直到重启。
+    守护进程关闭时，进行中的应用与回滚在请求的 5 秒宽限里等，到时在停服务**之前**切断（否则 `lisa.health` 会因为 LISA 正在被停而失败，把好的代际回滚掉），留下的日志由下次启动第 8 步收尾；关闭开始之后的应用答 503 `components_not_ready`，什么都不动。
+    测试：`an_apply_whose_request_is_dropped_runs_to_its_end`、`an_apply_outlives_the_idle_timeout_and_its_connection`（真实套接字）、`the_shutdown_cuts_an_apply_short`、
+    `a_rollback_whose_request_is_dropped_runs_to_its_end`，以及经生产 `Applier` 的 `an_apply_dropped_while_it_is_verified_is_settled`（`tests/e2e_apply.rs`）。
   - **跟随代理**：启动时、每个变更请求之后、以及运行期间每 30 秒（`change_routes::maintain`）调用 `sync`；`retain` 每天一次（启动时先一次）。
     确认代理移动变更类事项时当场推进它的变更（#409 评审）：`decide`、`cancel`、`cancel_session`（会话关闭，F04 §5.2）、`cancel_stale`（关闭时漏掉的）与 `expire`
     写完之后、回答调用方之前告诉 `ChangeFollower`（变更服务，启动第 10 步末尾登记，代理只持弱引用），后者对每个涉及的变更调用 `sync_change`（只跟随这一个）。

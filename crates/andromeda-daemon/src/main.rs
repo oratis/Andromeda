@@ -85,7 +85,8 @@ struct Args {
 async fn main() -> std::process::ExitCode {
     let args = Args::parse();
     if args.check || args.config.is_some() {
-        return v2(&args).await;
+        // On the heap: the kernel's future is too large for this frame.
+        return Box::pin(v2(&args)).await;
     }
     tracing_subscriber::fmt()
         .with_env_filter(

@@ -1188,6 +1188,204 @@ async fn a_dropped_submit_still_records_what_it_staged() {
     k.booted.stop("test").await;
 }
 
+/// An applier that says it began and waits to be let go, then activates as
+/// [`Activates`] does.
+#[derive(Default)]
+struct Held {
+    began: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Applier for Held {
+    fn apply<'a>(
+        &'a self,
+        change: &'a ApprovedChange,
+        now: chrono::DateTime<Utc>,
+    ) -> PortFuture<'a, Result<Activated, ApplyFailure>> {
+        Box::pin(async move {
+            self.began.notify_one();
+            self.release.notified().await;
+            Activates.apply(change, now).await
+        })
+    }
+}
+
+/// An operator's approved change, with [`Held`] in the kernel's slot: its
+/// id, the apply's path and body.
+async fn held_apply(k: &Kernel) -> (std::sync::Arc<Held>, ChangeId, String, String) {
+    let held = std::sync::Arc::new(Held::default());
+    k.booted.applier.set(std::sync::Arc::clone(&held) as _);
+    let (_, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SCHEDULE, BEAT)]))
+        .await;
+    assert_eq!(body["change"]["state"], "approved", "{body}");
+    let id: ChangeId = body["change"]["id"].as_str().unwrap().parse().unwrap();
+    (
+        held,
+        id,
+        format!("/v2/changes/{id}/apply"),
+        json!({"expected_digest": body["change"]["digest"]}).to_string(),
+    )
+}
+
+/// Wait until the change is in `state` (5 s).
+async fn becomes(k: &Kernel, id: ChangeId, state: ChangeState) {
+    for _ in 0..500 {
+        if k.booted.changes.service.get(id).unwrap().state == state {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the change is {} and not {}",
+        k.booted.changes.service.get(id).unwrap().state.as_str(),
+        state.as_str()
+    );
+}
+
+/// An apply whose request is dropped while it runs (the client gave up;
+/// `lisa` was restarted by the change it applies) runs to its end: the
+/// change is `applied`. Bound to the request it stayed `applying`, and its
+/// journal refused every later apply until the next start.
+#[tokio::test]
+async fn an_apply_whose_request_is_dropped_runs_to_its_end() {
+    let k = kernel!();
+    let (held, id, path, apply) = held_apply(&k).await;
+    let (router, uid) = (k.router.clone(), k.operator());
+    let request = tokio::spawn(async move { call(&router, uid, "POST", &path, &apply).await });
+    held.began.notified().await;
+    request.abort();
+    assert!(
+        request.await.is_err_and(|e| e.is_cancelled()),
+        "dropped before it answered"
+    );
+    assert_eq!(
+        k.booted.changes.service.get(id).unwrap().state,
+        ChangeState::Applying
+    );
+    held.release.notify_one();
+    becomes(&k, id, ChangeState::Applied).await;
+    k.booted.stop("test").await;
+}
+
+/// `k`'s control router on a real socket whose idle timeout is `idle`,
+/// every peer taken for the operator (all of this process's have one UID).
+fn on_a_socket(k: &Kernel, dir: &std::path::Path, idle: std::time::Duration) -> std::path::PathBuf {
+    use andromeda_daemon::listen::{self, ConnLimits, UdsPeer};
+    use axum::extract::{ConnectInfo, Request};
+    let path = dir.join("control.sock");
+    let uid = k.operator();
+    let router = k.router.clone().layer(axum::middleware::from_fn(
+        move |mut request: Request, next: axum::middleware::Next| {
+            let peer = request
+                .extensions()
+                .get::<ConnectInfo<UdsPeer>>()
+                .and_then(|info| info.0.0)
+                .expect("the socket gives the peer's credentials");
+            request.extensions_mut().insert(ConnectInfo(UdsPeer(Some(
+                andromeda_daemon::peer::PeerCred { uid, ..peer },
+            ))));
+            next.run(request)
+        },
+    ));
+    let listener = listen::bind_socket(&path, 0o600).unwrap();
+    tokio::spawn(listen::serve_unix_limited(
+        listener,
+        router,
+        std::future::pending(),
+        ConnLimits::with_per_uid(8, 8, idle),
+    ));
+    path
+}
+
+/// The same over a real socket. An apply that takes five times the idle
+/// timeout is answered on its connection; one whose client closes the
+/// connection half-way still ends `applied`.
+#[tokio::test]
+async fn an_apply_outlives_the_idle_timeout_and_its_connection() {
+    use std::io::{Read as _, Write as _};
+    let idle = std::time::Duration::from_millis(200);
+    let k = kernel!();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = on_a_socket(&k, dir.path(), idle);
+    let post = |path: &str, body: &str| {
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: l\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream
+    };
+
+    let (held, id, path, apply) = held_apply(&k).await;
+    let mut stream = post(&path, &apply);
+    held.began.notified().await;
+    tokio::time::sleep(idle * 5).await;
+    held.release.notify_one();
+    let answer = tokio::task::spawn_blocking(move || {
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    })
+    .await
+    .unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+    assert!(answer.contains("\"state\":\"applied\""), "{answer}");
+    assert_eq!(
+        k.booted.changes.service.get(id).unwrap().state,
+        ChangeState::Applied
+    );
+
+    let (held, id, path, apply) = held_apply(&k).await;
+    let stream = post(&path, &apply);
+    held.began.notified().await;
+    drop(stream);
+    // The kernel sees the end of the connection and drops the request.
+    tokio::time::sleep(idle * 2).await;
+    held.release.notify_one();
+    becomes(&k, id, ChangeState::Applied).await;
+    k.booted.stop("test").await;
+}
+
+/// The shutdown does not leave an apply running while the services stop:
+/// past the requests' grace it is cut short and says so, and its change
+/// stays `applying` for the next start to settle.
+#[tokio::test]
+async fn the_shutdown_cuts_an_apply_short() {
+    let k = kernel!();
+    let (held, id, path, apply) = held_apply(&k).await;
+    let Kernel { f, booted, router } = k;
+    let service = booted.changes.service.clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(booted.serve(async move {
+        let _ = stopped.await;
+    }));
+    let uid = f.me + 3;
+    let request = tokio::spawn(async move { call(&router, uid, "POST", &path, &apply).await });
+    held.began.notified().await;
+    stop.send(()).unwrap();
+    let (status, answer) = tokio::time::timeout(
+        andromeda_daemon::boot::SHUTDOWN_GRACE + std::time::Duration::from_secs(5),
+        request,
+    )
+    .await
+    .expect("cut short with the requests' grace")
+    .unwrap();
+    assert_eq!(
+        (status, answer["error"].as_str()),
+        (500, Some("internal_error")),
+        "{answer}"
+    );
+    assert_eq!(service.get(id).unwrap().state, ChangeState::Applying);
+    serving.await.unwrap().unwrap();
+}
+
 /// An apply a crash cut short (#345's seam). With `activate`, T08-8's
 /// apply makes the change's generation current; its journal is then
 /// acknowledged (`acknowledged`, as step 8 of a start before a later crash

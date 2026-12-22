@@ -1488,3 +1488,73 @@ async fn the_marks_answer_whom_the_table_names() {
     }
     k.booted.stop("test").await;
 }
+
+/// An applier whose rollback says it began, waits to be let go, and says
+/// it ended.
+#[derive(Default)]
+struct HeldRollback {
+    began: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    ended: tokio::sync::Notify,
+}
+
+impl andromeda_daemon::changes::Applier for HeldRollback {
+    fn apply<'a>(
+        &'a self,
+        _: &'a andromeda_daemon::changes::ApprovedChange,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> andromeda_runtime::sessions::PortFuture<
+        'a,
+        Result<andromeda_daemon::changes::Activated, andromeda_daemon::changes::ApplyFailure>,
+    > {
+        unreachable!("only a rollback is asked for")
+    }
+
+    fn roll_back(
+        &self,
+        to: GenerationId,
+        _: andromeda_core::Principal,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> andromeda_runtime::sessions::PortFuture<
+        '_,
+        Result<andromeda_daemon::changes::Activated, andromeda_daemon::changes::ApplyFailure>,
+    > {
+        Box::pin(async move {
+            self.began.notify_one();
+            self.release.notified().await;
+            self.ended.notify_one();
+            Ok(andromeda_daemon::changes::Activated {
+                generation: GenerationId::new(to.get() + 2).unwrap(),
+                previous: GenerationId::new(to.get() + 1).unwrap(),
+            })
+        })
+    }
+}
+
+/// As an apply: a rollback whose request is dropped (the client gave up)
+/// runs to its end, reload, verification and journal included.
+#[tokio::test]
+async fn a_rollback_whose_request_is_dropped_runs_to_its_end() {
+    let k = kernel!();
+    let held = Arc::new(HeldRollback::default());
+    k.booted.applier.set(Arc::clone(&held) as _);
+    let (router, uid) = (k.router.clone(), k.operator());
+    let request = tokio::spawn(async move {
+        call(
+            &router,
+            uid,
+            "POST",
+            "/v2/generations/rollback",
+            r#"{"to": 1}"#,
+        )
+        .await
+    });
+    held.began.notified().await;
+    request.abort();
+    assert!(request.await.is_err_and(|e| e.is_cancelled()));
+    held.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), held.ended.notified())
+        .await
+        .expect("the rollback went on without its request");
+    k.booted.stop("test").await;
+}
