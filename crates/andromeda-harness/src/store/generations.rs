@@ -350,7 +350,8 @@ impl GenerationStore {
     /// library and intact: it can be materialized (§4.12).
     ///
     /// # Errors
-    /// What is missing or does not match.
+    /// `Corrupt`: an object is not there or does not match. `Io`: one could
+    /// not be read, which says nothing about the generation (ADR 0007).
     pub fn check(&self, generation: GenerationId) -> Result<(), StoreError> {
         self.meta(generation)?;
         let manifest = self.manifest(generation)?;
@@ -426,14 +427,19 @@ impl GenerationStore {
         Ok(generation)
     }
 
+    /// An object that is not there is damage. One that could not be read (an
+    /// I/O error, too many open files) is not known to be: the error is
+    /// returned as it is, so that nobody drops an overlay for it.
     fn check_objects(&self, manifest: &Manifest) -> Result<(), StoreError> {
         for entry in &manifest.entries {
             if let EntryOp::Put { sha256, size, .. } = &entry.op {
                 let bytes = self.objects.get(sha256).map_err(|e| match e {
-                    StoreError::Io { .. } => StoreError::corrupt(
-                        format!("generation {}", manifest.generation),
-                        &format!("object {sha256} for {} is missing", entry.path),
-                    ),
+                    StoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => {
+                        StoreError::corrupt(
+                            format!("generation {}", manifest.generation),
+                            &format!("object {sha256} for {} is missing", entry.path),
+                        )
+                    }
                     other => other,
                 })?;
                 if bytes.len() as u64 != *size {

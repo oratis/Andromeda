@@ -139,7 +139,11 @@ pub(super) fn rollback_with(
     store.check(rollback.to)?;
     // A current generation whose own objects are missing or do not match
     // (F07 §4.1's "cannot be materialized") is rolled back from without
-    // reading what it held (T08 §4.10; coordinator 2026-12-13).
+    // reading what it held (T08 §4.10; coordinator 2026-12-13). Any error
+    // counts, one that only could not be read too: a failing disk must not
+    // close the way back, and `damaged` claims nothing about the content
+    // (what cannot be read counts as changed, and `lisa`'s files are taken
+    // as they are on disk).
     let damaged = store.check(current).is_err();
     let base = store.manifest(current)?;
     let target = store.manifest(rollback.to)?;

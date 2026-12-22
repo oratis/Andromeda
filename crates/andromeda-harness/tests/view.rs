@@ -1019,6 +1019,69 @@ fn an_io_error_on_the_new_layer_fails_the_start_and_keeps_the_overlay() {
     assert_eq!(store.pointers().unwrap().current, Some(g(3)));
 }
 
+/// The same for the store: an object that cannot be read for now (here a
+/// link to itself) is not a missing one. While the update's generation is
+/// written, and while its view is built from one an earlier start wrote,
+/// the start fails and the overlay stays; an object that is not there drops
+/// it.
+#[test]
+fn an_unreadable_object_fails_the_start_and_keeps_the_overlay() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root writes regardless of mode bits");
+        return;
+    }
+    let (dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let entry = put(
+        &store,
+        Domain::Andromeda,
+        "policy/extra.toml",
+        "schema = 1\n",
+        0o644,
+    );
+    generation(&store, 2, vec![entry.clone()]);
+    ensure_active(&store, &layout, now()).unwrap();
+    let EntryOp::Put { sha256, .. } = &entry.op else {
+        unreachable!()
+    };
+    let (object, aside) = (store.objects().path(sha256), dir.0.join("aside"));
+    let unreadable = || {
+        fs::rename(&object, &aside).unwrap();
+        std::os::unix::fs::symlink(&object, &object).unwrap();
+        assert!(matches!(store.check(g(2)), Err(StoreError::Io { .. })));
+        let started = ensure_active(&store, &layout, now());
+        assert!(
+            matches!(started, Err(ViewError::Store(StoreError::Io { .. }))),
+            "{started:?}"
+        );
+        assert_eq!(store.pointers().unwrap().current, Some(g(2)));
+        fs::remove_file(&object).unwrap();
+        fs::rename(&aside, &object).unwrap();
+    };
+    let layer = layout.factory_harness.join("harness.toml");
+    fs::write(&layer, "schema = 1\n# v2\n").unwrap();
+    // The new generation is not written.
+    unreadable();
+    assert_eq!(store.list().unwrap(), [g(1), g(2)]);
+    // It is written, but its view cannot be built.
+    fs::set_permissions(&layout.views, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(ensure_active(&store, &layout, now()).is_err());
+    fs::set_permissions(&layout.views, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(store.list().unwrap(), [g(1), g(2), g(3)]);
+    assert_eq!(store.pointers().unwrap().current, Some(g(2)));
+    unreadable();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    let update = started.factory_update.expect("a factory update");
+    assert_eq!((update.generation, update.overlay_dropped), (g(3), None));
+    assert!(layout.link.join("policy/extra.toml").exists());
+
+    fs::remove_file(&object).unwrap();
+    fs::write(&layer, "schema = 1\n# v3\n").unwrap();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    let dropped = started.factory_update.unwrap().overlay_dropped;
+    assert!(dropped.is_some_and(|r| r.contains("is missing")));
+}
+
 /// A store from before listings were kept has no listing of the old layer:
 /// every overlay path the new layer has counts as a conflict.
 #[test]
