@@ -39,8 +39,18 @@ pub(super) struct RawPrice {
     cache_write_usd_micros_per_mtok: Option<u64>,
 }
 
-/// One price row. Cache rates default to the input rate, which can only
-/// over-estimate the cost.
+/// A cache write without a price of its own costs this many times the
+/// input rate: the most a provider asks. Anthropic's writes cost 1.25 times
+/// the input price for the 5-minute cache and 2 times for the 1-hour one,
+/// and the usage read here does not say which it was
+/// (<https://platform.claude.com/docs/en/about-claude/pricing>, "Prompt
+/// caching", read 2026-12-22). The other families report no cache writes.
+const CACHE_WRITE_INPUT_RATES: u64 = 2;
+
+/// One price row. Without rates of their own, a cache read costs the input
+/// rate and a cache write [`CACHE_WRITE_INPUT_RATES`] times it, so a row
+/// that leaves them out over-estimates the cost and never under-estimates
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriceRow {
     pub provider: ProviderId,
@@ -100,7 +110,10 @@ impl Pricing {
                         .unwrap_or(row.input_usd_micros_per_mtok),
                     cache_write_usd_micros_per_mtok: row
                         .cache_write_usd_micros_per_mtok
-                        .unwrap_or(row.input_usd_micros_per_mtok),
+                        .unwrap_or_else(|| {
+                            row.input_usd_micros_per_mtok
+                                .saturating_mul(CACHE_WRITE_INPUT_RATES)
+                        }),
                 })
             })
             .collect::<Result<_, _>>()?;
@@ -186,10 +199,52 @@ cache_write_usd_micros_per_mtok = 1250000
             fallback.cache_read_usd_micros_per_mtok, 7,
             "defaults to input"
         );
+        assert_eq!(
+            fallback.cache_write_usd_micros_per_mtok, 14,
+            "defaults to the dearest cache write"
+        );
         assert!(
             table
                 .price_for(&ProviderId::new("openai").unwrap(), "claude-example-1")
                 .is_none()
+        );
+    }
+
+    /// A row without cache rates never charges less than the provider: at
+    /// Anthropic's published multiples of the input price (2026-12-22), a
+    /// cache read is at most 0.1 of it, a write 1.25 (5 minutes) or 2 (1
+    /// hour).
+    #[test]
+    fn missing_cache_rates_never_undercharge() {
+        let row = |cache: &str| {
+            let text = format!(
+                "[[price]]\nprovider = \"anthropic\"\nmodels = [\"*\"]\n\
+                 input_usd_micros_per_mtok = 4000000\noutput_usd_micros_per_mtok = 20000000\n{cache}"
+            );
+            pricing(&text).unwrap().rows.remove(0)
+        };
+        let default = row("");
+        for write in [5_000_000, 8_000_000] {
+            let exact = row(&format!(
+                "cache_read_usd_micros_per_mtok = 400000\ncache_write_usd_micros_per_mtok = {write}\n"
+            ));
+            for (read, written) in [(0, 1_000_000), (1_000_000, 0), (46_000, 1000)] {
+                assert!(
+                    default.cost_usd_micros(1210, 912, read, written)
+                        >= exact.cost_usd_micros(1210, 912, read, written),
+                    "{read} read, {written} written at {write}"
+                );
+            }
+        }
+        let huge = pricing(&format!(
+            "[[price]]\nprovider = \"anthropic\"\nmodels = [\"*\"]\n\
+             input_usd_micros_per_mtok = {}\noutput_usd_micros_per_mtok = 1\n",
+            i64::MAX
+        ))
+        .unwrap();
+        assert_eq!(
+            huge.rows[0].cache_write_usd_micros_per_mtok,
+            i64::MAX.unsigned_abs() * 2
         );
     }
 

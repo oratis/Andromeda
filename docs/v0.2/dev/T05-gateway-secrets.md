@@ -396,7 +396,9 @@ cache_read_usd_micros_per_mtok = 100000
 cache_write_usd_micros_per_mtok = 1250000
 ```
 
-价格行的 `cache_read_usd_micros_per_mtok`、`cache_write_usd_micros_per_mtok` 可省略，缺省取输入费率（只会高估）；`provider` 必须已注册；
+价格行的 `cache_read_usd_micros_per_mtok`、`cache_write_usd_micros_per_mtok` 可省略：读缺省取输入费率，写缺省取输入费率的 **2 倍**，都只会高估。
+写不能也取输入费率：Anthropic 的缓存写入比输入贵，5 分钟缓存是输入价的 1.25 倍、1 小时缓存是 2 倍（读是 0.025–0.1 倍；[官方价格页](https://platform.claude.com/docs/en/about-claude/pricing) 的 “Prompt caching”，2026-12-22 核对），
+而网关读到的用量不分是哪一种，所以取较贵的；其他族不上报缓存写入。想要准确的估算就把两项都写出来。`provider` 必须已注册；
 同一模型命中多行时取文件中的第一行；四类费用的乘积相加时饱和，不会回绕成少计。内置层不得含价格表（现状，[`registry/pricing.rs`](../../../crates/andromeda-gateway/src/registry/pricing.rs)）。
 
 `models_direction(old, new)` 给出 Ring 1 方向（T08 V12 调用；原则同 T02 §4.10：证明不了不更宽的按放宽）：
