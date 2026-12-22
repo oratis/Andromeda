@@ -148,12 +148,43 @@ class GatesRegistryTests(unittest.TestCase):
                 "  injection:\n    steps:\n      - run: tests/injection/run-corpus.sh\n",
                 "  injection:\n    steps:\n      - run: echo\n  lint:\n    # tests/injection/run-corpus.sh\n    steps: []\n",
             ),
+            "the script only in a comment of its own job": ACCEPTANCE.replace(
+                "      - run: tests/injection/run-corpus.sh\n",
+                "      # tests/injection/run-corpus.sh comes back once it is stable\n      - run: echo\n",
+            ),
+            "the script only in a trailing comment": ACCEPTANCE.replace(
+                "      - run: tests/injection/run-corpus.sh\n",
+                "      - run: echo  # tests/injection/run-corpus.sh\n",
+            ),
+            "the script only in a comment of a run block": ACCEPTANCE.replace(
+                "      - run: tests/injection/run-corpus.sh\n",
+                "      - run: |\n          # tests/injection/run-corpus.sh\n          echo\n",
+            ),
+            "the matrix's list_gates.py only in a comment": ACCEPTANCE.replace(
+                "        run: python3 tests/ci/list_gates.py",
+                "        run: echo 'gates=[]' >> \"$GITHUB_OUTPUT\"  # python3 tests/ci/list_gates.py",
+            ),
+            "run.sh only in a comment": ACCEPTANCE.replace(
+                "      - run: tests/acceptance/run.sh", "      - run: echo  # tests/acceptance/run.sh"),
+            "the action's use only in a comment": ACCEPTANCE.replace(
+                "      - run: tests/injection/run-corpus.sh\n",
+                "      - run: echo\n      # uses: ./.github/actions/corpus\n",
+            ),
         }
+        action = self.root / ".github/actions/corpus/action.yml"
+        action.parent.mkdir(parents=True)
+        action.write_text("runs:\n  steps:\n    - run: tests/injection/run-corpus.sh\n")
         for name, text in broken.items():
             with self.subTest(name):
+                self.assertNotEqual(text, ACCEPTANCE)
                 self.workflow.write_text(text)
                 with self.assertRaisesRegex(ValueError, "does not run"):
                     check(self.root)
+        # A comment next to the real thing changes nothing.
+        self.workflow.write_text(ACCEPTANCE.replace(
+            "      - run: tests/injection/run-corpus.sh\n",
+            "      # The corpus.\n      - run: tests/injection/run-corpus.sh  # G-S4/corpus\n"))
+        check(self.root)
 
     def test_a_local_composite_action_counts_for_its_job(self):
         """#260: images.yml's container job runs the image checks through
@@ -171,6 +202,7 @@ class GatesRegistryTests(unittest.TestCase):
         broken = {
             "the action does not run it": (using, runs.replace("g.sh", "other.sh")),
             "only in a comment of the action": (using, runs.replace("run: tests/acceptance/g.sh", "run: echo\n# tests/acceptance/g.sh")),
+            "only in a trailing comment of the action": (using, runs.replace("run: ", "run: echo  # ")),
             "another job uses the action": (using.replace("  gates:", "  other:"), runs),
             "no such action": (using.replace("actions/checks", "actions/gone"), runs),
         }

@@ -70,6 +70,14 @@ def job_block(workflow_text, job):
     return None if block is None else "\n".join(block)
 
 
+def _uncommented(text):
+    """`text` without its YAML and shell comments: whole-line ones, and what
+    follows a `#` after white space. A `#` inside quotes is cut as well: that
+    can only lose a reference, which fails the check, never invent one."""
+    lines = (re.sub(r"\s#.*", "", line) for line in text.splitlines())
+    return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+
 def _mentions(text, word):
     return re.search(rf"(?<![\w./-]){re.escape(word)}(?![\w.-])", text) is not None
 
@@ -86,10 +94,7 @@ def _action_runs(root, action, script):
     for name in ("action.yml", "action.yaml"):
         path = Path(root) / action / name
         if path.is_file():
-            text = "\n".join(
-                line for line in path.read_text().splitlines() if not line.lstrip().startswith("#")
-            )
-            return _mentions(text, script)
+            return _mentions(_uncommented(path.read_text()), script)
     return False
 
 
@@ -97,7 +102,8 @@ def refers(workflow_text, workflow, job, script, root=None):
     """Whether `job` of the workflow runs `script`: directly, through a
     local composite action its steps use (read from `root`), or as a
     matrix entry of run.sh fed by `list_gates.py --enforced` for this
-    workflow and job."""
+    workflow and job. A script named only in a comment is not run."""
+    workflow_text = _uncommented(workflow_text)
     block = job_block(workflow_text, job)
     if block is None:
         return False

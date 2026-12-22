@@ -133,9 +133,10 @@ profiles = ["cli"]
 - **拆分的门**（与上例的差别）：§4.11 里一个门由几个脚本、几个 job 或几个里程碑共同完成时（G-A2、G-A3、G-B2、G-D1、G-E2、G-S4），门本身不写 `enforced`/`script`/`workflow`/`job`，而是写两个以上的 `[[gate.part]]`，每部分有 `name`、自己的这四项，可选自己的 `milestone`。
   - 每部分单独置真、单独检查；只有全部置真，这个门才算强制。这样一个门不会只接上一半就被标为 enforced。
   - 部分的编号是 `<门>/<name>`（如 `G-S4/direct`）；不拆分的门只有一个部分，编号就是门的编号。`list_gates.py`、`run.sh`、`report.sh` 都用这个编号。
-- `script` 不一定是 shell 脚本：G-E1 指 `images/linux/Containerfile`（由镜像构建本身强制），`G-E2/lisa` 指 LISA 侧的 `conformance/run.mjs`，`G-E2/rust` 与 G-F2 指 Rust 测试文件，G-P2 指手动清单。可执行位只对 `.sh` 检查；“工作流引用它”对所有类型都检查。
+- `script` 不一定是 shell 脚本：G-E1 指 `images/linux/build.sh`（检查在它构建的 `Containerfile` 里，由镜像构建本身强制），`G-E2/lisa` 指 LISA 侧的 `conformance/run.mjs`，`G-E2/rust` 与 G-F2 指 Rust 测试文件，G-P2 指手动清单。可执行位只对 `.sh` 检查；“工作流引用它”对所有类型都检查。
 - 第 1 条另外检查：§4 里出现、却不是 `| G-xx |` 表格行的编号（加粗、少了空格）直接失败，免得一行格式不对就漏掉一个门。
-- 第 2 条按部分写的 `job` 检查：只在 `workflow` 里名为 `job` 的那个 job 里找。脚本路径直接出现在该 job 里，或者该 job 运行 `tests/acceptance/run.sh`、且工作流里有 `tests/ci/list_gates.py --enforced --workflow <该工作流> --job <该 job>` 生成矩阵，才算引用。job 被删、矩阵挪到别的 job、矩阵不再按 job 过滤，都会失败。
+- 第 2 条按部分写的 `job` 检查：只在 `workflow` 里名为 `job` 的那个 job 里找。脚本路径直接出现在该 job（或它的步骤用到的本地复合 action）里，或者该 job 运行 `tests/acceptance/run.sh`、且工作流里有 `tests/ci/list_gates.py --enforced --workflow <该工作流> --job <该 job>` 生成矩阵，才算引用。job 被删、矩阵挪到别的 job、矩阵不再按 job 过滤，都会失败。
+  整行注释与行尾注释（空白后的 `#` 起）不算引用：注释掉的步骤什么也没运行。步骤的 `name` 仍算，G-F2/cli 与 G-E2/rust 靠它，因为 `cargo test --test <名字>` 里没有文件路径。
 - 第 3 条按部分比较：基线上已置真的部分，现在置假或整个不见了（包括连同 04 §4 那一行一起删掉）都失败。
 - 第 3 条的基线由 `guards` job 先 `git fetch --depth=1 origin main` 再运行；本地运行时 `--base` 可换成别的引用。
   - 基线引用不存在时直接失败（提示先 fetch），不会悄悄跳过。
@@ -148,7 +149,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
-  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），构建步骤旁的注释点名它）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6）、G-E2 的 `lisa`（`ci.yml` 的 `lisa-compat`），G-D3（`acceptance.yml` 的 `gates`，不需要 LISA；#365 落地前第一次跑绿是 run 50640082121，见 §4.11 的表），以及 G-S3/corpus（`acceptance.yml` 的 `injection`，两个架构各一次 0 待定的绿色运行，见 §4.6）；其余 T17-8 的门（G-A1、G-A2、G-D1、G-D2 与 G-S1/agent-owner）各自在第一次跑绿后置真。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），由该 job 的 `build.sh` 运行）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6）、G-E2 的 `lisa`（`ci.yml` 的 `lisa-compat`），G-D3（`acceptance.yml` 的 `gates`，不需要 LISA；#365 落地前第一次跑绿是 run 50640082121，见 §4.11 的表），以及 G-S3/corpus（`acceptance.yml` 的 `injection`，两个架构各一次 0 待定的绿色运行，见 §4.6）；其余 T17-8 的门（G-A1、G-A2、G-D1、G-D2 与 G-S1/agent-owner）各自在第一次跑绿后置真。
 
 ### 4.3 模拟的模型上游
 
