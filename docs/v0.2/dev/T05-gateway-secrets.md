@@ -1209,7 +1209,7 @@ T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(
   - `secret_missing` → `secret_missing`；`provider_unknown`（被禁用）→ `disabled`；`upstream_auth_failed` → `auth_failed`；`upstream_unavailable` → `network`；`upstream_timeout` → `timeout`；`budget_exhausted`、`gateway_busy` → `rate_limited`；
   - 服务商的 401/403 → `auth_failed`，404 → `not_found`，429 → `rate_limited`，其余 → `upstream_error`；
   - 被禁用与没有 key 的服务商不发任何请求。
-- **`last_probe`**：只在 key 没被替换时写入（测试：探测中途替换 key，结果不写入；对照组不替换时写入）。写入失败时保留旧的 `last_probe`，本次结果照样返回给调用方。
+- **`last_probe`**：只在 key 没被替换时写入（测试：探测中途替换 key，结果不写入；对照组不替换时写入）。写入失败时保留旧的 `last_probe`，本次结果照样返回给调用方。写入（等另一个写者、落盘）在阻塞池里做，不占异步线程（`a_probe_result_is_written_off_the_async_threads`）。
   #210 复审后：只有真正问过服务商的探测才写入。网关自己拒绝的（应答带不是 `upstream_*` 的错误码，例如 G11 的 403）或请求根本没构造出来的不写入，否则 harness 能让一个好 key 在 `keys list` 里显示为失败；超时仍写入（请求已发出）。
   缓存条目持有它那一代注册表的 `Arc`，所以缓存键里的注册表地址在条目存在期间不会被新的代际复用。
 - **线上格式**：`ProbeResult` 有 golden（`golden/probe_results.json`）。探测的内存许可是本地临时造的，每次至多 4 MiB 的列表缓冲不计入网关 48 MiB 的正文预算（已知局限）。

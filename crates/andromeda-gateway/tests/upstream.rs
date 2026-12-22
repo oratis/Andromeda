@@ -24,8 +24,8 @@ use andromeda_gateway::upstream::{
 };
 use andromeda_gateway::usage::{Metered, Source, UsageTap};
 use andromeda_gateway::{
-    FileBackend, GatewayConfig, SecretIndex, SecretSource, SecretStore, SecretValue, TokenLabel,
-    TokenStore,
+    BackendKind, FileBackend, GatewayConfig, SecretBackend, SecretError, SecretIndex, SecretMeta,
+    SecretSource, SecretStore, SecretValue, TokenLabel, TokenStore,
 };
 use andromeda_mock_upstream::{HOSTS, Mock, scenario, serve, tls, upstream};
 use chrono::Utc;
@@ -1618,6 +1618,91 @@ async fn a_lookup_that_never_ends_is_cut_at_the_connect_timeout() {
     assert_eq!(json(&reply.body)["details"]["reason"], "dns");
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(finished(&seen).await, [Outcome::NotSent]);
+}
+
+/// A secret file on a slow disk: writing metadata says it began, then waits
+/// for the test (10 s at most), and notes whether the test answered.
+struct SlowDisk {
+    files: FileBackend,
+    began: tokio::sync::mpsc::UnboundedSender<()>,
+    go_on: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    answered: Arc<AtomicBool>,
+}
+
+impl SecretBackend for SlowDisk {
+    fn kind(&self) -> BackendKind {
+        self.files.kind()
+    }
+    fn writable_by(&self, principal: Principal) -> bool {
+        self.files.writable_by(principal)
+    }
+    fn load_all(&self) -> Result<Vec<(SecretMeta, SecretValue)>, SecretError> {
+        self.files.load_all()
+    }
+    fn put(&self, meta: &SecretMeta, value: &SecretValue) -> Result<(), SecretError> {
+        self.files.put(meta, value)
+    }
+    fn update_meta(&self, meta: &SecretMeta) -> Result<(), SecretError> {
+        let _ = self.began.send(());
+        let waited = self
+            .go_on
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        self.answered.store(waited.is_ok(), Ordering::SeqCst);
+        self.files.update_meta(meta)
+    }
+    fn delete(&self, name: &SecretName) -> Result<bool, SecretError> {
+        self.files.delete(name)
+    }
+}
+
+/// A probe's `last_probe` is written (and another writer waited for) off
+/// the async threads: the only one here goes on while the disk is slow.
+#[tokio::test]
+async fn a_probe_result_is_written_off_the_async_threads() {
+    let harness = start_metered(Arc::new(Kept::default()), Arc::new(Audited::default())).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let (files, _) = FileBackend::open(&dir.path().join("secrets")).unwrap();
+    let (began, mut writing) = tokio::sync::mpsc::unbounded_channel();
+    let (go_on, waits) = std::sync::mpsc::channel();
+    let answered = Arc::new(AtomicBool::new(false));
+    let slow = SlowDisk {
+        files,
+        began,
+        go_on: std::sync::Mutex::new(waits),
+        answered: Arc::clone(&answered),
+    };
+    let secrets = Arc::new(SecretStore::open(Box::new(slow)).unwrap());
+    let key = SecretName::new("anthropic_api_key").unwrap();
+    secrets
+        .put(
+            key.clone(),
+            SecretValue::new(ANTHROPIC_KEY.as_bytes().to_vec()).unwrap(),
+            Principal::Operator,
+            SecretSource::Stdin,
+            Utc::now(),
+        )
+        .unwrap();
+    let metering = Arc::clone(harness.metering.as_ref().unwrap());
+    let prober = andromeda_gateway::probe::Prober::new(metering, Arc::clone(&secrets));
+    let provider = andromeda_core::ProviderId::new("anthropic").unwrap();
+    let (result, ()) = tokio::join!(
+        prober.probe(
+            &harness.models,
+            &provider,
+            None,
+            Principal::Operator,
+            Utc::now()
+        ),
+        async {
+            writing.recv().await;
+            let _ = go_on.send(());
+        }
+    );
+    assert!(result.unwrap().ok);
+    assert!(answered.load(Ordering::SeqCst), "the write held the thread");
+    assert!(secrets.meta(&key).unwrap().last_probe.unwrap().ok);
 }
 
 /// T05-12 (T05 §4.11.3): probes through the metered gateway against the
