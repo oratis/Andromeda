@@ -737,7 +737,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker buildx create --use --name andromeda
       - run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin   # 仅 push/schedule
-      - run: images/linux/build.sh --target ${{ matrix.profile }} --arch ${{ matrix.arch }} --cache registry --output <PR: load，随后 docker save 成 out/image.tar | main: push-digest:ghcr.io/oratis/andromeda，随后 docker pull>
+      - run: images/linux/build.sh --target ${{ matrix.profile }} --arch ${{ matrix.arch }} --cache registry --output <PR: load | main: push-digest:ghcr.io/oratis/andromeda，随后 docker pull>
       - run: tests/images/test-layer-budget.sh image
       - run: tests/images/test-display-packages.sh       # 仅 cli（G-F1）
       - run: >-                                           # 仅 cli：G-E2 的 LISA 侧，用镜像里的 Node 与固定版本的 LISA（T11 §8）；实际接在 ci.yml 的 lisa-compat（T11-14）
@@ -745,7 +745,7 @@ jobs:
           /repo/integrations/lisa/conformance/run.mjs --lisa /usr/lib/andromeda/lisa/node_modules/@oratis/lisa --mapping /repo/tests/policy-mapping.toml
       - run: tests/images/test-sbom.sh
       - run: sudo tests/images/test-container-boot.sh <镜像引用>
-      - uses: actions/upload-artifact@v4                  # if: always()；报告、日志、SBOM；PR 时含 image.tar 供 acceptance 复用
+      - uses: actions/upload-artifact@v4                  # if: always()；报告、日志、SBOM；不含镜像（acceptance.yml 自己构建）
   merge:                                                  # 仅 push main
     needs: container
     runs-on: ubuntu-24.04
@@ -778,10 +778,11 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
 | `test-layer-budget.sh image`、`test-display-packages.sh`（仅 `cli`）、`test-setuid.sh`、`test-secrets.sh` | 是 | 是 | 是 |
 | 安装 syft（T17-12）、生成 `out/sbom/andromeda-<profile>-<arch>.spdx.json`、`test-sbom.sh` | 是 | 是 | 是 |
 | `sudo test-container-boot.sh` | 是 | 是 | 是 |
-| `docker save` 并上传 `image-<profile>-<arch>`，保留 3 天，供 acceptance 复用 | 是 | 否 | 否 |
 | 上传 digest 文件 `digest-<profile>-<arch>` | 否 | 是 | 否 |
 | 从只创建、不启动的容器取出 `/var/lib/dpkg/status`，连同镜像 digest（main 上是推送的 digest，其余是本地镜像 ID）上传 `dpkg-<profile>-<arch>`（T12-14） | 是 | 是 | 是 |
 | 上传证据（各脚本输出、`layer-budget.json`、SBOM、buildx 元数据），`if: always()` | 是 | 是 | 是 |
+
+PR 的镜像不作为制品上传：原先每个 PR 都 `docker save` 并上传 `image-<profile>-<arch>` “供 acceptance 复用”，但没有工作流下载它，`acceptance.yml` 在自己的 `image` job 里用同一个 `build.sh` 构建（§4.8.3），所以去掉了。
 
 表中第 4 至 6 行的检查（层预算到启动测试）自 T17-14 起在复合 action [`.github/actions/image-checks`](../../../.github/actions/image-checks/action.yml) 里，
 `release.yml` 的 `images` job 跑同一个 action，发布的镜像与每次提交的镜像过的是同一组检查（§4.8.5）。
