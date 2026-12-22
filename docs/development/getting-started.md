@@ -6,7 +6,7 @@
 - Git；
 - Linux 或 macOS。
 
-仓库通过 `rust-toolchain.toml` 固定最低工具链，CI 在Linux 和 macOS运行测试和硬件探测。
+仓库通过 `rust-toolchain.toml` 固定工具链，CI 在 Linux 和 macOS 上运行测试。
 
 ## 2. 验证工作区
 
@@ -18,18 +18,21 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ## 3. 先选定操作哪一份任务
 
-`andromeda task` 必须显式二选一，**没有默认值**：
+`andromeda task` 默认经控制 socket 连接 `andromedad`，这是发布镜像里的用法。开发时可以改选另外两个目标，两个不能同时给：
 
 ```bash
+# 默认：andromedad 的控制 socket，按对端 UID 识别调用者
+--socket /run/andromeda/andromedad.sock   # 或 ANDROMEDA_SOCKET；通常不用写
+
 # 本地 store：在本进程内直接打开，适合开发
 --state-dir .andromeda/state          # 或 ANDROMEDA_STATE_DIR
 
-# 连接守护进程：走 taskd 的 HTTP API，装机后的真实用法
+# v0.1 的 HTTP 任务 API（第 6 节）；发布镜像默认不开这个监听
 --connect http://127.0.0.1:7777       # 或 ANDROMEDA_TASKD_URL
 ```
 
-两个都不给会直接报错并把两条命令都打出来。这是有意为之：旧版默认打开 cwd 下的
-`.andromeda/state`，而装机后 `taskd` 的 state 在 `/var/lib/andromeda-taskd/state`（systemd
+本地 store 必须显式指定。这是有意为之：旧版默认打开 cwd 下的
+`.andromeda/state`，而 v0.1 装机后 `taskd` 的 state 在 `/var/lib/andromeda-taskd/state`（systemd
 `DynamicUser`、`0700`），于是 `andromeda task list` 打开的是另一个空 store，还读不到 taskd 那
 一份——症状只有一个空列表，和"确实没有任务"无法区分。
 
@@ -37,7 +40,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ```text
 andromeda task: reading the local task store at /home/you/project/.andromeda/state (in process;
-this is NOT andromedad's store — pass --connect <URL> for the daemon's tasks)
+this is NOT andromedad's store — drop --state-dir (and ANDROMEDA_STATE_DIR) for the daemon's tasks)
 ```
 
 ## 4. 创建任务
@@ -56,7 +59,7 @@ cargo run --locked --bin andromeda -- \
 4. 校验 schema、风险、依赖 DAG 和 capability subject；
 5. 原子写入任务记录。
 
-它不会遍历或修改目录。当前 runtime 不包含 tool executor。
+它不会遍历或修改目录。`andromeda task` 只管理任务记录，不运行工具；运行命令的是 `andromedad` 的执行器，入口是 `andromeda exec`（仅 Linux）。
 
 ## 5. 评估与转换
 
@@ -73,9 +76,12 @@ cargo run --locked --bin andromeda -- \
   --expected-revision 0 --actor local-runner
 ```
 
-`--isolation` 是策略输入模拟，不证明进程真的运行在 sandbox。真实执行器必须由未来的 attestation 接口提供不可伪造的隔离证明。
+`--isolation` 是策略输入模拟，不证明进程真的运行在 sandbox。执行器不取这个参数，它依据 `andromedad` 实测的姿态判断隔离是否够用（`andromeda doctor` 可查看）。
 
-## 6. 启动 API
+## 6. 启动 v0.1 任务 API
+
+不带 `--config`（也没有设置 `ANDROMEDA_CONFIG`）时，`andromedad` 启动的是 v0.1 任务 API，供开发使用。发布镜像带配置启动 v2
+控制面，配置里的 `legacy_tasks_tcp` 为空，不开这个 TCP 监听。
 
 ```bash
 RUST_LOG=info cargo run --locked --bin andromedad
@@ -117,10 +123,9 @@ cargo run --locked --bin andromeda -- \
 ```
 
 `--auth-token-file`（`ANDROMEDA_AUTH_TOKEN_FILE`）不给时，按顺序查找
-`/run/andromeda-taskd/token`（镜像内路径）与 `.andromeda/taskd-token`（手工启动的默认值），
+`/run/andromeda-taskd/token`（v0.1 系统服务的路径）与 `.andromeda/taskd-token`（手工启动的默认值），
 所以上例在守护进程的工作目录里可以省略它。**没有接受令牌值本身的开关**：`argv` 能被本机任意
-进程通过 `/proc` 读到。装机后令牌只有服务账号与 root 可读，因此正常用法是
-`sudo andromeda --connect http://127.0.0.1:7777 task list`。
+进程通过 `/proc` 读到。发布镜像里不需要令牌，直接运行 `andromeda task list`，它走控制 socket。
 
 连接模式如实反映 API 的形状，不假装拿到了完整历史：
 
@@ -137,5 +142,5 @@ andromeda task: reading andromedad at http://127.0.0.1:7777 (token .andromeda/ta
 andromeda task: showing 50 of 137 events; pass --events 137 for the rest (taskd's ceiling is 1000)
 ```
 
-`--events` 只属于连接模式（本地读是完整记录，没有窗口可设）；`--connect` 只接受回环地址，指向
+`--events` 只在连接守护进程时有效（本地读是完整记录，没有窗口可设）；`--connect` 只接受回环地址，指向
 外部主机会在发出任何字节之前被拒绝，因为那等于把本地令牌交给对方。

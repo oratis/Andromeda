@@ -1,111 +1,207 @@
 # Andromeda
 
+[![CI](https://github.com/oratis/Andromeda/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oratis/Andromeda/actions/workflows/ci.yml)
+
 [English](./README.md)
 
-Andromeda 正在开发内置 LISA 的 Linux CLI 边缘机。LISA 承担 agent harness，Rust 控制面记录任务、评估能力策略并提供本地 API。当前可以单独运行控制面，模型网关、执行器与 LISA 的产品集成属于后续里程碑。
+Andromeda 是一个小型 Linux 容器，用来运行一个能改动自身系统、但拿不到系统钥匙的 AI agent。Rust 写的内核服务保管模型 API key，用单独的账户运行 agent 的命令，在有风险的操作前征求你的同意，并记录发生过的事。里面的 agent 是同一作者的开源项目 [LISA](https://github.com/oratis/LISA)，没有打补丁。
 
-## 运行控制面
+> **状态：v0.2.0，这套设计的第一个正式版本。** 它交付 Linux CLI 容器，面向一台机器一个所有者的用法。LISA 在容器里运行，但还没有受支持的方式从容器外与它对话。在让它接触不可信内容或重要凭据之前，请先读[已知限制](#已知限制)。
 
-开发环境支持 Linux 和 macOS。安装 Git 以及 `rust-toolchain.toml` 指定的 Rust 工具链，在仓库根目录运行：
+## 为什么需要它
 
-```sh
-cargo build --workspace --locked
-cargo run --locked --bin andromeda -- --help
-```
+能运行命令的 agent，通常就用自己的身份运行命令。读网页的那个进程同时拿着 API key，能改自己的权限规则，还能替你回答它自己弹出的批准提示。在这个进程外面套一层沙箱能保护宿主机，但单靠它保护不了沙箱里面的 key、规则和批准。
 
-### 使用本地任务存储
+Andromeda 把边界设在机器内部：
 
-任务包含计划、修订号和事件历史。以下命令为当前目录创建只读检查计划，然后列出同一存储中的任务。
+- agent 进程拿不到模型服务商的 key，只有一个仅对本地网关有效的令牌。
+- 命令以第三个账户运行，读不到内核的状态，也读不到 agent 的主目录。
+- agent 可以提议修改自己的工具、技能和策略。放宽规则必须由人在另一个终端里确认。
 
-```sh
-cargo run --locked --bin andromeda -- --state-dir .andromeda/state \
-  task create-inspection . --requested-by local-user
-cargo run --locked --bin andromeda -- --state-dir .andromeda/state task list
-```
+## 快速开始
 
-第一条命令记录任务和文件能力，不执行工具或扫描目录内容。返回的任务 ID 可用于 `task show`、`task evaluate`、`task transition` 和 `task record-outcome`。状态转换时提供预期修订号，发生并发更新后可重新读取记录再重试。
+需要一台装有 Docker 的 Linux 容器宿主（x86-64 或 arm64）、可分给容器的 2 个 CPU 和 6 GB 内存，以及一家受支持的模型服务商的 API key。建议使用 Linux 6.7 或更新的内核（[原因](#已知限制)）。
 
-### 连接守护进程
+### 1. 校验镜像
 
-在单独的终端启动守护进程。以下开发示例将状态和令牌放在私有目录内。
+需要 [cosign](https://github.com/sigstore/cosign) 3 或更新版本。下面的 digest 是 `0.2.0-cli` 的多架构索引。
 
 ```sh
-mkdir -p .andromeda
-chmod 700 .andromeda
-cargo run --locked --bin andromedad
+IMAGE=ghcr.io/oratis/andromeda@sha256:f75d3a534e332e7be35d708342e3e09147339920e6368b0fc189c4759ca7d2f8
+
+cosign verify "$IMAGE" \
+  --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-开发模式默认监听 `127.0.0.1:7777`，任务存储在 `.andromeda/state`，本地访问令牌写入 `.andromeda/taskd-token`。在第二个终端进入同一仓库后运行：
+### 2. 启动并录入 key
 
 ```sh
-cargo run --locked --bin andromeda -- \
-  --connect http://127.0.0.1:7777 \
-  --auth-token-file .andromeda/taskd-token task list
+docker volume create andromeda-state
+docker volume create andromeda-ws
+
+docker run -d --name andromeda \
+  --cpus 2 --memory 6g --memory-swap 6g --stop-timeout 45 \
+  --tmpfs /run:rw,nosuid,nodev,mode=0755,size=16m \
+  -v andromeda-state:/var/lib/andromeda -v andromeda-ws:/workspace \
+  "$IMAGE"
+
+docker exec -it andromeda andromeda setup     # 选服务商、录入 key（不回显）、选默认模型
+docker exec andromeda andromeda doctor        # 查看实际生效的隔离
 ```
 
-任务命令每次选择一个目标。`--connect` 连接 HTTP 服务，`--state-dir` 直接打开文件存储。连接模式下列表返回摘要，`task show` 返回单条记录及有限事件历史，可通过 `--events` 扩大窗口。[任务接口与存储](./docs/development/task-control-plane.md)
+让 agent 处理不可信内容之前，请给 `docker run` 加上 `--cap-add NET_ADMIN`。Andromeda 会据此在容器自己的网络命名空间里装载包过滤，直接丢弃绕过代理的连接，而不只是依靠程序自觉走代理。`doctor` 会报告当前是哪一种。
 
-### 探测环境
+### 3. 在沙箱里运行命令
 
 ```sh
-cargo run --locked --bin andromeda -- doctor --probe
+docker exec andromeda andromeda exec --cwd /workspace -- id -un   # 输出 agent
+docker exec andromeda andromeda audit tail                        # 这次运行的记录
+docker exec -it andromeda andromeda console                       # 待批准的事项
 ```
 
-andromedad 运行并提供 `GET /v2/posture` 时（随启动第 7 步接入），`doctor --probe` 输出它采集的环境报告（只给 operator 与 host）：边界、挂载、cgroup 限额、内核事实，以及特权助手报告的沙箱事实。缺失的观测值显式为 null，报告省略序列号与稳定的设备标识。不带 `--probe` 的 `andromeda doctor` 运行各项检查。`hardware probe` 现在指向这里；v0.1 的硬件认证与资料迁移工具可在桌面归档中查阅。
+目前受支持的用法到这里为止。**v0.2.0 还没有受支持的方式从容器外与 LISA 对话**，见[已知限制](#已知限制)。
 
-## 实现状态
+### 独立的 CLI
 
-| 主线组件 | 当前行为 |
+镜像里已经包含 `andromeda` CLI。[v0.2.0 Release](https://github.com/oratis/Andromeda/releases/tag/v0.2.0) 另外提供 Linux（x86-64、arm64，静态链接）和 macOS（arm64）的二进制。这些压缩包只有 CLI，不含内核服务。
+
+```sh
+gh release download v0.2.0 --repo oratis/Andromeda \
+  --pattern 'andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz' --pattern 'SHA256SUMS*'
+
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing SHA256SUMS   # macOS：shasum -a 256 --check --ignore-missing SHA256SUMS
+```
+
+发布说明里还有构建来源校验（`gh attestation verify`）、SBOM 和对应源码的镜像。
+
+## 核心能力
+
+| 能力 | 做法 | 试一试 |
+|---|---|---|
+| key 保管与模型网关 | key 只在内核服务里，由它加到发出的请求上。内置 Anthropic、OpenAI、Gemini、xAI、Moonshot（Kimi）、OpenRouter、DeepSeek，以及本地的 OpenAI 兼容端点。 | `andromeda keys list` |
+| 隔离执行 | 命令以 `agent` 账户运行，带资源限额、`no_new_privs`、Landlock 和 seccomp。联网要经过带白名单的代理。 | `andromeda exec --cwd /workspace -- id -un` |
+| 带外批准 | `git push`、安装软件包等有风险的操作要等人确认。批准绑定到这一次操作的确切摘要。 | `andromeda approvals list` |
+| 可回滚的修改 | agent 对工具、技能、模型和策略提出修改。每次生效的修改都是一个新代际，可以比较和回滚。 | `andromeda gen list` |
+| 审计与用量 | 判定、执行和模型请求写入带哈希链的日志。用量按服务商、模型、会话和日期统计，可设每日与每月预算。 | `andromeda audit verify` |
+| 停止与恢复 | 紧急停止、离线救援命令，以及状态卷的导出与导入。 | `andromeda stop`，再 `andromeda resume` |
+
+这些命令都用 `docker exec -it andromeda …` 运行。LISA 通过内置的 MCP 服务器使用其中一部分功能，权限比你小。`andromeda --help` 列出全部命令。
+
+## 架构
+
+```mermaid
+flowchart TB
+    you["你<br/>root 或 andromeda-operators 组成员"]
+
+    subgraph box["容器（Debian，不含图形软件包）"]
+        kernel["andromedad：信任内核<br/>账户 andromeda<br/>策略 · key · 批准 · 代际 · 审计"]
+        gateway["模型网关与出网代理<br/>127.0.0.1:7780，属于 andromedad"]
+        lisa["LISA：agent harness<br/>账户 lisa<br/>只有网关令牌"]
+        spawner["特权派生助手"]
+        tool["命令<br/>账户 agent<br/>Landlock · seccomp · 限额"]
+    end
+
+    providers["模型服务商"]
+    net["白名单内的主机"]
+
+    you -- "CLI：key、批准、停止" --> kernel
+    you -- "网页对话，仅容器内回环" --> lisa
+    lisa -- "提议操作与修改" --> kernel
+    lisa -- "模型请求" --> gateway
+    kernel -- "已授权的操作" --> spawner --> tool
+    tool -- "联网" --> gateway
+    gateway -- "加上真实 key" --> providers
+    gateway -- "白名单" --> net
+```
+
+内核依据 Unix socket 连接的对端凭据识别调用者，不看对方自称是谁。agent 能改的东西分三环：内核本身（永远不能通过对话修改）、规则与参数（放宽需要你确认）、技能和工具等内容。[目标架构](./docs/v0.2/02-target-architecture.md)
+
+## 安全模型
+
+**防护范围。** agent 被网页、仓库或工具输出诱导去做坏事时，应当读不到服务商 key，不能批准自己的请求，不能改写内核或策略，也不能抹掉记录。
+
+**不在范围内。** 恶意的容器宿主或 root 管理员、容器逃逸，以及多个用户共用一台机器。审计哈希链能发现截断和篡改，但挡不住拥有 root 的人。
+
+CI 在 amd64 和 arm64 上强制执行的验收门包括：
+
+- 从工具账户发起的隔离突破尝试，直接发起和经执行器发起各一组（[G-S1](./tests/adversarial/g-s1-tool-isolation.sh)）；
+- 12 个提示注入用例，模型按脚本应答（[G-S3 语料](./tests/injection/corpus)）；
+- 压缩后镜像不超过 350 MiB，容器启动不超过 5 秒。
+
+还有一些门没有强制执行，包括 key 金丝雀、污点跟踪，以及经 MCP 和通道的注入。各门状态见[验收门登记表](./tests/acceptance/gates.toml)。[威胁模型 v1 草案](./docs/andromeda-threat-model-v1.md)
+
+### 已知限制
+
+- **还没有受支持的对话入口。** LISA 的网页对话只监听容器内的 `127.0.0.1:5757`，`docker run -p` 到不了，CLI 也没有对话命令。
+- **不要自己在容器里运行 `lisa`。** 那会以调用者的身份另起一个 LISA，不经过网关、策略门和执行器。
+- **没有 `NET_ADMIN` 时，网络边界有一部分靠程序配合。** LISA 的子代理、任务引擎和连接器此时能绕过代理，直接抓取用 IP 地址写成的 URL。
+- **内核低于 6.7 且没有 `NET_ADMIN` 时**，命令可能连到 LISA 的网页端口并以机主身份操作。`doctor` 会以 `lisa_web_loopback_trusted` 报失败。
+- **LISA 的 `web_fetch`、`kb_ingest`、`watch_create` 会被拒绝**，它的远程 HTTP MCP 服务器也连不上。agent 改用执行器里的 `curl` 读网页。
+- **本地（stdio）MCP 服务器以 LISA 的账户运行**，不在执行器里。只添加你信任的。
+- **不是每次工具调用都经过策略门。** LISA 自己的文件工具在它的进程里运行，不会逐次判定和记录。子代理和定时运行不触发钩子；它们的命令仍经执行器运行，但可能记到别的会话名下。钩子被系统杀死时，那次调用会被放行。
+- **按会话的模型预算还不生效。** 每日和每月预算有效。
+- **服务商只用模拟服务器测试过。** 真实服务商的工作流还没有用真实 key 跑过。
+
+详情见[发布说明](https://github.com/oratis/Andromeda/releases/tag/v0.2.0)和[已知残余风险](./docs/v0.2/dev/README.md#8-已知残余风险)。
+
+## 状态与路线
+
+| 版本 | 范围 |
 |---|---|
-| 任务契约 | 校验动作计划、风险下限和携带证据的结果 |
-| 策略评估 | 按能力和拒绝规则评估拟执行动作 |
-| 任务运行时 | 持久化修订号并串行化并发写入 |
-| 本地 API | 使用 bearer 令牌保护健康与任务端点，含 `/v1/tasks` |
-| 开发者 CLI | 直接操作任务存储或连接守护进程 |
-| 宿主探测 | 在 Linux 和 macOS 上读取平台信息 |
+| **v0.2.0**（2026-12-21 发布） | amd64 与 arm64 的 Linux CLI 容器、独立 CLI |
+| v0.2.x（计划） | 经代理的 `web_fetch`、沙箱内的 MCP 服务器、LISA 按会话的网络权限 |
+| v0.3（计划） | 图形桌面与 macOS 应用 |
+| v0.4（计划） | FreeBSD 与 Android |
 
-M1 Linux CLI 里程碑将交付模型网关、密钥保管、工具执行、环境姿态、LISA 产品集成和可分发的 Linux 镜像。当前传给策略引擎的隔离级别是调用方断言。创建任务和评估策略本身不会运行工具。[里程碑与验收门](./docs/v0.2/04-roadmap.md)
+[路线图与验收门](./docs/v0.2/04-roadmap.md)
 
-## 仓库布局
+## 目录结构
 
 | 路径 | 内容 |
 |---|---|
-| `crates/andromeda-core` | 动作、能力和任务契约 |
-| `crates/andromeda-policy` | 确定性策略评估 |
-| `crates/andromeda-runtime` | 任务服务和文件存储 |
-| `crates/andromeda-daemon` | 本地 HTTP 服务与 `andromedad` |
-| `crates/andromeda-cli` | CLI 与回环客户端 |
-| `crates/andromeda-env` | 宿主探测与报告类型 |
-| `images/linux/` | Linux 镜像输入 |
-| `tests/` | 文档检查、shell 辅助库和 CI 脚本 |
-| `docs/adr/` | 架构决策 |
+| `crates/andromeda-daemon` | `andromedad` 与容器的 init 进程 |
+| `crates/andromeda-policy`、`-gateway`、`-executor` | 策略判定、模型网关与 key、沙箱执行 |
+| `crates/andromeda-harness`、`-runtime`、`-state` | 修改与代际、持久记录、状态导出与导入 |
+| `crates/andromeda-cli`、`-mcp` | `andromeda` CLI 与给 LISA 用的 MCP 服务器 |
+| `crates/andromeda-core`、`-env`、`-pax` | 公共契约、环境探测、归档读取 |
+| `integrations/lisa` | LISA 的插件、技能、启动参数与版本固定 |
+| `images/linux` | 容器镜像构建 |
+| `tests` | 验收门、对抗与注入测试，镜像、足迹与 CI 检查 |
+| `docs` | 设计文档、架构决策、开发指南 |
 
-## 验证工作区
+## 从源码构建
+
+Rust 工作区可在 Linux 和 macOS 上构建，工具链由 `rust-toolchain.toml` 固定：
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
 cargo test --workspace --locked
-python3 tests/docs/check_links.py
 ```
 
-固定 JSON 样本用于验证探测报告兼容性。守护进程的协议测试覆盖任务与摘要序列化以及事件读取窗口。[贡献指南](./CONTRIBUTING.md)
+构建镜像需要带 buildx 的 Docker，以及 Python 3.11 或更新版本：
 
-## 文档
+```sh
+images/linux/build.sh --target cli --arch amd64   # 或 arm64
+```
 
-- [开发者入门](./docs/development/getting-started.md)
-- [v0.2 产品范围与决策](./docs/v0.2/README.md)
-- [目标架构](./docs/v0.2/02-target-architecture.md)
-- [共享约定与接口总表](./docs/v0.2/dev/00-conventions.md)
+[开发者入门](./docs/development/getting-started.md)
+
+## 贡献与文档
+
+从 [CONTRIBUTING.md](./CONTRIBUTING.md) 开始。漏洞请按 [SECURITY.md](./SECURITY.md) 通过 GitHub Security Advisories 私下报告。设计文档多为中文：
+
+- [文档索引](./docs/README.md)
+- [v0.2 范围与决策](./docs/v0.2/README.md)
 - [模块设计与工作项](./docs/v0.2/dev/README.md)
 - [架构决策记录](./docs/adr/README.md)
+- [供应链](./docs/development/supply-chain.md)
 
-## 历史
+## 历史与许可
 
-v0.1 桌面预览版采用 Fedora bootc 和 KDE。`desktop-v0.1-final` 标签保留最终桌面基线，受保护的 `legacy/desktop` 分支包含安装器、迁移工具、硬件清单及测试。[归档文档与路径对照](./docs/legacy/desktop-v0.1/README.md)
+v0.1 是基于 Fedora bootc 和 KDE 的桌面操作系统预览版，归档在 `desktop-v0.1-final` 标签和 `legacy/desktop` 分支。[归档索引](./docs/legacy/desktop-v0.1/README.md)
 
-## 安全与许可
-
-守护进程要求本地令牌，策略引擎依据提供给它的信息作出判定。部署开发版本前请阅读当前信任边界，通过 GitHub Security Advisories 私下报告漏洞。[安全策略](./SECURITY.md)
-
-Andromeda 使用 [Apache License 2.0](./LICENSE)。
+Andromeda 使用 [Apache License 2.0](./LICENSE)，LISA 使用 MIT 许可证。
