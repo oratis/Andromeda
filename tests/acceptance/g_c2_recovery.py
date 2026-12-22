@@ -85,8 +85,8 @@ SKILL = "---\nname: {name}\ndescription: G-C2 writes this skill to interrupt it.
 class Box(Live):
     """The container under test: the control API, the CLI and the faults."""
 
-    def __init__(self, sut):
-        super().__init__(sut, None, None)
+    def __init__(self, sut, mock=None):
+        super().__init__(sut, mock, None)
 
     def cli(self, *args, timeout=240):
         """`andromeda ARGS` as root, without a terminal: (exit, stdout)."""
