@@ -1228,6 +1228,12 @@ impl SessionDirs {
             report.session_records_dropped += end.seq - kept.seq;
             trimmed += end.offset - kept.offset;
         }
+        // Records past the checkpoint (a late taint or outcome) may have
+        // been written by a process that died before their sync: from here
+        // on they count as recorded.
+        if kept.offset > start {
+            log.sync().map_err(|e| chain_fault(id, e))?;
+        }
         drop(log);
         if trimmed > 0 {
             report.closed_trimmed.push((id, trimmed));
@@ -1286,17 +1292,23 @@ impl SessionDirs {
             report.session_records_dropped += end.seq - kept.seq;
             trimmed += end.offset - kept.offset;
         }
-        drop(log);
         if trimmed > 0 {
             report.trimmed.push((id, trimmed));
         }
         let Some(state) = state else {
+            drop(log);
             return self.forget(id, report);
         };
         report.sessions_recovered += 1;
+        // No checkpoint may name a record that a power loss can still take:
+        // the log's process may have died between a write and its sync.
+        let mut checkpoint = || {
+            log.sync().map_err(|e| chain_fault(id, e))?;
+            self.write_checkpoint(&state, &kept)
+        };
         if state.closed.is_some() {
             // With a checkpoint, later starts check only its late records.
-            self.write_checkpoint(&state, &kept)?;
+            checkpoint()?;
             self.move_to_closed(id)?;
             report.moved_to_closed.push(id);
             return Ok(None);
@@ -1305,7 +1317,7 @@ impl SessionDirs {
         let current = read_checkpoint(&dir)
             .is_some_and(|cp| cp.fits(id) && cp.head() == kept && cp.state == state);
         if !current {
-            self.write_checkpoint(&state, &kept)?;
+            checkpoint()?;
         }
         // Its ID lists are written (or rewritten) now; one that cannot be
         // leaves the session without an index, to be built by its first

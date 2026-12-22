@@ -66,11 +66,14 @@ fn appended_records_chain_and_reopen_to_the_same_head() {
             offset: ends[4]
         }
     );
-    assert!(log.is_durable());
+    // Read back, not known to be on disk: see
+    // `what_an_open_finds_is_synced_before_it_counts_as_durable`.
+    assert!(!log.is_durable());
     let head = append(&mut log, "six");
     assert_eq!(head.seq, 6);
     assert!(!log.is_durable());
     log.sync().unwrap();
+    assert!(log.is_durable());
     assert_eq!(open(&path).unwrap().0.head().seq, 6);
     #[cfg(unix)]
     {
@@ -567,6 +570,42 @@ fn an_overlong_tail_is_not_read_into_memory_as_a_record() {
     let (log, recovery) = open(&path).unwrap();
     assert_eq!(log.head().seq, 2);
     assert!(matches!(recovery, Recovery::TornTail { .. }));
+}
+
+/// T03 §4.11: a record can be found at open although its writer died
+/// before its sync (read back from the page cache), so what an open finds
+/// is durable only after a sync, and that sync is a real one: it can fail.
+/// Cutting a torn tail syncs the file, and so does the first `sync`.
+#[test]
+fn what_an_open_finds_is_synced_before_it_counts_as_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    let mut log = ChainedLog::create(&path, &ChainStart::genesis(), any_record).unwrap();
+    assert!(log.is_durable(), "new and empty");
+    let head = append(&mut log, "written, never synced");
+    drop(log);
+
+    let (mut found, recovery) = open(&path).unwrap();
+    assert_eq!((found.head(), recovery), (&head, Recovery::Clean));
+    assert!(!found.is_durable());
+    found.inject_sync_failure();
+    assert!(matches!(found.sync(), Err(ChainError::Io { .. })));
+    drop(found);
+
+    let (mut resumed, _) = ChainedLog::open_from(&path, &head, any_record).unwrap();
+    assert!(!resumed.is_durable());
+    let (synced, files) = andromeda_runtime::chain::synced_during(|| resumed.sync());
+    synced.unwrap();
+    assert_eq!(files, std::slice::from_ref(&path));
+    assert!(resumed.is_durable());
+    drop(resumed);
+
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend_from_slice(b"{\"v\":1,");
+    fs::write(&path, bytes).unwrap();
+    let (cut, recovery) = open(&path).unwrap();
+    assert!(matches!(recovery, Recovery::TornTail { .. }));
+    assert!(cut.is_durable());
 }
 
 /// A creation whose directory cannot be synced leaves no file, so the next

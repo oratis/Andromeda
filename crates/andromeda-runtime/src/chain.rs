@@ -250,11 +250,29 @@ pub struct ChainedLog {
     path: PathBuf,
     file: File,
     head: ChainHead,
-    durable: u64,
+    /// How far the file is known to be on disk; `None` until this handle
+    /// has synced it once. A file found at open may hold records whose
+    /// writer died before its sync: they are read back from the page cache,
+    /// and a power loss still takes them.
+    durable: Option<u64>,
     accept: Accept,
     poisoned: Option<String>,
     #[cfg(feature = "fault-injection")]
     injected: Injected,
+}
+
+#[cfg(feature = "fault-injection")]
+thread_local! {
+    static SYNCED: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook (`fault-injection`): the files [`ChainedLog::sync`] synced on
+/// this thread while `run` ran, in order.
+#[cfg(feature = "fault-injection")]
+pub fn synced_during<T>(run: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+    SYNCED.set(Some(Vec::new()));
+    let out = run();
+    (out, SYNCED.take().unwrap_or_default())
 }
 
 /// The test hooks' state (`fault-injection` only).
@@ -303,7 +321,7 @@ impl ChainedLog {
             path: path.to_owned(),
             file,
             head: start.head(),
-            durable: 0,
+            durable: Some(0),
             accept,
             poisoned: None,
             #[cfg(feature = "fault-injection")]
@@ -326,7 +344,10 @@ impl ChainedLog {
 
     /// Like [`ChainedLog::open`], resuming at a saved head (for example the
     /// audit `head.json`). The bytes before `from.offset` are trusted once the
-    /// record ending there is confirmed to be that head.
+    /// record ending there is confirmed to be that head. What was found is
+    /// not known to be on disk until [`ChainedLog::sync`]
+    /// ([`ChainedLog::is_durable`] is `false`), except when a torn tail was
+    /// cut, which syncs the file.
     ///
     /// # Errors
     /// As [`ChainedLog::open`]; [`ChainError::StaleHead`] when `from` is not a
@@ -339,11 +360,12 @@ impl ChainedLog {
         let mut file = private_options().open(path).map_err(io_error(path))?;
         check_head(&mut file, path, from)?;
         let (head, recovery) = scan(&mut file, path, from, accept)?;
+        let mut durable = None;
         if let Recovery::TornTail { from_offset, .. } = recovery {
             file.set_len(from_offset).map_err(io_error(path))?;
             file.sync_all().map_err(io_error(path))?;
+            durable = Some(head.offset);
         }
-        let durable = head.offset;
         Ok((
             Self {
                 path: path.to_owned(),
@@ -375,7 +397,7 @@ impl ChainedLog {
             path: path.to_owned(),
             file,
             head: head.clone(),
-            durable: head.offset,
+            durable: Some(head.offset),
             accept,
             poisoned: None,
             #[cfg(feature = "fault-injection")]
@@ -458,10 +480,10 @@ impl ChainedLog {
         (self.head.seq + 1, &self.head.hash)
     }
 
-    /// Whether every appended record has been synced.
+    /// Whether every record of the file is known to be synced.
     #[must_use]
     pub fn is_durable(&self) -> bool {
-        self.durable == self.head.offset
+        self.durable == Some(self.head.offset)
     }
 
     fn check_usable(&self) -> Result<(), ChainError> {
@@ -535,7 +557,8 @@ impl ChainedLog {
         Ok(self.head.clone())
     }
 
-    /// `fdatasync` everything appended so far.
+    /// `fdatasync` everything in the file so far, what [`ChainedLog::open`]
+    /// found in it included.
     ///
     /// # Errors
     /// The sync fails; the handle is then poisoned (a retried sync may report
@@ -551,7 +574,13 @@ impl ChainedLog {
             if let Err(source) = synced {
                 return Err(self.poison(source));
             }
-            self.durable = self.head.offset;
+            #[cfg(feature = "fault-injection")]
+            SYNCED.with_borrow_mut(|seen| {
+                if let Some(seen) = seen {
+                    seen.push(self.path.clone());
+                }
+            });
+            self.durable = Some(self.head.offset);
         }
         Ok(())
     }
@@ -578,7 +607,7 @@ impl ChainedLog {
             return Err(self.poison(source));
         }
         self.head = to.clone();
-        self.durable = to.offset;
+        self.durable = Some(to.offset);
         Ok(())
     }
 }
