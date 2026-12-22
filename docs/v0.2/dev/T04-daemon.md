@@ -1227,8 +1227,11 @@ impl ApprovalBroker {
   5. 推送网关、解除助手的派生冻结、重跑第 13、14 步，时限 `HOOK_TIMEOUT`（60 秒）。
   - 审计写不成时改名回去，仍处于停止，返回 503。即使改名回去也失败（或在两步之间崩溃），`stopped.resuming` 仍让下次启动处于停止。所以没有一种失败能让下次启动以运行状态起来而没有 `resume` 记录。
   - 第 5 步失败或超时返回 503 `sandbox_unavailable`（已恢复，但服务没回来）。改名后的文件删不掉返回 503 `storage_unavailable`（已恢复，但重启会回到停止）。
+  - **没做完的可以重试**：上面两种 503 之后再次 `resume`，只补没做完的部分（重跑第 5 步、再删那个文件），不再写一条 `resume`；都做完了就什么也不做。以前状态已经是运行，再次 `resume` 直接答 200，服务仍停着，只能先停止再恢复。
+    中间来了新的停止就从头算（`EmergencyStop` 的 `Unfinished`，随串行锁）。
+  - 恢复与停止一样在独立的任务里运行：调用方断开（CLI 的 IO 超时 30 秒，短于 `HOOK_TIMEOUT`）不会让已经解除的停止留下没拉起来的服务。
   - 恢复只结束它读到的那次停止：执行期间进来的新停止保留，新停止的钩子在恢复的钩子之后运行。
-  - 未处于停止时 `resume` 返回当前状态，不写审计。
+  - 未处于停止、也没有没做完的恢复时，`resume` 返回当前状态，不写审计。
 - **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`、`stop_services`（监督器）、`kill_harness`、`resume`（`unblock` 与第 13 步；调度器从不停止，停止期间每次触发都跳过）。
   第 13 步建好监督器后装上生产实现 `start::KernelStopHooks`（§4.3 第 13 步）。经助手的部分随第 7 步的链接：
   代理的执行以 tool 账户运行（00 §2.2），所以 `kill_agents` 是 `kill_all{tool, block_new}`，`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`。
