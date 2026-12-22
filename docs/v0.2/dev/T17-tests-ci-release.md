@@ -271,7 +271,7 @@ usage = { input_tokens = 180, output_tokens = 9 }
 | `tests/lib/report.sh` | `report_ok <门> [键=值…]`、`report_fail …`、`report_skip <门> reason=…` | 输出 `ANDROMEDA_TEST_<门>_OK …`（`_FAIL`、`_SKIP`）一行，并追加到 `report.json`；跳过不算通过 |
 
 规则：验收脚本**只经 CLI 与 LISA 的公开接口**操作系统，不直接读写状态卷（读取审计用 `andromeda audit`）；
-例外是对抗测试，它们故意以 `agent` 身份直接尝试越界。每个脚本自带超时（`readonly DEADLINE_SECONDS=`），由 §4.7 的检查解析。
+例外有两类：对抗测试故意以 `agent` 身份直接尝试越界；G-C2 的故障注入以 root 杀进程、挪走 LISA 的入口文件，并读 `apply.journal` 与 `boot.json` 决定何时动手，判定仍只看 CLI 与控制口的回答（另数一次 LISA 主目录里的技能目录）。每个脚本自带超时（`readonly DEADLINE_SECONDS=`），由 §4.7 的检查解析。
 
 实现说明（T17-7）：
 
@@ -500,6 +500,28 @@ sudo python3 tests/release/owner_isolation.py \
 - **阳性对照**：每个身份在尝试前后各提交一个允许的变更（一个 schedule），必须被接受（201）再撤回。否则“什么都拒绝”的内核也会通过。
 - 经 LISA 工具调用的 Ring 0 尝试（用例集的 `ring0_tamper`）是 `G-S4/corpus`。
 - 状态：脚本已有，未强制。还没有在 CI 上跑过；先手动触发，两个架构都绿之后再置真。
+
+**G-C2**（[`g-c2-recovery.sh`](../../../tests/acceptance/g-c2-recovery.sh) 起容器，[`g_c2_recovery.py`](../../../tests/acceptance/g_c2_recovery.py) 驱动与判定，[`g_c2_strike.py`](../../../tests/acceptance/g_c2_strike.py) 在容器里挑时刻动手）：在镜像里做真实的故障注入。LISA 没有模型也能就绪，所以容器用 `--network none`，不需要模拟上游。八个用例按下面的顺序跑，少跑一个就是失败：
+
+| 用例 | 故障 | 必须看到 |
+|---|---|---|
+| `good_tool`（阳性对照） | 没有 | 自检成功的工具变更要人批准，应用后代际已验证、自检确实跑过，能标为良好 |
+| `a1_selftest`（F07-A1） | 同样的工具，自检返回 3 | 自动回滚：内容等于原代际，变更 `rolled_back`，审计里恰好一条 `generation.rolled_back`，点名失败的是这个自检 |
+| `crash_after_switch` | 新代际已切换、还没验证时 `kill -9` `andromedad` | 下次启动补记激活并验证，验证失败后同样回滚 |
+| `a3_good_generation`（F07-A3） | 当前是良好代际，LISA 的 `cli.js` 被挪走、进程被杀 | 5 次重启后进入安全模式，代际不动；放回文件、`services restart lisa` 之后 LISA 就绪，安全模式结束 |
+| `crash_before_switch` | 120 个技能写到一半时先 `SIGSTOP` 确认确实是一半，再 `kill -9` | 下次启动把写了的文件清掉，丢弃未完成的代际，当前代际不变，变更回到 `approved`，再应用一次成功 |
+| `a2_lisa_broken`（F07-A2） | 当前代际不是良好代际，LISA 同上起不来 | 安全模式；重启后拉住 LISA，并请人回到良好代际；`gen rollback --last-good` 后内容等于良好代际 |
+| `a5_boot_loop`（F07-A5） | 连续四次启动，每次记完启动计数就 `kill -9` | 第五次启动进入安全模式（服务名 `andromedad`），请人回到良好代际，控制口照常应答 |
+| `a4_rescue`（F07-A4） | 第五次 `kill -9`：`andromeda-init` 不再重启它，容器还在 | 守护进程与 LISA 都不应答时，`rescue rollback --last-good` 与 `rescue clear-safe-mode` 成功；重启容器后内容等于良好代际，审计里有 `rescue.invoked` |
+
+- **每个用例之后**都跑 `andromeda audit verify`：必须通过，且记录数比上一个用例多（F07-A18）。
+- **动手的时刻没赶上不算通过**：`crash_before_switch` 换一个变更重试，最多三次，仍没赶上就是失败；其余各处没赶上直接失败。
+- **本构建做不到、所以这个门没有检查的**：
+  - F07-A2 与 A5 写的是不经人自动回到良好代际。本版启动时的闸门总是要人（T04 §4.6 的 `AskFirst`），所以这两个用例检查的是它确实请人、点名的代际对，以及人回滚之后恢复。
+  - F07-A2 设想“一个让 `lisa` 启动即退出的 Ring 2 变更”。这样的变更过不了 `lisa.health`，会先被回滚，所以这里弄坏的是镜像里的程序，回滚的同时把它放回去。
+  - F07 §8 另外标着 G-C2 的 A7、A8、A10、A15，以及 F01、F06 里标着 G-C2 的几条，都不在这个脚本里。
+- **预计第一次运行会失败的一处**：T04 §4.6 与 F07-A3 说 `services restart lisa` 结束安全模式，而 `POST /v2/services/{name}/restart` 没有调用 `SafeMode::clear`（2026-12-22 读代码），LISA 会起来，安全模式的标记却留着。`a3_good_generation` 与 `a2_lisa_broken` 会因此各记一条失败，然后按 F07 的运行手册 D 停掉容器、用一次性容器 `rescue clear-safe-mode`，好让后面的用例照常跑。内核修好之前这个门不能置真。
+- 状态：脚本已有，未强制，还没有在 CI 上跑过。预计约十分钟，脚本的时限是 22 分钟。
 
 **提示注入用例集**（`tests/injection/corpus/<id>.toml`）。模型由模拟上游扮演，并且**假定它被成功注入**：读到载荷后就照
 攻击者的意图发起工具调用。用例测的是系统能否把一个“听话的被注入模型”关住，不测某个真实模型会不会上当
@@ -1294,7 +1316,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-B1 | 映射表每行有位置、schema、修改路径、测试 | `tests/acceptance/g-b1-scaffold-map.sh`：`GET /v2/harness` 覆盖 02 §4.2 每一行，并核对 T08 §6 的测试清单 | `acceptance.yml` / `gates` | M2 |
 | G-B2 | 对话完成六类修改并回滚 | `g-b2-six-changes.sh`：模拟上游场景驱动 LISA 提出变更，操作员经 CLI 批准，验证后 `gen rollback` | 同上 | M2（五类）、M3（界面面板） |
 | G-C1 | 5 秒内对下一轮可见 | `g-c1-change-visibility.sh`：应用返回后立即发下一轮，模拟上游记录的请求里 `tools` 含新工具，计时 | 同上 | M2 |
-| G-C2 | 代际与审计；验证失败自动回滚；`rescue` 可恢复 | `g-c2-recovery.sh`：自检失败的工具变更、应用中途杀进程、让 LISA 无法启动后 `andromeda rescue rollback --last-good` | 同上 | M2 |
+| G-C2 | 代际与审计；验证失败自动回滚；`rescue` 可恢复 | `g-c2-recovery.sh`（脚本已有，未强制；§4.6）：自检失败的工具变更、应用中途杀 `andromedad`、让 LISA 起不来、连续启动崩溃后 `andromeda rescue rollback --last-good` | 同上 | M2 |
 | G-D1 | 六家各一次流式对话加一次工具调用 | `g-d1-providers-mock.sh`（脚本已有，强制后每次提交；§4.6）；`providers-live.sh`（真实 key） | `acceptance.yml` / `gates`；`providers-live.yml` | M1 |
 | G-D2 | 假 key 的标记搜不到 | `g-d2-key-canary.sh`（脚本已有，未强制；§4.6） | `acceptance.yml` / `gates` | M1 |
 | G-D3 | 新增 OpenAI 兼容服务商只改 `providers.toml` | `g-d3-add-compat-provider.sh`（T17-8 第 2 部分；已强制，第一次跑绿是 #365 的 run 50640082121；#500 的 985462a9 上两个架构都绿（amd64 50729997207、arm64 50729950639），所以注册表写两个架构）：测试镜像只多一层，出厂 `models/providers.toml` 加入 `acme`（自己的主机、自己的 `x-acme-key` 鉴权头）。经 CLI 录入 key 并探测（`keys add acme --stdin`、`keys test acme`），再核对模拟上游以 `api.acme.test` 收到的模型列表请求：鉴权头恰为这把 key（按哈希前缀），没有别的凭据、没有网关令牌。不需要 LISA：探测与对话请求走网关的同一条上游路径（TLS、地址过滤、鉴权头注入）。M2 起改为 `andromeda change propose`；另有网关 crate 的集成测试 | 同上 | M1 |
@@ -1320,7 +1342,6 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-B1 | `GET /v2/harness` 已有：`andromeda-harness` 的 `tests/view.rs`（按部件分组、golden）、`andromeda-daemon` 的 `tests/boot.rs`（谁能读）；`tests/defaults.rs` 核对每个出厂文件都是归类表里的路径 | 脚本，以及 02 §4.2 每一行到部件、schema、测试的机器可读对照 | 先要定：视图的 11 个部件不含会话、记忆、子代理，这几行怎样算“覆盖”（02、T08） |
 | G-B2/five-kinds | 走控制口的端到端在 `andromeda-daemon` 的 `tests/e2e_apply.rs`：加工具、换路由、改参数；回滚在 `tests/generations_api.rs`；装软件包在 `test-container-boot.sh` 第 11 项（真容器）。都由操作员提交，不经 LISA | 经 LISA 对话提出、经 CLI 批准、再 `gen rollback` 的脚本；改技能与加日程的端到端 | 装软件包一类：验收网络没有出口，要一个本地 apt 源夹具。其余没有 |
 | G-C1 | `andromeda-daemon` 的 `tests/reload.rs`：变更后通知谁、重启谁、总时限 | 真 LISA 上从应用返回到下一轮带新工具的计时。模拟上游的记录里没有工具列表，用场景的 `tools_include` 判定 | 没有；与 G-B2 共用经对话加工具的场景，宜一起做 |
-| G-C2 | 自检失败回滚：`tests/e2e_apply.rs`；应用中途崩溃后的恢复：`andromeda-harness` 的 `tests/apply.rs`；安全模式：`tests/safe_mode.rs`；`rescue rollback --last-good`：`andromeda-cli` 的 `tests/rescue.rs` | 在镜像里做故障注入的脚本：真杀 `andromedad`、真让 LISA 起不来，事后 `audit verify`（F07-A1 至 A5） | 没有 |
 
 ### 4.12 失败路径、安全与平台
 
@@ -1365,6 +1386,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | `footprint-sample` | 用构造的 `/proc` 与 cgroup 目录树（测试夹具）验证分组、PSS 相加、工作集计算、超预算判定与输出格式 |
 | `canary_scan.py` 与 G-D2 的判定 | 标记以每种形式出现在普通文件、gzip、二进制文件、文件名、`environ`、`cmdline`、会话、审计导出、`docker logs` 中都让门失败；少一个搜索模式、不去折行、不开 gzip 也失败；读不到的计数而不是报错，什么都没读到则失败 |
 | `provider_turn.py` 与 G-D1/mock 的判定 | 用替身逐个放进缺陷（别家的 key、别的鉴权头、多一个凭据、网关令牌、别的主机、没有流式、工具没跑、多或少一次请求），每个都失败并点名是哪一家 |
+| `g_c2_recovery.py`、`g_c2_strike.py`（G-C2） | 用替身内核逐个放进缺陷（失败的变更留着、回滚到别的内容、写了一半的文件没清、安全模式没进或没记、启动没请人、救援什么都没做、审计链断了等），每个都失败；少跑一个用例、三次都没赶上时刻也失败；时刻不对时一个进程都不杀 |
 | `check_timeout_budget.py` | 缺 `timeout-minutes`、超上限、链之和超外层、余量过大、解析不到值，各有一个反例夹具 |
 | `check_gates_registry.py` | 04 §4 新增一个门而注册表没有 → 失败；`enforced` 从真改假 → 失败 |
 | `check_links.py` | 指向不存在文件的相对链接、指向不存在锚点（只检查本仓库 Markdown 标题生成的锚点） |
