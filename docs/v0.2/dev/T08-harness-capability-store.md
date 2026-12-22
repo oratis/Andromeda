@@ -482,7 +482,7 @@ viewer 这个事件的 `data` 只有 `code`、`ring`、`tainted`、`paths_count`
 **记录量的上界**（v0.2.0 的已知上界，协调方 2026-12-20 裁定）：限制的是每条记录的大小与请求速率，不是条数。一条记录至多约 8.5 KiB（8 条路径 × 256 字符，最坏每个字符 4 字节 UTF-8，加上 JSON 引号、其余字段与记录本身的字段）；
 请求速率上限是每个 UID 每秒 200 个（突发 400，T04 §4.13），所以一个一直提交被拒提议的调用方最坏约每秒 1.7 MiB 审计，约 10 分钟就能把 1 GiB 的审计保留量（T03 §4.4.2 `retain_max_bytes`）轮转一遍，冲掉更早的记录。
 这一类问题（任何受速率限制、却能写审计的请求）由“审计防洪（v0.2.x）”统一处理。
-暂存内容之前先问 `ChangeService::admit`：待定满 64 个，或结束而未生效的变更（`rejected`、`withdrawn`、`superseded`、`rolled_back`）保留着的内容超过 256 MiB（`MAX_REFUSED_BYTES`），都以 429 `limit_exceeded` 拒绝，什么都不写（§4.14）；operator 不受 256 MiB 那一条限制（harness 填满它不能把人挡在外面），待定上限对谁都一样。
+暂存内容之前先问 `ChangeService::admit`：待定数达到提出者的上限（harness 48、内核自己 56、operator 64，§4.12），或结束而未生效的变更（`rejected`、`withdrawn`、`superseded`、`rolled_back`）保留着的内容超过 256 MiB（`MAX_REFUSED_BYTES`），都以 429 `limit_exceeded` 拒绝，什么都不写（§4.14）；operator 不受 256 MiB 那一条限制，待定名额也有 8 个只留给 operator（harness 填满哪一个都不能把人挡在外面）。
 之后依次 T08-6 `validate`（接缝用内核自己的实现，见 §4.7）、T08-12 `preview`、`ChangeService::submit`，201 返回上面的 `change` 对象：另带 `title`、`rationale`、`proposer`、`session`、`rollback_to`、`tainted`，
 以及 `operations`（与 F04 §5.1 的事项详情相同：`{op, domain, path, mode, sha256, size}`，不带内容，让确认摘要的人看得到它覆盖什么）；`restarts` 是提交时预览给出的，存在记录里。
 格式由 golden 锁定（[`tests/golden/change.json`](../../../crates/andromeda-daemon/tests/golden/change.json)，列表与预览见 §4.11）。
@@ -500,6 +500,7 @@ proposed ─校验─► validated
 approved / awaiting_approval ─当前代际已变─► superseded
 proposed … approved ─提出者撤回─► withdrawn
 approved ─批准的事项在使用前被取消（会话关闭）─► rejected
+approved（策略放行、没有事项）─提出它的会话关闭，或过期─► rejected
 ```
 
 - 策略判定为放行的变更停在 `approved`，**仍需显式调用 apply**。提案和生效分两步，是为了让 LISA 先把预览讲给用户听。
@@ -521,7 +522,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   **先写审计再存记录**，审计写不进去就不转换、返回 503（T04 §4.12）。唯一的例外是生效之后（见下面的“生效之后”）。中间状态（`validated`、`awaiting_approval`、`approved`、`applying`）不单独记：询问与批准见确认代理的 `approval.*`，它们对变更类事项也带顶层 `change`。
 - **提交**（`submit`，在 T08-5 `propose`、T08-6 `validate` 与 T08-12 `preview` 之后）：
   - 先核对内核自己给的输入：提案的摘要必须等于按内容重算的摘要（封过），预览的摘要必须等于提案的摘要；否则返回 500 `internal_error`，什么都不记、不问任何人（人批准的摘要永远是给他看的那份内容）；
-  - 待定（`proposed` 到 `approved`）满 64 个时返回 429 `limit_exceeded`（§4.12）；
+  - 待定（`proposed` 到 `approved`）达到提出者的上限（`pending_limit`）时返回 429 `limit_exceeded`（§4.12）；
   - 写 `change.proposed`，存 `proposed`；
   - 有 error 级发现即 `rejected`，`result` 是那条发现，不再问 T02；`validation.ok` 为假却没有 error 级发现（T08-6 自相矛盾）同样 `rejected`，`result.code` 为 `validation_failed`；
   - 否则 `validated`，交给 T02（接缝 `ChangeJudge`，第二部分经会话信封接通）：`allow` 停在 `approved`（仍需显式 apply），`deny` 转 `rejected`，
@@ -536,6 +537,8 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - `awaiting_approval` 的事项已批准转 `approved`；
   - `awaiting_approval` 或 `approved` 的事项被拒、过期、被取消（会话关闭会取消已批准未用的，F04 §5.2）、已用掉、已删除，或不是本变更自己的变更类事项，都转 `rejected`，`result.state` 记下原因（`foreign` 为后者）；
   - `proposed`、`validated` 是提交中途崩溃（或存不下结果）留下的：转 `rejected`（`result.code` 为 `submit_interrupted`，提出者重新提交），它可能已登记的事项一并取消（`change_rejected`）。
+  - 策略放行的 `approved` 没有事项可跟随：提出它的会话已关闭（`result.code` 为 `session_closed`，与事项被取消对应；确认代理在会话关闭时当场告诉变更服务，漏掉的由 `sync` 经 `ChangeService::with_sessions` 查出），
+    或自创建起过了 `[approvals] change_ttl_seconds` 仍没人应用（`change_expired`，提出者重新提交），都转 `rejected`。会话已关闭的变更本来就没有 harness 能应用（应用要求提出它的会话仍打开）。
   这样每个待定变更都有东西推进，不会一直占着 64 个名额。
 - **撤回**（`withdraw`）：提出者自己的会话或 operator，且变更仍待定；事项一并取消（`change_withdrawn`）；`change.withdrawn` 记下是谁。终态返回 409。
 - **取代**（`supersede`）：每次生效后，基础代际不是当前代际的待定变更都转 `superseded`，事项取消（`change_superseded`）；`apply` 成功后自动运行。
@@ -1152,7 +1155,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | 回滚本身的验证失败 | 保持在回滚后的代际，标记为未验证，关键服务若不可用则进入安全模式（F07） |
 | 出厂层升级后覆盖项无法解析、无法物化，或覆盖的对象损坏 | 覆盖 + 新出厂层的那一代不激活；立即另写一代只含新出厂层并激活，启动照常继续，提示操作员。覆盖仍在之前的代际里，修好后可以回滚（§4.1 的 T08-14） |
 | `objects/` 里的内容与摘要不符 | 该代际视为损坏，不可激活；审计并提示 |
-| 待定变更过多 | 超过 64 个时新提案返回 429 |
+| 待定变更过多 | 总共 64 个名额，最后 8 个只给 operator，再前 8 个只给 operator 与内核自己（漂移还原的提案）：待定满 48 个时 harness、满 56 个时内核、满 64 个时 operator 的新提案返回 429。一个会话或一轮漂移都占不满，人总能提交变更（`the_queue_keeps_places_for_the_kernel_and_an_operator`） |
 
 ### 4.13 并发与性能预算
 
@@ -1171,7 +1174,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | 绕过管线直接改文件 | 受保护路径对 `lisa` 只读；漂移扫描兜底 |
 | 移除策略门插件 | `plugins/andromeda/**` 属于 Ring 0 |
 | 用回滚把收紧过的规则放宽 | harness 的回滚请求走归类，放宽照样要确认 |
-| 用大量提案耗尽磁盘 | 待定数量与大小上限；终态暂存内容定期清理。**现状（T08-7 第二部分 a）**：暂存之前先查待定数（64）与“结束而未生效的变更保留着的内容”（256 MiB，`MAX_REFUSED_BYTES`），超过即 429、不写对象；<br>**缺口**：记录 7 天后由 `retain` 删去，但它们暂存的对象要等 T08-15 的 `prune`，而 `prune` 在生产中还没有调用方，所以上限只管住 7 天之内，更长时间仍会累积<br>同一时刻只有一个提交从 `admit` 走到记录（`staging` 锁，#347 复审），而且这一段在自己的任务里运行、由它持锁：请求中途被丢掉（客户端断开、连接空闲超时）时暂存照样做完、变更照样记下并计数，锁在那之后才放开（`a_dropped_submit_still_records_what_it_staged`）；在 63 个待定时同时到来的一批提交只暂存被放进来的那一个，其余在暂存之前就被拒，不会写了内容又因队列已满而没有记录。<br>**已知限制**：harness 的会话（含被注入的会话）用被拒的提案填满 256 MiB 后，LISA 自己的提案也被拒，至多 7 天（被拒的内容保留期），operator 没有清除它的命令；operator 自己的提交不受这条限制。待 `prune` 有调用方、或 `rescue` 加清除命令时解决。 |
+| 用大量提案耗尽磁盘 | 待定数量与大小上限；终态暂存内容定期清理。**现状（T08-7 第二部分 a）**：暂存之前先查待定数（64，按提出者留有名额，§4.12）与“结束而未生效的变更保留着的内容”（256 MiB，`MAX_REFUSED_BYTES`），超过即 429、不写对象；<br>**缺口**：记录 7 天后由 `retain` 删去，但它们暂存的对象要等 T08-15 的 `prune`，而 `prune` 在生产中还没有调用方，所以上限只管住 7 天之内，更长时间仍会累积<br>同一时刻只有一个提交从 `admit` 走到记录（`staging` 锁，#347 复审），而且这一段在自己的任务里运行、由它持锁：请求中途被丢掉（客户端断开、连接空闲超时）时暂存照样做完、变更照样记下并计数，锁在那之后才放开（`a_dropped_submit_still_records_what_it_staged`）；在 63 个待定时同时到来的一批提交只暂存被放进来的那一个，其余在暂存之前就被拒，不会写了内容又因队列已满而没有记录。<br>**已知限制**：harness 的会话（含被注入的会话）用被拒的提案填满 256 MiB 后，LISA 自己的提案也被拒，至多 7 天（被拒的内容保留期），operator 没有清除它的命令；operator 自己的提交不受这条限制。待 `prune` 有调用方、或 `rescue` 加清除命令时解决。 |
 
 ### 4.15 平台差异
 

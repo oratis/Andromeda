@@ -2204,6 +2204,56 @@ async fn a_closed_sessions_change_is_rejected_at_once() {
     k.booted.stop("test").await;
 }
 
+/// A harness's change T02 allowed has no item a closed session would
+/// cancel: the booted kernel ends it all the same, at the start for a
+/// session that is not open any more, and as the session closes. (No
+/// template allows a harness's change under the pinned posture, so two
+/// asked-about records are made allowed ones between the starts.)
+#[tokio::test]
+async fn a_closed_sessions_allowed_change_is_rejected_too() {
+    let k = kernel!();
+    let session = k.session().await;
+    let mut ids = Vec::new();
+    for name in ["beat", "other"] {
+        let text = BEAT.replace("\"beat\"", &format!("\"{name}\""));
+        let ops = [put(&format!("schedules/{name}.toml"), &text)];
+        let (status, body) = k.submit(k.harness(), &k.body(Some(session), &ops)).await;
+        assert_eq!(status, 201, "{body}");
+        ids.push(body["change"]["id"].as_str().unwrap().to_owned());
+    }
+    let changes = k.booted.paths.changes_dir();
+    let Kernel { f, booted, .. } = k;
+    booted.stop("test").await;
+    for (id, session) in ids.iter().zip([session, SessionId::new()]) {
+        let path = changes.join(id).join("change.json");
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["state"] = json!("approved");
+        record["decision"] = json!({"effect": "allow", "approval": null, "reasons": []});
+        record["proposal"]["session"] = json!(session);
+        std::fs::write(&path, record.to_string()).unwrap();
+    }
+
+    let booted = f.boot().await.unwrap();
+    let service = booted.changes.service.clone();
+    let shown = |id: &str| {
+        let record = service.get(id.parse().unwrap()).unwrap();
+        let code = record.result.map(|r| r["code"].clone());
+        (record.state.as_str(), code)
+    };
+    let ended = ("rejected", Some(json!("session_closed")));
+    assert_eq!(shown(&ids[0]), ("approved", None), "its session is open");
+    assert_eq!(shown(&ids[1]), ended);
+    booted
+        .session_service
+        .as_ref()
+        .unwrap()
+        .close(Principal::Harness, session, None, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(shown(&ids[0]), ended);
+    booted.stop("test").await;
+}
+
 /// #426 review: an item that expires (24 hours for a change's, F04 §3.5)
 /// moves its change as the broker expires it: after the kernel's
 /// maintenance round past that time, the change reads `rejected`

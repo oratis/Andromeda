@@ -1087,7 +1087,11 @@ impl ChangesStart<'_> {
             }),
             Arc::new(self.applier.clone()),
         )
-        .map_err(fail)?;
+        .map_err(fail)?
+        .with_sessions({
+            let sessions = self.sessions.clone();
+            move |session| sessions.is_open(session)
+        });
         crate::change_routes::settle_recovered(&service, self.recovered, now).await;
         // Then what the store says of every change still being applied
         // (#345's `start_recovery::outcome_of`): it still knows after a
