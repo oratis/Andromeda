@@ -9,7 +9,7 @@
 |---|---|
 | 1 启动、`doctor` | ✅ |
 | 2 `setup` | ⚠️ 向导有代码测试，没有用真实的服务商 key 在容器里跑过 |
-| 3 打开对话 | ⚠️ 转接有代码测试；`socat` 加浏览器的整条路没有跑过 |
+| 3 打开对话 | `andromeda chat` 与 `chat pipe` ✅（取回 LISA 的首页）；`socat` 加浏览器 ⚠️ |
 | 4 批准 | ⚠️ |
 | 5 停止与恢复 | `docker stop`、`docker restart` ✅；`andromeda stop`、`resume` ⚠️ |
 | 6 备份与升级 | 同一组卷换镜像启动 ✅；`state export` 的容器写法 ⚠️ |

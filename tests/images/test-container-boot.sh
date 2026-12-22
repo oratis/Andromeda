@@ -41,6 +41,12 @@
 #                   skip only where PENDING_SKIPS names the step that lands it (each
 #                   then reported pending, so the run says PARTIAL) or of operator_tty
 #                   (docker exec gives no terminal)
+#     LISA_DIRECT   `lisa` typed in the container starts nothing (exit 2) and names
+#                   `andromeda chat`; `lisa --version` still answers (T12 §4.2)
+#     CHAT          LISA is reached from the host the way T10 §4.6.12 says, one
+#                   `docker exec -i … andromeda chat pipe` per connection: her page
+#                   comes back, a request naming another host is refused, a closed
+#                   connection leaves no process; `agent` and `lisa` are refused (exit 4)
 #
 # WAITING_* below lists the boot steps the image cannot do yet, each with the
 # task that lands it. Every check that needs such a step prints
@@ -97,6 +103,8 @@ readonly APT_PACKAGE=hello
 # The HEALTHCHECK's start period, plus slack for the probe that runs at its end.
 readonly HEALTHY_SECONDS=65
 readonly STOP_SECONDS=45
+# How long LISA may take to be ready after andromedad is (item 9 restarted it).
+readonly LISA_READY_SECONDS=120
 readonly PENDING_STATUS=77
 # The capability sets of the resident root processes (T06 §4.4.3, #237), as
 # /proc/<pid>/status prints them. The helper: KILL, SETGID and SETUID in its
@@ -900,6 +908,92 @@ while read -r kind name reason; do
     fi
 done <<<"${verdict}"
 ok DOCTOR "status=${doctor_status}"
+
+# --- a LISA typed by hand (T12 §4.2) ----------------------------------------------------
+status=0
+said="$(in_container lisa 2>&1)" || status=$?
+((status == 2)) || fail "\`lisa\` in ${a} exited ${status}, expected 2: it must not start an unsupervised LISA" "${said}"
+[[ "${said}" == *"andromeda chat"* ]] || fail "\`lisa\` does not say how to reach the supervised LISA" "${said}"
+status=0
+in_container test -e /root/.lisa || status=$?
+((status == 1)) || fail "\`lisa\` made /root/.lisa, or it cannot be looked for (test exited ${status})"
+said="$(in_container lisa --version 2>&1)" || fail "\`lisa --version\` failed" "${said}"
+[[ "${said}" == *"${lock}"* ]] || fail "\`lisa --version\` does not name ${lock}" "${said}"
+ok LISA_DIRECT "version=${lock}"
+
+# --- reaching LISA from the host (T10 §4.6.12) ------------------------------------------
+# What a forwarder (`socat … EXEC:'docker exec -i <container> andromeda chat
+# pipe'`) does for each of the browser's connections. Its input stays open
+# until the answer has ended, as a browser's does: LISA drops a client that
+# closes its side first.
+CHAT_CLIENT='
+import subprocess, sys, threading
+
+pipe = ["docker", "exec", "-i", sys.argv[1], "andromeda", "chat", "pipe"]
+
+
+def connection(what, request, close_first=False):
+    child = subprocess.Popen(pipe, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    late = threading.Timer(30, child.kill)
+    late.start()
+    try:
+        if close_first:
+            child.stdin.close()
+        else:
+            child.stdin.write(request)
+            child.stdin.flush()
+        answer = child.stdout.read()
+        status = child.wait()
+    except BrokenPipeError:
+        answer, status = b"", child.wait()
+    finally:
+        late.cancel()
+    if status != 0:
+        sys.exit(f"{what}: chat pipe exited {status} (-9: not over within 30 s) after {answer[:200]!r}")
+    return answer
+
+
+def get(host):
+    answer = connection(f"GET / as {host}", f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+    return answer.split(b"\r\n", 1)[0].decode(errors="replace"), answer
+
+
+status, page = get("127.0.0.1:5757")
+if not status.startswith("HTTP/1.1 200") or b"<html" not in page.lower():
+    sys.exit(f"her page did not come back: {status!r}, {page[-200:]!r}")
+status, _ = get("rebound.example")
+if not status.startswith("HTTP/1.1 403"):
+    sys.exit(f"a request naming another host was answered {status!r}, not 403")
+connection("a connection closed with nothing said", b"", close_first=True)
+print(len(page))
+'
+if waiting DAEMON; then
+    pending_item CHAT "$(why DAEMON no-andromedad)"
+else
+    t0="$(now)"
+    while :; do
+        status=0
+        said="$(in_container andromeda chat 2>&1)" || status=$?
+        # 1: LISA is not ready yet. Anything else will not change by waiting.
+        if ((status != 1)) || ! at_most "$(since "${t0}")" "${LISA_READY_SECONDS}"; then
+            break
+        fi
+        sleep 1
+    done
+    ((status == 0)) || fail "\`andromeda chat\` exited ${status} (LISA has ${LISA_READY_SECONDS}s to be ready)" "${said}"
+    [[ "${said}" == *"andromeda chat pipe"* ]] || fail "\`andromeda chat\` does not say what to run on the host" "${said}"
+    chat_seconds="$(since "${t0}")"
+    page_bytes="$("${PYTHON}" -c "${CHAT_CLIENT}" "${a}" 2>&1)" || fail "LISA is not reached through \`andromeda chat pipe\`" "${page_bytes}"
+    left="$(in_container ps -eo args=)" || fail "ps failed in ${a}" "${left}"
+    [[ "${left}" != *"chat pipe"* ]] || fail "a \`chat pipe\` outlived its connection" "${left}"
+    for account in agent lisa; do
+        status=0
+        said="$(docker exec -i -u "${account}" "${a}" andromeda chat pipe </dev/null 2>/dev/null)" || status=$?
+        [[ "${status}:${said}" == 4: ]] \
+            || fail "\`andromeda chat pipe\` as ${account} exited ${status}, expected 4 and no output" "${said}"
+    done
+    ok CHAT "seconds=${chat_seconds} page_bytes=${page_bytes}"
+fi
 
 # --- 10. stop ---------------------------------------------------------------------------
 stops() { # how often daemon.stopping occurs in the audit query's answer
