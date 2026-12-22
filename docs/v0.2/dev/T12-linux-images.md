@@ -229,10 +229,10 @@ FROM debian-base AS payload-cli
 ARG ANDROMEDA_VERSION GIT_SHA BUILD_ID SOURCE_DATE_EPOCH DEBIAN_SNAPSHOT NODE_VERSION LISA_TAG TARGETARCH
 COPY --from=rust-builder /out/ /stage/
 # 经 .dockerignore 过滤的上下文整体只读挂到 /src，即 --src 是仓库根，数据文件按仓库内的相对路径读取（源位置见 §4.4 的表与 §10 第 2 条）。
-# 还不存在的来源（例如 crates/andromeda-harness/defaults/）不会让 COPY 失败，由脚本按名报告
+# --strict：缺任何一个二进制、子命令或数据文件都让构建失败，由脚本按名报告
 RUN --mount=type=bind,target=/src \
     sh /src/images/linux/scripts/stage-andromeda.sh --profile cli --arch "${TARGETARCH}" \
-      --stage /stage --src /src --dest /out
+      --stage /stage --src /src --dest /out --strict
 
 FROM payload-cli AS payload-gui
 RUN --mount=type=bind,target=/src \
@@ -387,7 +387,7 @@ Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复�
 - `/etc/andromeda` 为 `0750 root:andromeda`（00 §3.1、T06 §10 第 9 条），不是 §4.2 早先草图的 `0755 root:root`；payload 阶段没有账户，属组由 `cli` 的最后一个 `RUN` 设置。
 - 账户的 HOME 按 00 §2.2：`andromeda` 为 `/nonexistent`，`lisa` 为 `$LISA_HOME/.home`（早先草图分别写成状态卷根与 `LISA_HOME`）；三个账户都以 `--no-log-init` 建、口令锁定。镜像不建 `agent` 的家目录 `/workspace/.home`（它在工作区卷里，构建时不存在）：由 `andromeda-init` 第 3 步建（T04 §4.11，发布项 57）。
 - 垫片由脚本按 T11 §4.8.1 生成，名单（`bwrap git gh npm npx pnpm yarn`）写在脚本里：`integrations/lisa/` 还没有单独的名单文件。
-- 还不存在的来源按名报告、跳过，不让构建失败（`--strict` 时失败）；脚本也运行暂存的 `andromeda` 探测它是否已有 `lisa-shim` 与 `completions` 子命令。待办清单见 §7 后的说明。
+- 缺少的部分按名报告；带 `--strict` 时以 1 退出，`cli` 镜像的构建带着它（见 §7 后的说明）。脚本也运行暂存的 `andromeda`，探测它有没有 `lisa-shim` 与 `completions` 子命令。
 - `/usr/bin/lisa` 的源文件 [`config/lisa.sh`](../../../images/linux/config/lisa.sh) 按 §4.2 写死 Linux 路径，因此与 Containerfile 一样列入 `tests/ci/check_layout_paths.py` 的豁免。
 - 部署配置 [`config/andromedad.cli.toml`](../../../images/linux/config/andromedad.cli.toml) 不写任何路径键，路径全部取平台布局；构建中的 `andromedad --check` 对它报告“配置有效、状态卷没有 `kernel/`，首次启动时初始化”并以 0 退出。
 
@@ -1168,18 +1168,14 @@ ANDROMEDA_VM_E2E_OK
 
 合计约 41 人日。
 
-**现状（T12-2、T12-3 之后仍缺的部分）**：`build.sh --target cli` 能构建，构建中的 `andromedad --check` 通过，但**容器还不能启动**：
-入口 `/usr/bin/andromeda-init`（T04-7）还不存在，`docker run` 直接报 `stat /usr/bin/andromeda-init: no such file or directory`；
-即使有了它，`andromedad --config` 在 v2 启动序列（T04-4）落地前也只支持 `--check`。`rust-builder` 一旦在 workspace 里看到名为 `andromeda-init` 的二进制就会构建并装入，不需要改 Containerfile。
-`stage-andromeda.sh` 在构建日志里逐项报告以下缺口（`--strict` 时构建失败）：
+**现状（`cli` 目标没有缺口）**：T04-7 的 `andromeda-init`、T11-9 的 `lisa-shim` 与 T10-19 的 `completions` 都已落地，`build.sh --target cli` 构建的镜像能启动，由[启动测试](../../../tests/images/test-container-boot.sh)在两个架构上核对（§6.2 的现状）。
+`payload-cli` 因此以 `--strict` 运行 `stage-andromeda.sh`：四个二进制（`andromeda`、`andromedad`、`andromeda-sandbox`、`andromeda-init`）、上面两个子命令、`crates/andromeda-harness/defaults` 与 `third-party/rust.html` 缺任何一项，脚本都按名报告并以 1 退出，构建失败。
+早先不带它，缺了 `andromeda-init` 或特权助手也能构建出镜像，要等启动测试才发现，而那项测试把没有 `andromeda-init` 的镜像当作 pending（77），不是失败。
 
-| 缺口 | 所属 | 现在镜像里是什么 |
-|---|---|---|
-| `/usr/bin/andromeda-init` | T04-7 | 没有该文件；不放占位程序 |
-| `andromeda lisa-shim` 子命令 | T11-9 | 七个垫片已装，调用时以用法错误退出（失败即拒绝，不会落到真实程序） |
+- 没有调用者依赖宽松模式：仓库里只有 `payload-cli` 调用这个脚本（`measure-lisa` 不经过它），`main` 上 2026-12-22 的 [`images.yml` 运行 50968494460](https://github.com/oratis/Andromeda/actions/runs/50968494460) 里两个架构都暂存了 46 个文件、没有报告缺口。
+- `test_linux_image.py` 的 `StageScriptTests` 用替身二进制，不带 `--strict`。宽松模式留给还没做完的 profile 与平台（T12-9 的 `gui`、T15）。
 
-不在本批范围、也未装入的：`gui` 与 VM 目标（T12-9 起）。T12-6 装入了 `/usr/share/doc/andromeda/third-party/**`，并补上了 SBOM 的内容断言（§4.13 的现状）。
-T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，启动测试一直以 77（pending）退出。
+不在本批范围、也未装入的：`gui` 与 VM 目标（T12-9 起）。
 
 ## 8. 完成定义
 

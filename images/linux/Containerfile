@@ -230,8 +230,8 @@ RUN --mount=type=bind,source=images/linux/config,target=/tmp/config \
 
 # Every Andromeda file, staged in the 00 §3.1 layout so the final image adds
 # them with one COPY: a code change rebuilds one layer. The filtered context is
-# mounted as the repository root; stage-andromeda.sh reports by name every
-# source that does not exist yet instead of failing.
+# mounted as the repository root. --strict: a missing binary, subcommand or
+# data file fails the build, named in the log, so no image ships without one.
 FROM debian-base AS payload-cli
 ARG ANDROMEDA_VERSION
 ARG GIT_SHA
@@ -244,7 +244,7 @@ ARG TARGETARCH
 COPY --from=rust-builder /out/ /stage/
 RUN --mount=type=bind,target=/src \
     sh /src/images/linux/scripts/stage-andromeda.sh --profile cli --arch "$TARGETARCH" \
-      --stage /stage --src /src --dest /out
+      --stage /stage --src /src --dest /out --strict
 
 FROM os-cli AS cli
 ARG ANDROMEDA_VERSION
