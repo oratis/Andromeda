@@ -365,9 +365,12 @@ pub struct SessionState {
 | `session.resigned` | `reason`、`old_envelope`、`new_envelope`、`grants`（条数）；另加重签时的 `generation` 与 `posture_digest` |
 | `session.index_rebuilt` | `session`、`count`（启动以来该会话第几次）、`reason`（`sidecar_mismatch`）、`blocks`（重写的附属块数）；`summary` 为 `index sidecar mismatch #<count>: rebuilt from the verified log`（§4.4.6） |
 | `call.authorized` | `effect`、`risk`、`reason_codes[]`、`tool`、`action_kinds[]`（按出现顺序、各一次）、`envelope`（判定时的信封；会话已关闭或信封未能重签时是它最后的信封）、`input_digest`、`request_digest`（§4.3.2）、`approval`、`durability` |
-| `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes`；以 `match` 上报却没有匹配到调用的（§4.8 outcomes）没有 `call`、不落会话日志，`data` 为 `status`、`matched: false`、`tool`（≤ 256 字符，已去掉密钥值）、`input_digest`、`exit_code`、`evidence`（条数），同步写入 |
+| `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes`；以 `match` 上报却没有匹配到调用的（§4.8 outcomes）没有 `call`、不落会话日志，`data` 为 `status`、`matched: false`、`tool`（≤ 256 字符，已去掉密钥值）、`input_digest`、`duration_ms`、`exit_code`、`evidence_count`，同步写入。`duration_ms` 是 harness 自报的 `finished_at − started_at`，缺任一个为 `null` |
 | `volume.migrated` | 见 §4.2 |
 | `audit.pruned`、`audit.exported`（待注册，§10） | `through_seq`、`last_hash`、`segments[]`、`bytes`；导出为 `format`、`filters`、`by` |
+
+v0.2.0 及之前写的键名与这张表不一致：`call.authorized` 写 `reasons`，`call.outcome` 写 `evidence` 且没有时长，`exec.finished` 只有 `wall_ms`，所以 §4.4.4 的 viewer 白名单对真实记录漏掉原因与时长。
+现在写表里的名字，旧键（`reasons`、`evidence`）再并写一个版本，供按旧名读的脚本过渡；读历史记录时两个名字都要认。
 
 #### 4.4.2 分段与轮转
 
@@ -431,6 +434,7 @@ pub struct SessionState {
 | `secret.*` | `name` |
 
 白名单是“默认拒绝”：新事件不登记就什么都不给 viewer。它满足 T04 §4.14 的“只读接口不含命令全文、不含文件内容”。
+白名单的键必须是写入方真正写的键，测试用真实的 `authorize`、`outcomes` 记录比对（`a_viewer_sees_the_whitelisted_keys_of_real_records`），执行器一侧见 T06 §4.14。
 
 #### 4.4.5 现状（T03-5）
 

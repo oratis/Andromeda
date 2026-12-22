@@ -2168,6 +2168,7 @@ async fn audit_records_have_a_fixed_shape() {
             "call",
             "cpu_sys_ms",
             "cpu_user_ms",
+            "duration_ms",
             "egress",
             "error",
             "exec",
@@ -2186,6 +2187,15 @@ async fn audit_records_have_a_fixed_shape() {
             "wall_ms"
         ]
     );
+    // The key a viewer sees (T03 §4.4.4), beside the wire's name for it.
+    let events = w.audit.events.lock().unwrap();
+    let finished = &events
+        .iter()
+        .find(|e| e.kind == "exec.finished")
+        .unwrap()
+        .data;
+    assert!(finished["duration_ms"].is_u64(), "{finished}");
+    assert_eq!(finished["duration_ms"], finished["wall_ms"]);
 }
 
 /// The #146 review: a personal posture without a mount list (the mount
@@ -3331,6 +3341,8 @@ mod apt {
         }
         assert_eq!(started.data["packages"], serde_json::json!(["jq"]));
         assert_eq!(finished.data["outcome"], "succeeded");
+        assert!(finished.data["duration_ms"].is_u64());
+        assert_eq!(finished.data["duration_ms"], finished.data["wall_ms"]);
         assert_eq!(
             finished.data["read_only_anchor"],
             serde_json::json!(["/etc/apt"])

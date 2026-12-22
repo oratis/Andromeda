@@ -591,6 +591,13 @@ struct Judged<'a> {
     sync: bool,
 }
 
+/// How long a call ran by the harness's own two times; `None` unless it
+/// gave both, in order.
+fn duration_ms(started: Option<DateTime<Utc>>, finished: Option<DateTime<Utc>>) -> Option<u64> {
+    let ran = finished?.signed_duration_since(started?);
+    u64::try_from(ran.num_milliseconds()).ok()
+}
+
 /// The name of a decision's durability, in its record and in the audit.
 fn record_durability(sync: bool) -> RecordDurability {
     if sync {
@@ -4323,6 +4330,8 @@ impl SessionService {
             "tool": req.tool,
             "effect": judged.effect,
             "risk": judged.risk,
+            "reason_codes": judged.reason_codes,
+            // Its name until v0.2.0, for readers of one more version.
             "reasons": judged.reason_codes,
             "action_kinds": describe::kinds(&actions),
             "envelope": judged.envelope,
@@ -4662,7 +4671,10 @@ impl SessionService {
             "matched": false,
             "tool": self.scrub(tool).chars().take(256).collect::<String>(),
             "input_digest": input_digest,
+            "duration_ms": duration_ms(report.started_at, report.finished_at),
             "exit_code": report.exit_code,
+            "evidence_count": report.evidence.len(),
+            // As in `outcome_into`.
             "evidence": report.evidence.len(),
         });
         match self.inner.audit.append(event, Durability::Sync, now).await {
@@ -4723,8 +4735,12 @@ impl SessionService {
         event.data = serde_json::json!({
             "status": rec.status,
             "authorized": authorized,
+            "duration_ms": duration_ms(rec.started_at, rec.finished_at),
             "exec": rec.exec,
             "exit_code": rec.exit_code,
+            "output_bytes": rec.output_bytes,
+            "evidence_count": rec.evidence.len(),
+            // Its name until v0.2.0, for readers of one more version.
             "evidence": rec.evidence.len(),
         });
         let durability = if sync {

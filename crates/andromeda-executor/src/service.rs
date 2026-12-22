@@ -2392,6 +2392,8 @@ async fn record_exit(
     let mut data = serde_json::to_value(&exit).unwrap_or_default();
     if let Some(map) = data.as_object_mut() {
         map.remove("audit_seq");
+        // The audit's name for it (T03 §4.4.4: a viewer sees this one).
+        map.insert("duration_ms".into(), wall_ms.into());
         map.insert("session".into(), serde_json::json!(job.session));
         map.insert("call".into(), serde_json::json!(job.call));
         // The credential dies with the process (§4.9.3).

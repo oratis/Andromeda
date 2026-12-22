@@ -4739,6 +4739,78 @@ async fn the_audit_describes_a_call_from_its_actions() {
     k.stop().await;
 }
 
+/// T03 §4.4.4: what a viewer sees of the records `authorize` and
+/// `outcomes` really write, not of ones a test made up: the whitelist's
+/// keys are the keys those records have. The names they had until v0.2.0
+/// (`reasons`, `evidence`) are still written, for one more version.
+#[tokio::test]
+async fn a_viewer_sees_the_whitelisted_keys_of_real_records() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let run = request(CallId::new(), json!([execute(&["test"], "none")]));
+    let refused = request(CallId::new(), json!([network("off-the-list.test")]));
+    for (req, effect) in [(&run, Effect::Allow), (&refused, Effect::Deny)] {
+        let d = k
+            .svc
+            .authorize(Principal::Harness, id, req.clone(), now())
+            .await
+            .unwrap();
+        assert_eq!(d.effect, effect);
+    }
+    let mut ran = report(run.call, OutcomeStatus::Succeeded);
+    ran.finished_at = Some(now() + TimeDelta::milliseconds(31_840));
+    k.svc
+        .record_outcome(Principal::Harness, id, ran, now())
+        .await
+        .unwrap();
+
+    let seen = audit_get(&k, Principal::Viewer, "kind=call.*")
+        .await
+        .unwrap();
+    let records = seen["records"].as_array().unwrap();
+    let data = |kind: &str, call: CallId| {
+        let r = records
+            .iter()
+            .find(|r| r["kind"] == kind && r["call"] == json!(call));
+        r.unwrap()["data"].clone()
+    };
+    let allowed = data("call.authorized", run.call);
+    assert_eq!(
+        (
+            &allowed["effect"],
+            &allowed["reason_codes"],
+            &allowed["tool"]
+        ),
+        (&json!("allow"), &json!([]), &json!("bash"))
+    );
+    assert!(allowed["risk"].is_string(), "{allowed}");
+    let denied = data("call.authorized", refused.call);
+    assert_eq!(denied["effect"], "deny");
+    assert_eq!(denied["reason_codes"], json!(["no_grant"]));
+    assert_eq!(
+        data("call.outcome", run.call),
+        json!({"status": "succeeded", "duration_ms": 31_840})
+    );
+
+    let all = audit_get(&k, Principal::Operator, "kind=call.*")
+        .await
+        .unwrap();
+    for r in all["records"].as_array().unwrap() {
+        let d = &r["data"];
+        if r["kind"] == "call.authorized" {
+            assert_eq!(d["reasons"], d["reason_codes"]);
+        } else {
+            assert_eq!(
+                (&d["evidence_count"], &d["evidence"]),
+                (&json!(0), &json!(0))
+            );
+            assert_eq!(d["output_bytes"], 12);
+        }
+    }
+    k.stop().await;
+}
+
 /// #226 review minors 3 and 4: the viewer gets only the whitelist (a kind
 /// without one gets `{}`; `call.authorized` without `action_kinds`,
 /// `input_digest`, `envelope`), every summary null; kernel and tool are
