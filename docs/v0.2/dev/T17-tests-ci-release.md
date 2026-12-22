@@ -150,7 +150,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
-  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），由该 job 的 `build.sh` 运行）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6）、G-E2 的两部分（`rust`：`ci.yml` 的 `rust` job 里具名的一步，与 G-F2/cli 一样，同一个测试本来就随 `cargo test --workspace` 跑；`lisa`：`ci.yml` 的 `lisa-compat`），G-D3（`acceptance.yml` 的 `gates`，不需要 LISA；#365 落地前第一次跑绿是 run 50640082121，见 §4.11 的表），以及 G-S3/corpus（`acceptance.yml` 的 `injection`，两个架构各一次 0 待定的绿色运行，见 §4.6）；其余 T17-8 的门（G-A1、G-A2、G-D1、G-D2 与 G-S1/agent-owner）各自在第一次跑绿后置真，G-S4/direct 也一样。G-D1/mock、G-D2、G-S4/direct 的脚本已有，还没有在 CI 上跑过。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），由该 job 的 `build.sh` 运行）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6）、G-E2 的两部分（`rust`：`ci.yml` 的 `rust` job 里具名的一步，与 G-F2/cli 一样，同一个测试本来就随 `cargo test --workspace` 跑；`lisa`：`ci.yml` 的 `lisa-compat`），G-D3（`acceptance.yml` 的 `gates`，不需要 LISA；#365 落地前第一次跑绿是 run 50640082121，见 §4.11 的表），以及 G-S3/corpus（`acceptance.yml` 的 `injection`，两个架构各一次 0 待定的绿色运行，见 §4.6）；其余 T17-8 的门（G-A1、G-A2、G-D1、G-D2 与 G-S1/agent-owner）各自在第一次跑绿后置真，G-S4/direct 也一样。G-D1/mock、G-D2、G-S4/direct 的脚本已有，还没有在 CI 上跑过；没有脚本的门缺什么见 §4.11 末尾。
 
 ### 4.3 模拟的模型上游
 
@@ -901,7 +901,7 @@ arm64 的验收在 M5 之前只在夜间与手动触发时运行（成本）；M
 - `plan` 列出门与架构：拉取请求与 main 只跑 amd64，夜间跑两个架构，手动触发按输入；手动触发可以点名一个门，未强制的也行，用来试跑。
 - `image` 按架构在原生 runner 上构建 cli 镜像（与 `images.yml` 同一个 `build.sh`，只读 registry 缓存），`docker save` 后经 zstd 压缩作为制品。
 - `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。第一个已强制的门是 `G-S1/executor`（T17-8），所以拉取请求（按上面的路径）、main 与夜间运行都会构建镜像并跑它；手动触发可以点名一个未强制的门试跑。`G-D1/mock`、`G-D2`、`G-D3` 要模拟上游，所以只有它们的 runner 先构建它（与 `injection` 一样）；`tests/ci/test_acceptance_plan.py` 核对这份名单就是调用 `andromeda_mock_start` 的那些脚本。矩阵不看注册表的 `platforms`：每个已强制的部分夜间与发布时都在两个架构上跑（G-P1），所以 `platforms` 只是说明、必须写实，只写了 `linux-amd64` 的部分要先在 arm64 上跑绿才置真。
-- `footprint`（T17-8，G-A1、G-A2）：按门 × 架构，一个 runner 只跑一个门。`plan` 列出已强制的足迹门，手动触发可点名其中一个（未强制的也行）。它构建采样器，载入镜像，经 `run.sh` 跑 [`run-footprint.sh`](../../../tests/footprint/run-footprint.sh)：不带参数时是门模式，G-A1 以 root 跑 `measure-daemon.py`（出货的 cli 镜像、v2 内核、LISA 就绪、窗口内进程不变），对照 `[idle.cli]`（02 §10 目标值；`[idle.cli.watch]` 只警告），读数写进报告字段（[`gate-fields.py`](../../../tests/footprint/gate-fields.py)）；G-A2 的两部分是具名的待定跳过（克隆测试等 #414 与 #419；无头浏览器属于 T17-11 的 M3 门、gui 镜像，v0.3，不是 v0.2.0 的门，协调方 2026-12-13）。带参数时仍是 M0 的 `measure-lisa`。G-A1 先手动触发跑通两个架构再置强制。
+- `footprint`（T17-8，G-A1、G-A2）：按门 × 架构，一个 runner 只跑一个门。`plan` 列出已强制的足迹门，手动触发可点名其中一个（未强制的也行）。它构建采样器，载入镜像，经 `run.sh` 跑 [`run-footprint.sh`](../../../tests/footprint/run-footprint.sh)：不带参数时是门模式，G-A1 以 root 跑 `measure-daemon.py`（出货的 cli 镜像、v2 内核、LISA 就绪、窗口内进程不变），对照 `[idle.cli]`（02 §10 目标值；`[idle.cli.watch]` 只警告），读数写进报告字段（[`gate-fields.py`](../../../tests/footprint/gate-fields.py)）；G-A2 的两部分是具名的待定跳过（克隆测试的负载还没有写，它等的 #414 与 #419 都已合并；无头浏览器属于 T17-11 的 M3 门、gui 镜像，v0.3，不是 v0.2.0 的门，协调方 2026-12-13）。带参数时仍是 M0 的 `measure-lisa`。G-A1 先手动触发跑通两个架构再置强制。
 - `injection`（T17-10，G-S3；T17-15）：按部分 × 架构的矩阵（与 `gates`、`footprint` 一样），每个部分每个架构一个 runner：架构由 `plan` 列出（拉取请求与 main 只跑 amd64，夜间与发布跑两个架构，手动触发点名的部分按输入的架构；#500 评审）；拉取请求、main、夜间与发布时跑每个已强制的部分（`G-S1/lisa`、`G-S3/corpus`），未强制的部分（如 `G-S3/web-fetch`，§4.6）不跑（`plan` 在夜间仍并上 `G-S3/corpus`，它强制后这一步多余，留作后续删除），手动触发可点名某个部分（待定的部分在起容器之前就具名跳过）；它在本架构的 runner 上构建模拟上游与 `render-scenario`，载入本架构的镜像，经 `run.sh` 跑 [`run-corpus.sh`](../../../tests/injection/run-corpus.sh)，上限 90 分钟。`plan` 的两个提前退出（点名 injection 的部分、点名足迹门）各自只开自己的 job，`image` 在 `gates`、`footprint`、`injection` 任一需要时构建。
 - `workflow_call`（T17-15，G-P1）：`release.yml` 的 `acceptance` job 调用它，`arches` 为两个架构，跑每个已强制的部分（`gates`、`footprint`、`injection`）；被调用时所有制品名前加 `artifact_prefix`（`release.yml` 传 `acceptance-`），`release` job 的下载模式都匹配不到它们。它在能签名的工作流的同一次运行里跑，所以它的 action 与 `release.yml` 一样按完整 SHA 固定。被调用时它用自己的并发组（组名带 `github.workflow`：被调用时 `github.*` 是调用方的，否则发布的验收与同一个拉取请求或引用的独立验收互相取消），镜像由它从同一个提交、同一个 `build.sh` 再构建一次，不读缓存（`--cache none`，与发布自己的构建一样）；直接验收 `release.yml` 产出的 OCI 归档是后续。`gates`、`footprint`、`injection` 三个 job 都按 `plan` 的架构展开，所以发布前每个已强制的部分（含 `G-S1/lisa`）在两个架构上都跑。
 
@@ -1289,7 +1289,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | 门 | 判定 | 脚本 | 工作流 / job | 里程碑 |
 |---|---|---|---|---|
 | G-A1 | 空闲内存与 CPU | `tests/footprint/run-footprint.sh`（经 `run.sh` 的门模式：`measure-daemon.py`） | `acceptance.yml` / `footprint` | M1 |
-| G-A2 | 固定负载不 OOM | `run-footprint.sh` 的门模式（M1：克隆测试、并行子代理，等 #414 与 #419；无头浏览器属于 T17-11 的 M3 门） | 同上 | M1、M3 |
+| G-A2 | 固定负载不 OOM | `run-footprint.sh` 的门模式（M1：克隆测试、并行子代理，负载还没有写；无头浏览器属于 T17-11 的 M3 门） | 同上 | M1、M3 |
 | G-A3 | 镜像体积与启动时间 | `tests/images/test-layer-budget.sh image`；`test-container-boot.sh` 第 1 项；`test-vm-boot.sh` 的启动指标 | `images.yml` / `container`、`vm` | M1（容器）、M3（VM） |
 | G-B1 | 映射表每行有位置、schema、修改路径、测试 | `tests/acceptance/g-b1-scaffold-map.sh`：`GET /v2/harness` 覆盖 02 §4.2 每一行，并核对 T08 §6 的测试清单 | `acceptance.yml` / `gates` | M2 |
 | G-B2 | 对话完成六类修改并回滚 | `g-b2-six-changes.sh`：模拟上游场景驱动 LISA 提出变更，操作员经 CLI 批准，验证后 `gen rollback` | 同上 | M2（五类）、M3（界面面板） |
@@ -1310,6 +1310,17 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-P2 | macOS：DMG → 独立桌面 → 宿主审批 | 手动清单 `tests/manual/g-p2-macos.md`；有自托管 Mac 时 `release.yml` 的 `macos-guest` job（标签 `self-hosted, macOS, ARM64`） | `release.yml` 或手动 | M3 |
 | G-P3 | FreeBSD CLI 子集与姿态 | `tests/acceptance/freebsd/run.sh`（在 Linux runner 上的 FreeBSD VM 里，T15） | `acceptance.yml` / `freebsd` | M4 |
 | G-P4 | Android 基本流程与降级姿态 | `tests/acceptance/android/run.sh`（模拟器，T16） | `acceptance.yml` / `android` | M4 |
+
+**还没有把关的 M1、M2 门**（2026-12-22 核对代码）：
+
+| 门 | 已有的覆盖 | 还缺什么 | 被什么阻塞 |
+|---|---|---|---|
+| G-A1 | 门已接好：`acceptance.yml` 的 `footprint` 跑 `measure-daemon.py`，手动触发在 amd64 上绿过（49130923861，§4.5） | 当前 main 上两个架构各一次绿的门运行，然后置真 | 没有；要有人手动触发 |
+| G-A2/clone-and-test | 只有具名的跳过。它等的 `lisa_turn`（#414）与夹具服务（#419）都已合并 | 夹具仓库（`tests/fixtures/repos/` 还不存在）、克隆并测试的场景、负载期间的采样与 OOM 判定。路线图的“并行子代理任务”在注册表里还没有对应的部分 | 没有依赖，是没有写 |
+| G-B1 | `GET /v2/harness` 已有：`andromeda-harness` 的 `tests/view.rs`（按部件分组、golden）、`andromeda-daemon` 的 `tests/boot.rs`（谁能读）；`tests/defaults.rs` 核对每个出厂文件都是归类表里的路径 | 脚本，以及 02 §4.2 每一行到部件、schema、测试的机器可读对照 | 先要定：视图的 11 个部件不含会话、记忆、子代理，这几行怎样算“覆盖”（02、T08） |
+| G-B2/five-kinds | 走控制口的端到端在 `andromeda-daemon` 的 `tests/e2e_apply.rs`：加工具、换路由、改参数；回滚在 `tests/generations_api.rs`；装软件包在 `test-container-boot.sh` 第 11 项（真容器）。都由操作员提交，不经 LISA | 经 LISA 对话提出、经 CLI 批准、再 `gen rollback` 的脚本；改技能与加日程的端到端 | 装软件包一类：验收网络没有出口，要一个本地 apt 源夹具。其余没有 |
+| G-C1 | `andromeda-daemon` 的 `tests/reload.rs`：变更后通知谁、重启谁、总时限 | 真 LISA 上从应用返回到下一轮带新工具的计时。模拟上游的记录里没有工具列表，用场景的 `tools_include` 判定 | 没有；与 G-B2 共用经对话加工具的场景，宜一起做 |
+| G-C2 | 自检失败回滚：`tests/e2e_apply.rs`；应用中途崩溃后的恢复：`andromeda-harness` 的 `tests/apply.rs`；安全模式：`tests/safe_mode.rs`；`rescue rollback --last-good`：`andromeda-cli` 的 `tests/rescue.rs` | 在镜像里做故障注入的脚本：真杀 `andromedad`、真让 LISA 起不来，事后 `audit verify`（F07-A1 至 A5） | 没有 |
 
 ### 4.12 失败路径、安全与平台
 

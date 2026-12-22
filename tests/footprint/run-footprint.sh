@@ -12,8 +12,8 @@
 #                          processes across the window) against [idle.cli], the
 #                          02 §10 targets; [idle.cli.watch] only warns.
 #   G-A2/clone-and-test    pending: a LISA turn that clones a fixture repository
-#                          and runs its tests needs lisa_turn (#414) and the
-#                          fixture server (#419).
+#                          and runs its tests; the repository, its scenario
+#                          and the sampling under load are not written yet.
 #   G-A2/headless-browser  pending: T17-11 (the M3 gates; the gui image's
 #                          browser, v0.3), not a v0.2.0 gate.
 # measure-daemon.py needs root on the native Docker host (sudo) and the
@@ -58,7 +58,7 @@ case "$gate" in
         ;;
     G-A2/clone-and-test)
         report_skip "$gate" reason=pending "arch=${arch}" \
-            "needs=lisa_turn (#414) and the fixture server (#419)"
+            "needs=the workload: fixture repository, scenario, sampling under load"
         ;;
     G-A2/headless-browser)
         report_skip "$gate" reason=pending "arch=${arch}" milestone=M3 task=T17-11 \
