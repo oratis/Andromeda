@@ -429,7 +429,7 @@ Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复�
  "built_at":"<由 SOURCE_DATE_EPOCH 得出>"}
 ```
 
-推荐的运行参数（写进安装指南）：
+推荐的运行参数（已写进[安装与首次使用](../../development/install-and-first-use.md)）：
 
 ```sh
 docker volume create andromeda-state && docker volume create andromeda-ws

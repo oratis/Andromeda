@@ -1204,7 +1204,7 @@ socat TCP-LISTEN:5757,bind=127.0.0.1,reuseaddr,fork EXEC:'docker exec -i androme
 - **`andromeda chat`** 做同样的检查（包括连一次），然后打印上面的命令、要打开的地址、谁还能用这个端口、批准在哪里做。`--json` 为 `{"address","ready"}`。
 - 测试：`src/cmd/chat.rs` 用临时端口与自造的 `/proc`：十种不该连接的回答、十四种“不是 LISA 的端口”、连接前后换了 socket、两个方向同时各 8 MiB 加半关闭、三种结束方式、经真实标准输入输出的事件流（无换行、安静一段之后）；目标等于 `andromeda_lisa::launch::PORT`。
   [`tests/chat.rs`](../../../crates/andromeda-cli/tests/chat.rs) 对着模拟的 `andromedad` 运行二进制：六种拒绝的退出码、说明与先后问了什么，终端，任何别的参数都是用法错误。
-- **尚未在真容器里跑过**：宿主上的 `socat` 加浏览器这一整条路。
+- **尚未在真容器里跑过**：宿主上的 `socat` 加浏览器这一整条路，步骤见[安装与首次使用](../../development/install-and-first-use.md)。
 
 **剩余风险**（转发开着的时候）：
 

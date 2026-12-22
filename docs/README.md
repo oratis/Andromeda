@@ -46,6 +46,7 @@ Andromeda v0.2.0 聚焦内置 LISA 的 Linux CLI 边缘机。
 
 ## 开发
 
+- [安装与首次使用](./development/install-and-first-use.md)
 - [开发者入门](./development/getting-started.md)
 - [Developer Preview 安装与验收](./legacy/desktop-v0.1/development/installable-preview.md)
 - [在 Windows Hyper-V 上部署 Developer Preview](./legacy/desktop-v0.1/development/hyper-v-deployment.md)
