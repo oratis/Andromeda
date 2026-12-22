@@ -93,7 +93,7 @@ def main(argv=None):
     parser.add_argument("--report", required=True)
     args = parser.parse_args(argv)
     key = keys_by_host(args.keys)[catalogue()[ct.PROVIDER]["host"]]
-    return ct.report(GATE, args.report, key, lambda: run(ct.Box(args.sut, args.mock), args.scenarios, key))
+    return ct.report(GATE, args.report, [key], lambda: run(ct.Box(args.sut, args.mock), args.scenarios, key))
 
 
 if __name__ == "__main__":

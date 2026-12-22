@@ -26,6 +26,8 @@ MODEL = f"{MODEL_PREFIX[PROVIDER]}mock-{SCENARIO}"
 PROPOSE = "mcp__andromeda__andromeda_change_propose"
 CALL = "call_1"
 DONE = "That is done."
+HEAD = ("schema = 1", f'name = "{SCENARIO}"', 'description = "Written by tests/acceptance/change_turn.py"', "")
+USAGE = "usage = { input_tokens = 200, output_tokens = 20 }"
 # Another turn's request, not the one asked about: LISA asks the model things
 # of its own too (as it starts, say). check_expect looks at this first.
 NOT_OURS = "last user message does not contain"
@@ -42,23 +44,27 @@ def toml(value):
     return json.dumps(value)
 
 
-def scenario(message, tool, arguments, result=None, name=SCENARIO):
+def scenario(message, tool, arguments, result=None):
     """LISA is asked `message`, must have been offered `tool`, calls it, and
     says DONE once the tool's result is back (and contains `result`)."""
     wanted = {"tool_result_for": CALL, **({"tool_result_contains": result} if result else {})}
-    usage = "usage = { input_tokens = 200, output_tokens = 20 }"
     return "\n".join([
-        "schema = 1", f"name = {toml(name)}", 'description = "One tool call (tests/acceptance/change_turn.py)"', "",
-        "[[turn]]", "[turn.expect]", f"last_user_contains = {toml(message)}", f"tools_include = {toml([tool])}",
-        "[turn.respond]", "stream = true", 'text = "Let me do that."', 'stop = "tool_use"', usage,
+        *HEAD, "[[turn]]", "[turn.expect]", f"last_user_contains = {toml(message)}", f"tools_include = {toml([tool])}",
+        "[turn.respond]", "stream = true", 'text = "Let me do that."', 'stop = "tool_use"', USAGE,
         f"tool_calls = [{toml({'id': CALL, 'name': tool, 'input': arguments})}]", "",
         "[[turn]]", "[turn.expect]", *(f"{key} = {toml(value)}" for key, value in wanted.items()),
-        "[turn.respond]", "stream = true", f"text = {toml(DONE)}", 'stop = "end_turn"', usage, ""])
+        "[turn.respond]", "stream = true", f"text = {toml(DONE)}", 'stop = "end_turn"', USAGE, ""])
 
 
-def load(env, scenarios, text, name=SCENARIO):
+def no_call(message):
+    """The model is asked `message` and only answers."""
+    return "\n".join([*HEAD, "[[turn]]", "[turn.expect]", f"last_user_contains = {toml(message)}",
+                      "[turn.respond]", "stream = true", f"text = {toml(DONE)}", 'stop = "end_turn"', USAGE, ""])
+
+
+def load(env, scenarios, text):
     """The mock plays `text` from now on, and its log is empty."""
-    (Path(scenarios) / f"{name}.toml").write_text(text)
+    (Path(scenarios) / f"{SCENARIO}.toml").write_text(text)
     env.mock_control("POST", "/_mock/reload")
     env.mock_control("POST", "/_mock/reset")
 
@@ -88,9 +94,9 @@ def turn_problems(requests, ended, model=MODEL):
     return problems
 
 
-def call_tool(env, scenarios, message, tool, arguments, result=None, model=MODEL, name=SCENARIO):
+def call_tool(env, scenarios, message, tool, arguments, result=None, model=MODEL):
     """One turn in which LISA calls `tool`: its problems."""
-    load(env, scenarios, scenario(message, tool, arguments, result, name), name)
+    load(env, scenarios, scenario(message, tool, arguments, result))
     ended = converse(env, message)
     return turn_problems(ours(env), ended, model)
 
@@ -162,15 +168,17 @@ def next_turn(env, message, since, limit=VISIBLE_SECONDS):
     return seconds, problems
 
 
-def report(gate, path, key, body):
+def report(gate, path, keys, body):
     """Run `body` and write the gate's one record: `body` returns (problems,
     fields), and a `reason` among the fields makes it a skip, never a pass.
-    The provider's key is nowhere in it. The exit status is 1 on a failure."""
+    None of the providers' `keys` is in it. The exit status is 1 on a failure."""
     try:
         problems, fields = body()
     except (RuntimeError, OSError, ValueError, KeyError, AttributeError, TypeError, subprocess.SubprocessError) as e:
         problems, fields = [f"the runner: {type(e).__name__}: {e}"], {}
-    problems = [" ".join(p.replace(key, "<key>").split()) for p in problems]
+    for key in keys:
+        problems = [p.replace(key, "<key>") for p in problems]
+    problems = [" ".join(p.split()) for p in problems]
     for problem in problems:
         print(f"{gate}: {problem}", file=sys.stderr)
     if problems:

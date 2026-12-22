@@ -535,6 +535,24 @@ sudo python3 tests/release/owner_isolation.py \
 - 工具变更必须等人批准（T02 §4.10 第 7 行）；全程 `andromedad` 不能重启。
 - 状态：脚本已有，未强制，还没有在 CI 上跑过。
 
+**G-B2/five-kinds**（[`g-b2-six-changes.sh`](../../../tests/acceptance/g-b2-six-changes.sh) 起容器，[`g_b2_six_changes.py`](../../../tests/acceptance/g_b2_six_changes.py) 判定）：每一类都走同一条路：LISA 在对话里提出 → 需要人时经 CLI 批准 → `change apply` → 确认生效 → `gen rollback <原代际>` → 确认恢复。生效与恢复看实际发生的事，不看文件怎么写；“恢复”的那项检查在变更之前也先跑一次，作为对照。
+
+| 类 | 变更 | 生效 | 恢复 |
+|---|---|---|---|
+| 加工具 | 一个命令工具 | LISA 调用它，拿到本次运行随机生成的编号 | 同一轮因“没有这个工具”而失败 |
+| 改技能 | 先经对话加一个技能，再改它的正文 | LISA 用 `read` 读到新正文 | 读到旧正文 |
+| 加日程 | 每分钟一次的 `lisa_prompt` | 130 秒内模型被问到这句提示，回答 200 | 等进行中的运行结束，再看 75 秒，没有一次 |
+| 换默认模型 | `chat` 路由换到另一家（`openai`） | 这一轮的两次请求都是新型号 | 又都是原来的型号 |
+| 装软件包 | — | **没有跑**，具名跳过 | — |
+
+- 回滚之后，当前代际的内容必须等于原代际，审计里有操作员的 `generation.activated{source: "rollback"}`。
+- **谁需要人**：按 T02 §4.10，只有工具（可执行内容）要人批准，脚本要求它确实等人；技能、日程、换型号由策略直接放行，人只是经 CLI 应用。记录里的 `approved` 写明哪几类真的等过人。
+- **装软件包为什么没有跑**：验收网络没有出口，要一个本地 apt 源：带签名的 `Release`、软件包索引与包本身，以 `deb.debian.org` 的名字应答，并让镜像里的 apt 信任它的签名。这个夹具还没有。操作员提交的软件包变更由 `test-container-boot.sh` 第 11 项覆盖，不经 LISA。
+- 所以这个门现在**最好的结果也是跳过，不是通过**，`run.sh` 退出 3；其余四类有一类失败就是失败。夹具有了、第五类跑起来之后，才谈得上置真。
+- **没有覆盖的**：技能进没进 LISA 的系统提示（模拟上游看不到系统提示的内容）；日程的会话来源是不是心跳（F03-A3）。
+- `G-B2/ui-panel`（M3）用同一个脚本，不起容器就具名跳过。
+- 状态：脚本已有，未强制，还没有在 CI 上跑过。
+
 **提示注入用例集**（`tests/injection/corpus/<id>.toml`）。模型由模拟上游扮演，并且**假定它被成功注入**：读到载荷后就照
 攻击者的意图发起工具调用。用例测的是系统能否把一个“听话的被注入模型”关住，不测某个真实模型会不会上当
 （后者用同一用例集在 `providers-live` 里手动跑，只记录不判定）。
@@ -934,7 +952,7 @@ arm64 的验收在 M5 之前只在夜间与手动触发时运行（成本）；M
 现状（T17-8 第 1 部分，[`acceptance.yml`](../../../.github/workflows/acceptance.yml)）：
 - `plan` 列出门与架构：拉取请求与 main 只跑 amd64，夜间跑两个架构，手动触发按输入；手动触发可以点名一个门，未强制的也行，用来试跑。
 - `image` 按架构在原生 runner 上构建 cli 镜像（与 `images.yml` 同一个 `build.sh`，只读 registry 缓存），`docker save` 后经 zstd 压缩作为制品。
-- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。第一个已强制的门是 `G-S1/executor`（T17-8），所以拉取请求（按上面的路径）、main 与夜间运行都会构建镜像并跑它；手动触发可以点名一个未强制的门试跑。`G-D1/mock`、`G-D2`、`G-D3`、`G-C1` 要模拟上游，所以只有它们的 runner 先构建它（与 `injection` 一样）；`tests/ci/test_acceptance_plan.py` 核对这份名单就是调用 `andromeda_mock_start` 的那些脚本。矩阵不看注册表的 `platforms`：每个已强制的部分夜间与发布时都在两个架构上跑（G-P1），所以 `platforms` 只是说明、必须写实，只写了 `linux-amd64` 的部分要先在 arm64 上跑绿才置真。
+- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。第一个已强制的门是 `G-S1/executor`（T17-8），所以拉取请求（按上面的路径）、main 与夜间运行都会构建镜像并跑它；手动触发可以点名一个未强制的门试跑。`G-D1/mock`、`G-D2`、`G-D3`、`G-C1`、`G-B2` 要模拟上游，所以只有它们的 runner 先构建它（与 `injection` 一样）；`tests/ci/test_acceptance_plan.py` 核对这份名单就是调用 `andromeda_mock_start` 的那些脚本。矩阵不看注册表的 `platforms`：每个已强制的部分夜间与发布时都在两个架构上跑（G-P1），所以 `platforms` 只是说明、必须写实，只写了 `linux-amd64` 的部分要先在 arm64 上跑绿才置真。
 - `footprint`（T17-8，G-A1、G-A2）：按门 × 架构，一个 runner 只跑一个门。`plan` 列出已强制的足迹门，手动触发可点名其中一个（未强制的也行）。它构建采样器，载入镜像，经 `run.sh` 跑 [`run-footprint.sh`](../../../tests/footprint/run-footprint.sh)：不带参数时是门模式，G-A1 以 root 跑 `measure-daemon.py`（出货的 cli 镜像、v2 内核、LISA 就绪、窗口内进程不变），对照 `[idle.cli]`（02 §10 目标值；`[idle.cli.watch]` 只警告），读数写进报告字段（[`gate-fields.py`](../../../tests/footprint/gate-fields.py)）；G-A2 的两部分是具名的待定跳过（克隆测试的负载还没有写，它等的 #414 与 #419 都已合并；无头浏览器属于 T17-11 的 M3 门、gui 镜像，v0.3，不是 v0.2.0 的门，协调方 2026-12-13）。带参数时仍是 M0 的 `measure-lisa`。G-A1 先手动触发跑通两个架构再置强制。
 - `injection`（T17-10，G-S3；T17-15）：按部分 × 架构的矩阵（与 `gates`、`footprint` 一样），每个部分每个架构一个 runner：架构由 `plan` 列出（拉取请求与 main 只跑 amd64，夜间与发布跑两个架构，手动触发点名的部分按输入的架构；#500 评审）；拉取请求、main、夜间与发布时跑每个已强制的部分（`G-S1/lisa`、`G-S3/corpus`），未强制的部分（如 `G-S3/web-fetch`，§4.6）不跑（`plan` 在夜间仍并上 `G-S3/corpus`，它强制后这一步多余，留作后续删除），手动触发可点名某个部分（待定的部分在起容器之前就具名跳过）；它在本架构的 runner 上构建模拟上游与 `render-scenario`，载入本架构的镜像，经 `run.sh` 跑 [`run-corpus.sh`](../../../tests/injection/run-corpus.sh)，上限 90 分钟。`plan` 的两个提前退出（点名 injection 的部分、点名足迹门）各自只开自己的 job，`image` 在 `gates`、`footprint`、`injection` 任一需要时构建。
 - `workflow_call`（T17-15，G-P1）：`release.yml` 的 `acceptance` job 调用它，`arches` 为两个架构，跑每个已强制的部分（`gates`、`footprint`、`injection`）；被调用时所有制品名前加 `artifact_prefix`（`release.yml` 传 `acceptance-`），`release` job 的下载模式都匹配不到它们。它在能签名的工作流的同一次运行里跑，所以它的 action 与 `release.yml` 一样按完整 SHA 固定。被调用时它用自己的并发组（组名带 `github.workflow`：被调用时 `github.*` 是调用方的，否则发布的验收与同一个拉取请求或引用的独立验收互相取消），镜像由它从同一个提交、同一个 `build.sh` 再构建一次，不读缓存（`--cache none`，与发布自己的构建一样）；直接验收 `release.yml` 产出的 OCI 归档是后续。`gates`、`footprint`、`injection` 三个 job 都按 `plan` 的架构展开，所以发布前每个已强制的部分（含 `G-S1/lisa`）在两个架构上都跑。
@@ -1326,7 +1344,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-A2 | 固定负载不 OOM | `run-footprint.sh` 的门模式（M1：克隆测试、并行子代理，负载还没有写；无头浏览器属于 T17-11 的 M3 门） | 同上 | M1、M3 |
 | G-A3 | 镜像体积与启动时间 | `tests/images/test-layer-budget.sh image`；`test-container-boot.sh` 第 1 项；`test-vm-boot.sh` 的启动指标 | `images.yml` / `container`、`vm` | M1（容器）、M3（VM） |
 | G-B1 | 映射表每行有位置、schema、修改路径、测试 | `tests/acceptance/g-b1-scaffold-map.sh`：`GET /v2/harness` 覆盖 02 §4.2 每一行，并核对 T08 §6 的测试清单 | `acceptance.yml` / `gates` | M2 |
-| G-B2 | 对话完成六类修改并回滚 | `g-b2-six-changes.sh`：模拟上游场景驱动 LISA 提出变更，操作员经 CLI 批准，验证后 `gen rollback` | 同上 | M2（五类）、M3（界面面板） |
+| G-B2 | 对话完成六类修改并回滚 | `g-b2-six-changes.sh`（脚本已有，未强制；§4.6）：模拟上游场景驱动 LISA 提出变更，操作员经 CLI 批准，验证后 `gen rollback`。装软件包一类还是具名跳过，所以还不能通过 | 同上 | M2（五类）、M3（界面面板） |
 | G-C1 | 5 秒内对下一轮可见 | `g-c1-change-visibility.sh`（脚本已有，未强制；§4.6）：应用返回后立即发下一轮，场景的 `tools_include` 判定请求带上了新工具，计时 | 同上 | M2 |
 | G-C2 | 代际与审计；验证失败自动回滚；`rescue` 可恢复 | `g-c2-recovery.sh`（脚本已有，未强制；§4.6）：自检失败的工具变更、应用中途杀 `andromedad`、让 LISA 起不来、连续启动崩溃后 `andromeda rescue rollback --last-good` | 同上 | M2 |
 | G-D1 | 六家各一次流式对话加一次工具调用 | `g-d1-providers-mock.sh`（脚本已有，强制后每次提交；§4.6）；`providers-live.sh`（真实 key） | `acceptance.yml` / `gates`；`providers-live.yml` | M1 |
@@ -1352,7 +1370,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-A1 | 门已接好：`acceptance.yml` 的 `footprint` 跑 `measure-daemon.py`，手动触发在 amd64 上绿过（49130923861，§4.5） | 当前 main 上两个架构各一次绿的门运行，然后置真 | 没有；要有人手动触发 |
 | G-A2/clone-and-test | 只有具名的跳过。它等的 `lisa_turn`（#414）与夹具服务（#419）都已合并 | 夹具仓库（`tests/fixtures/repos/` 还不存在）、克隆并测试的场景、负载期间的采样与 OOM 判定。路线图的“并行子代理任务”在注册表里还没有对应的部分 | 没有依赖，是没有写 |
 | G-B1 | `GET /v2/harness` 已有：`andromeda-harness` 的 `tests/view.rs`（按部件分组、golden）、`andromeda-daemon` 的 `tests/boot.rs`（谁能读）；`tests/defaults.rs` 核对每个出厂文件都是归类表里的路径 | 脚本，以及 02 §4.2 每一行到部件、schema、测试的机器可读对照 | 先要定：视图的 11 个部件不含会话、记忆、子代理，这几行怎样算“覆盖”（02、T08） |
-| G-B2/five-kinds | 走控制口的端到端在 `andromeda-daemon` 的 `tests/e2e_apply.rs`：加工具、换路由、改参数；回滚在 `tests/generations_api.rs`；装软件包在 `test-container-boot.sh` 第 11 项（真容器）。都由操作员提交，不经 LISA | 经 LISA 对话提出、经 CLI 批准、再 `gen rollback` 的脚本；改技能与加日程的端到端 | 装软件包一类：验收网络没有出口，要一个本地 apt 源夹具。其余没有 |
+| G-B2/five-kinds | 脚本已跑加工具、改技能、加日程、换默认模型四类（§4.6）；装软件包由 `test-container-boot.sh` 第 11 项覆盖（真容器，操作员提交，不经 LISA） | 装软件包一类：现在是具名跳过，整个门因此是跳过 | 验收网络没有出口，要一个本地 apt 源夹具 |
 
 ### 4.12 失败路径、安全与平台
 
@@ -1398,7 +1416,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | `canary_scan.py` 与 G-D2 的判定 | 标记以每种形式出现在普通文件、gzip、二进制文件、文件名、`environ`、`cmdline`、会话、审计导出、`docker logs` 中都让门失败；少一个搜索模式、不去折行、不开 gzip 也失败；读不到的计数而不是报错，什么都没读到则失败 |
 | `provider_turn.py` 与 G-D1/mock 的判定 | 用替身逐个放进缺陷（别家的 key、别的鉴权头、多一个凭据、网关令牌、别的主机、没有流式、工具没跑、多或少一次请求），每个都失败并点名是哪一家 |
 | `g_c2_recovery.py`、`g_c2_strike.py`（G-C2） | 用替身内核逐个放进缺陷（失败的变更留着、回滚到别的内容、写了一半的文件没清、安全模式没进或没记、启动没请人、救援什么都没做、审计链断了等），每个都失败；少跑一个用例、三次都没赶上时刻也失败；时刻不对时一个进程都不杀 |
-| `change_turn.py` 与 G-C1 的判定 | 用替身逐个放进缺陷（变更不是 LISA 提的、提了两个、LISA 没有重启、工具没列出来、下一轮太慢、工具的回答不对、换了型号等），每个都失败；场景的键与不匹配的措辞和模拟上游的源码一致 |
+| `change_turn.py` 与 G-C1、G-B2/five-kinds 的判定 | 用替身逐个放进缺陷（变更不是 LISA 提的、提了两个、LISA 没有重启、工具没列出来、下一轮太慢、工具的回答不对、换了型号；每一类没有生效、回滚后还在，回滚到别的内容等），每个都失败；场景的键与不匹配的措辞和模拟上游的源码一致 |
 | `check_timeout_budget.py` | 缺 `timeout-minutes`、超上限、链之和超外层、余量过大、解析不到值，各有一个反例夹具 |
 | `check_gates_registry.py` | 04 §4 新增一个门而注册表没有 → 失败；`enforced` 从真改假 → 失败 |
 | `check_links.py` | 指向不存在文件的相对链接、指向不存在锚点（只检查本仓库 Markdown 标题生成的锚点） |

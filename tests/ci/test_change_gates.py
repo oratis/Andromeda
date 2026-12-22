@@ -1,5 +1,5 @@
-"""tests/acceptance/change_turn.py and G-C1's g_c1_visibility.py (T17 §4.6)
-against a stand-in for the containers: a LISA whose tools are the kernel's,
+"""tests/acceptance/change_turn.py, G-C1's g_c1_visibility.py and
+G-B2/five-kinds' g_b2_six_changes.py (T17 §4.6) against a stand-in for the containers: a LISA whose tools are the kernel's,
 the kernel's changes, and the mock upstream, which plays the scenario file
 the gate wrote as `check_expect` (tests/mock-upstream/src/lib.rs) does. It
 passes, and each way a change could fail to arrive fails the gate."""
@@ -22,9 +22,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/acceptance"))
 import change_turn as ct  # noqa: E402
+import g_b2_six_changes as b2  # noqa: E402
 import g_c1_visibility as g  # noqa: E402
 
 KEY = "sk-test-ANDROMEDA-CANARY-000000000000000000000001"
+OTHER_KEY = "sk-test-ANDROMEDA-CANARY-000000000000000000000002"
 
 
 class Clock:
@@ -70,7 +72,7 @@ class Containers:
     def ask(self, turn, last_user, result=None, model=None):
         """The model is asked: its answer, or None for a mismatch (500)."""
         model = model or self.model
-        play = self.played[self.model.removeprefix("claude-mock-")]["turn"][turn]
+        play = self.played[self.model.split("mock-")[1]]["turn"][turn]
         expect, wrong = play.get("expect", {}), None
         missing = [t for t in expect.get("tools_include", []) if t not in self.offered]
         if expect.get("last_user_contains", "") not in last_user:
@@ -193,6 +195,141 @@ class Containers:
         return 0, ""
 
 
+class Machine(Containers):
+    """The same with everything the kinds of G-B2 change. `live` is what is
+    in effect: the current generation's content, unless a defect keeps the
+    one before."""
+
+    def __init__(self, scenarios, broken=None):
+        super().__init__(scenarios, broken)
+        self.live, self.minute, self.kind, self.keys = {}, 0, None, {}
+
+    def take_effect(self, when):
+        if not self.is_(f"the {self.kind} {when}"):
+            self.live = self.content[self.current]
+        if text := self.live.get("models/routes.toml"):
+            chat = tomllib.loads(text)["routes"]["chat"]
+            assert chat["provider"] in self.keys and chat["model"].split("mock-")[1] in self.played
+            self.model = chat["model"]
+        else:
+            self.model = ct.MODEL
+        self.offered = {ct.PROPOSE: None, "read": None} | {
+            f"mcp__andromeda__{path.split('/')[1]}": text for path, text in self.live.items()
+            if re.fullmatch("tools/[^/]+/run", path)}
+
+    def call(self, name, arguments):
+        if name == "read":
+            return self.live[arguments["path"].removeprefix("/var/lib/andromeda/lisa/")]
+        return super().call(name, arguments)
+
+    def mock_control(self, method, path):
+        minute, before = self.clock.now // 60, self.minute
+        self.minute = minute
+        if path == "/_mock/requests" and minute > before and "schedules/gb2_minute.toml" in self.live:
+            text = tomllib.loads(self.live["schedules/gb2_minute.toml"])["action"]["prompt"]
+            self.ask(0, f"A scheduled run.\n{text}")
+            if self.is_("the schedule's question fails"):
+                self.log[-1]["status"] = 502
+        return super().mock_control(method, path)
+
+    def sut_exec(self, argv, stdin=None, **kwargs):
+        if argv[1:3] == ["keys", "add"]:
+            self.keys = {argv[3]: stdin.decode(), "anthropic": KEY}
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        return super().sut_exec(argv, stdin, **kwargs)
+
+    def api(self, method, path, body=None, user="root"):
+        if found := re.fullmatch(r"/v2/generations/(\d+)/diff/(\d+)", path):
+            a, b = (self.content[int(n)] for n in found.groups())
+            return 200, [p for p in {*a, *b} if a.get(p) != b.get(p)]
+        return super().api(method, path, body, user)
+
+    def cli(self, *args, timeout=0):
+        if args[1:3] == ("gen", "rollback"):
+            if self.is_("the rollback fails"):
+                return 1, ""
+            self.current += 1
+            self.content[self.current] = self.content[1 if self.is_("rolled back to other content") else int(args[3])]
+            self.take_effect("outlives the rollback")
+            if not self.is_("the rollback is unrecorded"):
+                self.audit.append({"kind": "generation.activated", "data": {
+                    "source": "rollback", "to": int(args[3]), "by": "operator"}})
+            return 0, ""
+        done = super().cli(*args, timeout=timeout)
+        if args[2:4] == ("change", "apply"):
+            self.applied = False
+            [path, *_] = self.changes[args[4]]["files"]
+            self.kind = {"tools": "tool", "skills": "skill", "schedules": "schedule", "models": "model"}[
+                path.split("/")[0]] if self.current > 2 else None
+            self.take_effect("never arrives")
+        return done
+
+
+class FiveKindsGateTests(unittest.TestCase):
+    def run_gate(self, broken=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, path = Machine(tmp, broken), Path(tmp) / "report.json"
+            keys = {"anthropic": KEY, "openai": OTHER_KEY}
+            with mock.patch.object(ct, "time", env.clock), mock.patch.object(b2, "time", env.clock), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+                ct.report(b2.GATE, path, keys.values(), lambda: b2.run(env, tmp, keys))
+            for key in keys.values():
+                self.assertNotIn(key, out.getvalue())
+            [record] = map(json.loads, path.read_text().splitlines())
+            return record["result"], record["fields"], out.getvalue()
+
+    def test_four_kinds_work_and_the_gate_is_still_no_pass(self):
+        result, fields, _ = self.run_gate()
+        self.assertEqual((result, fields.get("why")), ("skip", None))
+        self.assertEqual((fields["ran"], fields["skipped"]), ("tool,skill,schedule,model", "package"))
+        self.assertEqual(fields["approved"], "tool")
+
+    def test_every_defect_fails(self):
+        away = "the scheduled prompt reached the model [200]"
+        not_offered = 'the mock saw a mismatch: tool "mcp__andromeda__gb2_report" is not offered'
+        for broken, needle in {
+            "the tool never arrives": f"tool: applied: {not_offered}",
+            "the tool outlives the rollback": "tool: rolled back: control: before the change the mock should miss",
+            "the skill never arrives": "skill: applied: the mock saw a mismatch: tool result for",
+            "the skill outlives the rollback": "skill: rolled back: the mock saw a mismatch: tool result for",
+            "the schedule never arrives": "schedule: applied: the scheduled prompt reached the model [], not with 200",
+            "the schedule outlives the rollback": f"schedule: rolled back: {away}",
+            "the schedule's question fails": "schedule: applied: the scheduled prompt reached the model [502]",
+            "the model never arrives": f"model: applied: another model was asked: {ct.MODEL}",
+            "the model outlives the rollback": f"model: rolled back: another model was asked: {b2.OTHER_MODEL}",
+            "rolled back to other content": "tool: generation 4 does not have the content of 2",
+            "the rollback is unrecorded": "tool: no generation.activated record says the operator rolled back",
+            "the rollback fails": "after nothing: gen rollback 2 exited 1",
+            "a program needs no person": "tool: a tool with a program did not wait for a person",
+            "the control has it": "tool: before the change: control: before the change the mock should miss",
+            "the proposing turn fails": "tool: LISA's proposal: the turn ended done (exit 3)",
+            "the proposal is refused": "after nothing: proposed by [], not once by LISA",
+        }.items():
+            with self.subTest(broken):
+                result, fields, out = self.run_gate(broken)
+                self.assertEqual(result, "fail", fields)
+                self.assertIn(needle, out)
+
+    def test_a_kind_that_did_not_run_fails(self):
+        _, fields, out = self.run_gate("the rollback fails")
+        self.assertIn("not finished: tool, skill, schedule, model", out)
+        self.assertEqual(fields["ran"], "")
+
+    def test_the_kinds_are_the_roadmaps(self):
+        roadmap = (ROOT / "docs/v0.2/04-roadmap.md").read_text()
+        self.assertIn("加工具、改技能、加日程、换默认模型、装软件包、改界面面板", roadmap)
+        self.assertEqual(b2.FIVE, ("tool", "skill", "schedule", "model", "package"))
+
+    def test_the_ui_panel_is_a_skip_before_anything_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            done = subprocess.run([ROOT / "tests/acceptance/g-b2-six-changes.sh"], capture_output=True, text=True, env={
+                "PATH": "/usr/bin:/bin", "ANDROMEDA_IMAGE": "none", "ANDROMEDA_GATE": "G-B2/ui-panel",
+                "ANDROMEDA_REPORT_JSON": str(report)})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(report.read_text())["result"], "skip")
+
+
 class VisibilityGateTests(unittest.TestCase):
     def run_gate(self, broken=None, missed=0):
         with tempfile.TemporaryDirectory() as tmp:
@@ -201,7 +338,7 @@ class VisibilityGateTests(unittest.TestCase):
             path = Path(tmp) / "report.json"
             with mock.patch.object(ct, "time", env.clock), contextlib.redirect_stdout(io.StringIO()) as out, \
                     contextlib.redirect_stderr(out):
-                status = ct.report("G-C1", path, KEY, lambda: g.run(env, tmp, KEY))
+                status = ct.report("G-C1", path, [KEY], lambda: g.run(env, tmp, KEY))
             [record] = map(json.loads, path.read_text().splitlines())
             self.assertNotIn(KEY, out.getvalue() + json.dumps(record))
             self.assertEqual((record["gate"], status), ("G-C1", 0 if record["result"] == "ok" else 1))
@@ -282,7 +419,7 @@ class ChangeTurnTests(unittest.TestCase):
                                          (["a\nb"], {"reason": "pending"}, "fail")):
             with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()):
-                status = ct.report("G-X/y", Path(tmp) / "r", KEY, lambda: (problems, fields))
+                status = ct.report("G-X/y", Path(tmp) / "r", [KEY], lambda: (problems, fields))
                 record = json.loads((Path(tmp) / "r").read_text())
             self.assertEqual((record["result"], status), (result, 1 if result == "fail" else 0))
             self.assertNotIn("\n", record["fields"].get("why", ""))
