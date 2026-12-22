@@ -59,7 +59,7 @@ use std::time::Duration;
 
 use andromeda_core::{Budget, NetworkNeed, Paths, Principal, SessionId, TaintKind};
 use andromeda_executor::proto::{Signal, SpawnId, SpawnKind, SpawnRequest};
-use andromeda_harness::{ScheduleAction, ScheduleManifest};
+use andromeda_harness::ScheduleManifest;
 use andromeda_lisa::schedule::{self, Action};
 use andromeda_runtime::sessions::{
     CreateSession, SessionError, SessionService, SessionView, TaintInput,
@@ -88,20 +88,6 @@ impl Loaded {
     fn refuse(&mut self, file: String, why: String) {
         tracing::error!(schedule = %file, error = %why, "schedule refused");
         self.refused.push((file, why));
-    }
-}
-
-/// T11-12's view of a manifest's action.
-#[must_use]
-pub fn action(m: &ScheduleManifest) -> Action<'_> {
-    match &m.action {
-        ScheduleAction::Heartbeat { task } => Action::Heartbeat {
-            task: task.as_deref(),
-        },
-        ScheduleAction::Prompt { prompt } => Action::Prompt {
-            schedule: m.name.as_str(),
-            prompt,
-        },
     }
 }
 
@@ -147,7 +133,7 @@ pub fn load(paths: &Paths) -> Loaded {
             .map_err(|e| format!("{shown}: {e}"))
             .and_then(|text| ScheduleManifest::parse(&shown, &text).map_err(|e| e.to_string()))
             .and_then(|m| {
-                schedule::validate(&action(&m))
+                schedule::validate(&m.lisa_action())
                     .map(|()| m)
                     .map_err(|e| format!("{shown}: {e}"))
             });
@@ -633,7 +619,7 @@ impl Runner {
         if let Some(why) = self.not_now(&cancel).await {
             return (last.because(Outcome::Skipped, why), true);
         }
-        let act = action(m);
+        let act = m.lisa_action();
         let created = self
             .sessions
             .create(

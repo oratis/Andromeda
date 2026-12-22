@@ -670,14 +670,15 @@ approved（策略放行、没有事项）─提出它的会话关闭，或过期
     基础代际的模型文件编译不过时比较不了，给警告 `default_route_unknown`（常量 `DEFAULT_ROUTE_UNKNOWN`，同一路径），T02 按判断不了处理、同样询问（ADR 0007）。测试 `a_base_that_does_not_compile_cannot_tell_and_says_so`。
     测试 `tests/validate.rs` 的 `removing_the_default_route_is_warned_of`（基础没有路由时不警告；删去 `chat`、只留别的用途、删掉整个文件都警告；换一个模型不警告）、
     守护进程 `tests/change_routes.rs` 的 `dropping_the_default_route_is_warned_of`（经 T05 自己的注册表）。
-  - `schedules/*.toml`、`ui/**/*.toml` 先查 TOML 语法（`ui/` 的其余规则属 T08-16）。
+  - `schedules/*.toml` 按调度器加载时的全部规则检查（T04 §4.7 的 `ScheduleManifest::parse` 与 T11-12 的 `schedule::validate`）：调度器会拒绝的清单（`every = "5s"`、写错的 cron、未知键、空提示）在这里就是 `manifest_invalid`，不会等到应用之后才验证失败、整个变更回滚。
+  - `ui/**/*.toml` 先查 TOML 语法（其余规则属 T08-16）。
   - LISA 域：`mcp.json` 与插件的 `.mcp.json` 必须是服务器表；带 `url` 的服务器必须能唯一读出主机，HTTP 类却没有 `url` 的拒绝。`channels.json` 的每个通道必须能说出所到的主机。`heartbeat.json` 必须有 `tasks` 数组。三者的 `${VAR}` 不得引用网关令牌变量、`LISA_WEB_TOKEN` 与 `ANDROMEDA_*`（T11 §4.12）。
   - **URL 的主机**（`url_host`）：协议只能是 `http`、`https`、`ws`、`wss` 且后接 `//`，端口只能是数字，主机须通过 `HostPattern::exact`（字母、数字、`-`、`.` 或 IP 地址）。所以带用户信息、反斜杠、百分号、空白或控制字符的读不出主机，一律拒绝（不同解析器会读出不同主机，例如 WHATWG 会去掉换行）；`https:host` 这类省略 `//` 的写法也拒绝。读不准的主机不猜。
   - 清单必须是 UTF-8。
 - **V6**：
   - **工具**：受影响的每个工具目录，有文件就必须有 `tool.toml`；清单引用的文件（入口、`input.schema`、自检程序）在新树里存在；`requires.profile` 是 harness 工具可用的档位（接缝）。名称与目录不符由 `ToolManifest::parse` 报出。
   - **服务**：经接缝检查，见下。
-  - **日程**：`name` 等于文件名，`action.kind` 只能是 `lisa_heartbeat`、`lisa_prompt`。
+  - **日程**：`name` 等于文件名，`action.kind` 只能是 `lisa_heartbeat`、`lisa_prompt`（这两条是 `reference_invalid`，其余见 V5）。
   - **数量**：工具、服务、日程各至多 256、64、64 个；只在变更使数量增加且超限时拒绝（`manifest_invalid`）。
 - **V7**：被检查的每个文件的内容与路径，以及提案的标题与理由。
   - **私钥头**：PEM、OpenSSH、PKCS#8、PGP、SSH2、PuTTY。

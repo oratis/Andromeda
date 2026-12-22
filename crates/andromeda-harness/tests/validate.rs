@@ -610,6 +610,25 @@ fn v6_refuses_references_that_do_not_hold() {
     let schedule = |name: &str, kind: &str| {
         format!("schema = 1\nname = \"{name}\"\nevery = \"30m\"\n[action]\nkind = \"{kind}\"\n")
     };
+    // The scheduler's own checks, all of them: a schedule it would refuse
+    // once applied does not get that far.
+    let beat = schedule("beat", "lisa_heartbeat");
+    ok(
+        &store,
+        &layout,
+        &w,
+        vec![put("schedules/beat.toml", "0644", beat.as_bytes())],
+    );
+    for (from, to) in [
+        ("30m", "5s"),
+        ("every = \"30m\"", "cron = \"61 * * * *\""),
+        ("schema = 1\n", "schema = 1\nretries = 3\n"),
+        ("lisa_heartbeat", "lisa_prompt"),
+    ] {
+        let changed = beat.replace(from, to);
+        let ops = vec![put("schedules/beat.toml", "0644", changed.as_bytes())];
+        assert_eq!(code(&store, &layout, &w, ops), "manifest_invalid", "{to}");
+    }
     reference_invalid(vec![put(
         "schedules/run.toml",
         "0644",
@@ -1472,7 +1491,7 @@ fn v11_defers_apt_and_refuses_what_cannot_run() {
         vec![put(
             "schedules/a.toml",
             "0644",
-            b"schema = 1\nname = \"a\"\n[action]\nkind = \"lisa_heartbeat\"\n",
+            b"schema = 1\nname = \"a\"\nevery = \"1h\"\n[action]\nkind = \"lisa_heartbeat\"\n",
         )],
     );
 }
