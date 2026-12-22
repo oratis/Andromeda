@@ -85,7 +85,7 @@ crates/andromeda-cli/src/{gate,lisa_shim}/   # `andromeda gate …`、`andromeda
 [`layout.rs`](../../../integrations/lisa/src/layout.rs) 是 §4.12 表的代码形式（`classify`），[`prepare.rs`](../../../integrations/lisa/src/prepare.rs) 实现预检 P2 与 P3 的固定部分。
 T08 依赖这个 crate 做 LISA 域的归类、对齐与漂移检查，不再各自抄一份表。
 
-镜像内（T12 §4.2）：Node 在 `/usr/lib/andromeda/node/`，LISA 在 `/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/`（另有 `/usr/bin/lisa` 包装脚本），
+镜像内（T12 §4.2）：Node 在 `/usr/lib/andromeda/node/`，LISA 在 `/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/`（`/usr/bin/lisa` 只给出版本与帮助，不启动 LISA，T12 §4.2），
 垫片目录 `/usr/lib/andromeda/lisa-shim/bin/`，全部 root 所有、只读。
 
 ### 4.2 `lisa` 内置服务（T04 监督器）

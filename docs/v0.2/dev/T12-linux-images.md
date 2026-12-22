@@ -83,7 +83,7 @@ images/linux/
 │   ├── andromedad.macos.toml     # profile = "gui"，host_channel.kind = "vsock"（§4.16）
 │   ├── desktop.gui.toml          # T13 的 /etc/andromeda/desktop.toml；lisa_view 由构建填入
 │   ├── desktop.macos.toml        # backend = "drm"、rfb = false
-│   └── lisa.sh                   # /usr/bin/lisa
+│   └── lisa.sh                   # /usr/bin/lisa：只有 --version 与 --help
 ├── scripts/
 │   ├── read-lock.py              # 读 integrations/lisa/lisa.lock.toml，输出 build.sh 用的构建参数
 │   ├── apt-sources.sh            # 在“快照源”与“滚动源”之间切换
@@ -308,12 +308,14 @@ CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   #
   在本镜像里 UID 1000 是 `agent`，原样保留会让 `agent` 能改写 root 与 `lisa` 运行的 Node。
 - `measure-lisa` 基于 `measure-base`（即 T12-1 的最小 `os-cli`，内容未变），不基于完整的 `os-cli`，理由见草图注释。
 
-`/usr/bin/lisa`（`config/lisa.sh`）供操作员使用 LISA 自己的终端（02 §9.2），不依赖 `PATH`；以谁的身份、用哪个 `LISA_HOME` 运行由 T11 规定：
+`/usr/bin/lisa`（[`config/lisa.sh`](../../../images/linux/config/lisa.sh)）只回答 `lisa --version` 与 `lisa --help`（及 `-v`、`-h`，恰好一个参数），路径写死，不依赖 `PATH`；
+其余参数，以及不带参数，都说明原因、给出能用的命令，退出 2，什么都不启动。
 
-```sh
-#!/bin/sh
-exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js "$@"
-```
+它早先把所有参数原样交给 LISA。那样 `docker exec -it <容器> lisa` 会以调用者（通常是 root）的身份、用调用者自己的 `LISA_HOME` 另起一个 LISA：没有网关令牌，所以向人要真实的 key 并写进自己的 `config.env`；
+没有接入 `gate`，所以工具调用不经策略门；命令直接以调用者的身份运行，不经执行器。机器上的 LISA 只由 `andromedad` 启动和监督（T11 §4.2.2，直接运行 `node … cli.js`，不经这个脚本），构建中的版本检查也直接运行 `cli.js`，所以没有内部流程依赖它。
+不要为了交互式终端放开这个脚本：缺的是只有 `andromedad` 能给的环境（网关令牌、钩子、沙箱垫片），加一个参数给不了。
+
+测试：[`tests/lisa_wrapper.rs`](../../../crates/andromeda-cli/tests/lisa_wrapper.rs) 运行镜像里的这份脚本，把库目录换成替身：十四种参数都不启动 LISA、不写调用者的家目录；四个允许的参数原样且单独传给 `cli.js`；路径等于 `andromeda_lisa::launch` 的；说明里提到的每条命令 CLI 都有。
 
 ### 4.3 `cli` 软件包清单
 
