@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::{mpsc, watch};
 
+use super::apt_worker::SELFCHECK_WORST;
+use super::client::REFRESH_TIMEOUT;
 use super::codec::{read_frame, write_frame};
 use super::server::{HelperState, Received, receive, reply};
 use crate::proto::{
@@ -22,8 +24,13 @@ use crate::proto::{
 
 /// How long the worker may take to report that it is ready.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the channel's selfcheck may take.
-const SELFCHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the channel's selfcheck may take: longer than the worker's own
+/// limits allow it to, as a worker that does not answer is given up. It was
+/// 30 s, which a slow start could exceed while the worker was still fine.
+const SELFCHECK_TIMEOUT: Duration = Duration::from_secs(SELFCHECK_WORST.as_secs() + 15);
+// A client waits this long for a refresh, which runs the other selfchecks
+// too.
+const _: () = assert!(SELFCHECK_TIMEOUT.as_secs() < REFRESH_TIMEOUT.as_secs() / 2);
 
 /// Helper → worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +282,74 @@ impl Channel {
         }
     }
 
+    /// Run the channel's selfcheck, unless a run holds the worker: then the
+    /// last result stays. A worker that is gone, or that does not answer in
+    /// time, takes the channel with it until the helper restarts; the log
+    /// says so, and the last result goes, as it says nothing about now.
+    async fn selfcheck(&self) {
+        let Ok(mut guard) = self.link.try_lock() else {
+            return;
+        };
+        let Some(link) = guard.as_mut() else {
+            return;
+        };
+        if !self.status().ready {
+            return;
+        }
+        let seccomp_base = crate::launcher::selfcheck::filter_count();
+        let answer = tokio::time::timeout(SELFCHECK_TIMEOUT, async {
+            if !link.send(&ToWorker::Selfcheck { seccomp_base }).await {
+                return None;
+            }
+            loop {
+                match link.next().await {
+                    Event::Message(FromWorker::Selfcheck { result, anchors }) => {
+                        self.status().anchors = anchors;
+                        return Some(result);
+                    }
+                    Event::Closed => return None,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        let lost = match answer {
+            Ok(Some(result)) => {
+                self.status().selftest = Some(result.unwrap_or_else(|err| {
+                    eprintln!("andromeda-sandbox spawner: apt selfcheck: {err}");
+                    SelftestResult {
+                        ok: false,
+                        failed: vec![crate::launcher::selfcheck::SPAWN.to_owned()],
+                    }
+                }));
+                return;
+            }
+            Ok(None) => "the worker is gone".to_owned(),
+            Err(_) => format!("no answer within {} s", SELFCHECK_TIMEOUT.as_secs()),
+        };
+        eprintln!(
+            "andromeda-sandbox spawner: apt selfcheck: {lost}; the apt channel is unavailable until the helper restarts"
+        );
+        *guard = None;
+        let mut status = self.status();
+        status.ready = false;
+        status.selftest = None;
+    }
+
+    /// The last selfcheck as the capability report has it; none for a
+    /// channel that is off.
+    fn last_selfcheck(&self) -> Option<SelftestResult> {
+        (self.mode != PackageManagerMode::Off).then(|| {
+            self.status()
+                .selftest
+                .clone()
+                .unwrap_or_else(|| SelftestResult {
+                    ok: false,
+                    failed: vec![crate::launcher::selfcheck::NOT_RUN.to_owned()],
+                })
+        })
+    }
+
     fn withdraw(&self, reason: ChannelWithdrawn, detail: String) {
         eprintln!("andromeda-sandbox spawner: apt channel withdrawn ({reason}): {detail}");
         self.status().withdrawn = Some((reason, detail));
@@ -282,62 +357,12 @@ impl Channel {
 }
 
 /// The selftest part of a capability refresh (§4.5.4): run the channel's
-/// selfcheck unless a run holds the worker (then the last result stays),
-/// and put the result into `caps`.
+/// selfcheck and put the result into `caps`.
 pub(super) async fn selftest(state: &HelperState, caps: &mut HelperCapabilities) {
     let channel = &state.apt;
-    if let Ok(mut guard) = channel.link.try_lock()
-        && let Some(link) = guard.as_mut()
-        && channel.status().ready
-    {
-        let base = crate::launcher::selfcheck::filter_count();
-        let result = if link.send(&ToWorker::Selfcheck { seccomp_base: base }).await {
-            let answer = tokio::time::timeout(SELFCHECK_TIMEOUT, async {
-                loop {
-                    match link.next().await {
-                        Event::Message(FromWorker::Selfcheck { result, anchors }) => {
-                            channel.status().anchors = anchors;
-                            break Some(result);
-                        }
-                        Event::Closed => break None,
-                        _ => {}
-                    }
-                }
-            })
-            .await;
-            match answer {
-                Ok(Some(Ok(result))) => Some(result),
-                Ok(Some(Err(err))) => {
-                    eprintln!("andromeda-sandbox spawner: apt selfcheck: {err}");
-                    Some(SelftestResult {
-                        ok: false,
-                        failed: vec![crate::launcher::selfcheck::SPAWN.to_owned()],
-                    })
-                }
-                Ok(None) | Err(_) => None,
-            }
-        } else {
-            None
-        };
-        if let Some(result) = result {
-            channel.status().selftest = Some(result);
-        } else {
-            // The worker is gone or stuck: the channel is too.
-            *guard = None;
-            channel.status().ready = false;
-        }
-    }
+    channel.selfcheck().await;
     caps.root_package_manager = channel.report();
-    caps.selftest.package_manager = (channel.mode != PackageManagerMode::Off).then(|| {
-        channel
-            .status()
-            .selftest
-            .clone()
-            .unwrap_or_else(|| SelftestResult {
-                ok: false,
-                failed: vec![crate::launcher::selfcheck::NOT_RUN.to_owned()],
-            })
-    });
+    caps.selftest.package_manager = channel.last_selfcheck();
 }
 
 fn done(request: &AptRequest, outcome: AptOutcome, error: &str) -> AptDone {
@@ -572,5 +597,114 @@ mod tests {
         let off = Channel::new(PackageManagerMode::Off, None);
         off.status().ready = true;
         assert!(!off.report().available);
+    }
+
+    fn passed() -> SelftestResult {
+        SelftestResult {
+            ok: true,
+            failed: Vec::new(),
+        }
+    }
+
+    /// An open channel, and the worker's end of its link.
+    async fn opened() -> (Channel, tokio::net::UnixStream) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        theirs.set_nonblocking(true).unwrap();
+        let mut worker = tokio::net::UnixStream::from_std(theirs).unwrap();
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let channel = Channel::new(
+            PackageManagerMode::On,
+            Some(Started {
+                child,
+                stream: ours,
+            }),
+        );
+        say(
+            &mut worker,
+            &FromWorker::Ready {
+                problems: Vec::new(),
+                withdrawn: None,
+            },
+        )
+        .await;
+        channel.open().await;
+        assert!(channel.status().ready);
+        (channel, worker)
+    }
+
+    async fn say(worker: &mut tokio::net::UnixStream, message: &FromWorker) {
+        let frame = Frame::Control(serde_json::to_string(message).unwrap());
+        write_frame(worker, &frame, Direction::ToClient)
+            .await
+            .unwrap();
+    }
+
+    /// Answer one selfcheck with success after `delay`.
+    async fn answer(worker: &mut tokio::net::UnixStream, delay: Duration) {
+        let asked = read_frame(worker, Direction::ToHelper).await.unwrap();
+        assert!(matches!(asked, Some(Frame::Control(_))), "{asked:?}");
+        tokio::time::sleep(delay).await;
+        say(
+            worker,
+            &FromWorker::Selfcheck {
+                result: Ok(passed()),
+                anchors: AnchorMode::ReadOnly,
+            },
+        )
+        .await;
+    }
+
+    /// A worker that takes as long as its own limits let it is still
+    /// heard: 30 s used to be the limit, and after it the channel was off
+    /// until the helper restarted.
+    #[tokio::test(start_paused = true)]
+    async fn the_slowest_selfcheck_is_waited_for() {
+        let (channel, mut worker) = opened().await;
+        tokio::join!(channel.selfcheck(), answer(&mut worker, SELFCHECK_WORST));
+        assert_eq!(channel.last_selfcheck(), Some(passed()));
+        let report = channel.report();
+        assert!(report.available);
+        assert_eq!(report.anchors, AnchorMode::ReadOnly);
+    }
+
+    /// Without an answer the channel goes, and so does the last result:
+    /// `ok` next to an unavailable channel said that the selfcheck passed.
+    #[tokio::test(start_paused = true)]
+    async fn a_selfcheck_without_an_answer_did_not_run() {
+        let not_run = Some(SelftestResult {
+            ok: false,
+            failed: vec![crate::launcher::selfcheck::NOT_RUN.to_owned()],
+        });
+        for gone in [false, true] {
+            let (channel, mut worker) = opened().await;
+            tokio::join!(channel.selfcheck(), answer(&mut worker, Duration::ZERO));
+            assert!(channel.report().available);
+            let started = tokio::time::Instant::now();
+            if gone {
+                drop(worker);
+                channel.selfcheck().await;
+                assert!(started.elapsed() < SELFCHECK_TIMEOUT);
+            } else {
+                channel.selfcheck().await;
+                assert!(started.elapsed() >= SELFCHECK_TIMEOUT);
+            }
+            assert!(!channel.report().available);
+            assert_eq!(channel.last_selfcheck(), not_run);
+            // The next refresh has no worker to ask and says the same.
+            channel.selfcheck().await;
+            assert_eq!(channel.last_selfcheck(), not_run);
+        }
+    }
+
+    /// While a run holds the worker, the last result stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_selfcheck_during_a_run_keeps_the_last_result() {
+        let (channel, mut worker) = opened().await;
+        tokio::join!(channel.selfcheck(), answer(&mut worker, Duration::ZERO));
+        let run = channel.link.lock().await;
+        channel.selfcheck().await;
+        drop(run);
+        assert_eq!(channel.last_selfcheck(), Some(passed()));
+        assert!(channel.report().available);
     }
 }

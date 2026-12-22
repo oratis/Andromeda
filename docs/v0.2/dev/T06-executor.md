@@ -723,7 +723,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | `pm_sockets` | （仅 apt 通道）`socketpair(AF_UNIX)`、`socket(AF_UNIX)`、`socket(AF_INET, SOCK_DGRAM)` 都是 `EPERM` |
 | `pm_connect` | （仅 apt 通道）TCP 连接代理端口的下一个端口为 `EACCES`（Landlock），不是 `ECONNREFUSED` |
 
-apt 通道（§4.4.3）的自检由工作进程以启动器的 root 模式运行：网络计划、代理端口 9、`--package-manager 9`，另有 `kernel_dir`、`spawner_sock`、`landlock_write`（探测目录 `/var/tmp/andromeda-pm-probe-<id>`）、`seccomp`。对有 `DAC_OVERRIDE` 的 root，这几项只有 Landlock 与 seccomp 能让它们通过。结果记在 `selftest.package_manager`，不通过则 `root_package_manager.available` 为假；运行中的 apt 占着工作进程时，刷新保留上一次的结果。
+apt 通道（§4.4.3）的自检由工作进程以启动器的 root 模式运行：网络计划、代理端口 9、`--package-manager 9`，另有 `kernel_dir`、`spawner_sock`、`landlock_write`（探测目录 `/var/tmp/andromeda-pm-probe-<id>`）、`seccomp`。对有 `DAC_OVERRIDE` 的 root，这几项只有 Landlock 与 seccomp 能让它们通过。结果记在 `selftest.package_manager`，不通过则 `root_package_manager.available` 为假；运行中的 apt 占着工作进程时，刷新保留上一次的结果。主助手最多等 69 秒，比工作进程自己的最坏情况多 15 秒：每次自检 20 秒墙钟、2 秒读完管道、5 秒清场，第一次通过时为定模式再跑一遍，共 54 秒（此前只等 30 秒，启动慢一点就误判工作进程卡住）。超时或工作进程已不在时，通道停用到助手重启，日志写明原因，结果记为 `not_run`，不留着上一次的通过（`the_slowest_selfcheck_is_waited_for`、`a_selfcheck_without_an_answer_did_not_run`）。
 
 实现（T06-9）：检查在 [`launcher/selfcheck.rs`](../../../crates/andromeda-executor/src/launcher/selfcheck.rs)，助手一侧在 [`spawner/selftest.rs`](../../../crates/andromeda-executor/src/spawner/selftest.rs)。
 
@@ -745,7 +745,7 @@ apt 通道（§4.4.3）的自检由工作进程以启动器的 root 模式运行
 
 对抗测试（[`tests/launcher_linux.rs`](../../../crates/andromeda-executor/tests/launcher_linux.rs)，需要 root）：在 DAC 处处放行（内核目录可读、socket 可连、探测目录可写）的目录树上，不经沙箱以 `nobody` 运行，每一项检查都必须失败；以 root 运行时 `uid` 写明“running as root”；经启动器施加 Landlock 与 seccomp 后，同样的检查全部通过。[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 断言两个身份的自检都通过、重跑不改变报告；缺少 `service-lisa` 档位时 harness 的自检记为 `spawn`，`uid_separation`、Landlock、seccomp 全部撤回，`backend` 为 `linux-uid`；内核目录对所有人可读时，即使 Landlock 的拒绝集合挡住了它，不施加 Landlock 的那一轮仍让两个身份记 `kernel_dir` 失败、撤回 `uid_separation`（`landlock_does_not_mask_a_dac_hole_in_the_uid_checks`）。不存在的路径与没人监听的 socket 不算拒绝（`a_missing_path_or_a_dead_socket_is_not_a_refusal`）；`deny_all` 下 `socket()` 被拒时 `egress` 失败（`a_refused_socket_does_not_confirm_the_egress_filter`）。单元测试：被杀、退出码与报告矛盾、重复或未请求的检查名、无法解析的输出都作废（`only_an_honest_report_counts`）；握手后立刻到达的推送不丢（`a_push_right_after_the_handshake_is_not_lost`）。
 
-未做：在启动器路径里单独弄坏一个机制、看是否只撤回那一项的助手级测试（需要专门的档位），以及启动器某一步失败后的重试路径的端到端测试；撤回本身由 `apply` 的单元测试与上面的端到端测试覆盖。最坏情况下 `READY=1` 之前的自检时间是 2 个身份 ×（至多 4 次尝试 + 1 次不施加 Landlock 的 UID 检查）×（15 秒 + 5 秒宽限），超过 systemd 默认的 `TimeoutStartSec`（90 秒），T12 的单元文件需要设置它。
+未做：在启动器路径里单独弄坏一个机制、看是否只撤回那一项的助手级测试（需要专门的档位），以及启动器某一步失败后的重试路径的端到端测试；撤回本身由 `apply` 的单元测试与上面的端到端测试覆盖。最坏情况下 `READY=1` 之前的自检时间是 2 个身份 ×（至多 4 次尝试 + 1 次不施加 Landlock 的 UID 检查）×（15 秒 + 5 秒宽限），apt 通道开着时再加至多 10 秒等它就绪与 69 秒自检（§4.4.3），超过 systemd 默认的 `TimeoutStartSec`（90 秒），T12 的单元文件需要设置它。
 
 ### 4.6 crate 选型（提案）
 
