@@ -626,7 +626,7 @@ LISA ─► accept ─► G1..G13 ─► 上游 ─► 流式回传（G15 抽用
 | G4 | 令牌（§4.6.2） | 401 `principal_unknown` |
 | G5 | 方法与后缀在族白名单与 `provider.paths` 内；查询参数在白名单内（§4.6.4） | 404 `not_found`；方法不符 400 |
 | G6 | POST 必须 `content-type: application/json`；有 `content-length` 时须 ≤ `request_body_bytes`，按长度申请正文内存配额后读入；分块上传时按上限申请配额、边读边计数 | 400 `bad_request`（`details.reason = "body_too_large"`） |
-| G7 | 解析 JSON 顶层对象（**重复键即拒绝**，防止网关与上游取到不同的 `model`）；取模型；`_auto` 分发并改写；读 `stream`；`openai` 族检查 `include_usage` | 400 `bad_request` |
+| G7 | 解析 JSON 顶层对象（**重复键、与网关要读的键只差大小写的键都拒绝**，防止网关与上游取到不同的 `model`）；取模型；`_auto` 分发并改写；读 `stream`；`openai` 族检查 `include_usage` | 400 `bad_request` |
 | G8 | 服务商存在且启用 | 422 `provider_unknown` |
 | G9 | 密钥已录入（`network = local` 且无 `secret` 的跳过） | 422 `secret_missing` |
 | G10 | 归属（§4.7） | 403 `forbidden` |
@@ -654,7 +654,10 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
 - G6：POST 的 `content-type` 本体须为 `application/json`（允许 `charset` 等参数）；`content-length` 超限直接 400 `body_too_large`；
   正文内存配额以 KiB 为单位的信号量实现，有长度按长度申请、分块按上限申请，`queue_timeout_seconds` 内申请不到回 503 `gateway_busy`；读入时按上限截断计数。
   配额许可随 `Admitted` 交给转发方，G16 结束时释放。
-- G7（`body::prepare`）：顶层按有序的原始成员读取，重复键 → 400（`reason = "duplicate_key"`），`stream_options` 里也查；`model` 须为字符串，`stream` 须为布尔或 null；
+- G7（`body::prepare`）：顶层按有序的原始成员读取，重复键 → 400（`reason = "duplicate_key"`），`stream_options` 里也查；
+  与网关要读的键（`model`、`stream`、`stream_options`、`max_tokens`、`max_completion_tokens`、`n`、`generationConfig`，及后两个对象里读的键）大小写折叠后相同而拼写不同的键，不论原键在不在都 → 400（`reason = "key_case"`）：
+  不分大小写的解析器（如 Go 的 `encoding/json`）会把 `MODEL` 当成 `model`，绕过路由与计价；折叠含 `ſ`（U+017F）与 `K`（U+212A）。网关不读的键不管；
+  `model` 须为字符串，`stream` 须为布尔或 null；
   `_auto`：`@<id>/<m>` 发往 `<id>`、模型改为 `<m>`，没有 `@` 发往 `openai`，只能到 OpenAI 族服务商；改写只替换 `model` 的值，其余成员的字节与顺序不变，模型不变时正文原样。
   OpenAI 族流式请求在 `require_stream_usage` 的服务商上须带 `stream_options.include_usage: true`（`reason = "include_usage"`）。GET 不得带正文。
   T05-9 起 G7 还读出输出上限与回答数（`Prepared.limits`），读不出时 400（`reason = "output_limit"`，§4.8.1 现状）。
@@ -1332,7 +1335,7 @@ A 模式（`with_sessions`，T05-16）还没有接，所以请求都记为无归
 | 令牌被发往公网 | 预设 key 变量一律不设（§4.5.4）；不跟随重定向；代理变量只指向 T06 的出网代理，`NO_PROXY` 让守规矩的客户端直连回环基址；不理会它的客户端（LISA 016c44cf）把请求以绝对 URI 发到 7780，7780 把指向自身来源的请求当作网关请求处理（#403），其他回环目的地（含回环 `CONNECT`）一律拒绝，令牌不离开本机（§4.5.4，T11 §9 第 13 条） |
 | 借网关做 SSRF | 主机来自注册表、路径白名单、地址过滤与 DNS 重绑定防护（§4.6.6）；改注册表是 Ring 1 放宽，需人确认 |
 | 用 key 调非模型接口（文件、微调、账单） | 路径白名单（§4.6.4） |
-| 解析差异绕过模型白名单 | 拒绝重复键；Gemini 只认路径里的模型；`_auto` 改写后上游看到的就是网关校验过的值 |
+| 解析差异绕过模型白名单 | 拒绝重复键，以及与所读的键只差大小写的键；Gemini 只认路径里的模型；`_auto` 改写后上游看到的就是网关校验过的值 |
 | 逃避计量 | 用量取自上游响应而非 LISA；`require_stream_usage`；抽不到时按保守估计记账 |
 | 头注入、请求走私 | 密钥字节限定为可见 ASCII；鉴权模板编译期校验；上游请求由网关重建，长度重算；hyper 严格解析 |
 | 对网关的拒绝服务 | 连接、并发、正文内存上限；请求头读超时；鉴权失败限流 |
