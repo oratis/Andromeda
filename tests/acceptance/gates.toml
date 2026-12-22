@@ -192,7 +192,7 @@ profiles = ["cli"]
 
 [[gate.part]]
 name = "rust"
-enforced = false
+enforced = true
 script = "crates/andromeda-policy/tests/mapping.rs"
 workflow = "ci.yml"
 job = "rust"
