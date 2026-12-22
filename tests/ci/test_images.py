@@ -28,6 +28,7 @@ from unittest import mock
 
 from gates import REGISTRY, parse, parts
 from test_linux_image import dep_v0, elf
+from workflow_yaml import load as load_workflow
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "images/linux/scripts"))
 import auditable  # noqa: E402
@@ -1880,6 +1881,45 @@ class ContainerStartGateTests(unittest.TestCase):
             container_start_problem(cleared.replace("WAITING_DAEMON=''", "WAITING_STEP5=T06-15"), enforced)
         with self.assertRaisesRegex(ValueError, "container-start wired to"):
             container_start_problem(self.script, enforced.replace('name = "container-start"', 'name = "start"'))
+
+    def boot_step(self, status, output=""):
+        """The image checks' "Container boot" step, with a boot test that prints
+        `output` and exits `status`: (the step's exit status, its log, the summary)."""
+        action = load_workflow((ROOT / ".github/actions/image-checks/action.yml").read_text())
+        [step] = [s for s in action["runs"]["steps"] if s.get("name") == "Container boot"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "bin").mkdir()
+            (tmp / "out/reports").mkdir(parents=True)
+            # The step runs `sudo … tests/images/test-container-boot.sh "$IMAGE"`.
+            sudo = tmp / "bin/sudo"
+            sudo.write_text(f"#!/bin/sh\nprintf '%s' {shlex.quote(output)}\nexit {status}\n")
+            sudo.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}", IMAGE="andromeda:cli",
+                       PROFILE="cli", ARCH="amd64", GITHUB_STEP_SUMMARY=str(tmp / "summary"))
+            (tmp / "summary").touch()
+            # What `shell: bash` runs a step with.
+            done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], cwd=tmp,
+                                  env=env, capture_output=True, text=True, timeout=60)
+            return done.returncode, done.stdout + done.stderr, (tmp / "summary").read_text()
+
+    def test_a_boot_test_that_booted_nothing_fails_the_step(self):
+        # 77 (no andromeda-init in the image) was a notice and a green job
+        # while G-A3/container-start was already enforced there.
+        status, log, summary = self.boot_step(77, "ANDROMEDA_TEST_CONTAINER_BOOT_PENDING reason=no-andromeda-init\n")
+        self.assertEqual(status, 77, log)
+        self.assertIn("::error title=Container boot did not run", log)
+        self.assertIn("FAILED", summary)
+
+    def test_the_boot_step_follows_the_boot_test(self):
+        self.assertEqual(self.boot_step(0, "ANDROMEDA_TEST_CONTAINER_BOOT_OK image=x\n")[0], 0)
+        self.assertEqual(self.boot_step(1)[0], 1)
+        # An item pending on its own is still a warning, listed as not passed.
+        status, log, summary = self.boot_step(
+            0, "ANDROMEDA_TEST_DOCTOR_PENDING reason=T10-6:x\nANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=x\n")
+        self.assertEqual(status, 0, log)
+        self.assertIn("::warning title=Container boot item pending", log)
+        self.assertRegex(summary, r"PARTIAL, +1 items pending, not passed")
 
 
 

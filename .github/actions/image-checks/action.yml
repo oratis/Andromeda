@@ -80,8 +80,9 @@ runs:
     # What the image cannot do yet (test-container-boot.sh WAITING_*:
     # andromedad until T06-15, doctor until T10) is reported pending with
     # its reason, one warning per item and a line in the step summary, and
-    # never as passed. The whole-run CONTAINER_BOOT_PENDING of exit 77 has
-    # its own notice and is not an item (#242).
+    # never as passed. Exit 77 (no andromeda-init in the image, so nothing
+    # booted at all) fails the step like any other failure: this is where
+    # G-A3/container-start is enforced (tests/acceptance/gates.toml).
     - name: Container boot
       shell: bash
       env:
@@ -94,9 +95,10 @@ runs:
         sudo --preserve-env=ANDROMEDA_TEST_PREFIX tests/images/test-container-boot.sh "$IMAGE" 2>&1 \
           | tee out/reports/container-boot.txt || status=$?
         if [[ $status == 77 ]]; then
-          echo "::notice title=Container boot test pending::The $PROFILE/$ARCH image has no andromeda-init yet (T04-7); test-container-boot.sh runs once it does."
-          echo "Container boot ($PROFILE/$ARCH): pending, the image has no andromeda-init yet (T04-7)." >>"$GITHUB_STEP_SUMMARY"
-        elif [[ $status != 0 ]]; then
+          echo "::error title=Container boot did not run ($PROFILE/$ARCH)::The image has no andromeda-init, so nothing booted; G-A3/container-start is enforced, and a test that did not run is not a pass."
+          echo "Container boot ($PROFILE/$ARCH): FAILED, the image has no andromeda-init, so nothing booted." >>"$GITHUB_STEP_SUMMARY"
+        fi
+        if [[ $status != 0 ]]; then
           exit "$status"
         fi
         pending="$(sed -n -e '/^ANDROMEDA_TEST_CONTAINER_BOOT_PENDING /d' \
