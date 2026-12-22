@@ -95,6 +95,10 @@ pub const SCHEDULER_SHUTDOWN: Duration = Duration::from_secs(5);
 /// 4 s), then `daemon.stopping`: at most about 25 s.
 pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
 
+/// How long a start that is asked to stop may go on (T04 §4.3): most end
+/// within a second or two, and init gives the whole 30 s after TERM.
+pub const STOPPED_START_GRACE: Duration = Duration::from_secs(10);
+
 /// How often [`Booted::maintain`] runs while serving (T03 §4.9.4).
 pub const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
 
@@ -295,8 +299,7 @@ impl std::fmt::Debug for Booted {
 /// # Errors
 /// The first failing step.
 pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFailure> {
-    let gate = Arc::new(crate::fallback::AskFirst);
-    boot_with(config_path, env, StartRollback::Fallback(gate)).await
+    boot_with(config_path, env, StartRollback::ask_first()).await
 }
 
 /// How safe mode's decision at the start rolls back to `good` when its
@@ -308,6 +311,15 @@ pub enum StartRollback<'a> {
     Fallback(crate::fallback::Gate),
     /// A rollback of the caller's (tests).
     With(&'a dyn crate::safe_mode::Rollback),
+}
+
+impl StartRollback<'_> {
+    /// Production's: the fallback that asks a person first
+    /// ([`crate::fallback::AskFirst`]).
+    #[must_use]
+    pub fn ask_first() -> Self {
+        Self::Fallback(Arc::new(crate::fallback::AskFirst))
+    }
 }
 
 /// A caller's rollback as [`StartRollback::With`], so tests that pass one
@@ -369,6 +381,52 @@ pub async fn boot_with<'a>(
     }
     drop(held);
     result
+}
+
+/// [`boot_with`], unless `stop` resolves first: then `None`, and nothing
+/// was served. A start that is asked to stop did not fail, so its attempt
+/// is taken back (F07 §4.1): otherwise three restarts in a row, each
+/// stopped before the kernel serves, would be a boot loop and could fall
+/// back to `good`.
+///
+/// The start goes on for up to `grace` ([`STOPPED_START_GRACE`]), so its
+/// step ends as ever and `daemon.stopping` is written. What takes longer
+/// is cut short, as a kill would: the next start recovers from either.
+///
+/// # Errors
+/// As [`boot`], when the start fails before `stop` or within `grace`.
+pub async fn boot_unless_stopped<'a>(
+    config_path: &Path,
+    env: BootEnv,
+    rollback: impl Into<StartRollback<'a>>,
+    stop: impl std::future::Future<Output = ()>,
+    grace: Duration,
+) -> Result<Option<Booted>, StartupFailure> {
+    let (layout, owner, started_at) = (env.layout.clone(), env.config_owner, env.now);
+    let mut start = Box::pin(boot_with(config_path, env, rollback));
+    tokio::select! {
+        biased;
+        started = &mut start => return started.map(Some),
+        () = stop => {}
+    }
+    tracing::info!("asked to stop during the start");
+    if let Ok(started) = tokio::time::timeout(grace, &mut start).await {
+        let kernel = started?;
+        crate::start_recovery::forgive(&kernel.paths, started_at);
+        kernel.stop("signal").await;
+    } else {
+        tracing::warn!(
+            "the start did not end within {}s: cut short",
+            grace.as_secs()
+        );
+        drop(start);
+        // Only an attempt counted at `started_at` is taken back: none,
+        // when the start did not come to step 8.
+        if let Ok(loaded) = config::load(config_path, owner, &layout) {
+            crate::start_recovery::forgive(&loaded.paths, started_at);
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_lines)] // T04 §4.3's steps, in order

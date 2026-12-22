@@ -200,6 +200,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
 经特权助手向被管进程发 TERM，等过宽限（`lisa` 是 `stop_grace_seconds`，代际的服务是各自清单的 `grace_seconds`）后 KILL → 写 `daemon.stopping` 并 fsync → 退出。
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
 
+启动途中（第 12 步之前）收到的信号不等启动做完再关闭：见 F07 §4.1 的“退回计数”（`boot::boot_unless_stopped`）。
+
 关闭的时间预算：init 在 TERM 之后只给 30 秒（T12 §4.6，systemd 单元的 `TimeoutStopSec=30`），所以各段都有上限（`boot.rs` 的常量）：
 
 | 段 | 上限 | 说明 |
