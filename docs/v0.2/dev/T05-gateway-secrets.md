@@ -751,7 +751,8 @@ T05-10 起，监听器的 `Forward` 是包在它外面的 `meter::Metering`（G1
   `ring` 的提供者显式指定，不取进程默认值（rustls 0.23.48 因 ring 没有后量子密钥交换而把 `ring::default_provider` 标为弃用，`aws-lc-rs` 有意不用）。
 - **地址**：主机、端口、协议只来自注册表；名字经解析器（生产为系统 `getaddrinfo`，测试可注入）解析后，按类别过滤每个地址，只连接留下的地址：`public` 只留公网单播，
   `local` 只留回环、RFC 1918、ULA，并去掉元数据地址与本地控制端口。全部被滤掉 → 502（`reason = "address_not_allowed"`）；解析失败 → 502（`reason = "dns"`）；
-  每个地址都连不上（含 TLS 失败、证书不受信任）→ 502（`reason = "connect_failed"`）。连接含握手受 `connect_timeout_seconds` 限制，逐个地址尝试。
+  每个地址都连不上（含 TLS 失败、证书不受信任）→ 502（`reason = "connect_failed"`）。连接含握手受 `connect_timeout_seconds` 限制，逐个地址尝试；
+  解析名字算在第一个地址的时限里，解析不出来（也不报错）的解析器因此在同一时限回 502（`reason = "dns"`），不会拖到首字节时限。
 - **连接池**：按（协议, 主机, 端口, 类别）各至多 4 条空闲连接，空闲 90 秒丢弃；响应体读完后连接才回池，中途放弃的连接关闭。池里的连接已经断开、而请求**还没写出**
   （hyper 的 `try_send_request` 把请求交还）时换一条新连接重发一次；请求可能已写出时从不重发。
 - **头**（T05-8 评审后补充：上游 `connection` 头点名的头也删；值里出现已存密钥的响应头整条删掉）：按 §4.6.5 的白名单转发；`host` 设为注册表里的主机（非默认端口时带端口）；`accept-encoding: identity`；`extra_headers`；按 `auth` 模板注入真实凭据，
@@ -764,9 +765,11 @@ T05-10 起，监听器的 `Forward` 是包在它外面的 `meter::Metering`（G1
 - **超时**：首字节按 `first_byte_timeout_seconds` 计（504 `upstream_timeout`）；之后相邻两帧间隔按 `idle_timeout_seconds`，整个响应按 `total_timeout_seconds`
   （服务商 `limits.total_timeout_seconds` 只能更紧）。帧间或总时长超时时流以错误结束，客户端看到被截断的响应。
 - **用量旁路**：每帧先交给 `Tap::observe`；收到响应头时 `Tap::status`；每个请求恰好一次 `Tap::finish(Outcome)`，任何路径都不例外：
-  `Complete`（上游的整个回答已转回，不论状态码；长度已知的正文在最后一帧时就算完成，因为 hyper 不会再来取）、`NotSent`（发出之前被拒或连不上）、
+  `Complete`（上游的整个回答已转回，不论状态码；长度已知的正文在最后一帧时就算完成，因为 hyper 不会再来取）、`NotSent`（发出之前被拒、连不上，或者解析、TCP、TLS 期间就结束）、
   `ClientAborted`（请求可能已发出后客户端离开）、`UpstreamError`、`TimedOut`。T05-9 提供抽取用量的 `Tap`；工厂只拿到 `TapRequest`（服务商、路由、模型、是否流式、令牌记录，
   T05-9 起还有估算要用的 `RequestFacts`，§4.8.1 现状），拿不到请求头与正文。请求正文从 `Admitted` 里移出（不复制），内存配额在请求写出后（拿到响应头时）归还。
+- **什么时候算可能已发出**：请求交给一条连接的那一刻起（`Client::send` 的 `written`），新连接在握手完成之后，池里的空闲连接立即算；空闲连接把没写出的请求交还时又退回“没发出”。
+  在那之前客户端离开、急停（503 `stopped`）或首字节超时（504）都按 `NotSent` 结束，不计费；之后分别是 `ClientAborted`、`Stopped`、`TimedOut`，没有用量时按估算计费。
 - **已知局限**：帧间与总时限都只在 hyper 取下一帧时检查，也就是客户端在读的时候；客户端停止读取（不断开）时，上游连接可能一直开着，直到客户端断开。
 - T05-8 复审后：请求可能已经写出、却没等到响应头就断了的失败是 `UpstreamError`（502 `reason = "upstream_reset"`，服务商可能已经计费），只有发出之前的失败才是 `NotSent`；
   空正文的 2xx（204、`content-length: 0`）在 hyper 来取之前就已结束，记 `Complete`；错误正文读取时上游出错记 `UpstreamError`。
@@ -1066,7 +1069,7 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
   - **事件中途截断**：上游的帧是任意字节块，最后转发的一帧可能停在事件中间。追加的 `event: error` 前面总先加一个空行，先结束那个半截事件（没有待处理内容时空行不派发任何东西），否则错误会拼进半截的事件名，被 SDK 当作未知事件忽略，流看似正常结束。
   - **消息只存一份、有上限**：族形状里的消息只在该族的 `error.message`，`andromeda` 成员只留码与 `details`；消息最多 1 KiB（`MESSAGE_BYTES`），回显客户端模型名的消息另截到 256 字节。
   - **族在路径前缀就定下**：方法、路由白名单、查询参数、未知的 `/compat/<id>` 这些在前缀之后的拒绝也用该族的形状（`/compat/` 属 OpenAI）。
-  - **停止时尚未发出的请求不计费**：在 G13 排队、停止之后才到转发器的请求，回 503 `stopped`，按 `NotSent` 结束；发送途中才停止的仍记 `Stopped`，因为请求可能已到服务商。
+  - **停止时尚未发出的请求不计费**：在 G13 排队、停止之后才到转发器的请求，回 503 `stopped`，按 `NotSent` 结束；请求已交给一条连接之后才停止的仍记 `Stopped`，因为它可能已到服务商；还在解析、建连接时停止的也是 `NotSent`（§4.6.6）。
   - **接线**：`Upstream::new` 必须带 `StopSwitch`，不再有可漏掉的 `with_stop`。
   - 服务商的 503/529 映射为过载，扣下的 429 保留服务商的 `retry-after`；`Refusal` 的码集中在 `proxy::refusal::CODES`，测试检查每个码都有表中一行，且 crate 不用表外的码。
 - **测试**：

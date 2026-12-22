@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -66,14 +67,27 @@ pub trait TappedForward: Send + Sync + 'static {
 }
 
 /// A tap that has not been handed to a body yet. Whatever path ends the
-/// exchange, `finish` runs exactly once: explicitly, or on drop with the
-/// outcome the exchange had reached.
+/// exchange, `finish` runs exactly once: explicitly, or on drop (the client
+/// left) with the outcome the exchange had reached.
 struct Pending {
     tap: Option<Box<dyn Tap>>,
-    on_drop: Outcome,
+    /// Whether the request may have been written to the provider, which may
+    /// then have billed it ([`Client::send`] says when).
+    written: AtomicBool,
 }
 
 impl Pending {
+    /// How an exchange that ends without an answer finishes: as `ended`
+    /// when the provider may have the request, else as nothing sent, which
+    /// is never charged.
+    fn unanswered(&self, ended: Outcome) -> Outcome {
+        if self.written.load(Ordering::Acquire) {
+            ended
+        } else {
+            Outcome::NotSent
+        }
+    }
+
     fn finish(&mut self, outcome: Outcome) {
         if let Some(mut tap) = self.tap.take() {
             tap.finish(outcome);
@@ -95,9 +109,8 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if let Some(mut tap) = self.tap.take() {
-            tap.finish(self.on_drop);
-        }
+        let outcome = self.unanswered(Outcome::ClientAborted);
+        self.finish(outcome);
     }
 }
 
@@ -176,7 +189,7 @@ impl Upstream {
                     admitted.target.kind == RouteKind::Auxiliary,
                 ),
             })),
-            on_drop: Outcome::NotSent,
+            written: AtomicBool::new(false),
         };
         match self.answer(admitted, &mut pending).await {
             Ok(response) => Ok(response),
@@ -265,13 +278,14 @@ impl Upstream {
 
     /// Sends `request`, within the first-byte time and unless the stop
     /// comes first; a refusal comes back with the outcome its tap
-    /// finishes with.
+    /// finishes with: `NotSent` for as long as no connection had the
+    /// request (T05 §4.6.6).
     async fn send(
         &self,
         provider: &Provider,
         request: Request<Full<Bytes>>,
         deadline: Instant,
-        pending: &mut Pending,
+        pending: &Pending,
     ) -> Result<Response<Incoming>, (Refusal, Outcome)> {
         let first_byte = Duration::from_secs(self.config.first_byte_timeout_seconds);
         // Stopped before anything was sent: nothing to charge (#207 review).
@@ -281,12 +295,10 @@ impl Upstream {
                 Outcome::NotSent,
             ));
         }
-        // From here the request may have reached the provider.
-        pending.on_drop = Outcome::ClientAborted;
         let sent = unless_stopped(
             tokio::time::timeout_at(
                 deadline.min(Instant::now() + first_byte),
-                self.client.send(provider, request),
+                self.client.send(provider, request, &pending.written),
             ),
             Some(self.stop.stopped()),
         )
@@ -294,7 +306,7 @@ impl Upstream {
         let Some(sent) = sent else {
             return Err((
                 Refusal::new(503, "stopped", "Andromeda is in emergency stop"),
-                Outcome::Stopped,
+                pending.unanswered(Outcome::Stopped),
             ));
         };
         match sent {
@@ -304,7 +316,7 @@ impl Upstream {
                     "upstream_timeout",
                     format!("{} did not answer in time", provider.id),
                 ),
-                Outcome::TimedOut,
+                pending.unanswered(Outcome::TimedOut),
             )),
             Ok(Err(error)) => {
                 // Only a failure before sending is `NotSent`: a request that
