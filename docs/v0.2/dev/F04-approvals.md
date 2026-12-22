@@ -426,6 +426,7 @@ sha256 就变，`apply` 的 `expected_digest` 对不上；基础代际变了，�
 
 `approval.requested` 的摘要写第一个动作的种类与主要目标：程序的完整路径与参数、主机（给了端口才带端口）、文件路径（移动为“源 -> 目标”）、包管理器、操作与包名、键；
 多个动作时加 `(+N more)`。目标至多 120 个字符，截断处以 `…` 标明；控制字符与隐藏或重排文本的字符（双向控制符、零宽字符等，同 §3.2 第 4 条）转义为 `\u{…}`（#298 评审）。
+`call.authorized` 的摘要用同一份渲染（[`describe.rs`](../../../crates/andromeda-core/src/describe.rs)，T03 §4.4.1），不带事项 ID 前缀。
 `taint_kinds` 是各种来源各一次，按出现顺序；会话有没保留的来源时末尾加 `unknown`（它们的种类已无从得知），个数见 `taint_dropped`。
 因批准而放行时，`call.authorized` 的 `data.approval` 指向事项（T03 §4.4.1）；冷却拒绝时其 `reason_codes` 为 `approval_denied`，被拒事项的 ID 写在原因说明里。
 在 `approval.cancelled` 登记进 00 §7 之前，取消写成 `approval.expired` 且 `data.cause` 为取消原因。

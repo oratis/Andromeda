@@ -354,7 +354,8 @@ pub struct SessionState {
 
 记录格式即 T01 `AuditRecord` / [00 §7](./00-conventions.md)。其他模块经 `AuditLog::append` 写入，序号由写者线程分配，因此全局单调且与写入顺序一致。
 `summary` 由内核从动作渲染（如 `execute: cargo test --workspace`、`write_file: /workspace/a.rs`），≤ 200 字符；**harness 写的 `CallRequest.summary` 不进审计**
-（它是 agent 的自由文本，T02 也不让它进摘要）。本模块负责的事件的 `data`：
+（它是 agent 的自由文本，T02 也不让它进摘要；它只出现在确认请求里，界面标为“来自 agent 的说明”）。渲染在 [`andromeda-core` 的 `describe`](../../../crates/andromeda-core/src/describe.rs)，
+`approval.requested`（F04 §5.7）用同一份：第一个动作的种类与主要目标，至多 120 字符，截断处写 `…`，控制字符与隐形、改序字符转义，其余动作计数为 `(+N more)`。本模块负责的事件的 `data`：
 
 | 事件 | `data` |
 |---|---|
@@ -363,7 +364,7 @@ pub struct SessionState {
 | `session.closed` | `reason`、`by`、`cascade[]` |
 | `session.resigned` | `reason`、`old_envelope`、`new_envelope`、`grants`（条数）；另加重签时的 `generation` 与 `posture_digest` |
 | `session.index_rebuilt` | `session`、`count`（启动以来该会话第几次）、`reason`（`sidecar_mismatch`）、`blocks`（重写的附属块数）；`summary` 为 `index sidecar mismatch #<count>: rebuilt from the verified log`（§4.4.6） |
-| `call.authorized` | `effect`、`risk`、`reason_codes[]`、`tool`、`action_kinds[]`、`envelope`、`input_digest`、`approval`、`durability` |
+| `call.authorized` | `effect`、`risk`、`reason_codes[]`、`tool`、`action_kinds[]`（按出现顺序、各一次）、`envelope`（判定时的信封；会话已关闭或信封未能重签时是它最后的信封）、`input_digest`、`request_digest`（§4.3.2）、`approval`、`durability` |
 | `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes`；以 `match` 上报却没有匹配到调用的（§4.8 outcomes）没有 `call`、不落会话日志，`data` 为 `status`、`matched: false`、`tool`（≤ 256 字符，已去掉密钥值）、`input_digest`、`exit_code`、`evidence`（条数），同步写入 |
 | `volume.migrated` | 见 §4.2 |
 | `audit.pruned`、`audit.exported`（待注册，§10） | `through_seq`、`last_hash`、`segments[]`、`bytes`；导出为 `format`、`filters`、`by` |
@@ -1668,7 +1669,7 @@ arm64 为 Neoverse-N2（Linux 7.0.0-1020-azure），glibc 2.39，限制同上。
   这是 G-D2（假 key 不得出现在会话与审计中）的纵深防线；主防线仍是 LISA 拿不到 key。
   **现状（T04-5）**：会话服务的端口 `Ports.secrets: Arc<dyn SecretScan>`（`secrets_in(text) -> 名称`，`NoSecrets` 为空实现），对应 T05 `SecretStore::scan`
   （字面、base64、十六进制，8 字节以上的值）。去掉控制字符后有命中时**整段**换成 `[REDACTED:<名,…>]`（超过 64 字符时为 `[REDACTED]`，因而不超过任何字段的上限），
-  不做局部替换：编码后的值的边界不可靠，宁可丢掉整段。覆盖污点 `reference`、调用的 `summary`（`call.authorized` 审计与确认请求）、结果的 `error` 与证据的每段文本、关闭的 `message`。
+  不做局部替换：编码后的值的边界不可靠，宁可丢掉整段。覆盖污点 `reference`、调用的 `summary`（只进确认请求）与内核从动作渲染的摘要（`call.authorized` 审计）、结果的 `error` 与证据的每段文本、关闭的 `message`。
   测试 `stored_secrets_never_reach_the_logs_or_the_audit` 走遍卷上的每个文件断言值不出现。
   **必须原样存下的输入不做替换而是拒绝**（评审 #218）：调用的动作（`program`、`args`、`env` 的值……整条存进调用记录）与 `tool`、`client_ref`（查找用的键）、
   来源里的名称（任务的 `external_ref`、通道名）、结果的 `exec`（执行的 ID）——其中出现已存密钥时请求以 400 拒绝，什么都不写，错误只点名密钥、不含值。

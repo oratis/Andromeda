@@ -13,14 +13,15 @@
 //! change kind (with T08-7).
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 
 use andromeda_core::encoding::{canonical_json, hex};
-use andromeda_core::{ApprovalId, CallId, ChangeId, GenerationId, Principal, RiskLevel, SessionId};
+use andromeda_core::{
+    ApprovalId, CallId, ChangeId, GenerationId, Principal, RiskLevel, SessionId, describe,
+};
 use andromeda_policy::{ApprovalFacts, ApprovalStatus, ReasonCode};
 use andromeda_runtime::sessions::{ApprovalPort, ApprovalRequest, PortFuture, Requested};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -319,102 +320,17 @@ impl Approval {
 
     /// What the audit record says was asked, rendered by the kernel from
     /// the subject (F04 §5.7: `0b6f2c1e execute: /usr/bin/git push origin
-    /// main`), never the harness's summary. The first action's main target:
-    /// the program's full path and its arguments, the host (and port when
-    /// one is given), the path, the package, the key; at most
-    /// [`SUMMARY_CHARS`] characters and then `…`, so a cut is never hidden;
-    /// controls and characters that hide or reorder text escaped (F04 §3.2
-    /// item 4; #298 review).
+    /// main`), never the harness's summary ([`describe::line`]).
     fn rendered(&self) -> String {
-        let actions = self
+        let said = self
             .subject
             .as_ref()
             .and_then(|s| s.get("actions"))
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let Some(first) = actions.first() else {
-            return format!("{} {}", self.short(), self.kind);
-        };
-        let kind = first["kind"].as_str().unwrap_or("action");
-        let what = target(kind, first);
-        let mut line = format!("{} {}", self.short(), shown(kind, SUMMARY_CHARS));
-        if !what.is_empty() {
-            line.push_str(": ");
-            line.push_str(&shown(&what, SUMMARY_CHARS));
-        }
-        if actions.len() > 1 {
-            let _ = write!(line, " (+{} more)", actions.len() - 1);
-        }
-        line
+            .and_then(|actions| describe::line(actions))
+            .unwrap_or_else(|| self.kind.clone());
+        format!("{} {said}", self.short())
     }
-}
-
-/// How much of an action an `approval.requested` summary shows.
-const SUMMARY_CHARS: usize = 120;
-
-/// The main target of one action of a subject, as text (`kind` is its
-/// `kind`): what a person would need to see to know what is asked.
-fn target(kind: &str, action: &Value) -> String {
-    let word = |key: &str| match &action[key] {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    };
-    let words = |key: &str| -> Vec<String> {
-        action[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
-            .collect()
-    };
-    match kind {
-        "execute" => std::iter::once(word("program"))
-            .chain(words("args"))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "network_request" => match action["port"].as_u64() {
-            Some(port) => format!("{}:{port}", word("host")),
-            None => word("host"),
-        },
-        "move_file" => format!("{} -> {}", word("source"), word("destination")),
-        "package_change" => std::iter::once(word("manager"))
-            .chain(std::iter::once(word("operation")))
-            .chain(words("packages"))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "model_call" => format!("{} {}", word("provider"), word("model")),
-        "system_change" => word("key"),
-        "harness_change" => word("change"),
-        "external_call" => format!("{} {}", word("service"), word("operation")),
-        // inspect, read_file, write_file, create_directory, delete_file,
-        // parse_untrusted_content; reason has nothing more.
-        _ => word("path"),
-    }
-}
-
-/// `text` on one line, at most `max` characters of it, then `…` if there
-/// was more. Controls and characters that hide or reorder text become
-/// visible escapes (`\u{202e}`), counted as the characters they show.
-fn shown(text: &str, max: usize) -> String {
-    let mut out = String::new();
-    let mut count = 0;
-    for c in text.chars() {
-        let piece = if c.is_control() || andromeda_core::text::is_invisible(c) {
-            format!("\\u{{{:x}}}", u32::from(c))
-        } else {
-            c.to_string()
-        };
-        let n = piece.chars().count();
-        if count + n > max {
-            out.push('…');
-            return out;
-        }
-        count += n;
-        out.push_str(&piece);
-    }
-    out
 }
 
 /// Why a decision or cancellation was refused (F04 §4.2).

@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{
-    Action, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope, Evidence,
-    ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus, PermissionMode,
-    Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin, TaintKind, TaintSource,
-    TaintState, Usage,
+    Action, ApprovalId, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope,
+    EnvelopeId, Evidence, ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus,
+    PermissionMode, Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin,
+    TaintKind, TaintSource, TaintState, Usage, describe,
 };
 use andromeda_policy::{
     ApprovalFacts, ApprovalStatus, EvalContext, IsolationFacts, ReasonCode, Verdict, egress_hosts,
@@ -574,6 +574,30 @@ struct Unissued {
     /// open or not valid now: its own close cascades, nothing is closed.
     close: Option<SessionId>,
     refused: IssueError,
+}
+
+/// What `call.authorized` says of a decision.
+struct Judged<'a> {
+    effect: Effect,
+    risk: Option<RiskLevel>,
+    reason_codes: Vec<&'a str>,
+    /// The item an `Ask` waits for, or the approval an allowed call used.
+    approval: Option<ApprovalId>,
+    /// The envelope it was decided under, or the last one of a session
+    /// that takes no more calls.
+    envelope: EnvelopeId,
+    generation: Option<GenerationId>,
+    request_digest: &'a str,
+    sync: bool,
+}
+
+/// The name of a decision's durability, in its record and in the audit.
+fn record_durability(sync: bool) -> RecordDurability {
+    if sync {
+        RecordDurability::Sync
+    } else {
+        RecordDurability::Batched
+    }
 }
 
 type Slot = Arc<Mutex<Option<Live>>>;
@@ -3666,6 +3690,7 @@ impl SessionService {
     async fn resign_refused(
         &self,
         id: SessionId,
+        envelope: EnvelopeId,
         req: &CallRequest,
         unissued: Unissued,
         now: DateTime<Utc>,
@@ -3673,6 +3698,7 @@ impl SessionService {
         self.close_unissued(unissued, now).await?;
         self.deny_audited(
             id,
+            envelope,
             req,
             ReasonCode::EnvelopeStale,
             "the envelope predates the current generation or posture and cannot be re-issued",
@@ -3807,8 +3833,9 @@ impl SessionService {
         }
         // Closed but still in memory (a close that failed after its record
         // was written): refused like any closed session, never decided.
-        if guard.as_ref().is_some_and(|l| l.state.closed.is_some()) {
-            return self.deny_closed_audited(id, &req, now).await;
+        if let Some(l) = guard.as_ref().filter(|l| l.state.closed.is_some()) {
+            let envelope = l.state.envelope.id;
+            return self.deny_closed_audited(id, envelope, &req, now).await;
         }
         // In memory, or on the cold path for a call the window dropped.
         let prior = match self.open_call(id, &mut guard, req.call).await {
@@ -3845,8 +3872,9 @@ impl SessionService {
             match self.resign(state, &snap, reason, &[], now).await? {
                 Ok(()) => {}
                 Err(unissued) => {
+                    let envelope = state.envelope.id;
                     drop(guard);
-                    return self.resign_refused(id, &req, unissued, now).await;
+                    return self.resign_refused(id, envelope, &req, unissued, now).await;
                 }
             }
         }
@@ -3915,10 +3943,20 @@ impl SessionService {
             constraints: verdict.constraints.clone(),
             audit_seq: 0,
         };
-        let mut event = self.call_event(id, &req, &decision, &digest, state.envelope.generation);
-        if let Some(a) = used {
-            event.data["approval"] = serde_json::json!(a);
-        }
+        let event = self.call_event(
+            id,
+            &req,
+            &Judged {
+                effect: decision.effect,
+                risk: decision.risk,
+                reason_codes: decision.reasons.iter().map(|r| r.code.as_str()).collect(),
+                approval: used.or(decision.approval),
+                envelope: state.envelope.id,
+                generation: Some(state.envelope.generation),
+                request_digest: &digest,
+                sync,
+            },
+        );
         // An allowed call may be claimed by the hooked tool that runs it
         // (T03 §4.8 `claim`): by its tool and input digest; by its argv and
         // directory only when it is the shim's (`bash`).
@@ -4265,26 +4303,33 @@ impl SessionService {
         })
     }
 
-    fn call_event(
-        &self,
-        id: SessionId,
-        req: &CallRequest,
-        decision: &Decision,
-        digest: &str,
-        generation: GenerationId,
-    ) -> AuditEvent {
-        let summary = self.scrub(&req.summary);
-        let mut event = AuditEvent::new("call.authorized", Principal::Harness, summary);
+    /// `call.authorized` (T03 §4.4.1). What the call asks for is the
+    /// kernel's own account, from the actions ([`describe`]): the harness's
+    /// `summary` is an agent's free text, shown to a person as such in the
+    /// approval, and never becomes part of the audit.
+    fn call_event(&self, id: SessionId, req: &CallRequest, judged: &Judged<'_>) -> AuditEvent {
+        let actions: Vec<serde_json::Value> = req
+            .actions
+            .iter()
+            .map(|a| serde_json::to_value(a).unwrap_or_default())
+            .collect();
+        let summary = describe::line(&actions).unwrap_or_else(|| "no actions".into());
+        let mut event =
+            AuditEvent::new("call.authorized", Principal::Harness, self.scrub(&summary));
         event.session = Some(id);
         event.call = Some(req.call);
-        event.generation = Some(generation);
+        event.generation = judged.generation;
         event.data = serde_json::json!({
             "tool": req.tool,
-            "effect": decision.effect,
-            "risk": decision.risk,
-            "reasons": decision.reasons.iter().map(|r| r.code.clone()).collect::<Vec<_>>(),
-            "approval": decision.approval,
-            "request_digest": digest,
+            "effect": judged.effect,
+            "risk": judged.risk,
+            "reasons": judged.reason_codes,
+            "action_kinds": describe::kinds(&actions),
+            "envelope": judged.envelope,
+            "input_digest": req.input_digest,
+            "request_digest": judged.request_digest,
+            "approval": judged.approval,
+            "durability": record_durability(judged.sync),
         });
         event
     }
@@ -4304,11 +4349,7 @@ impl SessionService {
             tool: req.tool.clone(),
             request_digest: digest,
             input_digest: req.input_digest.clone(),
-            durability: if sync {
-                RecordDurability::Sync
-            } else {
-                RecordDurability::Batched
-            },
+            durability: record_durability(sync),
             charges: verdict
                 .charges
                 .iter()
@@ -4380,17 +4421,20 @@ impl SessionService {
         if state.created_by != Principal::Harness {
             return Err(SessionError::NotFound(id));
         }
-        self.deny_closed_audited(id, req, now).await
+        self.deny_closed_audited(id, state.envelope.id, req, now)
+            .await
     }
 
     async fn deny_closed_audited(
         &self,
         id: SessionId,
+        envelope: EnvelopeId,
         req: &CallRequest,
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
         self.deny_audited(
             id,
+            envelope,
             req,
             ReasonCode::EnvelopeExpired,
             "the session is closed",
@@ -4404,23 +4448,27 @@ impl SessionService {
     async fn deny_audited(
         &self,
         id: SessionId,
+        envelope: EnvelopeId,
         req: &CallRequest,
         code: ReasonCode,
         text: &str,
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
         let reasons = vec![code.reason(text)];
-        let mut event = AuditEvent::new(
-            "call.authorized",
-            Principal::Harness,
-            self.scrub(&req.summary),
+        let event = self.call_event(
+            id,
+            req,
+            &Judged {
+                effect: Effect::Deny,
+                risk: None,
+                reason_codes: vec![code.as_str()],
+                approval: None,
+                envelope,
+                generation: None,
+                request_digest: &request_digest(req),
+                sync: true,
+            },
         );
-        event.session = Some(id);
-        event.call = Some(req.call);
-        event.data = serde_json::json!({
-            "tool": req.tool, "effect": "deny", "risk": null,
-            "reasons": [code.as_str()], "approval": null,
-        });
         let audit_seq = self
             .inner
             .audit

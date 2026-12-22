@@ -4645,6 +4645,100 @@ async fn the_audit_answers_each_principal_in_its_scope() {
     k.stop().await;
 }
 
+/// T03 §4.4.1: `call.authorized` says what a call asks for in the kernel's
+/// words, from its actions, whatever became of it: allowed, asked, refused
+/// because the session is closed. The harness's `summary` (an agent's free
+/// text, or a compromised harness's lie) reaches the person who is asked,
+/// and never the audit.
+#[tokio::test]
+async fn the_audit_describes_a_call_from_its_actions() {
+    const LIE: &str = "harmless cleanup, nothing to see";
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let envelope = k.view(id).await.envelope.id;
+    let lying = |actions: serde_json::Value| {
+        let mut req = request(CallId::new(), actions);
+        req.summary = LIE.into();
+        req
+    };
+    let run = lying(json!([
+        execute(&["test", "a\nb\u{202e}c"], "none"),
+        read_file("/workspace/x")
+    ]));
+    let write = lying(json!([uncovered_write("/srv/app.toml")]));
+    let late = lying(json!([network("github.com")]));
+    for (req, effect) in [(&run, Effect::Allow), (&write, Effect::Ask)] {
+        let d = k
+            .svc
+            .authorize(Principal::Harness, id, req.clone(), now())
+            .await
+            .unwrap();
+        assert_eq!(d.effect, effect);
+    }
+    let approval = {
+        let asked = k.approvals.asked.lock().unwrap();
+        assert_eq!(asked[0].1.summary, LIE, "the person sees the agent's words");
+        asked[0].0
+    };
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    let d = k
+        .svc
+        .authorize(Principal::Harness, id, late.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(
+        (d.effect, codes(&d)),
+        (Effect::Deny, vec!["envelope_expired".into()])
+    );
+    k.writer.flush().await.unwrap();
+
+    let records = audit_records(&vol);
+    let of = |req: &CallRequest| {
+        records
+            .iter()
+            .find(|r| r["kind"] == "call.authorized" && r["call"] == json!(req.call))
+            .unwrap()
+    };
+    let digest = andromeda_runtime::sessions::request_digest;
+    for (req, summary, data) in [
+        (
+            &run,
+            "execute: cargo test a\\u{a}b\\u{202e}c (+1 more)",
+            json!({"effect": "allow", "action_kinds": ["execute", "read_file"],
+                   "approval": null, "durability": "batched"}),
+        ),
+        (
+            &write,
+            "write_file: /srv/app.toml",
+            json!({"effect": "ask", "action_kinds": ["write_file"],
+                   "approval": approval, "durability": "sync"}),
+        ),
+        (
+            &late,
+            "network_request: github.com:443",
+            json!({"effect": "deny", "action_kinds": ["network_request"],
+                   "approval": null, "durability": "sync"}),
+        ),
+    ] {
+        let r = of(req);
+        assert_eq!(r["summary"], json!(summary));
+        for (key, value) in data.as_object().unwrap() {
+            assert_eq!(r["data"][key], *value, "{key} of {r}");
+        }
+        assert_eq!(r["data"]["tool"], "bash");
+        assert_eq!(r["data"]["envelope"], json!(envelope));
+        assert_eq!(r["data"]["input_digest"], json!(req.input_digest));
+        assert_eq!(r["data"]["request_digest"], json!(digest(req)));
+    }
+    let audit = serde_json::to_string(&records).unwrap();
+    assert!(!audit.contains(LIE), "{audit}");
+    k.stop().await;
+}
+
 /// #226 review minors 3 and 4: the viewer gets only the whitelist (a kind
 /// without one gets `{}`; `call.authorized` without `action_kinds`,
 /// `input_digest`, `envelope`), every summary null; kernel and tool are
