@@ -316,6 +316,8 @@ pub(crate) enum Msg {
     Audit(AuditMsg),
     /// `andromeda usage` and `harness describe` (T10 §4.6.4, §4.6.5).
     View(ViewMsg),
+    /// `andromeda chat` (T10 §4.6.12).
+    Chat(ChatMsg),
     /// `andromeda exec` (T10 §4.6.7).
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
@@ -1617,6 +1619,45 @@ pub(crate) fn grouped(number: u64) -> String {
         out.push(digit);
     }
     out
+}
+
+/// The lines of `andromeda chat` and `chat pipe` (T10 §4.6.12). The command
+/// to run on the container's host is not among them: it is the same in
+/// every language. Every text that came from the daemon is sanitized by the
+/// caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChatMsg {
+    /// LISA is up, and where it listens (inside the machine only).
+    Ready {
+        address: String,
+    },
+    /// Before the command that forwards a port of the container's host.
+    Forward,
+    /// After it: what to open.
+    Browse,
+    /// Who else can use the forwarded port.
+    Exposure,
+    /// Approvals are given elsewhere.
+    Approvals,
+    /// `chat pipe` with a terminal on standard input or output.
+    PipeTerminal,
+    /// andromedad does not report the `lisa` service as ready.
+    NotReady {
+        state: String,
+        detail: Option<String>,
+    },
+    /// The port's listening socket is not shown to be LISA's.
+    NotLisa {
+        address: String,
+    },
+    ConnectFailed {
+        address: String,
+        error: String,
+    },
+    /// The connection to LISA broke under way.
+    Broken {
+        error: String,
+    },
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -3262,6 +3303,18 @@ mod tests {
                 AuditMsg::PartialRemoved => "Audit::PartialRemoved",
                 AuditMsg::ExportToTerminal => "Audit::ExportToTerminal",
             },
+            Msg::Chat(chat) => match chat {
+                ChatMsg::Ready { .. } => "Chat::Ready",
+                ChatMsg::Forward => "Chat::Forward",
+                ChatMsg::Browse => "Chat::Browse",
+                ChatMsg::Exposure => "Chat::Exposure",
+                ChatMsg::Approvals => "Chat::Approvals",
+                ChatMsg::PipeTerminal => "Chat::PipeTerminal",
+                ChatMsg::NotReady { .. } => "Chat::NotReady",
+                ChatMsg::NotLisa { .. } => "Chat::NotLisa",
+                ChatMsg::ConnectFailed { .. } => "Chat::ConnectFailed",
+                ChatMsg::Broken { .. } => "Chat::Broken",
+            },
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
             Msg::Rescue(_) => "Rescue",
@@ -3705,6 +3758,16 @@ mod tests {
         "Change::TooManyOperations",
         "Change::Unreadable",
         "Change::Withdrawn",
+        "Chat::Approvals",
+        "Chat::Broken",
+        "Chat::Browse",
+        "Chat::ConnectFailed",
+        "Chat::Exposure",
+        "Chat::Forward",
+        "Chat::NotLisa",
+        "Chat::NotReady",
+        "Chat::PipeTerminal",
+        "Chat::Ready",
         "ClosedWithoutAnswer",
         "Code",
         "ConnectFailed",
@@ -4788,6 +4851,38 @@ mod tests {
             views.push(ViewMsg::RowsHeader { by: by.into() });
         }
         samples.extend(views.into_iter().map(Msg::View));
+        samples.extend(
+            vec![
+                ChatMsg::Ready {
+                    address: "127.0.0.1:5757".into(),
+                },
+                ChatMsg::Forward,
+                ChatMsg::Browse,
+                ChatMsg::Exposure,
+                ChatMsg::Approvals,
+                ChatMsg::PipeTerminal,
+                ChatMsg::NotReady {
+                    state: "backoff".into(),
+                    detail: Some("exited with 1; next start in 4 s".into()),
+                },
+                ChatMsg::NotReady {
+                    state: "starting".into(),
+                    detail: None,
+                },
+                ChatMsg::NotLisa {
+                    address: "127.0.0.1:5757".into(),
+                },
+                ChatMsg::ConnectFailed {
+                    address: "127.0.0.1:5757".into(),
+                    error: "Connection refused (os error 111)".into(),
+                },
+                ChatMsg::Broken {
+                    error: "Connection reset by peer (os error 104)".into(),
+                },
+            ]
+            .into_iter()
+            .map(Msg::Chat),
+        );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
         samples.extend(

@@ -232,6 +232,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 |---|---|---|---|
 | `setup` | `/v2/posture`、`/v2/models/providers`、`PUT /v2/secrets/{name}`、`/v2/models/probe`、`/v2/changes` | operator | M1 |
 | `keys add\|list\|rm\|test` | `PUT`/`GET`/`DELETE /v2/secrets…`、`POST /v2/models/probe`、`GET /v2/models/providers`、`GET /v2/models/routes` | operator | M1 |
+| `chat`、`chat pipe` | `GET /v2/services`、`GET /v2/whoami`、`GET /v2/health`；之后 `chat pipe` 转接到 `127.0.0.1:5757`（不是端点） | operator | v0.2.x |
 | `doctor` | `/v2/health`、`/v2/whoami`、`/v2/posture`、`/v2/services`、`/v2/models/providers` | 任意（内容随主体缩减） | M1 |
 | `whoami` | `GET /v2/whoami` | 任意 | M1 |
 | `console` | 下列各项的只读端点 + 决定类端点 | operator（`--viewer`：任意） | M2 |
@@ -1174,6 +1175,45 @@ stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪
 现状（T10-3）：目标三元组由 `build.rs` 记录；构建提交取构建时的环境变量 `ANDROMEDA_BUILD_COMMIT`（T17 的发布流水线设置），没有则为 `unknown`；
 守护进程版本取 `GET /v2/health` 的 `version` 字段，连不上时照常以 0 退出。`--json` 形状：`{"cli_version","build_commit","target","daemon_version"}`。
 `whoami` 的人读输出为 `operator (uid 1001, listener control)` 一行。
+
+#### 4.6.12 `chat`
+
+```text
+andromeda chat          与 LISA 对话的入口：检查能不能连，告诉你在宿主上运行什么
+andromeda chat pipe     把一个连接转接到 LISA Web（标准输入输出），给宿主上的转发程序用
+```
+
+LISA Web 只在机器内部监听 `127.0.0.1:5757`（T11 §4.11），`docker run -p` 发布不到容器的回环。所以由宿主上的转发程序为每个连接运行一次 `chat pipe`，与 F08 §3.2 的 `desktop pipe` 同一个办法：
+
+```sh
+socat TCP-LISTEN:5757,bind=127.0.0.1,reuseaddr,fork EXEC:'docker exec -i andromeda andromeda chat pipe'
+```
+
+然后在宿主的浏览器里打开 `http://127.0.0.1:5757/`。本地端口可以换：LISA 只看 `Host` 的名字是不是回环，不看端口。
+
+实现在 [`cmd/chat.rs`](../../../crates/andromeda-cli/src/cmd/chat.rs)：
+
+- **不改变的**：容器内没有新的监听端口，LISA 的监听地址不变，不读任何 key 或令牌（包括 `lisa_web_token`）。目标写死，没有参数、环境变量或配置能改（不是通用转发）。LISA 之后的模型请求照常经网关，命令照常经策略门与执行器。
+- **谁能用**：由 `andromedad` 按 socket 的对端凭据决定，在连 LISA 之前：`GET /v2/services` 对 `agent` 与 `lisa` 回 403、对不认识的账户回 401（端点表，§4.3 的解释），`GET /v2/whoami` 还须是 `operator`（viewer 与 host 也读得到服务列表）。都退出 4。CLI 不自己判断调用者是谁。
+- **这不是挡住 `agent` 的那道墙**。命令以调用者自己的身份连接，没有 setuid 或代为连接的进程，所以谁都没有因此到达原来到不了的端口；`agent` 完全可以不用这条命令、自己去连 5757，挡住它的是内核：`NET_ADMIN` 时 nft 按 UID 拒绝，否则 Landlock（ABI ≥ 4）对执行器启动的进程只放行 7780（T06 §4.9，`G-S1/q3`）。
+  两者都没有时姿态报告 `lisa_web_loopback_trusted`、`doctor` 失败，这条命令既不造成也不修补它。
+- **连的确实是 LISA**：`lisa` 没在监听时，`agent` 也能绑定 5757，等操作员连上来套他的话。所以连接前后各读一次 `/proc/net/tcp`：恰好监听 `127.0.0.1:5757` 的 socket 必须属于 `andromedad` 所报告的 `lisa` 进程的账户（`/proc/<pid>/status`），而且前后是同一个 inode，在此之前一个字节都不转。读不到或读不懂按“不是”处理（ADR 0007），所以在没有 `/proc` 的平台上总是拒绝。
+- **状态**：紧急停止中退出 9 并说明何时、谁停的（只有 `stopped.active` 明确为 `false` 才继续）；`lisa` 不是 `ready` 退出 1，带上状态与原因（`lisa_not_ready`）；另有 `lisa_unverified`、`lisa_unreachable`、`lisa_connection_lost`，都是 1；连不上 `andromedad` 退出 3；标准输入或输出是终端（`docker exec -it`）退出 2。所有说明都在 stderr，stdout 只有 LISA 的字节。
+  紧急停止会结束 LISA，已有的连接随之断开。
+- **转接**：逐块读，读到就写并冲刷，不按行缓冲（事件流）；没有读写超时（安静几小时的对话不会被切断）；输入结束只关闭朝 LISA 的方向，继续送完回答；LISA 关闭即结束，哪怕输入还开着；客户端不再读不算失败。
+- **`andromeda chat`** 做同样的检查（包括连一次），然后打印上面的命令、要打开的地址、谁还能用这个端口、批准在哪里做。`--json` 为 `{"address","ready"}`。
+- 测试：`src/cmd/chat.rs` 用临时端口与自造的 `/proc`：十种不该连接的回答、十四种“不是 LISA 的端口”、连接前后换了 socket、两个方向同时各 8 MiB 加半关闭、三种结束方式、经真实标准输入输出的事件流（无换行、安静一段之后）；目标等于 `andromeda_lisa::launch::PORT`。
+  [`tests/chat.rs`](../../../crates/andromeda-cli/tests/chat.rs) 对着模拟的 `andromedad` 运行二进制：六种拒绝的退出码、说明与先后问了什么，终端，任何别的参数都是用法错误。
+- **尚未在真容器里跑过**：宿主上的 `socat` 加浏览器这一整条路。
+
+**剩余风险**（转发开着的时候）：
+
+1. 宿主上任何能连 `127.0.0.1:<端口>` 的用户或程序都成为 LISA 的机主：能驱动对话、点 LISA 界面里的批准。它批准不了 Andromeda 的事项（那要操作员身份），也读不到 key。多人共用的宿主上不要转发；用完就停。
+2. Docker Desktop 与 Colima 上，别的容器可能经 `host.docker.internal` 一类的名字连到宿主回环。Andromeda 自己的 `agent` 经执行器只能连 7780，`andromedad` 的出网代理也拒绝本地目标，所以这条路只对别的容器有意义（以及姿态已降级时）。
+3. 浏览器里的其他网页：LISA 自己拒绝非回环的 `Host`（DNS 重绑定）与跨站请求，Andromeda 不另设防。
+4. 打开转接不留审计记录；之后 LISA 做了什么照常有。
+
+彻底的办法不在 CLI 里：LISA 给机主级加令牌或 UNIX socket（L1/L4），或由 `andromedad` 在控制 socket 上提供这条转接（按端点表决定主体，并记审计）。
 
 ### 4.7 console TUI
 

@@ -521,6 +521,17 @@
 [View::RowsHeader] 日期	请求	失败	输入 token	其中缓存	输出 token	估算	花费
 [View::RowsTitle] 按 week
 [View::RowsHeader] week	请求	失败	输入 token	其中缓存	输出 token	估算	花费
+[Chat::Ready] LISA 已就绪。它只在这台机器内部监听 127.0.0.1:5757。
+[Chat::Forward] 要与它对话，在运行容器的那台电脑上执行（需要 socat；把 <container> 换成容器名）：
+[Chat::Browse] 运行期间，在那台电脑的浏览器里打开 http://127.0.0.1:5757/ 。按 Ctrl-C 结束。
+[Chat::Exposure] 只要它还开着，那台电脑上的每个用户和程序都能以你的身份与 LISA 对话：用完就停，不要改为监听 127.0.0.1 以外的地址。
+[Chat::Approvals] Andromeda 要你确认的事在 `andromeda console` 里处理，不在对话里。
+[Chat::PipeTerminal] chat pipe 转接的是浏览器的连接，不是终端：请由转发程序用 `docker exec -i`（不是 `-it`）运行它。`andromeda chat` 会告诉你怎么做。
+[Chat::NotReady] LISA 还没就绪（现在是 backoff：exited with 1; next start in 4 s）。`andromeda services list` 看它何时就绪，`andromeda doctor` 看哪里不对。
+[Chat::NotReady] LISA 还没就绪（现在是 starting）。`andromeda services list` 看它何时就绪，`andromeda doctor` 看哪里不对。
+[Chat::NotLisa] andromedad 说 LISA 已就绪，但无法确认 127.0.0.1:5757 是 LISA 自己的端口，所以没有向它发送任何内容。过几秒再试；一直如此时看 `andromeda doctor`。
+[Chat::ConnectFailed] 连不上 127.0.0.1:5757 的 LISA：Connection refused (os error 111)
+[Chat::Broken] 与 LISA 的连接中断：Connection reset by peer (os error 104)
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉

@@ -313,7 +313,7 @@ CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   #
 
 它早先把所有参数原样交给 LISA。那样 `docker exec -it <容器> lisa` 会以调用者（通常是 root）的身份、用调用者自己的 `LISA_HOME` 另起一个 LISA：没有网关令牌，所以向人要真实的 key 并写进自己的 `config.env`；
 没有接入 `gate`，所以工具调用不经策略门；命令直接以调用者的身份运行，不经执行器。机器上的 LISA 只由 `andromedad` 启动和监督（T11 §4.2.2，直接运行 `node … cli.js`，不经这个脚本），构建中的版本检查也直接运行 `cli.js`，所以没有内部流程依赖它。
-不要为了交互式终端放开这个脚本：缺的是只有 `andromedad` 能给的环境（网关令牌、钩子、沙箱垫片），加一个参数给不了。
+与 LISA 对话用 `andromeda chat`（T10 §4.6.12）。不要为了交互式终端放开这个脚本：缺的是只有 `andromedad` 能给的环境（网关令牌、钩子、沙箱垫片），加一个参数给不了。
 
 测试：[`tests/lisa_wrapper.rs`](../../../crates/andromeda-cli/tests/lisa_wrapper.rs) 运行镜像里的这份脚本，把库目录换成替身：十四种参数都不启动 LISA、不写调用者的家目录；四个允许的参数原样且单独传给 `cli.js`；路径等于 `andromeda_lisa::launch` 的；说明里提到的每条命令 CLI 都有。
 
@@ -419,7 +419,7 @@ Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复�
 - **健康检查**：`andromeda --quiet whoami`，只证明控制接口在服务。不用 `doctor`：它会探测服务商，产生出网与花费；也不把紧急停止当成不健康，
   否则编排平台会反复重启一个被操作员有意停下的系统（停止状态跨重启保持，T04 §4.9）。OCI 格式的镜像配置是否保留 `HEALTHCHECK`
   取决于构建工具与媒体类型（**待核实**；T12-3 实测 `buildx --load` 产出的 Docker 媒体类型镜像保留了它，OCI 媒体类型仍未核实）；Kubernetes 本来就不读它，用下文的探针。
-- **不 `EXPOSE` 任何端口**：00 §4.2 的 TCP 监听全部在回环上，远程查看与 LISA Web 经端口转发或隧道（T13）。
+- **不 `EXPOSE` 任何端口**：00 §4.2 的 TCP 监听全部在回环上，远程查看经端口转发或隧道（T13），与 LISA 对话经 `andromeda chat pipe`（T10 §4.6.12）。
 - **`image.json`**（F06 的 `image` 字段与 F07 §4.4 的镜像变化判定读它；姿态由 T07 探测，不读它）。`build_id` = sha256（`GIT_SHA`、
   全部固定值、profile、arch）的前 16 位十六进制，输入相同即相同：
 
