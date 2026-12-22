@@ -81,7 +81,9 @@ impl Launch for crate::posture::HelperLink {
 
 /// The built-in `lisa` service (T11 §4.2.2): `serve --web` from the
 /// installed package, in the workspace, critical, ready when
-/// `GET 127.0.0.1:5757/healthz` answers, stopped with TERM and 10 s.
+/// `GET 127.0.0.1:5757/healthz` answers, stopped with TERM and the
+/// deployment's `[supervisor] stop_grace_seconds` (10 s, as here; the
+/// supervisor applies it).
 ///
 /// # Errors
 /// The install paths do not make a valid manifest (not UTF-8).

@@ -2023,6 +2023,30 @@ async fn an_expired_item_rejects_its_change_at_once() {
     k.booted.stop("test").await;
 }
 
+/// `[approvals] change_ttl_seconds` of the deployment file (F04 §3.5)
+/// reaches the broker: with 600, an item nobody decided is over after ten
+/// minutes, not after the default's day.
+#[tokio::test]
+async fn the_deployment_file_sets_how_long_a_changes_item_waits() {
+    let Some(f) = Fixture::new() else { return };
+    pin_posture(&f);
+    let mut config = std::fs::read_to_string(&f.config).unwrap();
+    config.push_str("[approvals]\nchange_ttl_seconds = 600\n");
+    std::fs::write(&f.config, config).unwrap();
+    let booted = f.boot().await.unwrap();
+    let router = booted.control_router();
+    let k = Kernel { f, booted, router };
+    let (id, _, _) = k.asking().await;
+    let after = |minutes| Utc::now() + chrono::TimeDelta::minutes(minutes);
+    k.booted.maintain(after(9)).await;
+    assert_eq!(k.state(&id).await["state"], "awaiting_approval");
+    k.booted.maintain(after(11)).await;
+    let change = k.state(&id).await;
+    assert_eq!(change["state"], "rejected", "{change}");
+    assert_eq!(change["result"]["state"], "expired");
+    k.booted.stop("test").await;
+}
+
 /// An operator's `POST /v2/approvals/{id}/cancel` moves the change before
 /// it answers: `rejected` (`cancelled`).
 #[tokio::test]

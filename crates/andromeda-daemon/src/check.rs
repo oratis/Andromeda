@@ -18,6 +18,8 @@ pub struct CheckReport {
     pub config: PathBuf,
     pub home: PathBuf,
     pub volume: VolumeState,
+    /// What the file sets to no effect ([`config::DeploymentConfig::unused_settings`]).
+    pub unused: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +39,12 @@ impl std::fmt::Display for CheckReport {
             "andromedad: deployment config {} is valid",
             self.config.display()
         )?;
+        for setting in &self.unused {
+            writeln!(
+                f,
+                "andromedad: warning: {setting} is set, but has no effect in this version"
+            )?;
+        }
         match &self.volume {
             VolumeState::Absent => write!(
                 f,
@@ -86,6 +94,7 @@ pub fn run(
         config: path,
         home,
         volume,
+        unused: config.unused_settings(),
     })
 }
 

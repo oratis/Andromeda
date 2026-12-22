@@ -70,6 +70,10 @@ pub struct SupervisorConfig {
     pub crash_window: Duration,
     pub crash_max: u32,
     pub ready_reset: Duration,
+    /// `stop_grace_seconds`: what a built-in service (`lisa`) has between
+    /// its stop signal and `KILL`. A generation's service has its own
+    /// manifest's `[stop] grace_seconds`.
+    pub stop_grace: Duration,
     pub kill_wait: Duration,
     pub log_max_bytes: u64,
     pub log_keep: usize,
@@ -122,6 +126,7 @@ impl SupervisorConfig {
             crash_window: Duration::from_secs(c.crash_loop_window_seconds),
             crash_max: c.crash_loop_max_restarts,
             ready_reset: READY_RESET,
+            stop_grace: Duration::from_secs(c.stop_grace_seconds),
             kill_wait: KILL_WAIT,
             log_max_bytes: LOG_MAX_BYTES,
             log_keep: LOG_KEEP,
@@ -1714,7 +1719,12 @@ impl Service {
     /// The stop signal, the grace period, then `KILL`.
     async fn stop_process(&mut self, process: &mut ServiceProcess) -> Option<ExitInfo> {
         let _ = process.signals.send(signal_of(self.spec.stop.signal)).await;
-        let grace = Duration::from_secs(u64::from(self.spec.stop.grace_seconds));
+        let grace = match self.spec.source {
+            ServiceSource::Builtin => self.cfg.stop_grace,
+            ServiceSource::Generation => {
+                Duration::from_secs(u64::from(self.spec.stop.grace_seconds))
+            }
+        };
         if let Some(exit) = self.wait_exit(process, grace).await {
             return Some(exit);
         }

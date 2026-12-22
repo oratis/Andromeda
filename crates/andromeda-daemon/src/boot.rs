@@ -331,6 +331,13 @@ pub async fn boot_with<'a>(
     let rollback = rollback.into();
     let LoadedConfig { paths, config, .. } =
         config::load(config_path, env.config_owner, &env.layout)?;
+    for setting in config.unused_settings() {
+        tracing::warn!(
+            config = %config_path.display(),
+            setting,
+            "this setting has no effect in this version"
+        );
+    }
     // Step 1 (rest): files are private unless created with explicit modes
     // (T04 §4.2), and no core dumps, so keys and tokens never reach one.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
@@ -938,6 +945,7 @@ impl SessionsStart<'_> {
         )
         .with_stop_flag(Arc::clone(self.stopped))
         .with_call_ttl_seconds(c.approvals.call_ttl_seconds)
+        .and_then(|cfg| cfg.with_change_ttl_seconds(c.approvals.change_ttl_seconds))
         .map_err(|e| fail("the approval broker", e))?;
         let audit: Arc<dyn ApprovalAudit> = Arc::new(self.storage.audit.clone());
         let broker = ApprovalBroker::open(broker_cfg, audit, now)

@@ -104,7 +104,7 @@ socket = "/run/andromeda/spawner.sock"
 [posture]
 personal_mounts = []                    # 声明为个人数据的挂载点
 force_kind = ""                         # "" 或 "personal"；只能调严
-memory_limit_bytes = 0                  # 0 = 自动探测；探测不到限额的平台（如 FreeBSD 宿主）在此声明（T07、T15）
+memory_limit_bytes = 0                  # 0 = 自动探测；探测不到限额的平台（如 FreeBSD 宿主）在此声明（T07、T15；尚未接线，见下）
 
 [host_channel]
 kind = "none"                           # none | vsock | token；v0.2.0 只接受 none（vsock 为 T04-14，token 为 T04-15）
@@ -114,7 +114,7 @@ vsock_port = 7790
 restart_backoff_ms = [500, 1000, 2000, 5000, 15000, 60000]
 crash_loop_window_seconds = 300
 crash_loop_max_restarts = 5
-stop_grace_seconds = 10
+stop_grace_seconds = 10                 # 内置服务（lisa）；代际的服务见各自的清单
 
 [limits]
 max_connections = 256
@@ -151,7 +151,12 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - 语义校验：三个用户账户两两不同、两个组不同；账户名合法；控制口、只读口与特权助手的套接字路径绝对且**三者两两不同**；
   网关与 v0.1 兼容口必须是端口非 0 的回环地址（IPv4 映射的 IPv6 地址按规范化后的地址判断与比较）；`force_kind` 只接受 `""` 与 `"personal"`；
   `host_channel.kind` 只接受 `none`（令牌模式必须保证从不产生 `operator`，未实现前不能配置）；退避序列非空、为正、不递减；
+  `approvals.change_ttl_seconds` 在 600–604 800 之内，由启动交给确认代理（以前只校验，从没用上：变更类事项总是等满默认的一天）；
   除 `posture.memory_limit_bytes`（0 = 自动探测）与 `storage.group_commit_max_delay_ms`（0 = 不等待）外，各上限、有效期与保留期都必须为正（保留期为 0 等于放宽审计保留）。
+- **没有效果的键**：下面这些键照常解析与校验，但这个版本里没有代码读它们：`listen.legacy_tasks_tcp`（v0.1 的 TCP 监听没有接到 v2 内核上）、`posture.memory_limit_bytes`、`host_channel.vsock_port`（T04-14）、
+  `sessions.checkpoint_every_records`、`sessions.cache_bytes`（T03）、`usage.egress_reserve_chunk_bytes`，以及整个 `[executor]` 段（执行器仍用 T06 §5 的默认值，段里的键也还没有校验）。
+  文件里把它们改成非默认值（`[executor]` 是写了任何内容）时，启动各记一条告警，`--check` 各打印一行 `warning: <键> is set, but has no effect in this version`（`DeploymentConfig::unused_settings`）；谁接上某个键，谁就把它从那个列表里去掉。
+- `supervisor.stop_grace_seconds` 是内置服务（`lisa`）从停止信号到 `KILL` 的宽限；代际声明的服务用各自清单的 `[stop] grace_seconds`。
 - 属主检查：文件本身必须属 root（测试可指定其他属主）且组与其他用户不可写，元数据与内容取自同一个打开的句柄。
   文件经符号链接解析后的**每一级上层目录**都必须属 root 或该属主，且组与其他用户不可写；带 sticky 位的目录（如 `/tmp`）例外，因为别人无法替换不属于自己的条目。
   相对路径同样按解析后的目录检查。打开前先 `stat`，FIFO、设备等非普通文件直接报 `config_unreadable`，不会卡住。
@@ -192,7 +197,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 （实现与此的出入：第 14 步照常启动调度器，停止期间每次触发都跳过并记下，所以恢复时调度器不用再启动，见 §4.7 的现状。）
 
 **关闭**（收到 SIGTERM 或 SIGINT）：停止接受新连接 → 停调度器 → 让进行中的请求在 5 秒内结束 →
-经特权助手向被管进程发 TERM，等待 `stop_grace_seconds` 后 KILL → 写 `daemon.stopping` 并 fsync → 退出。
+经特权助手向被管进程发 TERM，等过宽限（`lisa` 是 `stop_grace_seconds`，代际的服务是各自清单的 `grace_seconds`）后 KILL → 写 `daemon.stopping` 并 fsync → 退出。
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
 
 关闭的时间预算：init 在 TERM 之后只给 30 秒（T12 §4.6，systemd 单元的 `TimeoutStopSec=30`），所以各段都有上限（`boot.rs` 的常量）：

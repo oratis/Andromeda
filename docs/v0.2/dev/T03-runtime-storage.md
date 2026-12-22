@@ -1702,6 +1702,8 @@ arm64 为 Neoverse-N2（Linux 7.0.0-1020-azure），glibc 2.39，限制同上。
 | `[audit]` | `segment_max_bytes = 67108864`、`segment_max_age_hours = 24`、`head_every_records = 10000`、`retain_days = 90`、`retain_max_bytes = 1073741824`、`on_broken_chain = "refuse"`（或 `"quarantine"`）、`query_scan_max_records = 50000` |
 | `[usage]` | `raw_retain_days = 14`（≥ 2）、`aggregate_retain_days = 400`（≥ `raw_retain_days`）、`egress_reserve_chunk_bytes = 1048576` |
 
+其中 `checkpoint_every_records`、`cache_bytes` 与 `egress_reserve_chunk_bytes` 目前只校验、没有代码读它们；改成非默认值时启动与 `--check` 都会提示（T04 §4.2 现状）。
+
 ## 6. 测试计划
 
 | 类别 | 内容 |

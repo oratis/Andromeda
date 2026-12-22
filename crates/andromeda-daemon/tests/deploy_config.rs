@@ -642,6 +642,53 @@ fn kernel_must_be_a_directory() {
     assert!(failure.message.ends_with("is not a directory"));
 }
 
+/// Keys the file changes and nothing reads are named, by the start's log
+/// and by `--check`: they pass every check, and an operator would take
+/// them for being in effect.
+#[test]
+fn settings_without_effect_are_named() {
+    let unused = |text: &str| parse(text).unwrap().unused_settings();
+    assert_eq!(unused("schema = 1"), Vec::<&str>::new());
+    // Every key at its default; the executor's section is read by nobody.
+    assert_eq!(unused(FIXTURE), ["executor"]);
+    let changed = r#"schema = 1
+[listen]
+legacy_tasks_tcp = "127.0.0.1:7777"
+[posture]
+memory_limit_bytes = 8589934592
+[host_channel]
+vsock_port = 7791
+[supervisor]
+stop_grace_seconds = 20
+[approvals]
+change_ttl_seconds = 3600
+[sessions]
+checkpoint_every_records = 10
+cache_bytes = 1024
+idle_evict_seconds = 60
+[usage]
+egress_reserve_chunk_bytes = 4096
+"#;
+    let keys = [
+        "listen.legacy_tasks_tcp",
+        "posture.memory_limit_bytes",
+        "host_channel.vsock_port",
+        "sessions.checkpoint_every_records",
+        "sessions.cache_bytes",
+        "usage.egress_reserve_chunk_bytes",
+    ];
+    assert_eq!(unused(changed), keys);
+
+    let (dir, file) = config_dir(changed);
+    let report = check::run(&file, me(dir.path()), &LINUX, accounts_db(dir.path())).unwrap();
+    assert_eq!(report.unused, keys);
+    let shown = report.to_string();
+    for key in keys {
+        let line = format!("andromedad: warning: {key} is set, but has no effect in this version");
+        assert!(shown.lines().any(|l| l == line), "{shown}");
+    }
+}
+
 #[test]
 fn check_runs_the_config_then_the_volume() {
     let (dir, file) = config_dir("schema = 1\n[paths]\nhome = \"/nonexistent/andromeda-check\"\n");

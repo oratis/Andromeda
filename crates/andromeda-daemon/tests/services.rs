@@ -118,6 +118,7 @@ fn supervisor(kernel: &andromeda_daemon::boot::Booted, logs: &std::path::Path) -
         crash_window: Duration::from_secs(60),
         crash_max: 3,
         ready_reset: Duration::from_secs(60),
+        stop_grace: Duration::from_secs(10),
         kill_wait: Duration::from_secs(5),
         log_max_bytes: 1024,
         log_keep: 2,

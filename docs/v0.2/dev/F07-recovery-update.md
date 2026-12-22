@@ -190,7 +190,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 
 | | 紧急停止会 | 紧急停止不会 |
 |---|---|---|
-| 进程 | 经特权助手终止全部 `agent` 身份的进程（进行中的 `exec` 以信号结束，记 `exec.finished`）；停止 `lisa` 与全部代际声明的服务（TERM，`stop_grace_seconds` 后 KILL） | 停止 `andromedad` 自己与特权助手 |
+| 进程 | 经特权助手终止全部 `agent` 身份的进程（进行中的 `exec` 以信号结束，记 `exec.finished`）；停止 `lisa` 与全部代际声明的服务（TERM，宽限之后 KILL：`lisa` 是部署配置的 `stop_grace_seconds`，其余是各自清单的 `grace_seconds`） | 停止 `andromedad` 自己与特权助手 |
 | 网络 | 模型网关拒绝一切请求，进行中的流被切断 | 撤销已经发出的外部请求 |
 | 计划 | 调度器暂停，错过的触发不补跑 | — |
 | 数据 | 写 `kernel/stopped` | 删除任何数据、回滚代际、关闭会话、作废信封 |
