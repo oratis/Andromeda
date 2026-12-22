@@ -907,7 +907,11 @@ pub enum SessionError {
   先删关闭超过 `retain_closed_days` 的，再从最旧的删起直到总量不超过 `retain_closed_max_bytes`。每删一个先 `try_lock` 它的迟到追加锁，正被追加的这一轮跳过；
   写者仍持有其日志的（迟到追加后释放失败，按 `Writer::heads()`）或仍在内存表里的也跳过，目录绝不在打开的日志下面被删（#205 评审）；
   `delete_closed` 先把目录一步改名成不是会话 ID 的 `.deleting-<id>`（同一父目录），再整个删掉并同步 `closed/`：`remove_dir_all` 一个文件一个文件地删，删到一半（日志没了、检查点还在）会让列目录与 `verify_session_logs` 当作丢了日志（#408 复审）；改名后的目录不是会话，列目录时跳过，崩溃留下的由下一次保留期清理先删掉（`remove_stale_deletions`）。删掉的会话 `GET` 返回 404；审计里的记录不受影响。
-- **审计与账本**（第 4 步）：`AuditLog::prune(now)`；`UsageStore::compact(now, raw_retain_days, aggregate_retain_days)` 在阻塞池里运行。
+- **审计与账本**（第 4 步）：`AuditLog::prune(now)`；`UsageStore::compact(now, raw_retain_days, aggregate_retain_days)`。
+- **每 60 秒一次，所以先判断、后读取**：没有到期的账本文件时 `compact` 只列目录，不读 `aggregates.json`（`a_compaction_with_nothing_due_does_not_read_the_snapshot`）；
+  关闭时刻缓存在内存里（`ClosedTimes`），检查点的修改时间与大小没变就不再解析（`maintain_reads_a_closed_checkpoint_once`），字节数每轮仍按文件元数据统计。
+  第 3、4 步的读、校验与删除，以及第 5 步的检查点，都在阻塞池里做，删除期间那把迟到追加锁、清理审计期间那把轮转锁由阻塞任务自己持有
+  （`maintain_deletes_without_holding_an_async_thread`、`retention_leaves_the_async_threads_free`）。第 1、1a、2 步的关闭走 `close` 的路径，它的检查点与改名仍在调用它的任务里同步执行。
 - **配置**：`SessionConfig` 新增 `idle_evict_seconds`、`retain_closed_days`、`retain_closed_max_bytes`、`raw_retain_days`、`aggregate_retain_days`，默认值同 §5；
   `andromedad` 的配置校验另外要求 `raw_retain_days ≥ 2` 且 `aggregate_retain_days ≥ raw_retain_days`（`compact` 拒绝这样的值，否则 `maintain` 每轮都在第 4 步失败）。
 

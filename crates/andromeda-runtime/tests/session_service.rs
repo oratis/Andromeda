@@ -3230,6 +3230,93 @@ async fn maintain_evicts_idle_sessions_and_loads_them_again() {
     k.stop().await;
 }
 
+/// T03 §4.9.4 step 3 runs every minute: a closed session's checkpoint (its
+/// whole state) is read for its closing time once, and again only when the
+/// file changed. Seen by damaging it without changing its time or size:
+/// without a checkpoint the directory's time counts, set here to one that
+/// is not due.
+#[tokio::test]
+async fn maintain_reads_a_closed_checkpoint_once() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        k.svc
+            .close(Principal::Harness, id, None, now())
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    assert_eq!(
+        k.svc.maintain(minutes(1)).await.unwrap().deleted_closed,
+        NONE
+    );
+    let set_time = |path: &Path, at: std::time::SystemTime| {
+        std::fs::File::open(path).unwrap().set_modified(at).unwrap();
+    };
+    for (id, touched) in ids.iter().zip([false, true]) {
+        let dir = k.dirs.closed_dir(*id);
+        let checkpoint = dir.join("checkpoint.json");
+        let meta = std::fs::metadata(&checkpoint).unwrap();
+        let size = usize::try_from(meta.len()).unwrap();
+        std::fs::write(&checkpoint, vec![b'x'; size]).unwrap();
+        let mut at = meta.modified().unwrap();
+        if touched {
+            at += std::time::Duration::from_secs(1);
+        }
+        set_time(&checkpoint, at);
+        set_time(&dir, (now() + TimeDelta::days(30)).into());
+    }
+    let later = now() + TimeDelta::days(7) + TimeDelta::seconds(90);
+    let report = k.svc.maintain(later).await.unwrap();
+    assert_eq!(report.deleted_closed, [ids[0]]);
+    assert!(k.dirs.closed_dir(ids[1]).exists());
+    k.stop().await;
+}
+
+/// Deleting a closed session is slow on a slow disk: `maintain` does it on
+/// the blocking pool, and other requests go on meanwhile (here on the only
+/// async thread there is).
+#[tokio::test]
+async fn maintain_deletes_without_holding_an_async_thread() {
+    use std::sync::mpsc;
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    let (entered, mut deleting) = tokio::sync::mpsc::unbounded_channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let went_on = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&went_on);
+    let name = id.to_string();
+    andromeda_runtime::sessions::on_delete_closed_between(Some(Box::new(move |doomed| {
+        // Other tests of this binary delete too.
+        if doomed.to_string_lossy().ends_with(&name) {
+            let _ = entered.send(());
+            let answered = wait
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10));
+            *seen.lock().unwrap() = Some(answered.is_ok());
+        }
+    })));
+    let later = now() + TimeDelta::days(8);
+    let (report, ()) = tokio::join!(k.svc.maintain(later), async {
+        deleting.recv().await;
+        k.create(SessionOrigin::Interactive).await.unwrap();
+        let _ = go_on.send(());
+    });
+    andromeda_runtime::sessions::on_delete_closed_between(None);
+    assert_eq!(report.unwrap().deleted_closed, [id]);
+    assert_eq!(*went_on.lock().unwrap(), Some(true));
+    k.stop().await;
+}
+
 /// T03 §4.9.4 step 3: closed sessions older than `retain_closed_days` are
 /// deleted, and the oldest while `closed/` is over
 /// `retain_closed_max_bytes`.

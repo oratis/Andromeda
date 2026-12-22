@@ -1372,7 +1372,9 @@ impl UsageStore {
     /// reservations still open at that point, so a reservation settled in a
     /// later file replays exactly. The snapshot is replaced atomically before
     /// any file goes, and [`open_ledger`] deletes files an interrupted
-    /// compaction left. Blocking I/O: run it off the request path.
+    /// compaction left. With no file due (every run but one a day) it only
+    /// lists the directory: the snapshot, which holds months of totals, is
+    /// neither read nor written. Blocking I/O: run it off the request path.
     ///
     /// # Errors
     /// `raw_retain_days < 2` or `aggregate_retain_days < raw_retain_days`;
@@ -1395,20 +1397,20 @@ impl UsageStore {
             let inner = self.lock();
             (inner.day, inner.snapshot_through.clone())
         };
+        let removed: Vec<PathBuf> = ledger_files(&self.dir)?
+            .into_iter()
+            .take_while(|(day, _)| *day < raw_cutoff && *day < current)
+            .map(|(_, path)| path)
+            .collect();
+        if removed.is_empty() {
+            return Ok(removed);
+        }
         let mut folded = seeded(read_snapshot(&self.dir)?.as_ref());
-        let mut removed = Vec::new();
-        for (day, path) in ledger_files(&self.dir)? {
-            if day >= raw_cutoff || day >= current {
-                break;
-            }
-            for (line, hash) in read_lines(&path)? {
+        for path in &removed {
+            for (line, hash) in read_lines(path)? {
                 folded.apply(&line.rec, line.ts)?;
                 through = (line.seq, hash);
             }
-            removed.push(path);
-        }
-        if removed.is_empty() {
-            return Ok(removed);
         }
         folded.days.retain(|d, _| *d >= agg_cutoff);
         let snapshot = Snapshot {

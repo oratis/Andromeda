@@ -1028,6 +1028,71 @@ struct Rotation {
     opened_at: DateTime<Utc>,
 }
 
+/// The segments a retention deletes ([`AuditLog::prune`]).
+struct DueSegments {
+    segments: Vec<PathBuf>,
+    bytes: u64,
+    /// The last record's sequence and hash.
+    through: (u64, String),
+}
+
+/// The sealed segments (before `active`) older than `retain_days` or beyond
+/// `retain_max_bytes`, oldest first, each verified to continue the chain.
+fn due_segments(
+    dir: &Path,
+    settings: &AuditSettings,
+    active: u64,
+    now: DateTime<Utc>,
+) -> Result<DueSegments, AuditError> {
+    let anchors = read_anchors(dir, true)?;
+    let mut expected = latest_pruned(&anchors).unwrap_or_else(|| (0, GENESIS_HASH.to_owned()));
+    let segments = list_segments(dir)?;
+    let mut total: u64 = segments
+        .iter()
+        .map(|(_, p)| fs::metadata(p).map_or(0, |m| m.len()))
+        .sum();
+    let cutoff = now - chrono::Duration::days(i64::from(settings.retain_days));
+    let mut chosen = Vec::new();
+    let mut bytes = 0_u64;
+    for (first, path) in segments {
+        if first >= active {
+            break;
+        }
+        let Some((_, _, ts)) = last_record(&path)? else {
+            break;
+        };
+        if ts >= cutoff && total <= settings.retain_max_bytes {
+            break;
+        }
+        let broken = || AuditError::ChainBroken {
+            first_bad_seq: expected.0.saturating_add(1),
+            segment: path.clone(),
+        };
+        if first != expected.0.saturating_add(1)
+            && !bridged(&anchors, expected.0, &expected.1, first)
+        {
+            return Err(broken());
+        }
+        let start = ChainStart {
+            first_seq: first,
+            prev: expected.1.clone(),
+        };
+        let Ok((head, Recovery::Clean)) = chain::verify(&path, &start, valid_record) else {
+            return Err(broken());
+        };
+        let size = fs::metadata(&path).map_or(0, |m| m.len());
+        total = total.saturating_sub(size);
+        bytes += size;
+        expected = (head.seq, head.hash);
+        chosen.push(path);
+    }
+    Ok(DueSegments {
+        segments: chosen,
+        bytes,
+        through: expected,
+    })
+}
+
 /// What an append compares with the thresholds without the rotation lock
 /// (T03-18): appends since `head.json` was last saved, and when the active
 /// segment was opened (for age rotation), kept with [`Rotation`].
@@ -1265,61 +1330,28 @@ impl AuditLog {
     /// must continue the chain and verify inside before it is chosen. Then
     /// `audit.pruned` is written (synced), then the anchor, then the files
     /// go, the directory synced after each; [`open_audit`] finishes a
-    /// retention that stopped part way. Blocking I/O: run it off the
-    /// request path.
+    /// retention that stopped part way. The files are read, verified and
+    /// deleted on the blocking pool, under the rotation lock.
     ///
     /// # Errors
     /// [`AuditError::ChainBroken`] when a segment due for deletion does not
     /// verify (nothing is deleted), I/O errors or writer failures.
     pub async fn prune(&self, now: DateTime<Utc>) -> Result<Vec<PathBuf>, AuditError> {
-        let rotation = self.rotation.lock().await;
+        // Owned: held by the deletion itself, which goes on if this future
+        // is dropped.
+        let rotation = Arc::clone(&self.rotation).lock_owned().await;
+        let (dir, settings) = (self.dir.clone(), self.settings.clone());
         let active = rotation.active_first_seq;
-        let anchors = read_anchors(&self.dir, true)?;
-        let mut expected = latest_pruned(&anchors).unwrap_or_else(|| (0, GENESIS_HASH.to_owned()));
-        let segments = list_segments(&self.dir)?;
-        let mut total: u64 = segments
-            .iter()
-            .map(|(_, p)| fs::metadata(p).map_or(0, |m| m.len()))
-            .sum();
-        let cutoff = now - chrono::Duration::days(i64::from(self.settings.retain_days));
-        let mut chosen = Vec::new();
-        let mut bytes = 0_u64;
-        for (first, path) in segments {
-            if first >= active {
-                break;
-            }
-            let Some((_, _, ts)) = last_record(&path)? else {
-                break;
-            };
-            if ts >= cutoff && total <= self.settings.retain_max_bytes {
-                break;
-            }
-            let broken = || AuditError::ChainBroken {
-                first_bad_seq: expected.0.saturating_add(1),
-                segment: path.clone(),
-            };
-            if first != expected.0.saturating_add(1)
-                && !bridged(&anchors, expected.0, &expected.1, first)
-            {
-                return Err(broken());
-            }
-            let start = ChainStart {
-                first_seq: first,
-                prev: expected.1.clone(),
-            };
-            let Ok((head, Recovery::Clean)) = chain::verify(&path, &start, valid_record) else {
-                return Err(broken());
-            };
-            let size = fs::metadata(&path).map_or(0, |m| m.len());
-            total = total.saturating_sub(size);
-            bytes += size;
-            expected = (head.seq, head.hash);
-            chosen.push(path);
-        }
+        let DueSegments {
+            segments: chosen,
+            bytes,
+            through: (through, hash),
+        } = self
+            .blocking(move || due_segments(&dir, &settings, active, now))
+            .await?;
         if chosen.is_empty() {
             return Ok(chosen);
         }
-        let (through, hash) = expected;
         let mut event = AuditEvent::new(
             "audit.pruned",
             Principal::Kernel,
@@ -1337,21 +1369,38 @@ impl AuditLog {
                 durability: Durability::Sync,
             })
             .await?;
-        append_anchor(
-            &self.dir,
-            &Anchor::Pruned(PrunedAnchor {
-                pruned_through_seq: through,
-                last_hash: hash,
-                ts: now,
-            }),
-        )?;
-        crash_point!(P1);
-        for path in &chosen {
-            fs::remove_file(path).map_err(io(path))?;
-            sync_dir(&self.dir)?;
-        }
-        drop(rotation);
-        Ok(chosen)
+        let dir = self.dir.clone();
+        self.blocking(move || {
+            append_anchor(
+                &dir,
+                &Anchor::Pruned(PrunedAnchor {
+                    pruned_through_seq: through,
+                    last_hash: hash,
+                    ts: now,
+                }),
+            )?;
+            crash_point!(P1);
+            for path in &chosen {
+                fs::remove_file(path).map_err(io(path))?;
+                sync_dir(&dir)?;
+            }
+            drop(rotation);
+            Ok(chosen)
+        })
+        .await
+    }
+
+    /// `work` on the blocking pool.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, AuditError> + Send + 'static,
+    ) -> Result<T, AuditError> {
+        tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|e| AuditError::Io {
+                path: self.dir.clone(),
+                source: std::io::Error::other(e),
+            })?
     }
 
     /// Records matching `q` (T03 §4.4.4): with `before_seq`, the newest
@@ -1378,18 +1427,15 @@ impl AuditLog {
         let (dir, q) = (self.dir.clone(), q.clone());
         // Up to `max` records read and parsed: never on the async threads
         // (#226 review).
-        let mut page = tokio::task::spawn_blocking(move || {
-            if q.before_seq.is_some() {
-                scan_newest(&dir, &q, active, limit_offset, tail_seq, max)
-            } else {
-                scan_segments(&dir, &q, active, limit_offset, max)
-            }
-        })
-        .await
-        .map_err(|e| AuditError::Io {
-            path: self.dir.clone(),
-            source: std::io::Error::other(e),
-        })??;
+        let mut page = self
+            .blocking(move || {
+                if q.before_seq.is_some() {
+                    scan_newest(&dir, &q, active, limit_offset, tail_seq, max)
+                } else {
+                    scan_segments(&dir, &q, active, limit_offset, max)
+                }
+            })
+            .await?;
         page.tail_seq = tail_seq;
         Ok(page)
     }

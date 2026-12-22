@@ -268,6 +268,16 @@ pub struct ClosedEntry {
     pub bytes: u64,
 }
 
+/// When the sessions in `closed/` closed, as their checkpoints say, kept
+/// between two retention passes ([`SessionDirs::closed_inventory_with`]):
+/// a checkpoint holds the whole state (up to 256 grants) and is read again
+/// only when the file changed, by its modification time and size.
+#[derive(Debug, Default)]
+pub struct ClosedTimes(HashMap<SessionId, (Stamp, DateTime<Utc>)>);
+
+/// A file's modification time and size.
+type Stamp = (std::time::SystemTime, u64);
+
 /// A session's state with its log, ready to hand to the writer.
 #[derive(Debug)]
 pub struct LoadedSession {
@@ -637,11 +647,37 @@ impl SessionDirs {
     /// # Errors
     /// The directory cannot be listed.
     pub fn closed_inventory(&self) -> Result<Vec<ClosedEntry>, SessionStoreError> {
+        self.closed_inventory_with(&mut ClosedTimes::default())
+    }
+
+    /// [`Self::closed_inventory`], reading only the checkpoints `known` has
+    /// no time for, or that changed since; `known` then has the sessions
+    /// listed and no other. Sizes are always looked up.
+    ///
+    /// # Errors
+    /// As [`Self::closed_inventory`].
+    pub fn closed_inventory_with(
+        &self,
+        known: &mut ClosedTimes,
+    ) -> Result<Vec<ClosedEntry>, SessionStoreError> {
         let mut out = Vec::new();
+        let mut seen = HashMap::new();
         for id in session_ids(&self.closed)? {
             let dir = self.closed_dir(id);
-            let at = read_checkpoint(&dir)
-                .and_then(|cp| cp.state.closed.map(|c| c.at))
+            // Before the read: a checkpoint replaced in between is read
+            // again next time.
+            let stamp: Option<Stamp> = fs::metadata(dir.join(CHECKPOINT))
+                .and_then(|m| Ok((m.modified()?, m.len())))
+                .ok();
+            let closed_at = stamp.and_then(|stamp| {
+                let at = match known.0.get(&id) {
+                    Some((was, at)) if *was == stamp => *at,
+                    _ => read_checkpoint(&dir)?.state.closed?.at,
+                };
+                seen.insert(id, (stamp, at));
+                Some(at)
+            });
+            let at = closed_at
                 .or_else(|| {
                     fs::metadata(&dir)
                         .and_then(|m| m.modified())
@@ -664,6 +700,7 @@ impl SessionDirs {
             let bytes = size(&dir) + size(&dir.join(super::callindex::CALLS_DIR));
             out.push(ClosedEntry { id, at, bytes });
         }
+        known.0 = seen;
         out.sort_by_key(|e| (e.at, e.id));
         Ok(out)
     }

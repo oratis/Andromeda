@@ -316,6 +316,53 @@ async fn a_rotation_that_failed_is_made_by_a_later_append() {
     assert_eq!(verify_all(&audit_dir).unwrap().last_seq, 14);
 }
 
+/// Retention reads and verifies whole segments (64 MiB each): never on an
+/// async thread. The oldest segment here is a named pipe, which opens only
+/// once its other end does; the only async thread is free to open it.
+#[cfg(unix)]
+#[tokio::test]
+async fn retention_leaves_the_async_threads_free() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let s = small();
+    written(dir.path(), &s, 12).await;
+    let (audit, writer, _) = start(dir.path(), &s);
+    let (_, oldest) = list_segments(dir.path()).unwrap().remove(0);
+    fs::remove_file(&oldest).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&oldest).status();
+    assert!(made.unwrap().success());
+
+    // Without a free async thread nobody opens the other end: end the wait
+    // after a while, so the test fails instead of hanging.
+    let opened = Arc::new(AtomicBool::new(false));
+    let (seen, pipe) = (Arc::clone(&opened), oldest.clone());
+    let watch = std::thread::spawn(move || {
+        for _ in 0..1000 {
+            if seen.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = fs::OpenOptions::new().read(true).write(true).open(pipe);
+    });
+    let (pruned, ()) = tokio::join!(audit.prune(now()), async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if !watch.is_finished() {
+            opened.store(true, Ordering::SeqCst);
+            drop(fs::OpenOptions::new().write(true).open(&oldest).unwrap());
+        }
+    });
+    assert!(
+        opened.load(Ordering::SeqCst),
+        "nothing else ran while retention read"
+    );
+    // A pipe is no segment.
+    assert!(matches!(pruned, Err(AuditError::Io { .. })), "{pruned:?}");
+    watch.join().unwrap();
+    writer.shutdown().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_appends_rotate_once_per_crossing() {
     let dir = tempfile::tempdir().unwrap();

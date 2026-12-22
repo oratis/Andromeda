@@ -40,7 +40,8 @@ use super::record::{
 };
 use super::state::{CallEntry, ClosedInfo, RECENT_CALLS, SessionState, merge_taint};
 use super::store::{
-    IndexEntry, RefLink, SessionDirs, SessionStoreError, SessionSummary, log_id, op, op_after_audit,
+    ClosedTimes, IndexEntry, RefLink, SessionDirs, SessionStoreError, SessionSummary, log_id, op,
+    op_after_audit,
 };
 use crate::audit::{AuditError, AuditEvent, AuditLog};
 use crate::usage::{
@@ -770,6 +771,8 @@ struct Inner {
     cold_reads: Arc<tokio::sync::Semaphore>,
     /// [`INDEX_READS`] permits: lookups through a call index.
     index_reads: Arc<tokio::sync::Semaphore>,
+    /// For `maintain`'s retention pass, which looks every minute.
+    closed_times: StdMutex<ClosedTimes>,
     /// Test hook (`fault-injection`): whole-log reads in flight now, and
     /// the most ever at once.
     #[cfg(feature = "fault-injection")]
@@ -1020,6 +1023,7 @@ impl SessionService {
                 }),
                 cold_reads: Arc::new(tokio::sync::Semaphore::new(COLD_READS)),
                 index_reads: Arc::new(tokio::sync::Semaphore::new(INDEX_READS)),
+                closed_times: StdMutex::default(),
                 #[cfg(feature = "fault-injection")]
                 cold_gauge: Default::default(),
                 #[cfg(feature = "fault-injection")]
@@ -5172,10 +5176,7 @@ impl SessionService {
                     continue;
                 }
             }
-            let Some(live) = guard.as_ref() else {
-                continue;
-            };
-            if live.state.closed.is_some() {
+            if guard.as_ref().is_some_and(|l| l.state.closed.is_some()) {
                 drop(guard);
                 match self.close_inner(Principal::Kernel, id, None, now).await {
                     Ok(_) => report.finished.push(id),
@@ -5194,21 +5195,26 @@ impl SessionService {
                     continue;
                 }
             };
-            // A checkpoint that cannot be written (or does not match the
-            // head) only makes the next load replay more of the log.
-            let _ = self.inner.dirs.write_checkpoint(&live.state, &head);
-            // The call index's kernel-held anchors wait in the index for the
-            // next load (T03 §4.4.6), as startup recovery's do: a reload
-            // does not fall back to a full scan, nor accept a rebuilt index
-            // without them. Only if they end at the writer's head.
-            let parked = live
-                .state
-                .calls
-                .get()
-                .filter(|index| index.at_head(&head))
-                .cloned();
-            *guard = None;
-            if let Some(index) = parked
+            let Some(live) = guard.take() else {
+                continue;
+            };
+            let s = self.clone();
+            // The slot's lock is held to the end: a request that comes
+            // meanwhile loads the session after it.
+            let parked = tokio::task::spawn_blocking(move || {
+                // A checkpoint that cannot be written (or does not match the
+                // head) only makes the next load replay more of the log.
+                let _ = s.inner.dirs.write_checkpoint(&live.state, &head);
+                // The call index's kernel-held anchors wait in the index for
+                // the next load (T03 §4.4.6), as startup recovery's do: a
+                // reload does not fall back to a full scan, nor accept a
+                // rebuilt index without them. Only if they end at the
+                // writer's head.
+                let index = live.state.calls.get();
+                index.filter(|index| index.at_head(&head)).cloned()
+            })
+            .await;
+            if let Ok(Some(index)) = parked
                 && let Some(e) = self.open().sessions.get_mut(&id)
             {
                 e.index.calls = Some(Arc::new(index));
@@ -5222,51 +5228,90 @@ impl SessionService {
     /// session is skipped (until the next run) while its closed-log lock is
     /// held, while it is still in memory, or while the writer still holds
     /// its log (a late append whose release failed): its directory is never
-    /// deleted under an open log.
+    /// deleted under an open log. The disk is read and written on the
+    /// blocking pool; a checkpoint is read once ([`ClosedTimes`]).
     async fn prune_closed(&self, now: DateTime<Utc>, report: &mut MaintainReport) {
-        // What a deletion a crash interrupted left (renamed, not removed).
-        if let Err(e) = self.inner.dirs.remove_stale_deletions() {
-            report.fail("retention", None, &e);
-        }
-        let cfg = &self.inner.cfg;
-        let cutoff = now - chrono::TimeDelta::days(i64::from(cfg.retain_closed_days));
-        let inventory = match self.inner.dirs.closed_inventory() {
-            Ok(i) => i,
+        let s = self.clone();
+        let listed = tokio::task::spawn_blocking(move || {
+            // What a deletion a crash interrupted left (renamed, not
+            // removed).
+            let stale = s.inner.dirs.remove_stale_deletions();
+            let mut known = s
+                .inner
+                .closed_times
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (stale, s.inner.dirs.closed_inventory_with(&mut known))
+        })
+        .await;
+        let inventory = match listed {
+            Ok((stale, inventory)) => {
+                if let Err(e) = stale {
+                    report.fail("retention", None, &e);
+                }
+                match inventory {
+                    Ok(i) => i,
+                    Err(e) => return report.fail("retention", None, &e),
+                }
+            }
             Err(e) => return report.fail("retention", None, &e),
         };
+        let cfg = &self.inner.cfg;
+        let cutoff = now - chrono::TimeDelta::days(i64::from(cfg.retain_closed_days));
         let mut total: u64 = inventory.iter().map(|e| e.bytes).sum();
         let due =
             |at: DateTime<Utc>, total: u64| at < cutoff || total > cfg.retain_closed_max_bytes;
         if !inventory.iter().any(|e| due(e.at, total)) {
             return;
         }
-        let held = match self.inner.writer.heads().await {
-            Ok(heads) => heads,
-            Err(e) => return report.fail("retention", None, &e),
-        };
         for entry in inventory {
             if !due(entry.at, total) {
                 continue;
             }
-            if held.contains_key(&log_id(entry.id)) || self.slot(entry.id).is_some() {
-                continue;
-            }
             let lock = self.closed_lock(entry.id);
-            let removed = match lock.try_lock() {
-                Ok(_held) => Some(self.inner.dirs.delete_closed(entry.id)),
+            let removed = match Arc::clone(&lock).try_lock_owned() {
+                Ok(held) => self.delete_closed(entry.id, held).await,
                 // A late record is being appended now: next time.
-                Err(_) => None,
+                Err(_) => Ok(false),
             };
             self.release_closed_lock(entry.id, lock);
             match removed {
-                Some(Ok(())) => {
+                Ok(true) => {
                     total = total.saturating_sub(entry.bytes);
                     report.deleted_closed.push(entry.id);
                 }
-                Some(Err(e)) => report.fail("retention", Some(entry.id), &e),
-                None => {}
+                Ok(false) => {}
+                Err(e) => report.fail("retention", Some(entry.id), &e),
             }
         }
+    }
+
+    /// Delete the closed session `id`, whose closed-log lock is `held`
+    /// until it is gone; `false` while something still holds its log. The
+    /// writer is asked under that lock: a late append takes it first.
+    async fn delete_closed(
+        &self,
+        id: SessionId,
+        held: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<bool, SessionError> {
+        let heads = self.inner.writer.heads().await?;
+        if heads.contains_key(&log_id(id)) || self.slot(id).is_some() {
+            return Ok(false);
+        }
+        let dirs = self.inner.dirs.clone();
+        tokio::task::spawn_blocking(move || {
+            let deleted = dirs.delete_closed(id);
+            drop(held);
+            deleted
+        })
+        .await
+        .map_err(|e| {
+            SessionError::from(SessionStoreError::Io {
+                path: self.inner.dirs.closed_dir(id),
+                source: std::io::Error::other(e),
+            })
+        })??;
+        Ok(true)
     }
 
     /// The ids of the open sessions, for T04 and `maintain`.

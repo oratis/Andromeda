@@ -442,6 +442,34 @@ async fn an_interrupted_compaction_is_finished_at_start() {
     s2.writer.shutdown().unwrap();
 }
 
+/// `maintain` compacts every minute; with no file due, the snapshot (years
+/// of totals) is not read: one that cannot be read is no matter then, and
+/// stops the run that needs it before any file goes.
+#[tokio::test]
+async fn a_compaction_with_nothing_due_does_not_read_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let s = SessionId::default();
+    for n in 0..3 {
+        store
+            .record(model_reservation(s, 10), day(n))
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    let snapshot = dir.path().join("aggregates.json");
+    fs::write(&snapshot, b"not a snapshot").unwrap();
+    assert_eq!(
+        store.compact(day(2), 2, 400).unwrap(),
+        Vec::<std::path::PathBuf>::new()
+    );
+    assert!(store.compact(day(3), 2, 400).is_err());
+    assert!(dir.path().join("2026-12-04.jsonl").exists());
+    fs::remove_file(&snapshot).unwrap();
+    assert_eq!(store.compact(day(3), 2, 400).unwrap().len(), 1);
+    writer.shutdown().unwrap();
+}
+
 #[tokio::test]
 async fn compaction_settings_are_checked() {
     let dir = tempfile::tempdir().unwrap();
