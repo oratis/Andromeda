@@ -1067,6 +1067,10 @@ fn approvals(message: &ApprovalsMsg) -> String {
         ApprovalsMsg::ChangeDiffers { what } => format!(
             "andromedad 对这个变更的记录与该事项不符（{what}）；没有发出任何决定。请报告此问题。"
         ),
+        ApprovalsMsg::ChangeCut { files } => format!(
+            "不能批准这个变更：andromedad 对每个文件至多显示 64 KiB 的差异，这里被截断了（{}），批准就等于放行没看到的内容。没有发出任何决定。请拒绝它，并让提出者拆成读得完的几个变更。",
+            files.join("、")
+        ),
         ApprovalsMsg::ChangeNotAwaiting { state } => {
             format!("这个变更已不在等待批准（现在是 {state}）；没有发出任何决定。")
         }

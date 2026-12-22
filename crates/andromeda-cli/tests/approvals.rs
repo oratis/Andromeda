@@ -855,6 +855,65 @@ fn a_change_that_does_not_check_out_is_not_approved() {
     }
 }
 
+/// Adversarial (F04 §3.2 rule 3): andromedad cuts a file's diff at 64 KiB
+/// (T08 §4.11), and a file may be 2 MiB. A change with a cut file is never
+/// approved, with a terminal or without one: no code is asked, no decision
+/// is sent, and the files are named. A `truncated` that is no boolean says
+/// nothing and counts as cut; `false` is whole. Denying still works.
+#[test]
+fn a_change_whose_preview_is_cut_is_denied_or_nothing() {
+    let (item, record, preview) = real_change();
+    let digest = item["digest"].as_str().unwrap().to_owned();
+    let cut = |files: &[(usize, Value)]| {
+        let mut preview = preview.clone();
+        for (index, truncated) in files {
+            preview["files"][index]["truncated"] = truncated.clone();
+        }
+        preview
+    };
+    let unattended = ["approvals", "approve", CHANGE, "--digest", &digest];
+    for (files, named) in [
+        (vec![(0, json!(true))], "(andromeda:models/routes.toml)"),
+        (
+            vec![(0, json!(true)), (2, json!(true))],
+            "(andromeda:models/routes.toml, lisa:skills/日记 été/SKILL.md)",
+        ),
+        // Shown as binary: no diff to cut, so the flag is not understood.
+        (vec![(1, json!(true))], "(andromeda:services/web.toml)"),
+        (vec![(0, Value::Null)], "(andromeda:models/routes.toml)"),
+        (vec![(0, json!("false"))], "(andromeda:models/routes.toml)"),
+    ] {
+        let server = serve(change_daemon(&item, &record, &cut(&files)));
+        let output = andromeda(&server.path, &unattended);
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{files:?}: {stderr}");
+        for said in ["This change cannot be approved", "64 KiB", named, "Deny it"] {
+            assert!(stderr.contains(said), "{files:?}: {said}: {stderr}");
+        }
+        assert_eq!(decisions(&server, CHANGE), Vec::<Option<Value>>::new());
+    }
+
+    let server = serve(change_daemon(&item, &record, &cut(&[(0, json!(true))])));
+    let typing = Typing::start(&server.path, &["approvals", "approve", CHANGE], "");
+    let output = typing.child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert_eq!(decisions(&server, CHANGE), Vec::<Option<Value>>::new());
+
+    let output = andromeda(
+        &server.path,
+        &["approvals", "deny", CHANGE, "--digest", &digest],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let sent = decisions(&server, CHANGE);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].as_ref().unwrap()["decision"], "deny");
+
+    let whole = cut(&[(0, json!(false)), (2, json!(false))]);
+    let server = serve(change_daemon(&item, &record, &whole));
+    let output = andromeda(&server.path, &unattended);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+}
+
 /// A change is denied with the digest it shows and the reason as its note;
 /// an item of a digest kind this CLI does not know is never approved.
 #[test]

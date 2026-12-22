@@ -16,7 +16,9 @@
 //!   #427). Before a change is approved, andromedad's record of it and a
 //!   fresh preview must agree with the item too (release item 35,
 //!   [`live_change`]); what is shown is that preview. One that differs is
-//!   refused and nothing is sent.
+//!   refused and nothing is sent; so is a change whose preview is cut
+//!   (64 KiB a file, T08 §4.11): what was not shown is not approved (F04
+//!   §3.2 rule 3).
 //! - **Approving asks for a code** (F04 §6.2.3): 4 characters from
 //!   `/dev/urandom`, typed-ahead input discarded first; anything else
 //!   cancels. Denying asks for Enter. Without a terminal both need the
@@ -874,7 +876,10 @@ pub(crate) fn change_digest(served: &Value) -> Option<String> {
 /// and op, a put's mode, a binary's size and sha256. A text put's new
 /// content is served only as its diff, so its sha256 is held by the digest
 /// (andromedad's preview reads the content by it and refuses one that
-/// does not match). The item to show is returned, with the fresh
+/// does not match). Every file's diff must be there to its end: a preview
+/// cut at 64 KiB (T08 §4.11) leaves content nobody was shown, so the
+/// change is not approved here, by any surface (F04 §3.2 rule 3); it can
+/// still be denied. The item to show is returned, with the fresh
 /// preview's files and effects in place of those recorded when it asked.
 pub(crate) fn live_change(
     output: Output,
@@ -948,10 +953,35 @@ pub(crate) fn live_change(
             )));
         }
     }
+    let cut: Vec<String> = files
+        .iter()
+        .filter(|file| !shown_whole(file))
+        .map(|file| {
+            format!(
+                "{}:{}",
+                text(&file["domain"]).unwrap_or_default(),
+                text(&file["path"]).unwrap_or_default()
+            )
+        })
+        .collect();
+    if !cut.is_empty() {
+        return Err(failed(
+            output,
+            exit::RUNTIME,
+            ApprovalsMsg::ChangeCut { files: cut },
+        ));
+    }
     let mut shown = item.clone();
     shown["details"]["files"] = preview["files"].clone();
     shown["details"]["effects"] = preview["effects"].clone();
     Ok(shown)
+}
+
+/// Whether a preview's file is shown to its end. andromedad leaves
+/// `truncated` out unless it cut the diff (T08 §4.11); a value that is not
+/// a boolean says nothing, so it counts as cut (ADR 0007).
+fn shown_whole(file: &Value) -> bool {
+    matches!(file.get("truncated"), None | Some(Value::Bool(false)))
 }
 
 /// What a decision needs before it is sent: the item pending, a digest
