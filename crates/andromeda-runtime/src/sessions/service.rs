@@ -2645,11 +2645,19 @@ impl SessionService {
             }
         }
         let head = i.writer.remove_log(log_id(id)).await?;
-        i.dirs.write_checkpoint(state, &head)?;
-        crash_point!(S1);
-        i.dirs.move_to_closed(id)?;
-        let closed = state.closed.clone().ok_or(SessionError::NotFound(id))?;
+        let filed = i.dirs.write_checkpoint(state, &head).and_then(|()| {
+            crash_point!(S1);
+            i.dirs.move_to_closed(id)
+        });
+        let closed = state.closed.clone();
+        // The writer has let go of the log, so what is in memory is no use
+        // to a later request either way. When the session could not be
+        // filed, the next one reads the disk again (`ready`): the log goes
+        // back to the writer and the close is finished, or the directory is
+        // found in `closed/` (moved, its parent not synced).
         *guard = None;
+        filed?;
+        let closed = closed.ok_or(SessionError::NotFound(id))?;
         drop(guard);
         self.open().remove(id);
         // Its approvals end with it (F04 §5.2); the close stands either way.
@@ -5057,8 +5065,9 @@ impl SessionService {
         Ok(report)
     }
 
-    /// Step 2 (a close that failed after its `closed` record, still in
-    /// memory) and step 5 (sessions with no record for
+    /// Step 2 (a close that failed after its `closed` record, in memory or
+    /// not: `close_one` empties the slot when it fails past the release of
+    /// the log) and step 5 (sessions with no record for
     /// `idle_evict_seconds`: checkpoint, release the log, empty the slot;
     /// the next request loads them again). Busy sessions are skipped; a
     /// session that fails is reported and the others still run.
@@ -5067,17 +5076,26 @@ impl SessionService {
             .ok()
             .and_then(chrono::TimeDelta::try_seconds)
             .and_then(|d| now.checked_sub_signed(d));
-        let entries: Vec<(SessionId, Slot, DateTime<Utc>)> = self
+        let entries: Vec<(SessionId, Slot, DateTime<Utc>, bool)> = self
             .open()
             .sessions
             .values()
-            .map(|e| (e.index.id, Arc::clone(&e.slot), e.index.active_at))
+            .map(|e| {
+                (
+                    e.index.id,
+                    Arc::clone(&e.slot),
+                    e.index.active_at,
+                    e.index.summary.closed,
+                )
+            })
             .collect();
-        for (id, slot, active_at) in entries {
+        for (id, slot, active_at, closed) in entries {
             let Ok(mut guard) = slot.try_lock() else {
                 continue;
             };
-            if guard.is_none() {
+            // Not in memory, and not a close that failed once the writer had
+            // let go of the log (`close_one` empties the slot then).
+            if guard.is_none() && !closed {
                 continue;
             }
             // After a writer failure memory may be ahead of the disk: decide

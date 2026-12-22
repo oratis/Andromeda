@@ -1377,7 +1377,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 |---|---|
 | 1 | `expires_at ≤ now` 的打开会话：写 `closed{reason:"expired", by:"kernel"}` 与 `session.closed`；级联子孙。Web 会话先写它的引用的链接（§4.8） |
 | 1a | 闲置超过 `subagent_idle_close_seconds` 的子代理会话：`close_idle`，写 `closed{reason:"idle", by:"kernel"}`，按实际用量结算划拨（§4.5） |
-| 2 | 已有 `closed` 记录（按日志重读确认）、关闭在落盘之后失败而仍在内存里的：完成关闭（结算划拨、写检查点、整目录 rename 到 `closed/`）；崩溃留下的由启动恢复处理 |
+| 2 | 已有 `closed` 记录（按日志重读确认）、关闭在落盘之后失败的（仍在内存里，或已按 §4.10 清出内存）：完成关闭（结算划拨、写检查点、整目录 rename 到 `closed/`）；崩溃留下的由启动恢复处理 |
 | 3 | `closed/` 下关闭超过 7 天的、或总量超过 512 MiB 时最旧的：删除目录（审计里的 `call.*` 记录不受影响） |
 | 4 | 审计按 §4.4.2 清理；账本折叠早于 14 天的原始文件进日聚合后删除 |
 | 5 | 闲置超过 600 秒的会话状态从缓存逐出（先写检查点） |
@@ -1394,6 +1394,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 | 会话日志尾部撕裂 | 截断到最后一个完整行；记入 `daemon.started.data.recovered` |
 | 会话日志中段断裂或信封验签失败 | 按 §4.3.4 以 `corrupt` 关闭并保留原日志；之后的 authorize 按已关闭处理 |
 | 检查点损坏 | 丢弃，从头重放 |
+| 关闭时写者已放开日志，随后检查点写不进去或目录移不动 | 这次关闭返回错误，会话清出内存（写者手里已没有它的日志，内存里的状态不能再用）；`closed` 记录已落盘。下一次用到它时从磁盘重新载入、日志重新交给写者，关闭由任何一次重试完成：再次 `close`、按同一 `client_ref` 新建、关闭父会话、`maintain` 第 2 步 |
 | 审计中段断裂 | §4.4.3 |
 | 写者队列满（1024） | 调用方最多等待 1 秒，仍满则 `Backpressure`（503 `storage_unavailable`）。T04 的按 UID 限速先挡住洪水 |
 | `ApprovalPort::request` 失败（如 T04 的 `too_many_pending`） | 不写判定，返回 `SessionError::Approval`（503 `storage_unavailable`，§4.7.3）；harness 稍后重试。原设计的“改判 `Deny too_many_pending`”不采用：确认代理暂时拒收不是策略拒绝，记成 Deny 会让重放返回一个永久的拒绝 |

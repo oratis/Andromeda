@@ -3276,6 +3276,119 @@ async fn maintain_deletes_closed_sessions_past_retention() {
     k.stop().await;
 }
 
+/// Directories made read-only for a while, so what writes in them fails as
+/// on a read-only or faulty volume. Not for root, which writes anyway.
+struct ReadOnly(Vec<PathBuf>);
+
+impl ReadOnly {
+    /// `None` for root.
+    fn new(dirs: &[PathBuf]) -> Option<Self> {
+        if rustix::process::geteuid().is_root() {
+            return None;
+        }
+        Self::set(dirs, 0o500);
+        Some(Self(dirs.to_vec()))
+    }
+
+    fn set(dirs: &[PathBuf], mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        for dir in dirs {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        Self::set(&self.0, 0o700);
+    }
+}
+
+/// A close that fails once the writer has let go of the log (its
+/// checkpoint cannot be written, or its directory not moved) can be
+/// finished: by the same close again, by a creation under the session's
+/// `client_ref`, by its parent's close, and by `maintain`. The writer no
+/// longer has the log then, so what was in memory must not be used again
+/// (every retry failed with `UnknownLog` until a restart).
+#[tokio::test]
+async fn a_close_that_could_not_file_the_session_is_finished_by_a_retry() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    // A checkpoint is written in the session's own directory; the move
+    // needs `closed/`.
+    let places = |id: SessionId| {
+        [
+            ("checkpoint", k.dirs.open_dir(id)),
+            ("move", vol.paths.closed_sessions()),
+        ]
+    };
+    let refused = async |id: SessionId, by: Principal, dir: &Path| {
+        let read_only = ReadOnly::new(&[dir.to_owned()])?;
+        let err = k.svc.close(by, id, None, now()).await.unwrap_err();
+        assert!(matches!(err, SessionError::Store(_)), "{err:?}");
+        drop(read_only);
+        // Its `closed` record is on disk; the session is still in `open/`.
+        assert!(k.dirs.open_dir(id).exists());
+        assert!(!k.dirs.closed_dir(id).exists());
+        Some(())
+    };
+    for n in 0..2 {
+        // Again.
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        let (what, dir) = places(id)[n].clone();
+        if refused(id, Principal::Harness, &dir).await.is_none() {
+            return; // root
+        }
+        let ack = k
+            .svc
+            .close(Principal::Harness, id, None, minutes(1))
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!((ack.session, ack.closed_at), (id, now()), "{what}");
+        assert_eq!(k.view(id).await.state, "closed", "{what}");
+        assert!(!k.svc.is_open(id), "{what}");
+
+        // By reference: closed, then a new session.
+        let key = format!("web:{what}");
+        let (old, _) = k
+            .create_ref(SessionOrigin::Interactive, &key)
+            .await
+            .unwrap();
+        let (_, dir) = places(old)[n].clone();
+        refused(old, Principal::Harness, &dir).await.unwrap();
+        let (next, new) = k
+            .create_ref(SessionOrigin::Interactive, &key)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(new && next != old, "{what}");
+        assert_eq!(k.view(old).await.state, "closed", "{what}");
+
+        // Its parent's close.
+        let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+        let child = k.create(sub(parent)).await.unwrap();
+        let (_, dir) = places(child)[n].clone();
+        refused(child, Principal::Harness, &dir).await.unwrap();
+        let ack = k
+            .svc
+            .close(Principal::Harness, parent, None, now())
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(ack.cascade, [child], "{what}");
+        assert_eq!(k.view(child).await.state, "closed", "{what}");
+
+        // `maintain`, though the session is no longer in memory.
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        let (_, dir) = places(id)[n].clone();
+        refused(id, Principal::Harness, &dir).await.unwrap();
+        assert!(k.svc.state_in_memory(id).await.is_none(), "{what}");
+        let report = k.svc.maintain(now()).await.unwrap();
+        assert!(report.failed.is_empty(), "{what}: {report:?}");
+        assert_eq!(report.finished, [id], "{what}");
+        assert_eq!(k.view(id).await.state, "closed", "{what}");
+    }
+    k.stop().await;
+}
+
 /// T03 §4.9.4 step 2: a close that failed after its `closed` record is
 /// finished by `maintain` (share released, directory moved); one whose
 /// `closed` never reached the disk is not: the session stays open.
