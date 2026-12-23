@@ -413,7 +413,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         action = load(ACTION.read_text())
         commands = "\n".join(s.get("run", "") for s in action["runs"]["steps"])
         for script in ["test-layer-budget.sh", "test-display-packages.sh", "test-setuid.sh", "test-secrets.sh",
-                       "test-sbom.sh", "test-container-boot.sh"]:
+                       "test-sbom.sh", "test-container-boot.sh", "test-upgrade.sh"]:
             self.assertIn(f"tests/images/{script}", commands)
             self.assertNotIn(f"tests/images/{script}", runs(images))
 
@@ -738,7 +738,7 @@ class ReleaseNotesTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.sums = Path(tmp.name) / "SHA256SUMS"
         self.sums.write_text(SUMS)
-        self.notes = release_notes.render("v0.2.0", False, release_notes.read_sums(self.sums), IMAGES,
+        self.notes = release_notes.render("v0.2.1", False, release_notes.read_sums(self.sums), IMAGES,
                                           sources=SOURCES)
 
     def commands(self, text):
@@ -803,6 +803,26 @@ class ReleaseNotesTests(unittest.TestCase):
                 self.assertIn(f" {flag} '{IDENTITY_REGEXP}' ", command)
                 self.assertIn(ISSUER, command)
 
+    def test_what_changed_comes_first(self):
+        """v0.2.0's notes said what was downloaded and how to verify it, not what
+        was in it. A release without that text must not get as far as signing."""
+        text = (ROOT / "docs/releases/v0.2.1.md").read_text().strip()
+        self.assertTrue(self.notes.startswith(f"Andromeda v0.2.1.\n\n{text}\n\n## Downloads\n"))
+        self.assertEqual(release_notes.changes("v0.2.1-rc.1"), text)
+        # The version that is released next has its text.
+        self.assertTrue(release_notes.changes(f"v{release_tag.cli_version(ROOT)}"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "docs/releases").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, r"docs/releases/v9\.9\.9\.md is missing"):
+                release_notes.changes("v9.9.9", tmp)
+            for body, why in [("\n", "is empty"), ("## Fixed\n\n## Verify\n", "a section of the generated notes: Verify")]:
+                (tmp / "docs/releases/v9.9.9.md").write_text(body)
+                with self.subTest(body=body), self.assertRaisesRegex(ValueError, why):
+                    release_notes.changes("v9.9.9", tmp)
+            with self.assertRaisesRegex(ValueError, "not a release tag"):
+                release_notes.changes("v../../x", tmp)
+
     def test_known_limitations_are_in_the_notes(self):
         """Release item 52: web_fetch is a known limitation, said once, after Verify and
         before what is not in the release yet, with what to use instead."""
@@ -830,7 +850,7 @@ class ReleaseNotesTests(unittest.TestCase):
         for what, task in release_notes.pending():
             self.assertIn(f"- {what}: {task}\n", self.notes)
         self.assertIn("This is a pre-release.",
-                      release_notes.render("v0.2.0-rc.1", True, release_notes.read_sums(self.sums), IMAGES,
+                      release_notes.render("v0.2.1-rc.1", True, release_notes.read_sums(self.sums), IMAGES,
                                            sources=SOURCES))
 
     def test_pending_gates_are_the_registrys(self):
@@ -860,7 +880,7 @@ class ReleaseNotesTests(unittest.TestCase):
         """Coordinator, 2026-12-06: final releases wait for T12-14."""
         sums = release_notes.read_sums(self.sums)
         with self.assertRaisesRegex(ValueError, "T12-14"):
-            release_notes.render("v0.2.0", False, sums, IMAGES)
+            release_notes.render("v0.2.1", False, sums, IMAGES)
         self.assertIn(f"oras pull ghcr.io/oratis/andromeda@{SOURCES['digest']}", self.notes)
         self.assertIn(f"`{SOURCES['ref']}`", self.notes)
         self.assertIn(f"cosign verify ghcr.io/oratis/andromeda@{SOURCES['digest']} \\", self.notes)
@@ -871,15 +891,15 @@ class ReleaseNotesTests(unittest.TestCase):
                     {"ref": "ghcr.io/evil/andromeda:0.2.0-sources", "digest": SOURCES["digest"]},
                     {"ref": "ghcr.io/oratis/andromeda:0.2.0-cli", "digest": SOURCES["digest"]}]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                release_notes.render("v0.2.0", False, sums, IMAGES, sources=bad)
+                release_notes.render("v0.2.1", False, sums, IMAGES, sources=bad)
 
     def test_every_tag_needs_its_sources(self):
         """Since T12-14 every tag, a pre-release too, carries its sources
         artifact; the snapshot-date text of earlier pre-releases is gone."""
         sums = release_notes.read_sums(self.sums)
         with self.assertRaisesRegex(ValueError, "T12-14"):
-            release_notes.render("v0.2.0-rc.1", True, sums, IMAGES)
-        notes = release_notes.render("v0.2.0-rc.1", True, sums, IMAGES, sources=SOURCES)
+            release_notes.render("v0.2.1-rc.1", True, sums, IMAGES)
+        notes = release_notes.render("v0.2.1-rc.1", True, sums, IMAGES, sources=SOURCES)
         self.assertIn(f"oras pull ghcr.io/oratis/andromeda@{SOURCES['digest']}", notes)
         self.assertNotIn("snapshot.debian.org", notes)
         self.assertFalse(hasattr(release_notes, "debian_snapshot"))

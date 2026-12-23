@@ -21,6 +21,11 @@ pre-release too, carries the sources artifact of the image's Debian packages
 under Verify, its signature check. (Before T12-14 a pre-release named the
 Debian snapshot instead; that path went with it.)
 
+What changed, and what an upgrade needs, is written by hand in
+docs/releases/v<version>.md (a pre-release uses its final version's file) and
+comes first. `render` refuses a version without one; the tests require the
+workspace version's, so that a release cannot get that far without it.
+
 `script` prints the shell commands of the notes' "Verify" section, exactly as
 printed there, followed by a provenance check of every file in SHA256SUMS.
 The release job runs it before it tags the images or creates the release, so
@@ -61,6 +66,12 @@ CERTIFICATE_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 # Known limitations of this release, each with why and what to do instead
 # (T11 §4.4.3).
 KNOWN_LIMITATIONS = [
+    ("LISA's web chat has no login",
+     "While you forward it to your machine (`andromeda chat`), every local user and program that can "
+     "connect to the forwarded port can talk to LISA as you. They cannot decide Andromeda's approvals "
+     "or read a provider key. Listen on 127.0.0.1 only, not on a shared machine, and stop the "
+     "forwarder after use. CI checks the relay in a real container; `socat` with a browser is not "
+     "covered by a test."),
     ("LISA's `web_fetch`, `kb_ingest` and `watch_create` are disabled",
      "Andromeda's gate refuses them (release item 52): LISA 0.34.0 fetches by resolving the name "
      "itself and connecting directly, outside the proxy, so a URL by host name never worked. In "
@@ -119,6 +130,25 @@ def pending(root=Path(__file__).resolve().parents[2]):
         "acceptance gates that are not enforced yet, so this release did not have to pass them"
         " (docs/v0.2/04-roadmap.md §4 says what each covers): " + ", ".join(waiting),
         "T17-8, T17-10")]
+
+
+def changes(tag, root=Path(__file__).resolve().parents[2]):
+    """docs/releases/v<version>.md of a tag, without its pre-release part."""
+    match = re.fullmatch(r"(v\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?", tag)
+    if not match:
+        raise ValueError(f"{tag!r} is not a release tag")
+    path = root / "docs/releases" / f"{match[1]}.md"
+    if not path.is_file():
+        raise ValueError(f"{path.relative_to(root)} is missing: write what changed since the last release")
+    text = path.read_text().strip()
+    # The sections `render` writes; `script` runs the first "Verify" it finds.
+    taken = {"Downloads", "Sources", "Verify", "Known limitations", "Not in this release yet"}
+    headings = re.findall(r"(?m)^#+ *(.*?) *$", text)
+    if clash := taken.intersection(headings):
+        raise ValueError(f"{path.relative_to(root)} has a section of the generated notes: {', '.join(sorted(clash))}")
+    if not text:
+        raise ValueError(f"{path.relative_to(root)} is empty")
+    return text
 
 
 def cosign_identity_flags():
@@ -211,6 +241,7 @@ def render(tag, prerelease, sums, images, sources=None):
     out = [f"Andromeda {tag}."]
     if prerelease:
         out.append("\nThis is a pre-release.")
+    out += ["", changes(tag)]
     out += ["", "## Downloads", "", "| File | SHA-256 |", "|---|---|"]
     for name, _ in sums:
         if not ASSET.fullmatch(name):

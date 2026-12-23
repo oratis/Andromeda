@@ -78,7 +78,7 @@ zeroize = "1.9.0"
 # The scripted providers (T17), so a request goes through the gateway as
 # boot wires it, to TLS on a mock (tests/gateway.rs). Path crate and the
 # same tokio-rustls as the gateway: no package added.
-andromeda-mock-upstream = { version = "0.2.0", path = "../../tests/mock-upstream" }
+andromeda-mock-upstream = { version = "0.2.1", path = "../../tests/mock-upstream" }
 # The writer's fault hooks (`Writer::faults`) for the boot and posture
 # tests; off in the daemon itself (T03 §6, T03-12).
 andromeda-runtime = { workspace = true, features = ["fault-injection"] }
