@@ -164,7 +164,7 @@ v0.1 的 taskd 状态在 `/var/lib/andromeda-taskd`，不在状态卷内，不�
 每个变体 `deny_unknown_fields`（不用 `flatten`，因为 serde 的 `flatten` 与 `deny_unknown_fields` 不能同用）。
 
 **现状（T03-3）**：[`chain.rs`](../../../crates/andromeda-runtime/src/chain.rs) 的 `ChainedLog`。每行必须是以 `{` 开头、带 `"v": 1`、`seq`、`prev` 的 JSON 对象，单行不超过 1 MiB；
-记录其余部分由所属模块的 `accept` 函数检查，**追加时与打开时都执行**。新文件以 `create_new` 加 `mode(0o600)` 创建，从不覆盖已有文件，创建后同步所在目录。
+记录其余部分由所属模块的 `accept` 函数检查，**追加时与打开时都执行**。新文件以 `create_new` 加 `mode(0o600)` 创建，从不覆盖已有文件，创建后同步所在目录；目录同步失败时删掉刚建的空文件再报错，下一次创建（审计轮转、账本换日）因而不会一直被 `File exists` 挡住。
 
 按行分类：完整（以 `\n` 结尾）且以任何 JSON 值开头的行都是“整行写下的”，因为记录的任何严格前缀都不是合法 JSON；其中恰好是一个 v1 链记录对象的是**记录**，
 其余（数组、`v ≠ 1`、缺字段、一个记录后面还跟着字节，即被删掉了换行）是**异物**。不完整的行、全是零的块、零块后面接着某条记录的结尾（脏页乱序落盘）、超长行都是**残渣**。
@@ -180,6 +180,8 @@ v0.1 的 taskd 状态在 `/var/lib/andromeda-taskd`，不在状态卷内，不�
 - **`open` 会修复文件，调用方必须持有 `kernel/.lock`**（守护进程，或守护进程停止时的离线工具）；只读的 `chain::verify` 走同样的分类但从不改文件，供 `audit verify` 与 rescue 在守护进程运行时使用。
 - **毒化**：写入、同步或截断出任何 I/O 错误后，该句柄拒绝一切后续调用（`ChainError::Poisoned`），直到调用方丢弃它并用 `reopen`/`open_from` 从最后一条已提交记录重新打开。
   写入失败时尽力截掉半条记录；同步失败后不再信任重试的同步结果（Linux 上重试可能“成功”而数据并未落盘）。
+- **打开时已有的内容不算已落盘**：写它的进程可能在同步之前就死了，读回来的是页缓存，断电仍会丢。所以 `open`、`open_from` 之后 `is_durable` 为假（截过残尾的除外，截断本身同步了文件），
+  直到第一次 `sync` 真的执行 `sync_data`；`Writer::start`、`add_log` 接手日志时的同步因此有效，之后失败才有一个可信的截回点。会话恢复在写检查点、移入 `closed/` 之前同样先同步日志（§4.9.1）。
 - **保存的链尾**：`open_from` 与 `truncate_to` 先核对给定的 `head` 确实落在一行末尾，且该行的 `seq` 与哈希相符，否则返回 `StaleHead`，调用方退回全量遍历（§4.4.3 第 2 步）。
 - 测试：在**每个字节偏移**截断后重开；在每个截断点后补零块；翻转最后一条之前任一字节**都被发现**（§6 P3）；删掉最后两条之间的换行被发现；零块加记录结尾判为撕裂；
   数组、`v: 2`、缺字段、裸数字等完整行不被当作残尾；超长尾不整读进内存；注入半写后句柄毒化、重开后续写；`verify` 不改文件；所属模块检查在追加时生效；过期的链尾被拒。
@@ -284,6 +286,7 @@ pub struct SessionState {
   `mark_corrupt` 改名后、移动前崩溃的会话在下次启动时补完移动。“存在”只按 `NotFound` 判断，其他 stat 错误是 I/O 错误；目录里有 `checkpoint.json` 却没有日志的会话按损坏处理（检查点只在有记录之后才写），不当作幽灵删除。
   `closed/` 下的日志也检查（`reopen_closed` 会往里追加迟到的 `tainted` 与 `outcome`）：从关闭时写下的检查点（没有则从创世）起验链、修尾部撕裂，
   第一条 `audit_seq > 审计 tail` 的记录及其后的全部截掉（列在 `closed_trimmed`），检查点之后的记录必须能折叠在已关闭的状态上，不能的就地按损坏留作证据（改名 `events.corrupt.jsonl`）。`audit_tail` 是审计日志接续的 head：隔离之后传恢复后的 head（`resume_seq - 1`），不是断裂前最后一条好记录。
+  写检查点或移动目录之前先同步日志（`closed/` 下的只在检查点之后还有记录时），检查点已指向日志末尾的不重复同步（`startup_syncs_a_log_before_its_checkpoint_names_it`）。
   启动开销因此与打开会话的日志总量成正比（§4.9.1 原写“从检查点头部建索引”，为了 §6 P3 改为从头校验），T03-13 的基准会量 64 个会话的启动时间（M0：0.34 / 0.43 s，amd64 / arm64，§4.12 现状）。
   返回仍打开会话的索引（ID、创建者、父会话、到期时间、`client_ref`、最后一条记录的时刻 `active_at`）与 `RecoveryReport`（`daemon.started.data.recovered` 用）。
 - **缓存**：`SessionCache` 记每个会话最后一次使用的时刻，`to_evict` 先选闲置满 `idle` 的，再按最久未用选到不超过上限；逐出时写检查点、释放写者日志由 T03-7 做。
@@ -354,7 +357,8 @@ pub struct SessionState {
 
 记录格式即 T01 `AuditRecord` / [00 §7](./00-conventions.md)。其他模块经 `AuditLog::append` 写入，序号由写者线程分配，因此全局单调且与写入顺序一致。
 `summary` 由内核从动作渲染（如 `execute: cargo test --workspace`、`write_file: /workspace/a.rs`），≤ 200 字符；**harness 写的 `CallRequest.summary` 不进审计**
-（它是 agent 的自由文本，T02 也不让它进摘要）。本模块负责的事件的 `data`：
+（它是 agent 的自由文本，T02 也不让它进摘要；它只出现在确认请求里，界面标为“来自 agent 的说明”）。渲染在 [`andromeda-core` 的 `describe`](../../../crates/andromeda-core/src/describe.rs)，
+`approval.requested`（F04 §5.7）用同一份：第一个动作的种类与主要目标，至多 120 字符，截断处写 `…`，控制字符与隐形、改序字符转义，其余动作计数为 `(+N more)`。本模块负责的事件的 `data`：
 
 | 事件 | `data` |
 |---|---|
@@ -363,10 +367,13 @@ pub struct SessionState {
 | `session.closed` | `reason`、`by`、`cascade[]` |
 | `session.resigned` | `reason`、`old_envelope`、`new_envelope`、`grants`（条数）；另加重签时的 `generation` 与 `posture_digest` |
 | `session.index_rebuilt` | `session`、`count`（启动以来该会话第几次）、`reason`（`sidecar_mismatch`）、`blocks`（重写的附属块数）；`summary` 为 `index sidecar mismatch #<count>: rebuilt from the verified log`（§4.4.6） |
-| `call.authorized` | `effect`、`risk`、`reason_codes[]`、`tool`、`action_kinds[]`、`envelope`、`input_digest`、`approval`、`durability` |
-| `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes`；以 `match` 上报却没有匹配到调用的（§4.8 outcomes）没有 `call`、不落会话日志，`data` 为 `status`、`matched: false`、`tool`（≤ 256 字符，已去掉密钥值）、`input_digest`、`exit_code`、`evidence`（条数），同步写入 |
+| `call.authorized` | `effect`、`risk`、`reason_codes[]`、`tool`、`action_kinds[]`（按出现顺序、各一次）、`envelope`（判定时的信封；会话已关闭或信封未能重签时是它最后的信封）、`input_digest`、`request_digest`（§4.3.2）、`approval`、`durability` |
+| `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes`；以 `match` 上报却没有匹配到调用的（§4.8 outcomes）没有 `call`、不落会话日志，`data` 为 `status`、`matched: false`、`tool`（≤ 256 字符，已去掉密钥值）、`input_digest`、`duration_ms`、`exit_code`、`evidence_count`，同步写入。`duration_ms` 是 harness 自报的 `finished_at − started_at`，缺任一个为 `null` |
 | `volume.migrated` | 见 §4.2 |
 | `audit.pruned`、`audit.exported`（待注册，§10） | `through_seq`、`last_hash`、`segments[]`、`bytes`；导出为 `format`、`filters`、`by` |
+
+v0.2.0 及之前写的键名与这张表不一致：`call.authorized` 写 `reasons`，`call.outcome` 写 `evidence` 且没有时长，`exec.finished` 只有 `wall_ms`，所以 §4.4.4 的 viewer 白名单对真实记录漏掉原因与时长。
+现在写表里的名字，旧键（`reasons`、`evidence`）再并写一个版本，供按旧名读的脚本过渡；读历史记录时两个名字都要认。
 
 #### 4.4.2 分段与轮转
 
@@ -430,6 +437,7 @@ pub struct SessionState {
 | `secret.*` | `name` |
 
 白名单是“默认拒绝”：新事件不登记就什么都不给 viewer。它满足 T04 §4.14 的“只读接口不含命令全文、不含文件内容”。
+白名单的键必须是写入方真正写的键，测试用真实的 `authorize`、`outcomes` 记录比对（`a_viewer_sees_the_whitelisted_keys_of_real_records`），执行器一侧见 T06 §4.14。
 
 #### 4.4.5 现状（T03-5）
 
@@ -899,7 +907,11 @@ pub enum SessionError {
   先删关闭超过 `retain_closed_days` 的，再从最旧的删起直到总量不超过 `retain_closed_max_bytes`。每删一个先 `try_lock` 它的迟到追加锁，正被追加的这一轮跳过；
   写者仍持有其日志的（迟到追加后释放失败，按 `Writer::heads()`）或仍在内存表里的也跳过，目录绝不在打开的日志下面被删（#205 评审）；
   `delete_closed` 先把目录一步改名成不是会话 ID 的 `.deleting-<id>`（同一父目录），再整个删掉并同步 `closed/`：`remove_dir_all` 一个文件一个文件地删，删到一半（日志没了、检查点还在）会让列目录与 `verify_session_logs` 当作丢了日志（#408 复审）；改名后的目录不是会话，列目录时跳过，崩溃留下的由下一次保留期清理先删掉（`remove_stale_deletions`）。删掉的会话 `GET` 返回 404；审计里的记录不受影响。
-- **审计与账本**（第 4 步）：`AuditLog::prune(now)`；`UsageStore::compact(now, raw_retain_days, aggregate_retain_days)` 在阻塞池里运行。
+- **审计与账本**（第 4 步）：`AuditLog::prune(now)`；`UsageStore::compact(now, raw_retain_days, aggregate_retain_days)`。
+- **每 60 秒一次，所以先判断、后读取**：没有到期的账本文件时 `compact` 只列目录，不读 `aggregates.json`（`a_compaction_with_nothing_due_does_not_read_the_snapshot`）；
+  关闭时刻缓存在内存里（`ClosedTimes`），检查点的修改时间与大小没变就不再解析（`maintain_reads_a_closed_checkpoint_once`），字节数每轮仍按文件元数据统计。
+  第 3、4 步的读、校验与删除，以及第 5 步的检查点，都在阻塞池里做，删除期间那把迟到追加锁、清理审计期间那把轮转锁由阻塞任务自己持有
+  （`maintain_deletes_without_holding_an_async_thread`、`retention_leaves_the_async_threads_free`）。第 1、1a、2 步的关闭走 `close` 的路径，它的检查点与改名仍在调用它的任务里同步执行。
 - **配置**：`SessionConfig` 新增 `idle_evict_seconds`、`retain_closed_days`、`retain_closed_max_bytes`、`raw_retain_days`、`aggregate_retain_days`，默认值同 §5；
   `andromedad` 的配置校验另外要求 `raw_retain_days ≥ 2` 且 `aggregate_retain_days ≥ raw_retain_days`（`compact` 拒绝这样的值，否则 `maintain` 每轮都在第 4 步失败）。
 
@@ -1377,7 +1389,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 |---|---|
 | 1 | `expires_at ≤ now` 的打开会话：写 `closed{reason:"expired", by:"kernel"}` 与 `session.closed`；级联子孙。Web 会话先写它的引用的链接（§4.8） |
 | 1a | 闲置超过 `subagent_idle_close_seconds` 的子代理会话：`close_idle`，写 `closed{reason:"idle", by:"kernel"}`，按实际用量结算划拨（§4.5） |
-| 2 | 已有 `closed` 记录（按日志重读确认）、关闭在落盘之后失败而仍在内存里的：完成关闭（结算划拨、写检查点、整目录 rename 到 `closed/`）；崩溃留下的由启动恢复处理 |
+| 2 | 已有 `closed` 记录（按日志重读确认）、关闭在落盘之后失败的（仍在内存里，或已按 §4.10 清出内存）：完成关闭（结算划拨、写检查点、整目录 rename 到 `closed/`）；崩溃留下的由启动恢复处理 |
 | 3 | `closed/` 下关闭超过 7 天的、或总量超过 512 MiB 时最旧的：删除目录（审计里的 `call.*` 记录不受影响） |
 | 4 | 审计按 §4.4.2 清理；账本折叠早于 14 天的原始文件进日聚合后删除 |
 | 5 | 闲置超过 600 秒的会话状态从缓存逐出（先写检查点） |
@@ -1394,6 +1406,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 | 会话日志尾部撕裂 | 截断到最后一个完整行；记入 `daemon.started.data.recovered` |
 | 会话日志中段断裂或信封验签失败 | 按 §4.3.4 以 `corrupt` 关闭并保留原日志；之后的 authorize 按已关闭处理 |
 | 检查点损坏 | 丢弃，从头重放 |
+| 关闭时写者已放开日志，随后检查点写不进去或目录移不动 | 这次关闭返回错误，会话清出内存（写者手里已没有它的日志，内存里的状态不能再用）；`closed` 记录已落盘。下一次用到它时从磁盘重新载入、日志重新交给写者，关闭由任何一次重试完成：再次 `close`、按同一 `client_ref` 新建、关闭父会话、`maintain` 第 2 步 |
 | 审计中段断裂 | §4.4.3 |
 | 写者队列满（1024） | 调用方最多等待 1 秒，仍满则 `Backpressure`（503 `storage_unavailable`）。T04 的按 UID 限速先挡住洪水 |
 | `ApprovalPort::request` 失败（如 T04 的 `too_many_pending`） | 不写判定，返回 `SessionError::Approval`（503 `storage_unavailable`，§4.7.3）；harness 稍后重试。原设计的“改判 `Deny too_many_pending`”不采用：确认代理暂时拒收不是策略拒绝，记成 Deny 会让重放返回一个永久的拒绝 |
@@ -1667,7 +1680,7 @@ arm64 为 Neoverse-N2（Linux 7.0.0-1020-azure），glibc 2.39，限制同上。
   这是 G-D2（假 key 不得出现在会话与审计中）的纵深防线；主防线仍是 LISA 拿不到 key。
   **现状（T04-5）**：会话服务的端口 `Ports.secrets: Arc<dyn SecretScan>`（`secrets_in(text) -> 名称`，`NoSecrets` 为空实现），对应 T05 `SecretStore::scan`
   （字面、base64、十六进制，8 字节以上的值）。去掉控制字符后有命中时**整段**换成 `[REDACTED:<名,…>]`（超过 64 字符时为 `[REDACTED]`，因而不超过任何字段的上限），
-  不做局部替换：编码后的值的边界不可靠，宁可丢掉整段。覆盖污点 `reference`、调用的 `summary`（`call.authorized` 审计与确认请求）、结果的 `error` 与证据的每段文本、关闭的 `message`。
+  不做局部替换：编码后的值的边界不可靠，宁可丢掉整段。覆盖污点 `reference`、调用的 `summary`（只进确认请求）与内核从动作渲染的摘要（`call.authorized` 审计）、结果的 `error` 与证据的每段文本、关闭的 `message`。
   测试 `stored_secrets_never_reach_the_logs_or_the_audit` 走遍卷上的每个文件断言值不出现。
   **必须原样存下的输入不做替换而是拒绝**（评审 #218）：调用的动作（`program`、`args`、`env` 的值……整条存进调用记录）与 `tool`、`client_ref`（查找用的键）、
   来源里的名称（任务的 `external_ref`、通道名）、结果的 `exec`（执行的 ID）——其中出现已存密钥时请求以 400 拒绝，什么都不写，错误只点名密钥、不含值。

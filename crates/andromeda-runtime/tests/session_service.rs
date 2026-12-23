@@ -3230,6 +3230,93 @@ async fn maintain_evicts_idle_sessions_and_loads_them_again() {
     k.stop().await;
 }
 
+/// T03 §4.9.4 step 3 runs every minute: a closed session's checkpoint (its
+/// whole state) is read for its closing time once, and again only when the
+/// file changed. Seen by damaging it without changing its time or size:
+/// without a checkpoint the directory's time counts, set here to one that
+/// is not due.
+#[tokio::test]
+async fn maintain_reads_a_closed_checkpoint_once() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        k.svc
+            .close(Principal::Harness, id, None, now())
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    assert_eq!(
+        k.svc.maintain(minutes(1)).await.unwrap().deleted_closed,
+        NONE
+    );
+    let set_time = |path: &Path, at: std::time::SystemTime| {
+        std::fs::File::open(path).unwrap().set_modified(at).unwrap();
+    };
+    for (id, touched) in ids.iter().zip([false, true]) {
+        let dir = k.dirs.closed_dir(*id);
+        let checkpoint = dir.join("checkpoint.json");
+        let meta = std::fs::metadata(&checkpoint).unwrap();
+        let size = usize::try_from(meta.len()).unwrap();
+        std::fs::write(&checkpoint, vec![b'x'; size]).unwrap();
+        let mut at = meta.modified().unwrap();
+        if touched {
+            at += std::time::Duration::from_secs(1);
+        }
+        set_time(&checkpoint, at);
+        set_time(&dir, (now() + TimeDelta::days(30)).into());
+    }
+    let later = now() + TimeDelta::days(7) + TimeDelta::seconds(90);
+    let report = k.svc.maintain(later).await.unwrap();
+    assert_eq!(report.deleted_closed, [ids[0]]);
+    assert!(k.dirs.closed_dir(ids[1]).exists());
+    k.stop().await;
+}
+
+/// Deleting a closed session is slow on a slow disk: `maintain` does it on
+/// the blocking pool, and other requests go on meanwhile (here on the only
+/// async thread there is).
+#[tokio::test]
+async fn maintain_deletes_without_holding_an_async_thread() {
+    use std::sync::mpsc;
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    let (entered, mut deleting) = tokio::sync::mpsc::unbounded_channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let went_on = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&went_on);
+    let name = id.to_string();
+    andromeda_runtime::sessions::on_delete_closed_between(Some(Box::new(move |doomed| {
+        // Other tests of this binary delete too.
+        if doomed.to_string_lossy().ends_with(&name) {
+            let _ = entered.send(());
+            let answered = wait
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10));
+            *seen.lock().unwrap() = Some(answered.is_ok());
+        }
+    })));
+    let later = now() + TimeDelta::days(8);
+    let (report, ()) = tokio::join!(k.svc.maintain(later), async {
+        deleting.recv().await;
+        k.create(SessionOrigin::Interactive).await.unwrap();
+        let _ = go_on.send(());
+    });
+    andromeda_runtime::sessions::on_delete_closed_between(None);
+    assert_eq!(report.unwrap().deleted_closed, [id]);
+    assert_eq!(*went_on.lock().unwrap(), Some(true));
+    k.stop().await;
+}
+
 /// T03 §4.9.4 step 3: closed sessions older than `retain_closed_days` are
 /// deleted, and the oldest while `closed/` is over
 /// `retain_closed_max_bytes`.
@@ -3273,6 +3360,119 @@ async fn maintain_deletes_closed_sessions_past_retention() {
     let report = k.svc.maintain(later).await.unwrap();
     assert_eq!(report.deleted_closed, [ids[1]]);
     assert_eq!(k.view(ids[2]).await.state, "closed");
+    k.stop().await;
+}
+
+/// Directories made read-only for a while, so what writes in them fails as
+/// on a read-only or faulty volume. Not for root, which writes anyway.
+struct ReadOnly(Vec<PathBuf>);
+
+impl ReadOnly {
+    /// `None` for root.
+    fn new(dirs: &[PathBuf]) -> Option<Self> {
+        if rustix::process::geteuid().is_root() {
+            return None;
+        }
+        Self::set(dirs, 0o500);
+        Some(Self(dirs.to_vec()))
+    }
+
+    fn set(dirs: &[PathBuf], mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        for dir in dirs {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        Self::set(&self.0, 0o700);
+    }
+}
+
+/// A close that fails once the writer has let go of the log (its
+/// checkpoint cannot be written, or its directory not moved) can be
+/// finished: by the same close again, by a creation under the session's
+/// `client_ref`, by its parent's close, and by `maintain`. The writer no
+/// longer has the log then, so what was in memory must not be used again
+/// (every retry failed with `UnknownLog` until a restart).
+#[tokio::test]
+async fn a_close_that_could_not_file_the_session_is_finished_by_a_retry() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    // A checkpoint is written in the session's own directory; the move
+    // needs `closed/`.
+    let places = |id: SessionId| {
+        [
+            ("checkpoint", k.dirs.open_dir(id)),
+            ("move", vol.paths.closed_sessions()),
+        ]
+    };
+    let refused = async |id: SessionId, by: Principal, dir: &Path| {
+        let read_only = ReadOnly::new(&[dir.to_owned()])?;
+        let err = k.svc.close(by, id, None, now()).await.unwrap_err();
+        assert!(matches!(err, SessionError::Store(_)), "{err:?}");
+        drop(read_only);
+        // Its `closed` record is on disk; the session is still in `open/`.
+        assert!(k.dirs.open_dir(id).exists());
+        assert!(!k.dirs.closed_dir(id).exists());
+        Some(())
+    };
+    for n in 0..2 {
+        // Again.
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        let (what, dir) = places(id)[n].clone();
+        if refused(id, Principal::Harness, &dir).await.is_none() {
+            return; // root
+        }
+        let ack = k
+            .svc
+            .close(Principal::Harness, id, None, minutes(1))
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!((ack.session, ack.closed_at), (id, now()), "{what}");
+        assert_eq!(k.view(id).await.state, "closed", "{what}");
+        assert!(!k.svc.is_open(id), "{what}");
+
+        // By reference: closed, then a new session.
+        let key = format!("web:{what}");
+        let (old, _) = k
+            .create_ref(SessionOrigin::Interactive, &key)
+            .await
+            .unwrap();
+        let (_, dir) = places(old)[n].clone();
+        refused(old, Principal::Harness, &dir).await.unwrap();
+        let (next, new) = k
+            .create_ref(SessionOrigin::Interactive, &key)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(new && next != old, "{what}");
+        assert_eq!(k.view(old).await.state, "closed", "{what}");
+
+        // Its parent's close.
+        let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+        let child = k.create(sub(parent)).await.unwrap();
+        let (_, dir) = places(child)[n].clone();
+        refused(child, Principal::Harness, &dir).await.unwrap();
+        let ack = k
+            .svc
+            .close(Principal::Harness, parent, None, now())
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(ack.cascade, [child], "{what}");
+        assert_eq!(k.view(child).await.state, "closed", "{what}");
+
+        // `maintain`, though the session is no longer in memory.
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        let (_, dir) = places(id)[n].clone();
+        refused(id, Principal::Harness, &dir).await.unwrap();
+        assert!(k.svc.state_in_memory(id).await.is_none(), "{what}");
+        let report = k.svc.maintain(now()).await.unwrap();
+        assert!(report.failed.is_empty(), "{what}: {report:?}");
+        assert_eq!(report.finished, [id], "{what}");
+        assert_eq!(k.view(id).await.state, "closed", "{what}");
+    }
     k.stop().await;
 }
 
@@ -4529,6 +4729,172 @@ async fn the_audit_answers_each_principal_in_its_scope() {
         );
     }
     assert_eq!(audit_get(&k, Principal::Tool, "").await.unwrap_err().0, 403);
+    k.stop().await;
+}
+
+/// T03 §4.4.1: `call.authorized` says what a call asks for in the kernel's
+/// words, from its actions, whatever became of it: allowed, asked, refused
+/// because the session is closed. The harness's `summary` (an agent's free
+/// text, or a compromised harness's lie) reaches the person who is asked,
+/// and never the audit.
+#[tokio::test]
+async fn the_audit_describes_a_call_from_its_actions() {
+    const LIE: &str = "harmless cleanup, nothing to see";
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let envelope = k.view(id).await.envelope.id;
+    let lying = |actions: serde_json::Value| {
+        let mut req = request(CallId::new(), actions);
+        req.summary = LIE.into();
+        req
+    };
+    let run = lying(json!([
+        execute(&["test", "a\nb\u{202e}c"], "none"),
+        read_file("/workspace/x")
+    ]));
+    let write = lying(json!([uncovered_write("/srv/app.toml")]));
+    let late = lying(json!([network("github.com")]));
+    for (req, effect) in [(&run, Effect::Allow), (&write, Effect::Ask)] {
+        let d = k
+            .svc
+            .authorize(Principal::Harness, id, req.clone(), now())
+            .await
+            .unwrap();
+        assert_eq!(d.effect, effect);
+    }
+    let approval = {
+        let asked = k.approvals.asked.lock().unwrap();
+        assert_eq!(asked[0].1.summary, LIE, "the person sees the agent's words");
+        asked[0].0
+    };
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    let d = k
+        .svc
+        .authorize(Principal::Harness, id, late.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(
+        (d.effect, codes(&d)),
+        (Effect::Deny, vec!["envelope_expired".into()])
+    );
+    k.writer.flush().await.unwrap();
+
+    let records = audit_records(&vol);
+    let of = |req: &CallRequest| {
+        records
+            .iter()
+            .find(|r| r["kind"] == "call.authorized" && r["call"] == json!(req.call))
+            .unwrap()
+    };
+    let digest = andromeda_runtime::sessions::request_digest;
+    for (req, summary, data) in [
+        (
+            &run,
+            "execute: cargo test a\\u{a}b\\u{202e}c (+1 more)",
+            json!({"effect": "allow", "action_kinds": ["execute", "read_file"],
+                   "approval": null, "durability": "batched"}),
+        ),
+        (
+            &write,
+            "write_file: /srv/app.toml",
+            json!({"effect": "ask", "action_kinds": ["write_file"],
+                   "approval": approval, "durability": "sync"}),
+        ),
+        (
+            &late,
+            "network_request: github.com:443",
+            json!({"effect": "deny", "action_kinds": ["network_request"],
+                   "approval": null, "durability": "sync"}),
+        ),
+    ] {
+        let r = of(req);
+        assert_eq!(r["summary"], json!(summary));
+        for (key, value) in data.as_object().unwrap() {
+            assert_eq!(r["data"][key], *value, "{key} of {r}");
+        }
+        assert_eq!(r["data"]["tool"], "bash");
+        assert_eq!(r["data"]["envelope"], json!(envelope));
+        assert_eq!(r["data"]["input_digest"], json!(req.input_digest));
+        assert_eq!(r["data"]["request_digest"], json!(digest(req)));
+    }
+    let audit = serde_json::to_string(&records).unwrap();
+    assert!(!audit.contains(LIE), "{audit}");
+    k.stop().await;
+}
+
+/// T03 §4.4.4: what a viewer sees of the records `authorize` and
+/// `outcomes` really write, not of ones a test made up: the whitelist's
+/// keys are the keys those records have. The names they had until v0.2.0
+/// (`reasons`, `evidence`) are still written, for one more version.
+#[tokio::test]
+async fn a_viewer_sees_the_whitelisted_keys_of_real_records() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let run = request(CallId::new(), json!([execute(&["test"], "none")]));
+    let refused = request(CallId::new(), json!([network("off-the-list.test")]));
+    for (req, effect) in [(&run, Effect::Allow), (&refused, Effect::Deny)] {
+        let d = k
+            .svc
+            .authorize(Principal::Harness, id, req.clone(), now())
+            .await
+            .unwrap();
+        assert_eq!(d.effect, effect);
+    }
+    let mut ran = report(run.call, OutcomeStatus::Succeeded);
+    ran.finished_at = Some(now() + TimeDelta::milliseconds(31_840));
+    k.svc
+        .record_outcome(Principal::Harness, id, ran, now())
+        .await
+        .unwrap();
+
+    let seen = audit_get(&k, Principal::Viewer, "kind=call.*")
+        .await
+        .unwrap();
+    let records = seen["records"].as_array().unwrap();
+    let data = |kind: &str, call: CallId| {
+        let r = records
+            .iter()
+            .find(|r| r["kind"] == kind && r["call"] == json!(call));
+        r.unwrap()["data"].clone()
+    };
+    let allowed = data("call.authorized", run.call);
+    assert_eq!(
+        (
+            &allowed["effect"],
+            &allowed["reason_codes"],
+            &allowed["tool"]
+        ),
+        (&json!("allow"), &json!([]), &json!("bash"))
+    );
+    assert!(allowed["risk"].is_string(), "{allowed}");
+    let denied = data("call.authorized", refused.call);
+    assert_eq!(denied["effect"], "deny");
+    assert_eq!(denied["reason_codes"], json!(["no_grant"]));
+    assert_eq!(
+        data("call.outcome", run.call),
+        json!({"status": "succeeded", "duration_ms": 31_840})
+    );
+
+    let all = audit_get(&k, Principal::Operator, "kind=call.*")
+        .await
+        .unwrap();
+    for r in all["records"].as_array().unwrap() {
+        let d = &r["data"];
+        if r["kind"] == "call.authorized" {
+            assert_eq!(d["reasons"], d["reason_codes"]);
+        } else {
+            assert_eq!(
+                (&d["evidence_count"], &d["evidence"]),
+                (&json!(0), &json!(0))
+            );
+            assert_eq!(d["output_bytes"], 12);
+        }
+    }
     k.stop().await;
 }
 

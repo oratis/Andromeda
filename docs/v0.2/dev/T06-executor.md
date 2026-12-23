@@ -1437,12 +1437,13 @@ impl ExecService {
 
 ```json
 {"exec":"3f0c9a1e-…","session":"7979a783-…","call":"c1d0b3f4-…","reason":"exited","exit_code":0,"signal":null,
- "wall_ms":32104,"cpu_user_ms":51020,"cpu_sys_ms":3980,"memory_peak_bytes":812646400,"oom_killed":false,
+ "wall_ms":32104,"duration_ms":32104,"cpu_user_ms":51020,"cpu_sys_ms":3980,"memory_peak_bytes":812646400,"oom_killed":false,
  "leftovers_killed":0,"stdout_bytes":1203311,"stderr_bytes":2048,"truncated":true,"spill_bytes":156783,
  "spill_dropped_bytes":0,"egress":{"connections":0,"bytes":0,"denied":0},"error":null}
 ```
 
 - 环境变量只记名字，不记值；参数只记前 1 KiB 的预览与摘要，完整动作在 T03 的会话事件日志里。
+- `duration_ms` 与 `wall_ms` 是同一个数：前者是审计统一的时长键，也是 viewer 能看到的键（T03 §4.4.4）；后者与 `exit` 事件同名。
 - `tty`：执行是否有终端（§4.12.10）；有终端时 `exec.finished` 另带 `pty_bytes`。键盘输入不进审计。
 - 被 §4.12.3 拒绝的请求记 `exec.rejected`（§10 #5 已在 00 采纳）。
 - apt 通道的运行（§4.4.3）同样记 `exec.started`、`exec.finished`，主体为 `kernel`，另带 `kind = "apt"`、操作、名称与 `approval: {change, generation, purpose}`（`purpose` 为 `apply` 或 `undo`，#289）；`exec.finished` 带结果、预检拒绝、完整性发现、新的 setuid 与文件能力、出网计数。

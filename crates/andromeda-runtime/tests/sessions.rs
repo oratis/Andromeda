@@ -1367,6 +1367,54 @@ async fn a_closed_log_is_checked_from_its_checkpoint() {
     assert!(v.dirs.is_corrupt(id));
 }
 
+/// T03 §4.9.1: the process that wrote a log may have died before its sync,
+/// so startup syncs a log before it writes the checkpoint that names its
+/// head or moves it to `closed/`, and a closed log with records after its
+/// checkpoint. A log whose checkpoint already names its head is not synced
+/// again: a start with many sessions stays cheap.
+#[tokio::test]
+async fn startup_syncs_a_log_before_its_checkpoint_names_it() {
+    use andromeda_runtime::chain::synced_during;
+    let v = volume();
+    let w = writer(&v);
+    let (open, done) = (SESSION.parse().unwrap(), CHILD.parse().unwrap());
+    let records = |id: &str| vec![opened(id, None, 1), call(1, "allow", 2)];
+    written(&v, &w, SESSION, records(SESSION)).await;
+    written(
+        &v,
+        &w,
+        CHILD,
+        records(CHILD).into_iter().chain([closed(3)]).collect(),
+    )
+    .await;
+    for id in [open, done] {
+        w.remove_log(log_id(id)).await.unwrap();
+    }
+    let recover = || {
+        let (recovered, mut synced) = synced_during(|| v.dirs.recover(100).unwrap());
+        assert_eq!(recovered.1.sessions_corrupt, vec![]);
+        synced.sort();
+        synced
+    };
+    // The closed one is moved after its sync.
+    assert_eq!(recover(), [events(&v, SESSION), events(&v, CHILD)]);
+    assert_eq!(recover(), Vec::<std::path::PathBuf>::new());
+
+    // A late record after the closed one's checkpoint.
+    w.add_log(log_id(done), v.dirs.reopen_closed(done).unwrap())
+        .await
+        .unwrap();
+    w.write(Txn {
+        appends: vec![op(done, tainted(5), now())],
+        durability: Durability::Sync,
+    })
+    .await
+    .unwrap();
+    w.remove_log(log_id(done)).await.unwrap();
+    w.shutdown().unwrap();
+    assert_eq!(recover(), [v.dirs.closed_dir(done).join("events.jsonl")]);
+}
+
 /// Re-review (#165): a session directory that cannot be inspected stops the
 /// start; it is never taken for a ghost and deleted.
 #[tokio::test]

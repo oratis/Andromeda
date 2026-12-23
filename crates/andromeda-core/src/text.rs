@@ -1,10 +1,11 @@
 //! Characters that hide or reorder the text a person reads (T10 §4.4 rule
 //! 7, F04 §6.2), shared by the CLI's `output::sanitize` and doctor's
-//! `--probe` JSON, andromedad's refused-change paths (release item 53),
-//! approval summaries and stop reasons, the MCP server's approval
-//! summaries, the executor's audit command line, and the harness's diff
-//! headers and package-check failure detail (release item 57). Each caller
-//! escapes these in its own format; controls are left to the callers,
+//! `--probe` JSON, andromedad's refused-change paths (release item 53) and
+//! stop reasons, the summaries of approvals and calls
+//! ([`crate::describe`]), the MCP server's approval summaries, the
+//! executor's audit command line, and the harness's diff headers and
+//! package-check failure detail (release item 57). Each caller escapes
+//! these in its own format; controls are left to the callers,
 //! which treat newline and tab differently.
 
 /// Whether `c` hides or reorders text when shown: the bidirectional
