@@ -359,8 +359,13 @@ impl Prober {
             };
             // A key replaced meanwhile drops the result (`false`); a
             // metadata write that fails leaves the old `last_probe`, and the
-            // caller still gets this result.
-            let _ = self.secrets.record_probe(&name, record, updated_at);
+            // caller still gets this result. It waits for the store's other
+            // writer and syncs a file: on the blocking pool.
+            let secrets = Arc::clone(&self.secrets);
+            let _ = tokio::task::spawn_blocking(move || {
+                secrets.record_probe(&name, record, updated_at)
+            })
+            .await;
         }
         (result, names)
     }

@@ -295,7 +295,8 @@ impl SecretStore {
     /// Records a probe result; `Ok(false)` when the secret is gone or was
     /// replaced since the probe started (`expected_updated_at` is the
     /// `updated_at` the prober read), so an old key's result never lands on a
-    /// new key's metadata.
+    /// new key's metadata. Waits for another writer and for the disk: call
+    /// it on the blocking pool.
     ///
     /// # Errors
     /// Returns the backend's error when the metadata cannot be written.
