@@ -64,6 +64,15 @@ const MAX_LISTING: usize = 16 << 20;
 const BACKSTOP_GRACE: Duration = Duration::from_secs(35);
 /// How long leftovers of a phase may take to die.
 const SETTLE: Duration = Duration::from_secs(5);
+/// How long to read what a phase's pipes still hold once it exited.
+const DRAIN: Duration = Duration::from_secs(2);
+/// How long the selfcheck's process may take before it is killed.
+const SELFCHECK_WALL: Duration = Duration::from_secs(20);
+/// The longest the worker takes to answer a selfcheck, give or take its
+/// own steps: the first one that passes runs a second time in the
+/// namespace, to decide the mode.
+pub(super) const SELFCHECK_WORST: Duration =
+    Duration::from_secs(2 * (SELFCHECK_WALL.as_secs() + DRAIN.as_secs() + SETTLE.as_secs()));
 /// The proxy port the selfcheck's plan allows (TCP discard).
 const SELFCHECK_PORT: u16 = 9;
 
@@ -1592,7 +1601,7 @@ impl Launcher<'_> {
                 }
             }
         };
-        let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+        let _ = tokio::time::timeout(DRAIN, drain).await;
         self.settle(&at, &mut child, st).await;
         match status {
             Ok(status) => {
@@ -1854,7 +1863,7 @@ async fn run_selfcheck(
         request: &request,
         cgroup_dir: None,
         tmpdir: &tmpdir,
-        deadline: tokio::time::Instant::now() + Duration::from_secs(20),
+        deadline: tokio::time::Instant::now() + SELFCHECK_WALL,
         anchors,
         ro_probe: ro_probe.as_deref(),
     };

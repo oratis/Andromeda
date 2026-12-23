@@ -33,7 +33,7 @@ rustix = { workspace = true, features = ["event", "fs", "mount", "net", "param",
 signal-hook = "0.4"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "test-util", "time", "macros"] }
 
 [lints]
 workspace = true

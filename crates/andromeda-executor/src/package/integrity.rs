@@ -124,7 +124,39 @@ enum Saved {
     Dir,
 }
 
-/// Every node under the roots (not following symlinks).
+/// What a node holds, read after its metadata: the names in a directory
+/// and, when the node is to be restored, its saved state.
+struct Held {
+    entries: Vec<PathBuf>,
+    saved: Option<Saved>,
+}
+
+fn held(path: &Path, meta: &fs::Metadata, save: bool) -> io::Result<Held> {
+    #[cfg(test)]
+    hooks::before_reading(path);
+    let saved = if !save {
+        None
+    } else if meta.file_type().is_symlink() {
+        Some(Saved::Symlink(fs::read_link(path)?))
+    } else if meta.is_dir() {
+        Some(Saved::Dir)
+    } else {
+        Some(Saved::File(fs::read(path)?))
+    };
+    let mut entries = Vec::new();
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            entries.push(entry?.path());
+        }
+    }
+    Ok(Held { entries, saved })
+}
+
+/// Every node under the roots (not following symlinks). One that goes away
+/// while it is looked at is not there, whether that shows in its metadata
+/// or only when it is read: `andromedad` creates and removes files and
+/// directories in its private ones all the time, and an error here
+/// withdraws the apt channel until an operator clears it.
 fn walk(
     limit: usize,
     roots: &[PathBuf],
@@ -146,31 +178,32 @@ fn walk(
         if out.len() >= limit {
             return Err(io::Error::other("too many entries to snapshot"));
         }
-        let node = Node::of(&meta);
-        if let Some((saved, total)) = keep.as_mut() {
-            let item = if meta.file_type().is_symlink() {
-                Some(Saved::Symlink(fs::read_link(&path)?))
-            } else if meta.is_dir() {
-                Some(Saved::Dir)
-            } else if meta.is_file()
-                && meta.len() <= MAX_SAVED_FILE
-                && **total + meta.len() <= MAX_SAVED_TOTAL
-            {
+        let fits = |total: u64| {
+            meta.is_file() && meta.len() <= MAX_SAVED_FILE && total + meta.len() <= MAX_SAVED_TOTAL
+        };
+        let save = keep.as_ref().is_some_and(|(_, total)| {
+            meta.file_type().is_symlink() || meta.is_dir() || fits(**total)
+        });
+        let held = match held(&path, &meta, save) {
+            Ok(held) => held,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("{}: {err}", path.display()),
+                ));
+            }
+        };
+        if let Some((saved, total)) = keep.as_mut()
+            && let Some(item) = held.saved
+        {
+            if matches!(item, Saved::File(_)) {
                 **total += meta.len();
-                Some(Saved::File(fs::read(&path)?))
-            } else {
-                None
-            };
-            if let Some(item) = item {
-                saved.insert(path.clone(), item);
             }
+            saved.insert(path.clone(), item);
         }
-        if meta.is_dir() {
-            for entry in fs::read_dir(&path)? {
-                stack.push(entry?.path());
-            }
-        }
-        out.insert(path, node);
+        stack.extend(held.entries);
+        out.insert(path, Node::of(&meta));
     }
     Ok(())
 }
@@ -734,6 +767,18 @@ pub(crate) mod hooks {
     }
 
     thread_local! {
+        /// A path that goes away between its metadata and its reading, as
+        /// one of a session that is deleted meanwhile.
+        pub static GOES_AWAY: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub fn before_reading(path: &std::path::Path) {
+        if GOES_AWAY.with(|g| g.borrow().as_deref() == Some(path)) {
+            super::remove_any(path).unwrap();
+        }
+    }
+
+    thread_local! {
         /// A path whose restore fails, as one would on a read-only mount.
         pub static FAIL_RESTORE: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
     }
@@ -1089,6 +1134,60 @@ mod tests {
             fs::metadata(kernel.join("x")).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    /// What goes away while a walk looks at it is not there: neither the
+    /// snapshot nor the check fails, and nothing of it is kept. The check
+    /// used to call the state unreadable and withdraw the channel when
+    /// `andromedad` deleted a session's directory at that moment.
+    #[test]
+    fn what_goes_away_during_a_walk_is_not_there() {
+        let goes = |path: Option<&Path>| {
+            hooks::GOES_AWAY.with(|g| *g.borrow_mut() = path.map(Path::to_path_buf));
+        };
+        let (dir, mut anchors) = tree();
+        let state = dir.0.join("state");
+        anchors.state_root = Some(state.clone());
+        anchors.state_recursive = vec![state.join("kernel")];
+        let session = state.join("kernel/sessions/one");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("events.jsonl"), "{}").unwrap();
+
+        // During the check.
+        let before = snapshot(&anchors).unwrap();
+        assert!(before.state.contains_key(&session));
+        goes(Some(&session));
+        assert_eq!(before.check_and_restore(), Report::default());
+        assert!(!session.exists());
+
+        // During the snapshot: a directory of the state, one anchor of
+        // each kind that is saved, and a directory that is only compared.
+        let sources = dir.0.join("etc-apt/sources.list.d");
+        let doomed = [
+            session,
+            sources.join("directory"),
+            sources.join("file"),
+            sources.join("link"),
+            dir.0.join("lib/directory"),
+        ];
+        for path in &doomed {
+            match path.file_name().unwrap().to_str().unwrap() {
+                "file" => fs::write(path, "x").unwrap(),
+                "link" => std::os::unix::fs::symlink("/nowhere", path).unwrap(),
+                _ => fs::create_dir_all(path).unwrap(),
+            }
+            goes(Some(path));
+            let taken = snapshot(&anchors).unwrap();
+            assert!(
+                fs::symlink_metadata(path).is_err(),
+                "{path:?} is still there"
+            );
+            for nodes in [&taken.state, &taken.restorable, &taken.detect_only] {
+                assert!(!nodes.contains_key(path), "{path:?}");
+            }
+            assert!(!taken.saved.contains_key(path), "{path:?}");
+        }
+        goes(None);
     }
 
     /// A rewrite of the same size in the same `ctime` tick changes none
