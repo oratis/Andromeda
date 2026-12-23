@@ -681,6 +681,11 @@ mod tests {
             assert!(channel.report().available);
             let started = tokio::time::Instant::now();
             if gone {
+                // On the real clock: the paused one jumps to the limit as
+                // soon as nothing is ready, and the end of the link may be
+                // a moment away. A process that another test is starting
+                // holds a copy of `worker`'s descriptor until it execs.
+                tokio::time::resume();
                 drop(worker);
                 channel.selfcheck().await;
                 assert!(started.elapsed() < SELFCHECK_TIMEOUT);
