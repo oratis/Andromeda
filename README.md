@@ -11,12 +11,12 @@ asks you before risky actions and records what happened. The agent inside is
 [LISA](https://github.com/oratis/LISA), an open-source agent from the same
 author, used without patches.
 
-> **Status: v0.2.0, the first release of this design.** It ships the Linux
-> CLI container and is meant for one owner per machine. LISA runs inside, but
-> the v0.2.0 image has no supported way to chat with it from outside the
-> container. `main` has one ([step 4](#4-talk-to-lisa-image-built-from-main));
-> it is not released yet. Read [Known limitations](#known-limitations) before
-> giving it untrusted content or credentials that matter.
+> **Status: v0.2.1, an early release.** It ships the Linux CLI container and is
+> meant for one owner per machine. LISA runs inside, and you talk to it in a
+> browser ([step 4](#4-talk-to-lisa)). On v0.2.0, please
+> [upgrade](https://github.com/oratis/Andromeda/releases/tag/v0.2.1). Read
+> [Known limitations](#known-limitations) before giving it untrusted content or
+> credentials that matter.
 
 ## Why
 
@@ -45,10 +45,10 @@ provider. Linux 6.7 or newer is recommended
 ### 1. Verify the image
 
 Needs [cosign](https://github.com/sigstore/cosign) 3 or newer. The digest is
-the multi-architecture index of `0.2.0-cli`.
+the multi-architecture index of `0.2.1-cli`.
 
 ```sh
-IMAGE=ghcr.io/oratis/andromeda@sha256:f75d3a534e332e7be35d708342e3e09147339920e6368b0fc189c4759ca7d2f8
+IMAGE=ghcr.io/oratis/andromeda@sha256:b8469caac70744e04a23b4986c0979fb5dd371f81316d887fc97c0af6d954d99
 
 cosign verify "$IMAGE" \
   --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
@@ -84,13 +84,9 @@ docker exec andromeda andromeda audit tail                        # the record o
 docker exec -it andromeda andromeda console                       # pending approvals
 ```
 
-This is as far as the `0.2.0-cli` image goes. Step 4 needs a newer one.
+### 4. Talk to LISA
 
-### 4. Talk to LISA (image built from `main`)
-
-`andromeda chat` was added after v0.2.0. [Build the image](#build-from-source)
-from `main` and start it as in step 2. On the machine that runs the container,
-install `socat`, then:
+On the machine that runs the container, install `socat`, then:
 
 ```sh
 docker exec andromeda andromeda chat     # says whether LISA is ready, and what to run
@@ -113,13 +109,13 @@ connect.
 ### Standalone CLI
 
 The image already contains the `andromeda` CLI. The
-[v0.2.0 release](https://github.com/oratis/Andromeda/releases/tag/v0.2.0)
+[v0.2.1 release](https://github.com/oratis/Andromeda/releases/tag/v0.2.1)
 also has it as a binary for Linux (x86-64, arm64, static) and macOS (arm64).
 These archives hold only the CLI, not the kernel service.
 
 ```sh
-gh release download v0.2.0 --repo oratis/Andromeda \
-  --pattern 'andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz' --pattern 'SHA256SUMS*'
+gh release download v0.2.1 --repo oratis/Andromeda \
+  --pattern 'andromeda-v0.2.1-x86_64-unknown-linux-musl.tar.gz' --pattern 'SHA256SUMS*'
 
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
   --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
@@ -210,15 +206,11 @@ for injection through MCP and channels. The
 
 ### Known limitations
 
-- **The v0.2.0 image has no supported way to start a conversation.** LISA's
-  web chat listens only on `127.0.0.1:5757` inside the container, which
-  `docker run -p` cannot reach. `andromeda chat` exists on `main` only.
 - **The chat has no login.** While you forward it to your machine (step 4),
   every local user and program that can connect to the port can talk to LISA
   as you. Do not do this on a machine you share.
-- **Do not run `lisa` inside a v0.2.0 container yourself.** That starts a
-  second LISA as the calling user, outside the gateway, the policy gate and the
-  executor. On `main` the command refuses and points to `andromeda chat`.
+- **A file's change larger than 64 KiB cannot be approved**, only denied:
+  Andromeda does not show it in full. Have the agent split it.
 - **Without `NET_ADMIN`, the network boundary is partly cooperative.**
   LISA's subagents, task engine and connectors can then fetch a URL with a
   literal IP address directly, past the proxy.
@@ -239,7 +231,7 @@ for injection through MCP and channels. The
 - **Providers are tested against mock servers.** The live-provider workflow has
   not run with real keys yet.
 
-The [release notes](https://github.com/oratis/Andromeda/releases/tag/v0.2.0)
+The [release notes](https://github.com/oratis/Andromeda/releases/tag/v0.2.1)
 and the [residual risks](./docs/v0.2/dev/README.md#8-已知残余风险) (Chinese) have
 the details.
 
@@ -247,8 +239,9 @@ the details.
 
 | Version | Scope |
 |---|---|
-| **v0.2.0** (released 2026-12-21) | Linux CLI container for amd64 and arm64, standalone CLI |
-| v0.2.x (planned) | `andromeda chat` (already on `main`), `web_fetch` through the proxy, sandboxed MCP servers, per-session network access for LISA |
+| **v0.2.1** (released 2026-12-23) | `andromeda chat`, and fixes from a review of v0.2.0 |
+| v0.2.0 (released 2026-12-21) | Linux CLI container for amd64 and arm64, standalone CLI |
+| v0.2.x (planned) | `web_fetch` through the proxy, sandboxed MCP servers, per-session network access for LISA |
 | v0.3 (planned) | Graphical desktop and a macOS app |
 | v0.4 (planned) | FreeBSD and Android |
 
