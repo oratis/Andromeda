@@ -86,7 +86,7 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
   - `unverified_update`：每次启动都按元数据重新计算。只要 `current` 是 `factory_update` 代际且没有验证结果就为真，所以上次启动在验证之前崩溃也不会漏掉。
   - `overlay_dropped`：`unverified_update` 为真、且这一代丢弃了覆盖时给出原因，同样每次启动按元数据（这一代的标题）重新得出。丢弃覆盖的那次启动之后若再失败，下一次启动仍会给出，直到这一代有验证结果（#219 re-review）。
   - 守护进程在 `unverified_update` 为真时跑该代际的验证（§4.8）；`overlay_dropped` 有值时提示操作员。
-  - 建新出厂层的视图时遇到 I/O 错误（磁盘满等）不丢弃覆盖：这次启动失败，下次再试；只有覆盖本身的问题（对象损坏、在新出厂层上建不出来、检查不过）才丢弃。下次再试时复用上次已经写好、但没能成为 `current` 的那一代（父代际是 `current`、出厂 digest、覆盖条目与标题都相同、没有验证结果），不再新写一代：反复失败的启动不会每次多留一代，修剪时也就不会把这些孤儿算作最新的几代、挤掉真正的回滚目标（#219 re-review）。
+  - 建新出厂层的视图、或读存储里的对象时遇到 I/O 错误（磁盘满、文件句柄用尽等）不丢弃覆盖：这次启动失败，下次再试；只有覆盖本身的问题（对象损坏、在新出厂层上建不出来、检查不过）才丢弃。下次再试时复用上次已经写好、但没能成为 `current` 的那一代（父代际是 `current`、出厂 digest、覆盖条目与标题都相同、没有验证结果），不再新写一代：反复失败的启动不会每次多留一代，修剪时也就不会把这些孤儿算作最新的几代、挤掉真正的回滚目标（#219 re-review）。
 
 **实现（T08-1）**：出厂层的内容在 [`crates/andromeda-harness/defaults/`](../../../crates/andromeda-harness/defaults)，构建镜像时装到 `/usr/lib/andromeda/defaults/harness/`（T12 §4.4）。测试在 [`tests/defaults.rs`](../../../crates/andromeda-harness/tests/defaults.rs)。
 
@@ -142,17 +142,17 @@ Ring 0 的范围：`/usr/lib/andromeda/**`、`/etc/andromeda/**`、`$ANDROMEDA_H
 ```toml
 schema = 1
 
-[session]
+[session]                          # 尚未接线，见下
 default_mode = "ask_mutating"      # read_only | ask_mutating | auto
 interactive_ttl_hours = 12
 autonomous_ttl_hours = 1
 
-[loop]                             # 注入 LISA 的启动参数，映射见 T11
+[loop]                             # 拟注入 LISA 的启动参数（T11），尚未接线，见下
 max_iterations = 32
 compact = true
 
 [generations]
-keep = 50                          # 保留的代际数
+keep = 50                          # 保留的代际数（清理 T08-15 尚无调用方，见下）
 keep_days = 90
 auto_mark_good_after_minutes = 30  # 生效后无故障多久自动标记良好
 
@@ -165,6 +165,9 @@ lisa_health_timeout_seconds = 30
 ```
 
 预算相关的段落见 [F05](./F05-budgets-usage.md)。哪些字段的哪种改法算放宽，由 T02 的比较器规定。
+
+**尚未接线的键**：`[session]` 三个键（会话的模式与有效期目前来自 T02 的模板）、`[loop]` 两个键（改动会重启 `lisa`，但值没有交给它）、`[generations]` 的 `keep` 与 `keep_days`（`GenerationStore::prune` 在生产中没有调用方）。
+改动这些键的变更照常校验、归类、应用，但没有效果，所以校验给出警告 `unused_setting`（`HarnessToml::unused_changes`），写明是哪些键；它随预览与审批事项的 `warnings` 给人看到。是否接线会改变默认行为，留给项目负责人决定；接上一个键时把它从 `unused_changes` 里去掉。
 
 #### `tools/<name>/tool.toml`
 
@@ -336,7 +339,7 @@ $ANDROMEDA_HOME/
 
 **实现（T08-3）**：[`store/`](../../../crates/andromeda-harness/src/store/mod.rs)，测试在 [`tests/generations.rs`](../../../crates/andromeda-harness/tests/generations.rs)。
 
-- **对象库**：对象文件 0400，读出时按摘要复核，不符即视为损坏（§4.12）；同名对象完好时不重写，损坏时重写。
+- **对象库**：对象文件 0400，读出时按摘要复核，不符即视为损坏（§4.12），文件不存在也是；其他读取错误原样返回，不当作损坏（读不出不等于没有，ADR 0007）；同名对象完好时不重写，损坏时重写。
 - **代际目录**：先写在临时名 `.<代际号>.tmp` 下，fsync 后改名到位，所以磁盘上不会有写了一半的代际；指针文件用"写临时文件、fsync、改名、fsync 目录"的方式替换。
 - **代际号**：取 `allocated` 与所有代际目录（完整与否）中的最大值加 1。`write` 只接受这个号，并在代际目录出现之前先写 `allocated`。所以最大的代际被丢弃或清理之后，它的号也不会再发出去；崩溃只会跳过一个号，不会重复。
 - **指针**：只能指向存在且对象完好的代际；格式不对的指针视为损坏，不当作"没有"。
@@ -482,7 +485,7 @@ viewer 这个事件的 `data` 只有 `code`、`ring`、`tainted`、`paths_count`
 **记录量的上界**（v0.2.0 的已知上界，协调方 2026-12-20 裁定）：限制的是每条记录的大小与请求速率，不是条数。一条记录至多约 8.5 KiB（8 条路径 × 256 字符，最坏每个字符 4 字节 UTF-8，加上 JSON 引号、其余字段与记录本身的字段）；
 请求速率上限是每个 UID 每秒 200 个（突发 400，T04 §4.13），所以一个一直提交被拒提议的调用方最坏约每秒 1.7 MiB 审计，约 10 分钟就能把 1 GiB 的审计保留量（T03 §4.4.2 `retain_max_bytes`）轮转一遍，冲掉更早的记录。
 这一类问题（任何受速率限制、却能写审计的请求）由“审计防洪（v0.2.x）”统一处理。
-暂存内容之前先问 `ChangeService::admit`：待定满 64 个，或结束而未生效的变更（`rejected`、`withdrawn`、`superseded`、`rolled_back`）保留着的内容超过 256 MiB（`MAX_REFUSED_BYTES`），都以 429 `limit_exceeded` 拒绝，什么都不写（§4.14）；operator 不受 256 MiB 那一条限制（harness 填满它不能把人挡在外面），待定上限对谁都一样。
+暂存内容之前先问 `ChangeService::admit`：待定数达到提出者的上限（harness 48、内核自己 56、operator 64，§4.12），或结束而未生效的变更（`rejected`、`withdrawn`、`superseded`、`rolled_back`）保留着的内容超过 256 MiB（`MAX_REFUSED_BYTES`），都以 429 `limit_exceeded` 拒绝，什么都不写（§4.14）；operator 不受 256 MiB 那一条限制，待定名额也有 8 个只留给 operator（harness 填满哪一个都不能把人挡在外面）。
 之后依次 T08-6 `validate`（接缝用内核自己的实现，见 §4.7）、T08-12 `preview`、`ChangeService::submit`，201 返回上面的 `change` 对象：另带 `title`、`rationale`、`proposer`、`session`、`rollback_to`、`tainted`，
 以及 `operations`（与 F04 §5.1 的事项详情相同：`{op, domain, path, mode, sha256, size}`，不带内容，让确认摘要的人看得到它覆盖什么）；`restarts` 是提交时预览给出的，存在记录里。
 格式由 golden 锁定（[`tests/golden/change.json`](../../../crates/andromeda-daemon/tests/golden/change.json)，列表与预览见 §4.11）。
@@ -500,10 +503,11 @@ proposed ─校验─► validated
 approved / awaiting_approval ─当前代际已变─► superseded
 proposed … approved ─提出者撤回─► withdrawn
 approved ─批准的事项在使用前被取消（会话关闭）─► rejected
+approved（策略放行、没有事项）─提出它的会话关闭，或过期─► rejected
 ```
 
 - 策略判定为放行的变更停在 `approved`，**仍需显式调用 apply**。提案和生效分两步，是为了让 LISA 先把预览讲给用户听。
-- `superseded`：别的变更先生效了。提出者需要基于新代际重新提交。
+- `superseded`：别的变更先生效了，或回滚、漂移采纳造出了新代际。提出者需要基于新代际重新提交。
 - 终态：`applied`、`rolled_back`、`rejected`、`withdrawn`、`superseded`。终态的暂存内容保留 7 天后清理。
 
 **实现（T08-7 第一部分）**：[`changes.rs`](../../../crates/andromeda-daemon/src/changes.rs) 的 `ChangeService`，测试在 [`tests/changes.rs`](../../../crates/andromeda-daemon/tests/changes.rs)。HTTP 端点与守护进程接线是第二部分（第二部分 a 已做，见本节末尾），`verifying` 与 `applied` 之间的验证是 T08-9。
@@ -521,7 +525,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   **先写审计再存记录**，审计写不进去就不转换、返回 503（T04 §4.12）。唯一的例外是生效之后（见下面的“生效之后”）。中间状态（`validated`、`awaiting_approval`、`approved`、`applying`）不单独记：询问与批准见确认代理的 `approval.*`，它们对变更类事项也带顶层 `change`。
 - **提交**（`submit`，在 T08-5 `propose`、T08-6 `validate` 与 T08-12 `preview` 之后）：
   - 先核对内核自己给的输入：提案的摘要必须等于按内容重算的摘要（封过），预览的摘要必须等于提案的摘要；否则返回 500 `internal_error`，什么都不记、不问任何人（人批准的摘要永远是给他看的那份内容）；
-  - 待定（`proposed` 到 `approved`）满 64 个时返回 429 `limit_exceeded`（§4.12）；
+  - 待定（`proposed` 到 `approved`）达到提出者的上限（`pending_limit`）时返回 429 `limit_exceeded`（§4.12）；
   - 写 `change.proposed`，存 `proposed`；
   - 有 error 级发现即 `rejected`，`result` 是那条发现，不再问 T02；`validation.ok` 为假却没有 error 级发现（T08-6 自相矛盾）同样 `rejected`，`result.code` 为 `validation_failed`；
   - 否则 `validated`，交给 T02（接缝 `ChangeJudge`，第二部分经会话信封接通）：`allow` 停在 `approved`（仍需显式 apply），`deny` 转 `rejected`，
@@ -536,9 +540,13 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - `awaiting_approval` 的事项已批准转 `approved`；
   - `awaiting_approval` 或 `approved` 的事项被拒、过期、被取消（会话关闭会取消已批准未用的，F04 §5.2）、已用掉、已删除，或不是本变更自己的变更类事项，都转 `rejected`，`result.state` 记下原因（`foreign` 为后者）；
   - `proposed`、`validated` 是提交中途崩溃（或存不下结果）留下的：转 `rejected`（`result.code` 为 `submit_interrupted`，提出者重新提交），它可能已登记的事项一并取消（`change_rejected`）。
+  - 策略放行的 `approved` 没有事项可跟随：提出它的会话已关闭（`result.code` 为 `session_closed`，与事项被取消对应；确认代理在会话关闭时当场告诉变更服务，漏掉的由 `sync` 经 `ChangeService::with_sessions` 查出），
+    或自创建起过了 `[approvals] change_ttl_seconds` 仍没人应用（`change_expired`，提出者重新提交），都转 `rejected`。会话已关闭的变更本来就没有 harness 能应用（应用要求提出它的会话仍打开）。
   这样每个待定变更都有东西推进，不会一直占着 64 个名额。
 - **撤回**（`withdraw`）：提出者自己的会话或 operator，且变更仍待定；事项一并取消（`change_withdrawn`）；`change.withdrawn` 记下是谁。终态返回 409。
-- **取代**（`supersede`）：每次生效后，基础代际不是当前代际的待定变更都转 `superseded`，事项取消（`change_superseded`）；`apply` 成功后自动运行。
+- **取代**（`supersede`）：每次生效后，基础代际早于当前代际的待定变更都转 `superseded`，事项取消（`change_superseded`）；`apply` 成功后自动运行。
+  不是由变更造成的生效也一样（`change_routes::follow_generation`）：在线回滚与验证失败后的自动回滚在请求答复之前运行，漂移采纳之后由 `DriftProposals::adopted` 运行，其余（启动时的回滚、自动回退、上面没做成的）由 `maintain` 每 30 秒补上。
+  否则它们留在审批队列里，人批准了也只会得到 `generation_conflict`。只取代“更早”的：每次生效都造出更大的代际号，基础比所读的 `current` 还新的变更是读取之后提出的，不算过期。
 - **应用**（`apply(id, expected_digest, by)`）：状态必须是 `approved`（否则 422 `approval_required`，终态 409）。**用存储的内容重新计算 `content_digest()`**，必须同时等于封好的摘要、调用方的 `expected_digest`，
   以及人批准的事项的摘要；事项必须是本变更自己的、类型为 `change`、已批准且未用掉。所以批准绑定的是内容而不是变更 ID：批准后在磁盘上换内容、或把别的变更的事项挂过来，都在调用 T08-8 之前被拒（有测试）。
   事项已不再有效（被取消、已用掉、已删除）或不是本变更自己的（`foreign`）时变更就地转 `rejected` 并返回 409，而不是让它停在 `approved`、每次 apply 都得到一个误导的 422；
@@ -581,6 +589,11 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
     - 结果对照：验证通过答 `Ok`；回滚了答 `verification_failed`（回滚自己验证也失败时如实说明，那个回滚代际留在当前等人处理）；没验证也没回滚答 `verification_unrecovered`（带代际，内核上下文指向它）；被别的激活抢先答 `generation_conflict`；T08-8 拒绝时答它自己的代码，什么都没切换。
     - 留在当前、验证失败的代际就是给人的待处理项（T04-12，见 T04 §4.6“代际激活后的重载”的已知限制）：下次启动时变更代际会被回滚，但变更记录仍是 `applied`（已知缺口，第 8 步的 PR 补上）；验证失败的回滚代际留在当前，在 Track A 的健康检查之前看不到。
     - 第 13、14 步的部件经 `PartsCell` 交给它（`Booted::set_parts`，`serve` 在拉起服务与调度器之后调用）。在那之前答 `components_not_ready`，变更退回 `approved`。
+  - **请求断开不影响应用与回滚**：`POST /v2/changes/{id}/apply` 与 `POST /v2/generations/rollback` 各在自己的任务里跑到结束（[`activation_tasks.rs`](../../../crates/andromeda-daemon/src/activation_tasks.rs) 的 `Activations`），请求只是等它的结果。
+    客户端放弃、连接超时、或者变更重启的正是发起请求的 `lisa`，切换之后的重载、验证、回滚与日志确认照样做完；从前这些随请求一起丢掉，变更停在 `applying`，之后的每次应用都答 `recovery_pending`，直到重启。
+    守护进程关闭时，进行中的应用与回滚在请求的 5 秒宽限里等，到时在停服务**之前**切断（否则 `lisa.health` 会因为 LISA 正在被停而失败，把好的代际回滚掉），留下的日志由下次启动第 8 步收尾；关闭开始之后的应用答 503 `components_not_ready`，什么都不动。
+    测试：`an_apply_whose_request_is_dropped_runs_to_its_end`、`an_apply_outlives_the_idle_timeout_and_its_connection`（真实套接字）、`the_shutdown_cuts_an_apply_short`、
+    `a_rollback_whose_request_is_dropped_runs_to_its_end`，以及经生产 `Applier` 的 `an_apply_dropped_while_it_is_verified_is_settled`（`tests/e2e_apply.rs`）。
   - **跟随代理**：启动时、每个变更请求之后、以及运行期间每 30 秒（`change_routes::maintain`）调用 `sync`；`retain` 每天一次（启动时先一次）。
     确认代理移动变更类事项时当场推进它的变更（#409 评审）：`decide`、`cancel`、`cancel_session`（会话关闭，F04 §5.2）、`cancel_stale`（关闭时漏掉的）与 `expire`
     写完之后、回答调用方之前告诉 `ChangeFollower`（变更服务，启动第 10 步末尾登记，代理只持弱引用），后者对每个涉及的变更调用 `sync_change`（只跟随这一个）。
@@ -650,7 +663,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
 
 - **`validate(store, layout, &mut proposal, &validators)`**：对提案生效后的内容按序跑 V5–V12。
   - **看的是树，不是操作**：旧树是基础代际；新树是基础代际的覆盖按应用（T08-8）的规则叠上各操作，再按物化（T08-4）的规则展开。被检查的文件 = 提案 put 的路径 ∪ 两棵树里内容或权限位不同的路径（删除一个覆盖文件可能让出厂目录重新出现）。
-  - **结果**：`Validation { ok, findings }`，即 §4.5 的 `validation`。遇到第一个 error 级发现即停，`ok = false`，提案原样不动，由 T08-7 转 `rejected`；全部通过时补全归类并调用 `seal()`。警告（`secret_missing`、`cost_budget_without_pricing`、T05 的发现）不影响 `ok`。
+  - **结果**：`Validation { ok, findings }`，即 §4.5 的 `validation`。遇到第一个 error 级发现即停，`ok = false`，提案原样不动，由 T08-7 转 `rejected`；全部通过时补全归类并调用 `seal()`。警告（`secret_missing`、`cost_budget_without_pricing`、`unused_setting`（§4.3）、T05 的发现）不影响 `ok`。
 - **V5**：
   - `harness.toml`、`packages.toml`、`tools/<name>/tool.toml` 用本模块的解析器；`entry.argv`、`selftest.argv` 各自合计不超过 core 的 `MAX_ARGV_BYTES`；`packages.toml` 至多 1024 项。
   - `models/*`、`policy/*.toml`、`services/*.toml` 任一文件变化时，整层交给接缝检查。
@@ -660,14 +673,15 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
     基础代际的模型文件编译不过时比较不了，给警告 `default_route_unknown`（常量 `DEFAULT_ROUTE_UNKNOWN`，同一路径），T02 按判断不了处理、同样询问（ADR 0007）。测试 `a_base_that_does_not_compile_cannot_tell_and_says_so`。
     测试 `tests/validate.rs` 的 `removing_the_default_route_is_warned_of`（基础没有路由时不警告；删去 `chat`、只留别的用途、删掉整个文件都警告；换一个模型不警告）、
     守护进程 `tests/change_routes.rs` 的 `dropping_the_default_route_is_warned_of`（经 T05 自己的注册表）。
-  - `schedules/*.toml`、`ui/**/*.toml` 先查 TOML 语法（`ui/` 的其余规则属 T08-16）。
+  - `schedules/*.toml` 按调度器加载时的全部规则检查（T04 §4.7 的 `ScheduleManifest::parse` 与 T11-12 的 `schedule::validate`）：调度器会拒绝的清单（`every = "5s"`、写错的 cron、未知键、空提示）在这里就是 `manifest_invalid`，不会等到应用之后才验证失败、整个变更回滚。
+  - `ui/**/*.toml` 先查 TOML 语法（其余规则属 T08-16）。
   - LISA 域：`mcp.json` 与插件的 `.mcp.json` 必须是服务器表；带 `url` 的服务器必须能唯一读出主机，HTTP 类却没有 `url` 的拒绝。`channels.json` 的每个通道必须能说出所到的主机。`heartbeat.json` 必须有 `tasks` 数组。三者的 `${VAR}` 不得引用网关令牌变量、`LISA_WEB_TOKEN` 与 `ANDROMEDA_*`（T11 §4.12）。
   - **URL 的主机**（`url_host`）：协议只能是 `http`、`https`、`ws`、`wss` 且后接 `//`，端口只能是数字，主机须通过 `HostPattern::exact`（字母、数字、`-`、`.` 或 IP 地址）。所以带用户信息、反斜杠、百分号、空白或控制字符的读不出主机，一律拒绝（不同解析器会读出不同主机，例如 WHATWG 会去掉换行）；`https:host` 这类省略 `//` 的写法也拒绝。读不准的主机不猜。
   - 清单必须是 UTF-8。
 - **V6**：
   - **工具**：受影响的每个工具目录，有文件就必须有 `tool.toml`；清单引用的文件（入口、`input.schema`、自检程序）在新树里存在；`requires.profile` 是 harness 工具可用的档位（接缝）。名称与目录不符由 `ToolManifest::parse` 报出。
   - **服务**：经接缝检查，见下。
-  - **日程**：`name` 等于文件名，`action.kind` 只能是 `lisa_heartbeat`、`lisa_prompt`。
+  - **日程**：`name` 等于文件名，`action.kind` 只能是 `lisa_heartbeat`、`lisa_prompt`（这两条是 `reference_invalid`，其余见 V5）。
   - **数量**：工具、服务、日程各至多 256、64、64 个；只在变更使数量增加且超限时拒绝（`manifest_invalid`）。
 - **V7**：被检查的每个文件的内容与路径，以及提案的标题与理由。
   - **私钥头**：PEM、OpenSSH、PKCS#8、PGP、SSH2、PuTTY。
@@ -1147,7 +1161,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | 回滚本身的验证失败 | 保持在回滚后的代际，标记为未验证，关键服务若不可用则进入安全模式（F07） |
 | 出厂层升级后覆盖项无法解析、无法物化，或覆盖的对象损坏 | 覆盖 + 新出厂层的那一代不激活；立即另写一代只含新出厂层并激活，启动照常继续，提示操作员。覆盖仍在之前的代际里，修好后可以回滚（§4.1 的 T08-14） |
 | `objects/` 里的内容与摘要不符 | 该代际视为损坏，不可激活；审计并提示 |
-| 待定变更过多 | 超过 64 个时新提案返回 429 |
+| 待定变更过多 | 总共 64 个名额，最后 8 个只给 operator，再前 8 个只给 operator 与内核自己（漂移还原的提案）：待定满 48 个时 harness、满 56 个时内核、满 64 个时 operator 的新提案返回 429。一个会话或一轮漂移都占不满，人总能提交变更（`the_queue_keeps_places_for_the_kernel_and_an_operator`） |
 
 ### 4.13 并发与性能预算
 
@@ -1166,7 +1180,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | 绕过管线直接改文件 | 受保护路径对 `lisa` 只读；漂移扫描兜底 |
 | 移除策略门插件 | `plugins/andromeda/**` 属于 Ring 0 |
 | 用回滚把收紧过的规则放宽 | harness 的回滚请求走归类，放宽照样要确认 |
-| 用大量提案耗尽磁盘 | 待定数量与大小上限；终态暂存内容定期清理。**现状（T08-7 第二部分 a）**：暂存之前先查待定数（64）与“结束而未生效的变更保留着的内容”（256 MiB，`MAX_REFUSED_BYTES`），超过即 429、不写对象；<br>**缺口**：记录 7 天后由 `retain` 删去，但它们暂存的对象要等 T08-15 的 `prune`，而 `prune` 在生产中还没有调用方，所以上限只管住 7 天之内，更长时间仍会累积<br>同一时刻只有一个提交从 `admit` 走到记录（`staging` 锁，#347 复审），而且这一段在自己的任务里运行、由它持锁：请求中途被丢掉（客户端断开、连接空闲超时）时暂存照样做完、变更照样记下并计数，锁在那之后才放开（`a_dropped_submit_still_records_what_it_staged`）；在 63 个待定时同时到来的一批提交只暂存被放进来的那一个，其余在暂存之前就被拒，不会写了内容又因队列已满而没有记录。<br>**已知限制**：harness 的会话（含被注入的会话）用被拒的提案填满 256 MiB 后，LISA 自己的提案也被拒，至多 7 天（被拒的内容保留期），operator 没有清除它的命令；operator 自己的提交不受这条限制。待 `prune` 有调用方、或 `rescue` 加清除命令时解决。 |
+| 用大量提案耗尽磁盘 | 待定数量与大小上限；终态暂存内容定期清理。**现状（T08-7 第二部分 a）**：暂存之前先查待定数（64，按提出者留有名额，§4.12）与“结束而未生效的变更保留着的内容”（256 MiB，`MAX_REFUSED_BYTES`），超过即 429、不写对象；<br>**缺口**：记录 7 天后由 `retain` 删去，但它们暂存的对象要等 T08-15 的 `prune`，而 `prune` 在生产中还没有调用方，所以上限只管住 7 天之内，更长时间仍会累积<br>同一时刻只有一个提交从 `admit` 走到记录（`staging` 锁，#347 复审），而且这一段在自己的任务里运行、由它持锁：请求中途被丢掉（客户端断开、连接空闲超时）时暂存照样做完、变更照样记下并计数，锁在那之后才放开（`a_dropped_submit_still_records_what_it_staged`）；在 63 个待定时同时到来的一批提交只暂存被放进来的那一个，其余在暂存之前就被拒，不会写了内容又因队列已满而没有记录。<br>**已知限制**：harness 的会话（含被注入的会话）用被拒的提案填满 256 MiB 后，LISA 自己的提案也被拒，至多 7 天（被拒的内容保留期），operator 没有清除它的命令；operator 自己的提交不受这条限制。待 `prune` 有调用方、或 `rescue` 加清除命令时解决。 |
 
 ### 4.15 平台差异
 

@@ -121,6 +121,12 @@ pub trait DriftProposals: Send + Sync + 'static {
         base: GenerationId,
         operations: Vec<WireOp>,
     ) -> BoxFut<'_, Result<(), String>>;
+
+    /// An adoption made `generation` current: the changes that waited on
+    /// the one before can no longer be applied, and end. Best effort (what
+    /// fails is logged, and the changes' upkeep tries again); called as
+    /// [`Self::propose`] is.
+    fn adopted(&self, generation: GenerationId) -> BoxFut<'_, ()>;
 }
 
 /// The title of a drift revert's pending change.
@@ -248,6 +254,15 @@ impl DriftProposals for ChangeProposals {
         operations: Vec<WireOp>,
     ) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move { self.submit(base, operations).await.map(|_| ()) })
+    }
+
+    fn adopted(&self, generation: GenerationId) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            let service = &self.changes.service;
+            if let Err(error) = service.supersede(generation, Utc::now()).await {
+                tracing::warn!(%error, "changes on an older generation are not all superseded yet");
+            }
+        })
     }
 }
 
@@ -997,7 +1012,9 @@ impl DriftGuard {
         // judge on the kernel's. Only skill text changed: the rules stay.
         self.context
             .set_generation(adopted.applied.generation, None);
-        Ok(Some(adopted.applied.generation))
+        let (proposals, made) = (Arc::clone(&self.proposals), adopted.applied.generation);
+        lock(&self.proposing).spawn(async move { proposals.adopted(made).await });
+        Ok(Some(made))
     }
 
     async fn scan_round(&self) -> Result<Round, ApplyError> {

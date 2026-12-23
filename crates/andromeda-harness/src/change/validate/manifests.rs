@@ -1,8 +1,8 @@
-//! V5 and V6 for manifests whose full format belongs to another module and
-//! has no parser on this branch yet: services (T04 §4.6, parser in #197),
-//! schedules (T04 §4.7) and the expansions LISA allows in its JSON (T11
-//! §4.12). Each check here is the part T08 §4.7 names; the owner's parser
-//! still runs when the manifest is loaded.
+//! V5 and V6 for manifests whose full format belongs to another module:
+//! services (T04 §4.6, parser in #197: here the part T08 §4.7 names, the
+//! owner's parser still runs when the manifest is loaded), schedules (T04
+//! §4.7: the scheduler's own checks, all of them) and the expansions LISA
+//! allows in its JSON (T11 §4.12).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -10,6 +10,7 @@ use andromeda_core::ItemName;
 use serde_json::Value;
 
 use super::{ServiceManifests, TextFile};
+use crate::manifest::schedule::ScheduleManifest;
 use crate::manifest::{ManifestError, parse};
 
 /// Service names a generation cannot take: the built-in services and the
@@ -145,41 +146,32 @@ fn start_order(after: &BTreeMap<String, Vec<String>>) -> Result<(), ManifestErro
 /// early draft's `exec` action is gone.
 const SCHEDULE_ACTIONS: &[&str] = &["lisa_heartbeat", "lisa_prompt"];
 
-/// `schedules/<name>.toml`: TOML with `schema = 1` (V5); `name` equal to
-/// the file's stem and `[action] kind` one the scheduler has (V6). The rest
-/// of T04 §4.7's format is the scheduler's to parse.
+/// `schedules/<name>.toml` as the scheduler loads it (T04 §4.7): its own
+/// parser, then T11-12's check of the task name or the prompt. What passes
+/// here is not refused when the generation is applied, where one refused
+/// schedule fails the verification and rolls the whole change back. A
+/// `[action] kind` the scheduler does not have is named as V6's
+/// `reference_invalid`, like a name that is not the file's.
 pub(crate) fn schedule(path: &str, text: &str) -> Result<(), ManifestError> {
     let table: toml::Table = parse(path, text)?;
-    if table.get("schema").and_then(toml::Value::as_integer) != Some(1) {
-        return Err(ManifestError::new(path, "schema must be 1"));
-    }
-    let stem = path
-        .rsplit('/')
-        .next()
-        .and_then(|f| f.strip_suffix(".toml"));
-    let name = table.get("name").and_then(toml::Value::as_str);
-    if name.is_none() || name != stem || name.is_some_and(|n| ItemName::new(n).is_err()) {
-        return Err(ManifestError::reference(
-            path,
-            "name must be an item name equal to the file's",
-        ));
-    }
     let kind = table
         .get("action")
-        .and_then(toml::Value::as_table)
         .and_then(|a| a.get("kind"))
         .and_then(toml::Value::as_str);
-    match kind {
-        Some(kind) if SCHEDULE_ACTIONS.contains(&kind) => Ok(()),
-        Some(kind) => Err(ManifestError::reference(
+    if let Some(kind) = kind
+        && !SCHEDULE_ACTIONS.contains(&kind)
+    {
+        return Err(ManifestError::reference(
             path,
             format!(
                 "action kind {kind:?} is not one of {}",
                 SCHEDULE_ACTIONS.join(", ")
             ),
-        )),
-        None => Err(ManifestError::reference(path, "[action] kind is required")),
+        ));
     }
+    let manifest = ScheduleManifest::parse(path, text)?;
+    andromeda_lisa::schedule::validate(&manifest.lisa_action())
+        .map_err(|e| ManifestError::new(path, e.to_string()))
 }
 
 /// Variables LISA's `${VAR}` expansion in `mcp.json` and `channels.json`
@@ -307,32 +299,72 @@ mod tests {
         );
     }
 
+    /// Everything the scheduler refuses at load is refused here, so that no
+    /// change passes only to be rolled back once it is applied.
     #[test]
-    fn schedules_name_their_file_and_have_an_action_the_scheduler_runs() {
-        let s = |name: &str, kind: &str| {
-            format!(
-                "schema = 1\nname = \"{name}\"\ncron = \"* * * * *\"\n[action]\nkind = \"{kind}\"\n"
-            )
-        };
-        assert!(schedule("schedules/beat.toml", &s("beat", "lisa_heartbeat")).is_ok());
-        assert!(schedule("schedules/ask.toml", &s("ask", "lisa_prompt")).is_ok());
-        let code = |p: &str, t: &str| schedule(p, t).unwrap_err().code();
-        assert_eq!(
-            code("schedules/run.toml", &s("run", "exec")),
-            "reference_invalid"
-        );
-        assert_eq!(
-            code("schedules/x.toml", &s("beat", "lisa_heartbeat")),
-            "reference_invalid"
-        );
-        assert_eq!(
-            code("schedules/x.toml", "schema = 1\nname = \"x\"\n"),
-            "reference_invalid"
-        );
-        assert_eq!(
-            code("schedules/x.toml", "schema = 2\nname = \"x\"\n"),
-            "manifest_invalid"
-        );
+    fn schedules_are_checked_as_the_scheduler_loads_them() {
+        let beat = "schema = 1\nname = \"beat\"\nevery = \"30m\"\n\
+                    [action]\nkind = \"lisa_heartbeat\"\n";
+        let ask = "schema = 1\nname = \"ask\"\ncron = \"0 9 * * 1-5\"\n\
+                   [action]\nkind = \"lisa_prompt\"\nprompt = \"the news\"\n";
+        assert_eq!(schedule("schedules/beat.toml", beat), Ok(()));
+        assert_eq!(schedule("schedules/ask.toml", ask), Ok(()));
+        let every = "every = \"30m\"";
+        let invalid = "manifest_invalid";
+        for (from, to, code, says) in [
+            ("schema = 1", "schema = 2", invalid, "schema"),
+            (every, "every = \"5s\"", invalid, "60 seconds"),
+            (every, "every = \"soon\"", invalid, "30m"),
+            (every, "cron = \"61 * * * *\"", invalid, "minute"),
+            (every, "cron = \"* * * *\"", invalid, "five fields"),
+            (every, "cron = \"0 0 31 2 *\"", invalid, "never runs"),
+            (every, "", invalid, "exactly one"),
+            (
+                every,
+                "every = \"1m\"\njitter_seconds = 61",
+                invalid,
+                "jitter",
+            ),
+            (every, "every = \"30m\"\nretries = 3", invalid, "retries"),
+            (
+                every,
+                "every = \"30m\"\nbudget = { uses = 1 }",
+                invalid,
+                "uses",
+            ),
+            (
+                "[action]\n",
+                "[action]\norigin = \"task\"\n",
+                invalid,
+                "origin",
+            ),
+            (
+                "[action]\n",
+                "[action]\ntask = \"-x\"\n",
+                invalid,
+                "task name",
+            ),
+            ("\"lisa_heartbeat\"", "\"lisa_prompt\"", invalid, "prompt"),
+            (
+                "\"lisa_heartbeat\"",
+                "\"lisa_prompt\"\nprompt = \"\"",
+                invalid,
+                "empty",
+            ),
+            ("kind = \"lisa_heartbeat\"\n", "", invalid, "kind"),
+            (
+                "\"lisa_heartbeat\"",
+                "\"exec\"",
+                "reference_invalid",
+                "exec",
+            ),
+            ("\"beat\"", "\"other\"", "reference_invalid", "its file"),
+        ] {
+            assert!(beat.contains(from), "{from}");
+            let e = schedule("schedules/beat.toml", &beat.replacen(from, to, 1)).unwrap_err();
+            assert_eq!(e.code(), code, "{to}: {e}");
+            assert!(e.message.contains(says), "{to}: {e}");
+        }
     }
 
     #[test]

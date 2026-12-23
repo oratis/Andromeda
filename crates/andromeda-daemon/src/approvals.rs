@@ -492,6 +492,11 @@ pub trait ChangeFollower: Send + Sync {
     /// Follow these changes' items now. Best effort: what fails is
     /// logged, and the periodic follow tries again.
     fn items_moved(&self, changes: Vec<ChangeId>, now: DateTime<Utc>) -> PortFuture<'_, ()>;
+
+    /// `session` closed, its items cancelled: the changes it proposed that
+    /// have no item (T02 allowed them) end with it too. Best effort, as
+    /// [`Self::items_moved`].
+    fn session_closed(&self, session: SessionId, now: DateTime<Utc>) -> PortFuture<'_, ()>;
 }
 
 struct Inner {
@@ -1081,16 +1086,25 @@ impl ApprovalBroker {
         if changes.is_empty() {
             return;
         }
-        let follower = self
-            .inner
+        if let Some(follower) = self.follower() {
+            follower.items_moved(changes, now).await;
+        }
+    }
+
+    fn follower(&self) -> Option<Arc<dyn ChangeFollower>> {
+        self.inner
             .follower
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .and_then(Weak::upgrade);
-        if let Some(follower) = follower {
-            follower.items_moved(changes, now).await;
-        }
+            .and_then(Weak::upgrade)
+    }
+
+    /// `[approvals] change_ttl_seconds`: how long a change waits, for a
+    /// person here, or for its apply (`ChangeService`).
+    #[must_use]
+    pub fn change_ttl(&self) -> TimeDelta {
+        self.inner.cfg.change_ttl
     }
 
     /// F04 §4.2 steps 3 and 5–10; then the change of a change item
@@ -1275,7 +1289,8 @@ impl ApprovalBroker {
     }
 
     /// A closed session's live items (F04 §5.2: `session_closed`); then
-    /// the changes they belonged to follow ([`ChangeFollower`]).
+    /// the changes they belonged to follow, and those it proposed that have
+    /// no item end ([`ChangeFollower`]).
     ///
     /// # Errors
     /// One could not be stored or audited.
@@ -1288,6 +1303,9 @@ impl ApprovalBroker {
         let done = self.session_cancelled(session, now, &mut cancelled).await;
         // Those cancelled before one failed move their changes too.
         self.moved(&cancelled, now).await;
+        if let Some(follower) = self.follower() {
+            follower.session_closed(session, now).await;
+        }
         done.map(|()| cancelled)
     }
 

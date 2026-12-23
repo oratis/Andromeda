@@ -676,10 +676,12 @@ fn update_factory(
     let built = match first.clone() {
         Err(reason) => Err(reason),
         Ok(first) => match materialize(store, lock, layout, first) {
-            // The environment (a full disk, an I/O error) is no reason to
-            // drop the overlay: this start fails, the next tries again
-            // (#219 re-review).
-            Err(err @ ViewError::Io { .. }) => return Err(err),
+            // The environment (a full disk, an I/O error, in the view or
+            // in the store) is no reason to drop the overlay: this start
+            // fails, the next tries again (#219 re-review).
+            Err(err @ (ViewError::Io { .. } | ViewError::Store(StoreError::Io { .. }))) => {
+                return Err(err);
+            }
             Err(err) => Err(err.to_string()),
             Ok(name) => match check(&layout.views.join(&name)) {
                 Ok(()) => Ok((first, name)),

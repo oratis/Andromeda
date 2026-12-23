@@ -23,14 +23,19 @@ macro_rules! section {
     };
 }
 
-section!(Session {
-    default_mode: PermissionMode = PermissionMode::AskMutating,
-    interactive_ttl_hours: u32 = 12,
-    autonomous_ttl_hours: u32 = 1,
-});
+section!(
+    /// Nothing reads these yet: a session's mode and lifetime come from
+    /// T02's templates ([`HarnessToml::unused_changes`]).
+    Session {
+        default_mode: PermissionMode = PermissionMode::AskMutating,
+        interactive_ttl_hours: u32 = 12,
+        autonomous_ttl_hours: u32 = 1,
+    }
+);
 
 section!(
-    /// Injected into LISA's start parameters (T11).
+    /// Meant for LISA's start parameters (T11). A change restarts `lisa`,
+    /// which is not given them yet ([`HarnessToml::unused_changes`]).
     Loop {
         max_iterations: u32 = 32,
         compact: bool = true,
@@ -38,6 +43,8 @@ section!(
 );
 
 section!(Generations {
+    /// With `keep_days`, for the cleanup (T08-15), which nothing runs yet
+    /// ([`HarnessToml::unused_changes`]).
     keep: u32 = 50,
     keep_days: u32 = 90,
     auto_mark_good_after_minutes: u32 = 30,
@@ -178,7 +185,59 @@ impl Warning {
     }
 }
 
+/// The finding code of a change to keys nothing reads
+/// ([`HarnessToml::unused_changes`]).
+pub const UNUSED_SETTING: &str = "unused_setting";
+
 impl HarnessToml {
+    /// The keys whose values differ between `old` and `new` and that
+    /// nothing in this version reads: such a change is applied and has no
+    /// effect, which its validation says ([`UNUSED_SETTING`]). A key that
+    /// gets a reader leaves this list.
+    #[must_use]
+    pub fn unused_changes(old: &Self, new: &Self) -> Vec<&'static str> {
+        // By name, so that a key added to these sections is decided here.
+        let Session {
+            default_mode,
+            interactive_ttl_hours,
+            autonomous_ttl_hours,
+        } = &old.session;
+        let Loop {
+            max_iterations,
+            compact,
+        } = &old.loop_;
+        let Generations {
+            keep,
+            keep_days,
+            auto_mark_good_after_minutes: _,
+        } = &old.generations;
+        let (session, loop_, generations) = (&new.session, &new.loop_, &new.generations);
+        [
+            (
+                "session.default_mode",
+                *default_mode != session.default_mode,
+            ),
+            (
+                "session.interactive_ttl_hours",
+                *interactive_ttl_hours != session.interactive_ttl_hours,
+            ),
+            (
+                "session.autonomous_ttl_hours",
+                *autonomous_ttl_hours != session.autonomous_ttl_hours,
+            ),
+            (
+                "loop.max_iterations",
+                *max_iterations != loop_.max_iterations,
+            ),
+            ("loop.compact", *compact != loop_.compact),
+            ("generations.keep", *keep != generations.keep),
+            ("generations.keep_days", *keep_days != generations.keep_days),
+        ]
+        .into_iter()
+        .filter_map(|(key, changed)| changed.then_some(key))
+        .collect()
+    }
+
     /// Parse and validate.
     ///
     /// # Errors

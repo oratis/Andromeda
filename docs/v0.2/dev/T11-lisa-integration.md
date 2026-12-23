@@ -449,7 +449,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
     - F03 §3.1 第 4、5 步：告诉用户待确认事项的编号；变为 `approved` 后用同一摘要调用 apply；`superseded` 时重新 describe、重新 propose；报告验证是否通过；
     - 清单模板：`tool.toml`、服务、日程、`packages.toml`。日程模板按 T04 §4.7 写（`prompt` 放在 `[action]` 下），T04-9 的解析器落地时要核对；
     - 新增 MCP 服务器（`mcp.json` 或插件的 `.mcp.json`）总要用户批准，并向用户说明本版本里第三方服务器不在沙箱中，本地服务器作为 LISA 的子进程、带着 LISA 的权限、网络与环境运行（`mcp wrap` 随 T11-15 推迟到 v0.2.x，§4.4.4 末尾）；技能里的 `tool.js`、`approved.json` 被拒绝（F20）；
-    - 软件包：在策略白名单内的不需要确认；npm、pip、cargo 的表；apt 可能到下次启动才应用；
+    - 软件包：安装与卸载总要用户批准（T02 §4.10，没有免确认的白名单）；npm、pip、cargo 的表；apt 可能到下次启动才应用；
     - 模型名照服务商的写法，不写网关生成的 `@<provider>/<model>`，也不借 LISA 的名字前缀选服务商；
     - 救援命令写作 `sudo andromeda rescue`。
 - **放在哪里**：一份源文件 `integrations/lisa/skills/andromeda-*/SKILL.md`，产出两份副本（#370）：

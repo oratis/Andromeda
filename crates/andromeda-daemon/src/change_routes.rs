@@ -62,6 +62,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::activation_tasks::Activations;
 use crate::changes::{
     APPLY_NOT_WIRED, Activated, Applier, ApplyFailure, ApprovedChange, Caller, ChangeError,
     ChangeJudge, ChangeRecord, ChangeService, ChangeState, Effect, Judgement, Reason, Recovered,
@@ -787,6 +788,9 @@ pub struct ChangesState {
     /// burst that all passed `admit` would stage its content and then be
     /// refused for the full queue, with no record to count it by.
     pub(crate) staging: Arc<tokio::sync::Mutex<()>>,
+    /// The applies running, each on a task of its own; the rollbacks of
+    /// `/v2/generations` run in the same set.
+    pub(crate) activations: Activations,
     /// The broker's [`crate::approvals::ChangeFollower`], which it holds
     /// only weakly: kept alive with the routes.
     pub(crate) _follower: Arc<dyn crate::approvals::ChangeFollower>,
@@ -975,6 +979,32 @@ async fn caller_of(
 async fn synced(s: &ChangesState) {
     if let Err(e) = s.service.sync(Utc::now()).await {
         tracing::warn!(error = %e, "changes could not follow the approval broker");
+    }
+}
+
+/// Follow the generation in force: a pending change on an older one is
+/// superseded ([`ChangeService::supersede`]), so it does not wait for a
+/// decision that can only end in `generation_conflict`. For the
+/// activations that are no change's own: a rollback (asked for, or after a
+/// failed verification) and a drift adoption. Best effort: [`maintain`]
+/// tries again.
+pub(crate) async fn follow_generation(service: &ChangeService, store: &GenerationStore) {
+    let store = store.clone();
+    let current = match tokio::task::spawn_blocking(move || store.pointers()).await {
+        Ok(Ok(pointers)) => pointers.current,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "changes could not follow the current generation");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "changes could not follow the current generation");
+            return;
+        }
+    };
+    if let Some(current) = current
+        && let Err(e) = service.supersede(current, Utc::now()).await
+    {
+        tracing::warn!(error = %e, "changes on an older generation are not all superseded yet");
     }
 }
 
@@ -1393,6 +1423,11 @@ struct ApplyBody {
 /// `POST /v2/changes/{id}/apply` (T08 §4.8): the change as applied, or
 /// why not. Until the production applier is in, 503 and the change stays
 /// `approved`.
+///
+/// The apply runs to its end in a task of its own ([`Activations`]): a
+/// request dropped mid-way (the client gave up, or it is `lisa` and this
+/// change restarts it) does not stop the reload, the verification, a
+/// rollback and the journal's acknowledgement.
 pub async fn apply(
     State(s): State<ChangesState>,
     Extension(peer): Extension<Peer>,
@@ -1411,11 +1446,25 @@ pub async fn apply(
         Ok(by) => by,
         Err(refused) => return refused,
     };
-    let applied = s
-        .service
-        .apply(id, &body.expected_digest, by, Utc::now())
-        .await;
-    synced(&s).await;
+    let activations = s.activations.clone();
+    let applied = activations
+        .run(async move {
+            let applied = s
+                .service
+                .apply(id, &body.expected_digest, by, Utc::now())
+                .await;
+            synced(&s).await;
+            // A failed verification rolled back to a new generation too.
+            follow_generation(&s.service, &s.store).await;
+            applied
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(ChangeError::Apply {
+                code: e.code().into(),
+                message: e.message().into(),
+            })
+        });
     match applied {
         Ok(rec) => Json(json!({"change": change_view(&rec)})).into_response(),
         Err(e) => change_error(&e),
@@ -1525,9 +1574,14 @@ pub async fn settle_stuck(
 
 /// The changes' upkeep while the kernel serves, until `stop`: follow the
 /// broker every [`SYNC_EVERY`] (decisions, expiries, items cancelled by a
-/// closed session), and remove finished records past their keep every
-/// [`RETAIN_EVERY`] (once at the start).
-pub async fn maintain(service: ChangeService, stop: impl std::future::Future<Output = ()>) {
+/// closed session) and the generation in force ([`follow_generation`]),
+/// and remove finished records past their keep every [`RETAIN_EVERY`]
+/// (once at the start).
+pub async fn maintain(
+    service: ChangeService,
+    store: GenerationStore,
+    stop: impl std::future::Future<Output = ()>,
+) {
     tokio::pin!(stop);
     let mut retained: Option<DateTime<Utc>> = None;
     loop {
@@ -1535,6 +1589,7 @@ pub async fn maintain(service: ChangeService, stop: impl std::future::Future<Out
         if let Err(e) = service.sync(now).await {
             tracing::warn!(error = %e, "changes could not follow the approval broker");
         }
+        follow_generation(&service, &store).await;
         if retained.is_none_or(|at| now - at >= RETAIN_EVERY) {
             match service.retain(now).await {
                 Ok(_) => retained = Some(now),

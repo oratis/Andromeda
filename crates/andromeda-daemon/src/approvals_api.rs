@@ -45,7 +45,8 @@ use crate::endpoints::error;
 use crate::listen::Caller;
 use crate::peer::ListenerKind;
 
-/// `wait_seconds` above this is refused (the daemon's read timeout is 30 s).
+/// `wait_seconds` above this is refused (clients give up after 30 s of
+/// silence).
 pub const MAX_WAIT_SECONDS: u64 = 25;
 /// `limit`'s range and default.
 pub const MAX_LIMIT: usize = 200;

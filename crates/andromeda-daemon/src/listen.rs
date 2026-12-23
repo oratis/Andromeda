@@ -5,11 +5,12 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use andromeda_core::Principal;
+use axum::body::{Body, Bytes};
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::StatusCode;
@@ -36,9 +37,22 @@ impl Connected<IncomingStream<'_, UnixListener>> for UdsPeer {
     }
 }
 
-impl Connected<IncomingStream<'_, LimitedListener>> for UdsPeer {
+/// What a [`LimitedStream`]'s connection tells each of its requests: the
+/// peer, and the connection's [`Activity`]. [`watched`] takes it off the
+/// request and leaves the [`UdsPeer`] the other layers read.
+#[derive(Debug, Clone)]
+struct LimitedPeer {
+    peer: UdsPeer,
+    activity: Arc<Activity>,
+}
+
+impl Connected<IncomingStream<'_, LimitedListener>> for LimitedPeer {
     fn connect_info(stream: IncomingStream<'_, LimitedListener>) -> Self {
-        Self(stream.io().stream.peer_cred().ok().map(PeerCred::from))
+        let stream = stream.io();
+        Self {
+            peer: UdsPeer(stream.stream.peer_cred().ok().map(PeerCred::from)),
+            activity: Arc::clone(&stream.activity),
+        }
     }
 }
 
@@ -46,10 +60,198 @@ impl Connected<IncomingStream<'_, LimitedListener>> for UdsPeer {
 /// beyond it is closed as soon as it is accepted.
 pub const MAX_CONNECTIONS: usize = 256;
 
-/// A connection with no bytes in either direction for this long is closed
-/// (T04 §4.13). Long-poll and streaming endpoints, when they land, need an
-/// exemption.
+/// A connection that waits for its client for this long, with no bytes in
+/// either direction, is closed (T04 §4.13): a client that sends no request,
+/// sends one too slowly, or does not take its answer. While the kernel
+/// works on a request the client has nothing to send, so the time does not
+/// count ([`Activity`]): an apply, a long poll and a stream with nothing to
+/// say yet are not cut.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether a connection's silence is the kernel's: how many of its requests
+/// are being worked on now, and when the last of them stopped being so.
+#[derive(Debug, Default)]
+struct Activity(Mutex<Work>);
+
+#[derive(Debug, Default)]
+struct Work {
+    running: usize,
+    ended: Option<Instant>,
+}
+
+impl Activity {
+    fn work(&self) -> MutexGuard<'_, Work> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The kernel works on a request of this connection until the
+    /// [`Working`] is dropped.
+    fn begin(self: &Arc<Self>) -> Working {
+        self.work().running += 1;
+        Working(Arc::clone(self))
+    }
+
+    /// Until when a connection whose idle timeout just fired is kept:
+    /// `None` when it was the client's turn all along.
+    fn keep_until(&self, idle: Duration) -> Option<Instant> {
+        let now = Instant::now();
+        let work = self.work();
+        if work.running > 0 {
+            return Some(now + idle);
+        }
+        work.ended
+            .map(|ended| ended + idle)
+            .filter(|until| *until > now)
+    }
+}
+
+/// One request being worked on ([`Activity::begin`]).
+#[derive(Debug)]
+struct Working(Arc<Activity>);
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        let mut work = self.0.work();
+        work.running -= 1;
+        work.ended = Some(Instant::now());
+    }
+}
+
+/// Whose turn it is in one request, from its head until its answer's head:
+/// the kernel's, except while the handler waits for more of the body.
+#[derive(Debug)]
+struct Handling {
+    activity: Arc<Activity>,
+    working: Mutex<Option<Working>>,
+}
+
+impl Handling {
+    fn of(activity: &Arc<Activity>) -> Arc<Self> {
+        Arc::new(Self {
+            activity: Arc::clone(activity),
+            working: Mutex::new(Some(activity.begin())),
+        })
+    }
+
+    fn working(&self) -> MutexGuard<'_, Option<Working>> {
+        self.working.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn kernels_turn(&self) {
+        self.working().get_or_insert_with(|| self.activity.begin());
+    }
+
+    fn clients_turn(&self) {
+        *self.working() = None;
+    }
+}
+
+/// A request's body: waiting for more of it is the client's turn. The
+/// handler may keep it past the answer's head, hence the [`Weak`].
+struct RequestBody {
+    body: Body,
+    handling: Weak<Handling>,
+}
+
+impl http_body::Body for RequestBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if let Some(handling) = self.handling.upgrade() {
+            if frame.is_pending() {
+                handling.clients_turn();
+            } else {
+                handling.kernels_turn();
+            }
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for RequestBody {
+    /// Read to its end, or given up: nothing more is asked of the client.
+    fn drop(&mut self) {
+        if let Some(handling) = self.handling.upgrade() {
+            handling.kernels_turn();
+        }
+    }
+}
+
+/// An answer's body: while it has nothing to send yet (a stream) it is the
+/// kernel's turn; once a frame is there, the client's, to take it.
+struct AnswerBody {
+    body: Body,
+    activity: Arc<Activity>,
+    working: Option<Working>,
+}
+
+impl http_body::Body for AnswerBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        let this = &mut *self;
+        let frame = Pin::new(&mut this.body).poll_frame(cx);
+        if frame.is_ready() {
+            this.working = None;
+        } else if this.working.is_none() {
+            this.working = Some(this.activity.begin());
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// The outermost layer of a limited listener: each request marks its
+/// connection as the kernel's turn while it is worked on ([`Activity`]).
+async fn watched(mut request: Request, next: Next) -> Response {
+    let Some(ConnectInfo(LimitedPeer { peer, activity })) = request
+        .extensions_mut()
+        .remove::<ConnectInfo<LimitedPeer>>()
+    else {
+        return next.run(request).await;
+    };
+    request.extensions_mut().insert(ConnectInfo(peer));
+    let handling = Handling::of(&activity);
+    let request = request.map(|body| {
+        Body::new(RequestBody {
+            body,
+            handling: Arc::downgrade(&handling),
+        })
+    });
+    let answer = next.run(request).await;
+    drop(handling);
+    answer.map(|body| {
+        Body::new(AnswerBody {
+            body,
+            activity,
+            working: None,
+        })
+    })
+}
 
 /// The connection budget all listeners of one daemon share (T04 §4.13:
 /// `limits.max_connections` in total), with a cap per peer UID so one local
@@ -161,6 +363,7 @@ impl axum::serve::Listener for LimitedListener {
                         _slot: slot,
                         idle,
                         deadline: Box::pin(tokio::time::sleep(idle)),
+                        activity: Arc::default(),
                     },
                     addr,
                 );
@@ -175,12 +378,14 @@ impl axum::serve::Listener for LimitedListener {
 }
 
 /// One accepted connection: it holds a slot of the cap until dropped, and
-/// fails a read once nothing moved for the idle timeout.
+/// fails a read once nothing moved for the idle timeout while it was the
+/// client's turn.
 pub struct LimitedStream {
     stream: UnixStream,
     _slot: Slot,
     idle: Duration,
     deadline: Pin<Box<Sleep>>,
+    activity: Arc<Activity>,
 }
 
 impl LimitedStream {
@@ -203,11 +408,13 @@ impl AsyncRead for LimitedStream {
                 Poll::Ready(result)
             }
             Poll::Pending => {
-                if this.deadline.as_mut().poll(cx).is_ready() {
-                    Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
-                } else {
-                    Poll::Pending
+                while this.deadline.as_mut().poll(cx).is_ready() {
+                    let Some(until) = this.activity.keep_until(this.idle) else {
+                        return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+                    };
+                    this.deadline.as_mut().reset(until);
                 }
+                Poll::Pending
             }
         }
     }
@@ -384,9 +591,10 @@ pub async fn serve_unix_limited(
     limits: Arc<ConnLimits>,
 ) -> std::io::Result<()> {
     let listener = LimitedListener::new(UnixListener::from_std(listener)?, limits);
+    let router = router.layer(axum::middleware::from_fn(watched));
     axum::serve(
         listener,
-        router.into_make_service_with_connect_info::<UdsPeer>(),
+        router.into_make_service_with_connect_info::<LimitedPeer>(),
     )
     .with_graceful_shutdown(shutdown)
     .await

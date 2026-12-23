@@ -39,6 +39,10 @@ impl DriftProposals for Proposed {
         self.0.lock().unwrap().push((base, operations));
         Box::pin(async { Ok(()) })
     }
+
+    fn adopted(&self, _: GenerationId) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// P1 passes: no LISA is installed here.
@@ -241,6 +245,47 @@ async fn p4_reverts_protected_drift_proposes_it_and_adopts_skill_text_tainted() 
         .unwrap();
     assert!(meta.tainted, "the adopted generation is for review");
     s.kernel.stop("test").await;
+}
+
+/// T08 §4.6: an adoption makes a new generation, so a change that waited
+/// on the one before is superseded, not left for a person to approve into a
+/// `generation_conflict`. What the same round proposes is based on the
+/// adopted one, and waits.
+#[tokio::test]
+async fn an_adoption_supersedes_the_changes_on_the_generation_before() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    installed(&kernel.paths);
+    kernel.drift.before_lisa().await.unwrap();
+    let base = current(&kernel);
+    let body = json!({
+        "base_generation": base,
+        "title": "a skill",
+        "operations": [{"op": "put", "domain": "lisa", "path": "skills/q/SKILL.md",
+                        "mode": "0644", "content_b64": "eAo="}],
+    });
+    let router = kernel.control_router();
+    let (status, answer) =
+        support::call(&router, f.me + 3, "POST", "/v2/changes", &body.to_string()).await;
+    assert_eq!(status, 201, "{answer}");
+    let waiting = kernel.changes.service.list(None)[0].id;
+
+    fs::create_dir_all(lisa(&kernel, "skills/demo")).unwrap();
+    fs::write(lisa(&kernel, "skills/demo/SKILL.md"), "# demo\n").unwrap();
+    fs::write(lisa(&kernel, "mcp.json"), b"{\"mcpServers\":{\"z\":{}}}\n").unwrap();
+    kernel.drift.before_lisa().await.unwrap();
+    let now = current(&kernel);
+    assert_ne!(now, base, "adopted");
+    let service = &kernel.changes.service;
+    let state = || service.get(waiting).unwrap().state.as_str();
+    wait_for("the older change to end", || state() == "superseded").await;
+    let own = || service.list(None).into_iter().find(|r| r.id != waiting);
+    wait_for("the round's own to wait", || {
+        own().is_some_and(|r| r.state.as_str() == "awaiting_approval")
+    })
+    .await;
+    assert_eq!(own().unwrap().proposal.base_generation, now);
+    kernel.stop("test").await;
 }
 
 /// A directory under `skills/` closed to the kernel, with something in it:

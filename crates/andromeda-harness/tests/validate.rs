@@ -610,6 +610,25 @@ fn v6_refuses_references_that_do_not_hold() {
     let schedule = |name: &str, kind: &str| {
         format!("schema = 1\nname = \"{name}\"\nevery = \"30m\"\n[action]\nkind = \"{kind}\"\n")
     };
+    // The scheduler's own checks, all of them: a schedule it would refuse
+    // once applied does not get that far.
+    let beat = schedule("beat", "lisa_heartbeat");
+    ok(
+        &store,
+        &layout,
+        &w,
+        vec![put("schedules/beat.toml", "0644", beat.as_bytes())],
+    );
+    for (from, to) in [
+        ("30m", "5s"),
+        ("every = \"30m\"", "cron = \"61 * * * *\""),
+        ("schema = 1\n", "schema = 1\nretries = 3\n"),
+        ("lisa_heartbeat", "lisa_prompt"),
+    ] {
+        let changed = beat.replace(from, to);
+        let ops = vec![put("schedules/beat.toml", "0644", changed.as_bytes())];
+        assert_eq!(code(&store, &layout, &w, ops), "manifest_invalid", "{to}");
+    }
     reference_invalid(vec![put(
         "schedules/run.toml",
         "0644",
@@ -1211,6 +1230,52 @@ fn v11_lists_the_package_difference() {
     assert_eq!(p.classification.packages, ["jq"]);
 }
 
+/// A change of keys nothing reads (`[session]`, `[loop]`, the cleanup's)
+/// is applied without an effect, so its validation says which. Keys that
+/// are read, or that keep their value, are not named.
+#[test]
+fn a_setting_nothing_reads_is_warned_of() {
+    let (_dir, layout, store) = home();
+    let w = World::default();
+    let unused = |text: &str| -> Vec<String> {
+        let ops = vec![put("harness.toml", "0644", text.as_bytes())];
+        let mut p = proposal(&store, &layout, ops);
+        let v = validate(&store, &layout, &mut p, &w.validators()).unwrap();
+        assert!(v.ok, "a warning, not a refusal: {v:?}");
+        v.findings
+            .into_iter()
+            .filter(|f| f.code == "unused_setting")
+            .map(|f| f.message)
+            .collect()
+    };
+    let all = unused(
+        "schema = 1\n[session]\ndefault_mode = \"read_only\"\ninteractive_ttl_hours = 2\n\
+         autonomous_ttl_hours = 2\n[loop]\nmax_iterations = 8\ncompact = false\n\
+         [generations]\nkeep = 5\nkeep_days = 5\n",
+    );
+    assert_eq!(all.len(), 1, "one finding: {all:?}");
+    for key in [
+        "session.default_mode",
+        "session.interactive_ttl_hours",
+        "session.autonomous_ttl_hours",
+        "loop.max_iterations",
+        "loop.compact",
+        "generations.keep",
+        "generations.keep_days",
+    ] {
+        assert!(all[0].contains(key), "{key}: {all:?}");
+    }
+    let one = unused("schema = 1\n[loop]\nmax_iterations = 8\n");
+    assert!(one[0].contains("loop.max_iterations") && !one[0].contains("session"));
+    assert_eq!(
+        unused(
+            "schema = 1\n[loop]\nmax_iterations = 32\n[drift]\nscan_interval_seconds = 29\n\
+             [generations]\nauto_mark_good_after_minutes = 40\n",
+        ),
+        Vec::<String>::new()
+    );
+}
+
 /// V12: the Ring 1 direction from harness.toml (here), the policy layer
 /// (T02) and the model files (T05).
 #[test]
@@ -1472,7 +1537,7 @@ fn v11_defers_apt_and_refuses_what_cannot_run() {
         vec![put(
             "schedules/a.toml",
             "0644",
-            b"schema = 1\nname = \"a\"\n[action]\nkind = \"lisa_heartbeat\"\n",
+            b"schema = 1\nname = \"a\"\nevery = \"1h\"\n[action]\nkind = \"lisa_heartbeat\"\n",
         )],
     );
 }
