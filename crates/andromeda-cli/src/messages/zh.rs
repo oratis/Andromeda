@@ -4,10 +4,10 @@
 use std::fmt::Write as _;
 
 use super::{
-    ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, ChangeMsg, Code, ConsoleMsg, ConsoleState,
-    DoctorMsg, ExecEnd, ExecMsg, FootprintItem, FootprintNote, GenMsg, GenSource, KeysMsg,
-    Membership, Msg, OpsMsg, RescueMsg, RescueTarget, SessionMsg, StateMsg, StateResumed, Step,
-    ViewMsg, Who, bytes, grouped,
+    ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, ChangeMsg, ChatMsg, Code, ConsoleMsg,
+    ConsoleState, DoctorMsg, ExecEnd, ExecMsg, FootprintItem, FootprintNote, GenMsg, GenSource,
+    KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, SessionMsg, StateMsg, StateResumed,
+    Step, ViewMsg, Who, bytes, grouped,
 };
 
 fn who(who: &Who) -> String {
@@ -289,6 +289,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Approvals(message) => approvals(message),
         Msg::Audit(message) => audit(message),
         Msg::View(message) => view(message),
+        Msg::Chat(message) => chat(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
@@ -319,6 +320,39 @@ fn probe_failed(provider: &str, kind: &str, status: Option<u16>, message: &str) 
         "secret_missing" => format!("{provider} ✘ 还没有为它录入 key。"),
         "disabled" => format!("{provider} ✘ 该服务商未启用；运行 `andromeda setup` 选择它。"),
         _ => format!("{provider} ✘ 服务商返回错误{http}：{message}"),
+    }
+}
+
+fn chat(message: &ChatMsg) -> String {
+    match message {
+        ChatMsg::Ready { address } => {
+            format!("LISA 已就绪。它只在这台机器内部监听 {address}。")
+        }
+        ChatMsg::Forward => {
+            "要与它对话，在运行容器的那台电脑上执行（需要 socat；把 <container> 换成容器名）：".to_owned()
+        }
+        ChatMsg::Browse => {
+            "运行期间，在那台电脑的浏览器里打开 http://127.0.0.1:5757/ 。按 Ctrl-C 结束。".to_owned()
+        }
+        ChatMsg::Exposure => "只要它还开着，那台电脑上的每个用户和程序都能以你的身份与 LISA 对话：用完就停，不要改为监听 127.0.0.1 以外的地址。".to_owned(),
+        ChatMsg::Approvals => {
+            "Andromeda 要你确认的事在 `andromeda console` 里处理，不在对话里。".to_owned()
+        }
+        ChatMsg::PipeTerminal => "chat pipe 转接的是浏览器的连接，不是终端：请由转发程序用 `docker exec -i`（不是 `-it`）运行它。`andromeda chat` 会告诉你怎么做。".to_owned(),
+        ChatMsg::NotReady { state, detail } => format!(
+            "LISA 还没就绪（现在是 {state}{}）。`andromeda services list` 看它何时就绪，`andromeda doctor` 看哪里不对。",
+            detail
+                .as_ref()
+                .map(|detail| format!("：{detail}"))
+                .unwrap_or_default()
+        ),
+        ChatMsg::NotLisa { address } => format!(
+            "andromedad 说 LISA 已就绪，但无法确认 {address} 是 LISA 自己的端口，所以没有向它发送任何内容。过几秒再试；一直如此时看 `andromeda doctor`。"
+        ),
+        ChatMsg::ConnectFailed { address, error } => {
+            format!("连不上 {address} 的 LISA：{error}")
+        }
+        ChatMsg::Broken { error } => format!("与 LISA 的连接中断：{error}"),
     }
 }
 
@@ -814,7 +848,7 @@ fn keys(message: &KeysMsg) -> String {
         }
         KeysMsg::WizardConfirm => "继续？[Y/n]: ".to_owned(),
         KeysMsg::WizardActivated { generation, change } => format!("已激活代际 {}（变更 {change}），验证通过。", generation.map_or_else(|| "?".to_owned(), |g| g.to_string())),
-        KeysMsg::WizardDone => "完成。查看用量：andromeda usage。管理 key：andromeda keys list。".to_owned(),
+        KeysMsg::WizardDone => "完成。与 LISA 对话：andromeda chat 告诉你怎样打开对话。查看用量：andromeda usage。管理 key：andromeda keys list。".to_owned(),
         KeysMsg::WizardEnded { stored } => if stored.is_empty() { "已中止：什么都没有录入，也没有写路由。再运行 andromeda setup 继续。".to_owned() } else { format!("已中止：已录入的 key 保留（{}）；没有写路由。再运行 andromeda setup 选择默认模型。", stored.join("、")) },
         KeysMsg::WizardCannotEnablePriced { provider } => format!(
             "无法在这里启用 {provider}：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。"
@@ -1640,7 +1674,7 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::SandboxUnavailable { state } => {
             format!("沙箱未就绪（{state}）：执行类请求会得到 sandbox_unavailable")
         }
-        DoctorMsg::ServicesReady { count } => format!("{count} 个服务就绪"),
+        DoctorMsg::ServicesReady { count } => format!("{count} 个服务就绪（与 LISA 对话：andromeda chat）"),
         DoctorMsg::ServicesNotReady { services } => format!("未就绪：{}", list(services)),
         DoctorMsg::ServicesFailed { services } => format!("关键服务失败：{}", list(services)),
         DoctorMsg::SafeModeNeedsPerson {

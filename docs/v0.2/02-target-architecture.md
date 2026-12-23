@@ -384,6 +384,7 @@ L3 动作与需确认的变更由确认代理处理，它把**参数摘要**与�
 | `andromeda setup` | 首次向导：选服务商、录入 key、选默认模型、选姿态 |
 | `andromeda keys add / list / rm` | 密钥管理（只在人控面可用） |
 | `andromeda doctor` | 环境探测与姿态报告：边界类型、CPU 与内存限额、可用的沙箱后端、出网控制等级 |
+| `andromeda chat` | 告诉操作员怎样从机器外面打开与 LISA 的对话；`chat pipe` 把一个连接转接到 LISA Web，供宿主上的转发程序用（T10 §4.6.12） |
 | `andromeda console` | TUI：待确认事项、任务、审计、预算、代际、紧急停止 |
 | `andromeda gen …` | 代际查看、对比、回滚、固定 |
 | `andromeda harness describe` | 按 harness 部件列出当前能力 |

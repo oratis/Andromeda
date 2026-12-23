@@ -5,6 +5,7 @@ pub(crate) mod approvals;
 pub(crate) mod audit;
 mod chain;
 pub(crate) mod change;
+pub(crate) mod chat;
 pub(crate) mod completions;
 pub(crate) mod control;
 pub(crate) mod doctor;

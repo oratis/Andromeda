@@ -124,6 +124,12 @@ enum Command {
     /// First configuration: a provider's key, then the default model
     /// (operator).
     Setup(cmd::setup::SetupArgs),
+    /// How to open the conversation with LISA from outside the machine
+    /// (operator).
+    Chat {
+        #[command(subcommand)]
+        command: Option<cmd::chat::ChatCommand>,
+    },
     /// Store, list and delete the providers' API keys (operator).
     Keys {
         #[command(subcommand)]
@@ -694,6 +700,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Version => cmd::version(&context),
         Command::Completions { shell } => cmd::completions::run(&Cli::command(), shell),
         Command::Setup(args) => cmd::setup::run(&context, &args),
+        Command::Chat { command } => cmd::chat::run(&context, command.as_ref()),
         Command::Keys { command } => cmd::keys::run(&context, &command),
         Command::Gen { command } => cmd::generation::run(&context, &command),
         Command::Change { command } => cmd::change::run(&context, &command),

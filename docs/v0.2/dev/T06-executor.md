@@ -1235,7 +1235,7 @@ harness 必须带 `session` 与 `call`（`ExecOrigin::Authorized`，由服务经
 
 #### 4.12.10 PTY（T06-18）
 
-终端只给 operator（`andromeda exec -t`、`andromeda chat` 的 LISA REPL）；harness 与内核的 `tty: true` 一律 400 `bad_request`（harness 的照例记 `exec.rejected`），没有 `tty` 却给了 `tty_size` 也是 400。不改变任何能力集。
+终端只给 operator（`andromeda exec -t`、将来的 LISA REPL，F02 §11 第 1 条）；harness 与内核的 `tty: true` 一律 400 `bad_request`（harness 的照例记 `exec.rejected`），没有 `tty` 却给了 `tty_size` 也是 400。不改变任何能力集。
 
 **`/v2/exec` 一侧（`ExecService`）**：
 

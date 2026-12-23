@@ -201,7 +201,7 @@
 [Keys::WizardPlanRestart] LISA restarts once to use the new routes; conversations in progress are resumed by LISA.
 [Keys::WizardConfirm] Continue? [Y/n]: 
 [Keys::WizardActivated] Generation 2 is active (change 0b6f2c1e); it passed its verification.
-[Keys::WizardDone] Done. Model usage: andromeda usage. Keys: andromeda keys list.
+[Keys::WizardDone] Done. Talk to LISA: andromeda chat says how to open the conversation. Model usage: andromeda usage. Keys: andromeda keys list.
 [Keys::WizardEnded] Stopped: the keys stored stay (anthropic_api_key); no routes were written. Run andromeda setup again to choose the default model.
 [Keys::WizardCannotEnable] local cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite. Enable it with a change to models/providers.toml instead (`andromeda change propose`).
 [Keys::WizardCannotEnablePriced] local cannot be enabled here: models/providers.toml turns pricing on ([pricing]), and setup would replace that whole file. Enable it with a change to models/providers.toml instead (`andromeda change propose`).
@@ -521,6 +521,17 @@
 [View::RowsHeader] DATE	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
 [View::RowsTitle] By week
 [View::RowsHeader] WEEK	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
+[Chat::Ready] LISA is ready. It listens on 127.0.0.1:5757, inside this machine only.
+[Chat::Forward] To talk to it, run this on the computer that runs the container (it needs socat), with the container's name in place of <container>:
+[Chat::Browse] While it runs, open http://127.0.0.1:5757/ in a browser there. Ctrl-C ends it.
+[Chat::Exposure] As long as it runs, every user and program of that computer can talk to LISA as you: stop it when you are done, and do not let it listen on another address than 127.0.0.1.
+[Chat::Approvals] What Andromeda asks you is answered in `andromeda console`, never in the conversation.
+[Chat::PipeTerminal] chat pipe carries a browser's connection, not a terminal: run it from a forwarder, with `docker exec -i` (not `-it`). `andromeda chat` shows how.
+[Chat::NotReady] LISA is not ready (it is backoff: exited with 1; next start in 4 s). `andromeda services list` shows when it is, `andromeda doctor` what is wrong.
+[Chat::NotReady] LISA is not ready (it is starting). `andromeda services list` shows when it is, `andromeda doctor` what is wrong.
+[Chat::NotLisa] andromedad says LISA is ready, but 127.0.0.1:5757 could not be confirmed as LISA's own port, so nothing was sent to it. Try again in a few seconds; if it stays, see `andromeda doctor`.
+[Chat::ConnectFailed] could not connect to LISA at 127.0.0.1:5757: Connection refused (os error 111)
+[Chat::Broken] the connection to LISA broke: Connection reset by peer (os error 104)
 [Exec::NotRun] The command did not run.
 [Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
 [Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it
@@ -625,7 +636,7 @@
 [Doctor::SandboxReady] linux-landlock ready
 [Doctor::SandboxReady] ready
 [Doctor::SandboxUnavailable] the sandbox is not ready (unknown): commands get sandbox_unavailable
-[Doctor::ServicesReady] 3 services ready
+[Doctor::ServicesReady] 3 services ready (to talk to LISA: andromeda chat)
 [Doctor::ServicesNotReady] not ready: notes backoff
 [Doctor::ServicesFailed] critical services failed: lisa
 [Doctor::SafeMode] in safe mode (because of lisa)

@@ -670,7 +670,7 @@ T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列�
 |---|---|---|---|---|---|
 | Web 对话（`serve --web`，机主级） | Pre/Post | gate 以 `client_ref = lisa:<SESSION_ID>` 幂等创建；切换会话即换 ID | `interactive` | 无；之后从 `tainted.json` 导入 | 不显式关闭；信封过期后由继任会话接续（同一 `client_ref`，污点继承，T03 §4.8） |
 | Web 对话（桌面级，L1 之后，T13 LD2） | Pre/Post（`full` 档） | 同上；gate 从钩子载荷的 `client_tier = "desktop"`（L1、L9）得知层级 | `interactive` | `channel`，reference `desktop-console`，在第一次授权之前写入 | 同上 |
-| CLI REPL（`andromeda chat`，T10） | 全部 | 同上，`surface=cli` | `interactive` | `unknown: taint-untracked:cli` | `SessionEnd` → `gate end` |
+| CLI REPL（v0.2 未提供，§12 第 7 条） | 全部 | 同上，`surface=cli` | `interactive` | `unknown: taint-untracked:cli` | `SessionEnd` → `gate end` |
 | 一次性提示（`lisa_prompt`） | Pre/Post | `ANDROMEDA_SESSION`（调度器预建） | `heartbeat` | `taint-untracked:prompt` | 调度器在进程退出后关闭 |
 | 心跳（`lisa_heartbeat`） | 无（F3） | `ANDROMEDA_SESSION` | `heartbeat` | `taint-untracked:heartbeat` | 同上 |
 | 子代理（`task` 工具） | 无 | 垫片兜底：`client_ref = lisa:<LISA_SESSION_ID>:subagent`，父会话 = `client_ref = lisa:<LISA_SESSION_ID>` 的会话 | `subagent{parent}` | `taint-untracked:subagent` | 随父会话 |
@@ -878,7 +878,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 | 回环信任 | 存在（F15）：任何能连到 5757 的本机进程即机主，能批准 Warden 询问、驱动对话 | 关闭：机主级一律要令牌（LD1）；无令牌的回环请求只得桌面级，不能批准（LD2、LD3） |
 | 防线 | `agent` 进程必须在独立网络命名空间（T06 强制出网）里，连不到宿主回环；`deny_host local_control_surfaces`（T02）只是声明 | 令牌 + socket 权限 |
 | 令牌 | `LISA_WEB_TOKEN` 仍设置（非回环访问需要它） | 操作员经 `andromeda`（T10）取带令牌的地址 |
-| 操作员访问 | SSH 端口转发到 127.0.0.1:5757；`Host` 为回环名即被信任（`src/web/server.ts:716-723`） | 同上，加令牌 |
+| 操作员访问 | 容器：宿主上的转发程序经 `docker exec -i … andromeda chat pipe`（T10 §4.6.12）；VM、裸机：SSH 端口转发到 127.0.0.1:5757。`Host` 为回环名即被信任（`src/web/server.ts:716-723`） | 同上，加令牌 |
 | 姿态 | `explain.owner_isolation = none` 时（既没有 nft 也没有 Landlock 的连接规则，即内核低于 6.7 且没有 `NET_ADMIN`，或没有 seccomp），T07 写降级原因 `lisa_web_loopback_trusted`，`andromeda doctor` 标红（发布阻塞项 36） | 无此项 |
 | 桌面内的 LISA 视图（T13 §4.7.4） | `lisa_view = "off"`：Console 不显示 LISA 界面，档位 `desktop` 连不到 5757 | 满足 LD1–LD3 的版本由 §6.1 判定后为 `"on"`：无令牌的回环请求是桌面级，会话带污点、不能批准 |
 
@@ -887,6 +887,9 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 固定版本一变就失败，要求重新判断；`desktop_view = true`（满足 LD1–LD3）时常量必须为假。`andromeda doctor` 据此标红随 T10-6 的姿态检查（#245）。
 `lisa_web_token` 由 `andromedad` 在第一次拉起 `lisa` 之前生成（T04 §4.3 第 11 步现状）：`kernel/secrets/lisa_web_token`，64 个小写十六进制字符，0600，重启后不变，损坏时不覆盖而是拒绝那次启动。
 它不在 T05 的密钥库里，所以会话记录的密钥扫描（T03 §4.13）不覆盖它。
+
+**`andromeda chat pipe` 与上表的关系**：它以调用者自己的身份连 5757，不改监听地址、不发布端口、不读 `lisa_web_token`，所以上表的防线与姿态判断都不变，也没有替谁打开原来到不了的地方。
+挡住 `agent` 的仍是内核（nft 或 Landlock）；命令里的主体检查只决定这条命令替不替调用者转接。新增的是宿主一侧：转发程序在宿主回环上开的端口，宿主上谁连上谁就是 LISA 的机主，直到 L1/L4 给机主级加上令牌或 socket（T10 §4.6.12 的剩余风险）。
 
 **M1 出口要求（Q3，2026-12-04 已确认）。** 验收目标是本次发布的 Linux CLI 镜像。G-S1 必须提供下列至少一条实测证据。
 
@@ -1202,7 +1205,7 @@ L11–L13 是后来发现的，2026-12-21 经用户确认在上游另开 issue�
 | 4 | T10 §4.6.8 | `gate` 的会话解析改为 `--session` → `ANDROMEDA_SESSION` → 由钩子环境的 `SESSION_ID` 按 `client_ref = lisa:<id>` 映射（`serve --web` 是多会话进程，不能设 `ANDROMEDA_SESSION`）；LISA v0.34.0 的钩子输入在环境变量里，不在 stdin（stdin JSON 要等 L9）；增加 `gate end` |
 | 5 | T06 | `/v2/exec` 请求体至少含 `call`、`argv`、`cwd`、可选 `stdin_b64`；NDJSON 帧至少有 `started`（含 `IsolationAttestation`）、`stdout`、`stderr`、`exit`；客户端断开即终止进程组；M2 支持双向 stdin 流（`mcp wrap`） |
 | 6 | 00 §6 | 新增 `ANDROMEDA_LISA_SURFACE`（`web`/`cli`/`prompt`/`heartbeat`/`channel`）；写明 `ANDROMEDA_SESSION` 只设给单会话 LISA 进程，永不设给 `serve --web` |
-| 7 | 00 §1.3 | `andromeda` 增加内部子命令 `lisa-shim`、`gate translate`、`gate end`、`mcp wrap`，以及 T10 的 `andromeda chat`（以 `lisa` 身份在 PTY 里启动 LISA REPL）。其中 `mcp wrap` 随 T11-15 **推迟到 v0.2.x** |
+| 7 | 00 §1.3 | `andromeda` 增加内部子命令 `lisa-shim`、`gate translate`、`gate end`、`mcp wrap`，以及 T10 的 `andromeda chat`（原提案：以 `lisa` 身份在 PTY 里启动 LISA REPL；现状：说明怎样打开 LISA Web 并转接连接，REPL 未做，T10 §4.6.12）。其中 `mcp wrap` 随 T11-15 **推迟到 v0.2.x** |
 | 8 | T04 §4.2 | 部署配置增加 `[lisa] hook_profile`；`andromedad --check` 校验 §4.4.2 的 `<W>`、`<T>` 不变量；T04 §4.7 `lisa_prompt` 的来源暂限 `heartbeat` |
 | 9 | T08 §4.2 | LISA 域表增加：`skills/andromeda-*/**` 为 Ring 0；`skills/*/tool.js`、`approved.json` 拒绝；`config.env`、`.home/` 不进代际；占位文件常在；`mcp.json` stdio 必须经 `mcp wrap`（随 T11-15 **推迟到 v0.2.x**，v0.2.0 不校验）；`${VAR}` 不得引用保留变量 |
 | 10 | T08 §4.8 | 重载表按本文结论改：`Tool`（经 MCP 暴露）需重启 `lisa`（客户端不处理 `list_changed`，F7）；`Channel` 只重启对应通道服务；`Schedule`（`heartbeat.json`）不重启；`Hook`、`LisaConfig` 重启 `lisa` |

@@ -23,6 +23,7 @@ import tempfile
 import threading
 import tomllib
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -722,6 +723,14 @@ class SbomTests(unittest.TestCase):
 #       goes wrong (it answers its T10-6 report otherwise)
 #   FAKE_OWNER_ISOLATION=nft|landlock_port|none  explain.owner_isolation in
 #       GET /v2/posture (absent: an andromedad before Q3, release item 36)
+#   FAKE_LISA_DIRECT=starts|silent|home|no_version  `lisa` in the container starts
+#       one, does not name `andromeda chat`, leaves /root/.lisa, or
+#       `lisa --version` answers another version
+#   FAKE_CHAT=stopped|silent|page|rebound|cut|lingers|agent|lisa  an emergency
+#       stop (exit 9); `chat` names no command; her page is an error; another
+#       Host is served; the pipe breaks; a pipe outlives its connection; that
+#       account is let in
+#   FAKE_CHAT_READY=<n>  LISA is ready at the n-th `andromeda chat` (1 by default)
 #   FAKE_GEN_ROUTE=absent|broken  andromedad does not serve /v2/generations
 #       yet: `gen` exits 7 (404); or the CLI fails (exit 1)
 # The doctor checks a running container still skips, in the order the run
@@ -933,10 +942,44 @@ if command == "diff":
     probe = "C /var/tmp\nA /var/tmp/andromeda-probe-1\n" if count("ps-" + args[-1]) < len(SEQUENCE) else ""
     say("C /run\nA /run/andromeda\nC /tmp\nA /tmp/x\nC /var\nC /var/lib\n" + probe + env("FAKE_DIFF_EXTRA", ""))
 if command == "exec":
-    rest = args[1:]
+    rest, user = args[1:], "root"
     if rest[0] == "-i":
         rest = rest[1:]
+    if rest[0] == "-u":
+        user, rest = rest[1], rest[2:]
     name, cmd = rest[0], rest[1:]
+    DIRECT, CHAT = env("FAKE_LISA_DIRECT", ""), env("FAKE_CHAT", "")
+    if cmd == ["lisa"]:
+        sys.stderr.write("lisa: not started." + ("" if DIRECT == "silent" else " Run: andromeda chat") + "\n")
+        sys.exit(0 if DIRECT == "starts" else 2)
+    if cmd == ["test", "-e", "/root/.lisa"]:
+        say("", 0 if DIRECT == "home" else 1)
+    if cmd == ["lisa", "--version"]:
+        say("0.0.2\n" if DIRECT == "no_version" else env("FAKE_LISA_VERSION") + "\n")
+    if cmd == ["andromeda", "chat"]:
+        if CHAT == "stopped":
+            sys.exit(9)
+        if count("chats", 1) < int(env("FAKE_CHAT_READY", "1")):
+            sys.stderr.write("error: LISA is not ready (it is starting)\n")
+            sys.exit(1)
+        say("LISA is ready.\n" + ("" if CHAT == "silent" else "  docker exec -i <container> andromeda chat pipe\n"))
+    if cmd == ["andromeda", "chat", "pipe"]:
+        if user != "root" and CHAT != user:
+            sys.exit(4)
+        # As LISA answers: at the end of the request's head, then she closes.
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            byte = sys.stdin.buffer.read(1)
+            if not byte:
+                sys.exit(0)
+            head += byte
+        if CHAT == "cut":
+            sys.stderr.write("error: the connection to LISA broke\n")
+            sys.exit(1)
+        ours = b"Host: 127.0.0.1:5757\r\n" in head
+        if ours and CHAT != "page" or CHAT == "rebound":
+            say("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n<!doctype html><html></html>")
+        say("HTTP/1.1 " + ("403 Forbidden" if not ours else "500 Oops") + "\r\n\r\n{}")
     ISOLATION = env("FAKE_OWNER_ISOLATION", "")
     if cmd[:2] == ["/usr/bin/python3", "-"]:
         sys.stdin.read()
@@ -1063,6 +1106,8 @@ if command == "exec":
     if cmd == ["id", "-u", "andromeda"]:
         say("950\n")
     if cmd[0] == "ps":
+        if cmd == ["ps", "-eo", "args="]:
+            say("andromeda-init\n" + ("andromeda chat pipe\n" if CHAT == "lingers" else ""))
         n = count("ps-" + name, 1) - 1
         say(PS + (SEQUENCE[n] if n < len(SEQUENCE) else "") + env("FAKE_PS_EXTRA", ""))
     if cmd[:2] == ["getent", "passwd"]:
@@ -1201,7 +1246,7 @@ class ScriptTests(unittest.TestCase):
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for item in ["INIT", "STARTUP", "HEALTH", "PROCESSES", "ACCOUNTS", "STATE_LAYOUT", "WORKSPACE",
-                     "STATELESS", "LISA_VERSION", "RESTART", "STOP"]:
+                     "STATELESS", "LISA_VERSION", "RESTART", "LISA_DIRECT", "CHAT", "STOP"]:
             self.assertRegex(result.stdout, rf"(?m)^ANDROMEDA_TEST_{item}_OK")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DAEMON_OK andromedad_uid=950$")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_STARTUP_OBSERVED form=container seconds=[0-9.]+ "
@@ -1263,7 +1308,7 @@ class ScriptTests(unittest.TestCase):
             "STARTUP": "T06-15:no-andromedad", "HEALTH": "T06-15:health-check-asks-andromedad",
             "DAEMON": "T06-15:init-step-5", "STATE_LAYOUT_DAEMON": "T06-15:no-andromedad",
             "RESTART_GENERATION": "T06-15:no-andromedad", "AUDIT_VERIFY": "T06-15:no-andromedad",
-            "STOP_EXIT": "T06-15:no-andromedad",
+            "CHAT": "T06-15:no-andromedad", "STOP_EXIT": "T06-15:no-andromedad",
             "STOP_AUDIT": "T06-15:no-andromedad",
         }
         for item, reason in pending.items():
@@ -1273,7 +1318,7 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 "
                                         r"pending=STARTUP,HEALTH,DAEMON,STATE_LAYOUT_DAEMON,RESTART_GENERATION,"
-                                        r"AUDIT_VERIFY,STOP_EXIT,STOP_AUDIT,APT_PACKAGES$")
+                                        r"AUDIT_VERIFY,CHAT,STOP_EXIT,STOP_AUDIT,APT_PACKAGES$")
         self.assertIn("ANDROMEDA_TEST_APT_PACKAGES_PENDING reason=T06-15:no-andromedad\n", result.stdout)
         calls = self.calls()
         # Nothing asks andromedad while it waits, but doctor (offline).
@@ -1316,6 +1361,46 @@ class ScriptTests(unittest.TestCase):
         built = [call.split(" -t ")[1].split()[0] for call in calls if call.startswith("build ")]
         self.assertEqual(len(built), 1)
         self.assertIn(f"image rm --force {built[0]}", calls)
+
+    def test_reaching_lisa_from_the_host(self):
+        """LISA_DIRECT and CHAT: each thing that can be wrong fails the run
+        and is named; a LISA that takes a while is waited for."""
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_CHAT_READY="3")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_LISA_DIRECT_OK version=")
+        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_CHAT_OK seconds=[0-9.]+ page_bytes=\d+$")
+        calls = self.calls()
+        self.assertEqual(len([c for c in calls if c.endswith("-a andromeda chat")]), 3)
+        for account in ("agent", "lisa"):
+            self.assertTrue([c for c in calls if c.startswith(f"exec -i -u {account} ")], account)
+        cases = [
+            ({"FAKE_LISA_DIRECT": "starts"}, "`lisa` in unit-boot-"),
+            ({"FAKE_LISA_DIRECT": "silent"}, "does not say how to reach the supervised LISA"),
+            ({"FAKE_LISA_DIRECT": "home"}, "made /root/.lisa"),
+            ({"FAKE_LISA_DIRECT": "no_version"}, "`lisa --version` does not name"),
+            ({"FAKE_CHAT": "stopped"}, "`andromeda chat` exited 9"),
+            ({"FAKE_CHAT": "silent"}, "does not say what to run on the host"),
+            ({"FAKE_CHAT": "page"}, "her page did not come back: 'HTTP/1.1 500 Oops'"),
+            ({"FAKE_CHAT": "rebound"}, "a request naming another host was answered 'HTTP/1.1 200 OK', not 403"),
+            ({"FAKE_CHAT": "cut"}, "chat pipe exited 1"),
+            ({"FAKE_CHAT": "lingers"}, "a `chat pipe` outlived its connection"),
+            ({"FAKE_CHAT": "agent"}, "`andromeda chat pipe` as agent exited 0, expected 4"),
+            ({"FAKE_CHAT": "lisa"}, "`andromeda chat pipe` as lisa exited 0, expected 4"),
+        ]
+
+        def run(case):
+            # A state directory of its own: these run side by side.
+            state = self.state / "-".join(*case[0].items())
+            state.mkdir()
+            return self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_DOCKER_STATE=str(state),
+                                   **case[0])
+
+        with ThreadPoolExecutor(4) as pool:
+            for (env, needle), result in zip(cases, pool.map(run, cases)):
+                with self.subTest(env=env):
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(needle, result.stderr)
+                    self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
 
     # --- item 11: an [[apt]] package outlives the root filesystem ------------------
 

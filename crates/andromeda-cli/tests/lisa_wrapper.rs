@@ -166,7 +166,10 @@ fn the_refusal_names_commands_that_exist() {
             // What follows two spaces explains the command.
             .map(|line| line.split("  ").next().unwrap().trim().to_owned())
             .collect();
-        assert!(commands.len() >= 3, "{lang:?}: {stderr}");
+        assert!(
+            commands.iter().any(|command| command == "chat"),
+            "{lang:?}: {stderr}"
+        );
         named.extend(commands);
     }
     for command in named {
