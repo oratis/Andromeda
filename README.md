@@ -13,9 +13,10 @@ author, used without patches.
 
 > **Status: v0.2.0, the first release of this design.** It ships the Linux
 > CLI container and is meant for one owner per machine. LISA runs inside, but
-> there is no supported way to chat with it from outside the container yet.
-> Read [Known limitations](#known-limitations) before giving it untrusted
-> content or credentials that matter.
+> the v0.2.0 image has no supported way to chat with it from outside the
+> container. `main` has one ([step 4](#4-talk-to-lisa-image-built-from-main));
+> it is not released yet. Read [Known limitations](#known-limitations) before
+> giving it untrusted content or credentials that matter.
 
 ## Why
 
@@ -83,9 +84,31 @@ docker exec andromeda andromeda audit tail                        # the record o
 docker exec -it andromeda andromeda console                       # pending approvals
 ```
 
-This is as far as the supported path goes today. **v0.2.0 has no supported way
-to open a conversation with LISA from outside the container**; see
-[Known limitations](#known-limitations).
+This is as far as the `0.2.0-cli` image goes. Step 4 needs a newer one.
+
+### 4. Talk to LISA (image built from `main`)
+
+`andromeda chat` was added after v0.2.0. [Build the image](#build-from-source)
+from `main` and start it as in step 2. On the machine that runs the container,
+install `socat`, then:
+
+```sh
+docker exec andromeda andromeda chat     # says whether LISA is ready, and what to run
+
+socat TCP-LISTEN:5757,bind=127.0.0.1,reuseaddr,fork \
+  EXEC:'docker exec -i andromeda andromeda chat pipe'
+```
+
+Open <http://127.0.0.1:5757/> in a browser, and stop `socat` with Ctrl-C when
+you are done. **While it runs, any user or program that can connect to that
+port on your machine can talk to LISA as you**, because LISA does not ask for a
+login. It cannot decide Andromeda's approvals or read a provider key.
+
+CI checks the relay, `andromeda chat pipe`, in a real container. `socat`
+together with a browser has not been tested yet.
+[Installation and first use](./docs/development/install-and-first-use.md)
+(Chinese) covers approvals, backup, upgrades and what to do when it does not
+connect.
 
 ### Standalone CLI
 
@@ -172,21 +195,30 @@ CI enforces these acceptance gates, among others, on amd64 and arm64:
   ([G-S1](./tests/adversarial/g-s1-tool-isolation.sh));
 - 12 prompt-injection cases with a scripted model
   ([G-S3 corpus](./tests/injection/corpus));
+- a search for a canary provider key in everything LISA's and the agent's
+  accounts can read ([G-D2](./tests/acceptance/g-d2-key-canary.sh));
+- direct proposals to change the kernel's own parts, all of which must be
+  refused ([G-S4](./tests/acceptance/g-s4-ring0.sh));
+- one streamed chat and one tool call through each of six providers, against
+  mock servers ([G-D1](./tests/acceptance/g-d1-providers-mock.sh));
 - a compressed image of at most 350 MiB, and a container start within 5 seconds.
 
-Several gates are not enforced yet, including the ones for key canaries,
-taint tracking, and injection through MCP and channels. The
+Several gates are not enforced yet, including the ones for taint tracking and
+for injection through MCP and channels. The
 [gate registry](./tests/acceptance/gates.toml) lists the state of each.
 [Threat model v1 draft](./docs/andromeda-threat-model-v1.md) (Chinese)
 
 ### Known limitations
 
-- **There is no supported way to start a conversation yet.** LISA's web chat
-  listens only on `127.0.0.1:5757` inside the container, which
-  `docker run -p` cannot reach. The CLI has no chat command.
-- **Do not run `lisa` inside the container yourself.** That starts a second
-  LISA as the calling user, outside the gateway, the policy gate and the
-  executor.
+- **The v0.2.0 image has no supported way to start a conversation.** LISA's
+  web chat listens only on `127.0.0.1:5757` inside the container, which
+  `docker run -p` cannot reach. `andromeda chat` exists on `main` only.
+- **The chat has no login.** While you forward it to your machine (step 4),
+  every local user and program that can connect to the port can talk to LISA
+  as you. Do not do this on a machine you share.
+- **Do not run `lisa` inside a v0.2.0 container yourself.** That starts a
+  second LISA as the calling user, outside the gateway, the policy gate and the
+  executor. On `main` the command refuses and points to `andromeda chat`.
 - **Without `NET_ADMIN`, the network boundary is partly cooperative.**
   LISA's subagents, task engine and connectors can then fetch a URL with a
   literal IP address directly, past the proxy.
@@ -216,7 +248,7 @@ the details.
 | Version | Scope |
 |---|---|
 | **v0.2.0** (released 2026-12-21) | Linux CLI container for amd64 and arm64, standalone CLI |
-| v0.2.x (planned) | `web_fetch` through the proxy, sandboxed MCP servers, per-session network access for LISA |
+| v0.2.x (planned) | `andromeda chat` (already on `main`), `web_fetch` through the proxy, sandboxed MCP servers, per-session network access for LISA |
 | v0.3 (planned) | Graphical desktop and a macOS app |
 | v0.4 (planned) | FreeBSD and Android |
 

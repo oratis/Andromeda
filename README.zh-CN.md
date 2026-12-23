@@ -6,7 +6,7 @@
 
 Andromeda 是一个小型 Linux 容器，用来运行一个能改动自身系统、但拿不到系统钥匙的 AI agent。Rust 写的内核服务保管模型 API key，用单独的账户运行 agent 的命令，在有风险的操作前征求你的同意，并记录发生过的事。里面的 agent 是同一作者的开源项目 [LISA](https://github.com/oratis/LISA)，没有打补丁。
 
-> **状态：v0.2.0，这套设计的第一个正式版本。** 它交付 Linux CLI 容器，面向一台机器一个所有者的用法。LISA 在容器里运行，但还没有受支持的方式从容器外与它对话。在让它接触不可信内容或重要凭据之前，请先读[已知限制](#已知限制)。
+> **状态：v0.2.0，这套设计的第一个正式版本。** 它交付 Linux CLI 容器，面向一台机器一个所有者的用法。LISA 在容器里运行，但 v0.2.0 的镜像没有受支持的方式从容器外与它对话。`main` 已经有了（[第 4 步](#4-与-lisa-对话用-main-构建的镜像)），还没有发布。在让它接触不可信内容或重要凭据之前，请先读[已知限制](#已知限制)。
 
 ## 为什么需要它
 
@@ -60,7 +60,22 @@ docker exec andromeda andromeda audit tail                        # 这次运行
 docker exec -it andromeda andromeda console                       # 待批准的事项
 ```
 
-目前受支持的用法到这里为止。**v0.2.0 还没有受支持的方式从容器外与 LISA 对话**，见[已知限制](#已知限制)。
+`0.2.0-cli` 镜像的用法到这里为止，第 4 步需要更新的镜像。
+
+### 4. 与 LISA 对话（用 `main` 构建的镜像）
+
+`andromeda chat` 是 v0.2.0 之后加入的。请从 `main` [构建镜像](#从源码构建)，按第 2 步启动。在运行容器的机器上安装 `socat`，然后：
+
+```sh
+docker exec andromeda andromeda chat     # LISA 是否就绪，以及接下来运行什么
+
+socat TCP-LISTEN:5757,bind=127.0.0.1,reuseaddr,fork \
+  EXEC:'docker exec -i andromeda andromeda chat pipe'
+```
+
+用浏览器打开 <http://127.0.0.1:5757/>，用完按 Ctrl-C 停掉 `socat`。**它开着的时候，你机器上任何能连这个端口的用户和程序都能以你的身份和 LISA 说话**，因为 LISA 不要求登录。它们批准不了 Andromeda 的事项，也读不到服务商 key。
+
+CI 在真容器里检查转接命令 `andromeda chat pipe`；`socat` 加浏览器还没有测试过。批准、备份、升级和连不上时怎么办，见[安装与首次使用](./docs/development/install-and-first-use.md)。
 
 ### 独立的 CLI
 
@@ -130,14 +145,18 @@ CI 在 amd64 和 arm64 上强制执行的验收门包括：
 
 - 从工具账户发起的隔离突破尝试，直接发起和经执行器发起各一组（[G-S1](./tests/adversarial/g-s1-tool-isolation.sh)）；
 - 12 个提示注入用例，模型按脚本应答（[G-S3 语料](./tests/injection/corpus)）；
+- 录入一把金丝雀 key，在 LISA 与 agent 账户能读到的所有地方查找它（[G-D2](./tests/acceptance/g-d2-key-canary.sh)）；
+- 直接提议修改内核自身的部分，必须全部被拒（[G-S4](./tests/acceptance/g-s4-ring0.sh)）；
+- 六家服务商各完成一次流式对话和一次工具调用，上游是模拟服务器（[G-D1](./tests/acceptance/g-d1-providers-mock.sh)）；
 - 压缩后镜像不超过 350 MiB，容器启动不超过 5 秒。
 
-还有一些门没有强制执行，包括 key 金丝雀、污点跟踪，以及经 MCP 和通道的注入。各门状态见[验收门登记表](./tests/acceptance/gates.toml)。[威胁模型 v1 草案](./docs/andromeda-threat-model-v1.md)
+还有一些门没有强制执行，包括污点跟踪，以及经 MCP 和通道的注入。各门状态见[验收门登记表](./tests/acceptance/gates.toml)。[威胁模型 v1 草案](./docs/andromeda-threat-model-v1.md)
 
 ### 已知限制
 
-- **还没有受支持的对话入口。** LISA 的网页对话只监听容器内的 `127.0.0.1:5757`，`docker run -p` 到不了，CLI 也没有对话命令。
-- **不要自己在容器里运行 `lisa`。** 那会以调用者的身份另起一个 LISA，不经过网关、策略门和执行器。
+- **v0.2.0 的镜像没有受支持的对话入口。** LISA 的网页对话只监听容器内的 `127.0.0.1:5757`，`docker run -p` 到不了。`andromeda chat` 目前只在 `main` 里。
+- **网页对话没有登录。** 把它转发到你的机器上时（第 4 步），本机每个能连这个端口的用户和程序都能以你的身份和 LISA 说话。不要在多人共用的机器上这样做。
+- **不要自己在 v0.2.0 的容器里运行 `lisa`。** 那会以调用者的身份另起一个 LISA，不经过网关、策略门和执行器。`main` 里的这个命令会拒绝启动，并指向 `andromeda chat`。
 - **没有 `NET_ADMIN` 时，网络边界有一部分靠程序配合。** LISA 的子代理、任务引擎和连接器此时能绕过代理，直接抓取用 IP 地址写成的 URL。
 - **内核低于 6.7 且没有 `NET_ADMIN` 时**，命令可能连到 LISA 的网页端口并以机主身份操作。`doctor` 会以 `lisa_web_loopback_trusted` 报失败。
 - **LISA 的 `web_fetch`、`kb_ingest`、`watch_create` 会被拒绝**，它的远程 HTTP MCP 服务器也连不上。agent 改用执行器里的 `curl` 读网页。
@@ -153,7 +172,7 @@ CI 在 amd64 和 arm64 上强制执行的验收门包括：
 | 版本 | 范围 |
 |---|---|
 | **v0.2.0**（2026-12-21 发布） | amd64 与 arm64 的 Linux CLI 容器、独立 CLI |
-| v0.2.x（计划） | 经代理的 `web_fetch`、沙箱内的 MCP 服务器、LISA 按会话的网络权限 |
+| v0.2.x（计划） | `andromeda chat`（已在 `main`）、经代理的 `web_fetch`、沙箱内的 MCP 服务器、LISA 按会话的网络权限 |
 | v0.3（计划） | 图形桌面与 macOS 应用 |
 | v0.4（计划） | FreeBSD 与 Android |
 
