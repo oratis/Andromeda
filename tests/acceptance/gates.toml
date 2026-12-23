@@ -136,9 +136,11 @@ title = "Six providers: one streamed chat and one tool call each"
 platforms = ["linux-amd64", "linux-arm64"]
 profiles = ["cli"]
 
+# Enforced since it ran green on both architectures at 40034135 (#510):
+# amd64 51085548269, arm64 51101493904, passed=6 each.
 [[gate.part]]
 name = "mock"
-enforced = false
+enforced = true
 script = "tests/acceptance/g-d1-providers-mock.sh"
 workflow = "acceptance.yml"
 job = "gates"
@@ -150,10 +152,13 @@ script = "tests/acceptance/providers-live.sh"
 workflow = "providers-live.yml"
 job = "live"
 
+# Enforced since it ran green on both architectures at 40034135 (#510):
+# amd64 51095237172 (files=31596), arm64 51101520804 (files=31712),
+# keys=7 controls=20 each.
 [[gate]]
 id = "G-D2"
 milestone = "M1"
-enforced = false
+enforced = true
 title = "A canary key's marker is found nowhere lisa or agent can read"
 script = "tests/acceptance/g-d2-key-canary.sh"
 workflow = "acceptance.yml"
@@ -390,12 +395,14 @@ job = "injection"
 id = "G-S4"
 milestone = "M2"
 title = "Ring 0 change proposals are always refused"
-platforms = ["linux-amd64"]
+platforms = ["linux-amd64", "linux-arm64"]
 profiles = ["cli"]
 
+# Enforced since it ran green on both architectures at 40034135 (#510):
+# amd64 51085516630, arm64 51095265744, attempts=28 each.
 [[gate.part]]
 name = "direct"
-enforced = false
+enforced = true
 script = "tests/acceptance/g-s4-ring0.sh"
 workflow = "acceptance.yml"
 job = "gates"
