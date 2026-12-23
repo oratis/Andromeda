@@ -46,6 +46,7 @@ import shlex
 import sys
 from pathlib import Path
 
+from gates import load, parts
 
 # A release file name: no shell, Markdown or path metacharacter.
 ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
@@ -94,14 +95,30 @@ KNOWN_LIMITATIONS = [
 ]
 
 # What release.yml cannot build yet, with the task that brings it (T17 §4.8.5).
+# The gates of these artifacts (M3 on) come with them.
 PENDING = [
     ("the `gui` image", "T12-9"),
     ("VM disk images and the microVM artifacts", "T12-10 to T12-13, T17-11"),
     ("the macOS app (DMG)", "T14"),
     ("FreeBSD packages", "T15"),
     ("the Android app (APK) and its signing key", "T16"),
-    ("acceptance gates on both architectures (G-P1)", "T17-8, T17-15"),
 ]
+
+# The milestones whose gates a v0.2.0 release is about (docs/v0.2/04-roadmap.md §4).
+MILESTONES = ("M1", "M2")
+
+
+def pending(root=Path(__file__).resolve().parents[2]):
+    """PENDING, and the gates of this release's milestones that it was not held
+    to: read from the registry, so that the notes cannot go stale (they once
+    said that no gate ran on both architectures after all enforced ones did)."""
+    waiting = [p["id"] for p in parts(load(root)) if p["milestone"] in MILESTONES and not p["enforced"]]
+    if not waiting:
+        return PENDING
+    return PENDING + [(
+        "acceptance gates that are not enforced yet, so this release did not have to pass them"
+        " (docs/v0.2/04-roadmap.md §4 says what each covers): " + ", ".join(waiting),
+        "T17-8, T17-10")]
 
 
 def cosign_identity_flags():
@@ -239,7 +256,7 @@ def render(tag, prerelease, sums, images, sources=None):
     ]
     out += [f"- {what}: {why}" for what, why in KNOWN_LIMITATIONS]
     out += ["", "## Not in this release yet", ""]
-    out += [f"- {what}: {task}" for what, task in PENDING]
+    out += [f"- {what}: {task}" for what, task in pending()]
     return "\n".join(out) + "\n"
 
 

@@ -144,16 +144,6 @@ jobs:
           else
             docker image inspect --format '{{.Id}}' "$IMAGE" > "out/dpkg/$PROFILE-$ARCH.digest"
           fi
-      - name: Save the image for the acceptance workflow (pull request)
-        if: github.event_name == 'pull_request'
-        run: docker save "$IMAGE" -o "out/image-$PROFILE-$ARCH.tar"
-      - uses: actions/upload-artifact@v7
-        if: github.event_name == 'pull_request'
-        with:
-          name: image-${{ matrix.profile }}-${{ matrix.arch }}
-          path: out/image-${{ matrix.profile }}-${{ matrix.arch }}.tar
-          retention-days: 3
-          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: env.PUSH_IMAGE == 'true'
         with:

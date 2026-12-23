@@ -26,6 +26,8 @@ from pathlib import Path
 import oci_archive
 import release_notes
 import release_tag
+from gates import load as load_gates
+from gates import parts
 from workflow_yaml import YamlSubsetError, load
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -825,11 +827,34 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn("andromeda change propose", known)
 
     def test_pending_artifacts_name_their_task(self):
-        for what, task in release_notes.PENDING:
+        for what, task in release_notes.pending():
             self.assertIn(f"- {what}: {task}\n", self.notes)
         self.assertIn("This is a pre-release.",
                       release_notes.render("v0.2.0-rc.1", True, release_notes.read_sums(self.sums), IMAGES,
                                            sources=SOURCES))
+
+    def test_pending_gates_are_the_registrys(self):
+        """The list said "acceptance gates on both architectures (G-P1)" long
+        after release.yml ran every enforced gate on both."""
+        self.assertNotIn("acceptance gates on both architectures", self.notes)
+        [line] = [x for x in self.notes.splitlines() if x.startswith("- acceptance gates")]
+        listed = set(re.findall(r"G-[A-Z]\d(?:/[a-z0-9-]+)?", line))
+        registry = parts(load_gates(ROOT))
+        self.assertEqual(listed, {p["id"] for p in registry if p["milestone"] in ("M1", "M2") and not p["enforced"]})
+        self.assertNotIn("G-D3", listed)
+        # The gates of later milestones come with their artifact, listed above it.
+        self.assertNotIn("G-P1", line)
+
+    def test_no_line_once_every_gate_is_enforced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = Path(tmp) / "tests/acceptance/gates.toml"
+            registry.parent.mkdir(parents=True)
+            text = (ROOT / "tests/acceptance/gates.toml").read_text()
+            registry.write_text(text.replace("enforced = false", "enforced = true"))
+            self.assertEqual(release_notes.pending(Path(tmp)), release_notes.PENDING)
+            registry.write_text(re.sub(r'(id = "G-D3"\nmilestone = "M1"\nenforced = )true', r"\1false",
+                                       registry.read_text()))
+            self.assertEqual(release_notes.pending(Path(tmp))[-1][0].rsplit(": ", 1)[1], "G-D3")
 
     def test_a_final_release_carries_its_gpl_sources(self):
         """Coordinator, 2026-12-06: final releases wait for T12-14."""

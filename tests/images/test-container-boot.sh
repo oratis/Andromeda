@@ -76,9 +76,10 @@
 # Exit status: 0 every asserted item passed (the last line is
 # ANDROMEDA_TEST_CONTAINER_BOOT_OK, or _PARTIAL with the pending items); 1 an
 # item failed (the docker logs tail and `andromeda --json doctor` follow); 2
-# usage; 77 pending: the image has no /usr/bin/andromeda-init (T04-7), so
-# nothing can boot yet. images.yml reports 77 as a notice and each _PENDING
-# item as a warning (and in the step summary), not as a failure.
+# usage; 77: the image has no /usr/bin/andromeda-init (T04-7), so nothing
+# booted. The image checks (.github/actions/image-checks) fail on 77 as on
+# any other status but 0, since G-A3/container-start is enforced, and report
+# each _PENDING item as a warning (and in the step summary), not as a failure.
 #
 # Containers, volumes and item 11's image are named
 # ${ANDROMEDA_TEST_PREFIX}-boot-<pid>-* and removed on exit (tests/lib/image.sh:

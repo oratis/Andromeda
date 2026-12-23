@@ -70,6 +70,11 @@ jobs:
       - name: G-F2/cli (crates/andromeda-cli/tests/cli_equivalents.rs)
         run: cargo test -p andromeda-cli --locked --test cli_equivalents
         if: matrix.runner == 'ubuntu-24.04'
+      # G-E2/rust, the Rust side of the policy mapping table, the same way
+      # (its LISA side is the lisa-compat job).
+      - name: G-E2/rust (crates/andromeda-policy/tests/mapping.rs)
+        run: cargo test -p andromeda-policy --locked --test mapping
+        if: matrix.runner == 'ubuntu-24.04'
       - run: tests/ci/check-cli-deps.sh
         if: runner.os == 'Linux'
       - name: Run root-only executor tests

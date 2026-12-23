@@ -177,7 +177,7 @@ id = "G-E1"
 milestone = "M1"
 enforced = true
 title = "Pinned upstream LISA release without private patches (npm ci from the runtime lockfile; verify-lisa.py)"
-script = "images/linux/Containerfile"
+script = "images/linux/build.sh"
 workflow = "images.yml"
 job = "container"
 platforms = ["linux-amd64", "linux-arm64"]
@@ -192,7 +192,7 @@ profiles = ["cli"]
 
 [[gate.part]]
 name = "rust"
-enforced = false
+enforced = true
 script = "crates/andromeda-policy/tests/mapping.rs"
 workflow = "ci.yml"
 job = "rust"

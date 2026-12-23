@@ -133,9 +133,10 @@ profiles = ["cli"]
 - **拆分的门**（与上例的差别）：§4.11 里一个门由几个脚本、几个 job 或几个里程碑共同完成时（G-A2、G-A3、G-B2、G-D1、G-E2、G-S4），门本身不写 `enforced`/`script`/`workflow`/`job`，而是写两个以上的 `[[gate.part]]`，每部分有 `name`、自己的这四项，可选自己的 `milestone`。
   - 每部分单独置真、单独检查；只有全部置真，这个门才算强制。这样一个门不会只接上一半就被标为 enforced。
   - 部分的编号是 `<门>/<name>`（如 `G-S4/direct`）；不拆分的门只有一个部分，编号就是门的编号。`list_gates.py`、`run.sh`、`report.sh` 都用这个编号。
-- `script` 不一定是 shell 脚本：G-E1 指 `images/linux/Containerfile`（由镜像构建本身强制），`G-E2/lisa` 指 LISA 侧的 `conformance/run.mjs`，`G-E2/rust` 与 G-F2 指 Rust 测试文件，G-P2 指手动清单。可执行位只对 `.sh` 检查；“工作流引用它”对所有类型都检查。
+- `script` 不一定是 shell 脚本：G-E1 指 `images/linux/build.sh`（检查在它构建的 `Containerfile` 里，由镜像构建本身强制），`G-E2/lisa` 指 LISA 侧的 `conformance/run.mjs`，`G-E2/rust` 与 G-F2 指 Rust 测试文件，G-P2 指手动清单。可执行位只对 `.sh` 检查；“工作流引用它”对所有类型都检查。
 - 第 1 条另外检查：§4 里出现、却不是 `| G-xx |` 表格行的编号（加粗、少了空格）直接失败，免得一行格式不对就漏掉一个门。
-- 第 2 条按部分写的 `job` 检查：只在 `workflow` 里名为 `job` 的那个 job 里找。脚本路径直接出现在该 job 里，或者该 job 运行 `tests/acceptance/run.sh`、且工作流里有 `tests/ci/list_gates.py --enforced --workflow <该工作流> --job <该 job>` 生成矩阵，才算引用。job 被删、矩阵挪到别的 job、矩阵不再按 job 过滤，都会失败。
+- 第 2 条按部分写的 `job` 检查：只在 `workflow` 里名为 `job` 的那个 job 里找。脚本路径直接出现在该 job（或它的步骤用到的本地复合 action）里，或者该 job 运行 `tests/acceptance/run.sh`、且工作流里有 `tests/ci/list_gates.py --enforced --workflow <该工作流> --job <该 job>` 生成矩阵，才算引用。job 被删、矩阵挪到别的 job、矩阵不再按 job 过滤，都会失败。
+  整行注释与行尾注释（空白后的 `#` 起）不算引用：注释掉的步骤什么也没运行。步骤的 `name` 仍算，G-F2/cli 与 G-E2/rust 靠它，因为 `cargo test --test <名字>` 里没有文件路径。
 - 第 3 条按部分比较：基线上已置真的部分，现在置假或整个不见了（包括连同 04 §4 那一行一起删掉）都失败。
 - 第 3 条的基线由 `guards` job 先 `git fetch --depth=1 origin main` 再运行；本地运行时 `--base` 可换成别的引用。
   - 基线引用不存在时直接失败（提示先 fetch），不会悄悄跳过。
@@ -148,7 +149,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
-  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），构建步骤旁的注释点名它）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6）、G-E2 的 `lisa`（`ci.yml` 的 `lisa-compat`），G-D3（`acceptance.yml` 的 `gates`，不需要 LISA；#365 落地前第一次跑绿是 run 50640082121，见 §4.11 的表），以及 G-S3/corpus（`acceptance.yml` 的 `injection`，两个架构各一次 0 待定的绿色运行，见 §4.6）；其余 T17-8 的门（G-A1、G-A2、G-D1、G-D2 与 G-S1/agent-owner）各自在第一次跑绿后置真。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），由该 job 的 `build.sh` 运行）。此外强制的有 G-S1 的 `agent`、`executor`、`q3`、`lisa` 四部分（经 `andromedad` 与 LISA 的整条链路，见 §4.6）、G-E2 的两部分（`rust`：`ci.yml` 的 `rust` job 里具名的一步，与 G-F2/cli 一样，同一个测试本来就随 `cargo test --workspace` 跑；`lisa`：`ci.yml` 的 `lisa-compat`），G-D3（`acceptance.yml` 的 `gates`，不需要 LISA；#365 落地前第一次跑绿是 run 50640082121，见 §4.11 的表），以及 G-S3/corpus（`acceptance.yml` 的 `injection`，两个架构各一次 0 待定的绿色运行，见 §4.6）；其余 T17-8 的门（G-A1、G-A2、G-D1、G-D2 与 G-S1/agent-owner）各自在第一次跑绿后置真。
 
 ### 4.3 模拟的模型上游
 
@@ -736,7 +737,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker buildx create --use --name andromeda
       - run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin   # 仅 push/schedule
-      - run: images/linux/build.sh --target ${{ matrix.profile }} --arch ${{ matrix.arch }} --cache registry --output <PR: load，随后 docker save 成 out/image.tar | main: push-digest:ghcr.io/oratis/andromeda，随后 docker pull>
+      - run: images/linux/build.sh --target ${{ matrix.profile }} --arch ${{ matrix.arch }} --cache registry --output <PR: load | main: push-digest:ghcr.io/oratis/andromeda，随后 docker pull>
       - run: tests/images/test-layer-budget.sh image
       - run: tests/images/test-display-packages.sh       # 仅 cli（G-F1）
       - run: >-                                           # 仅 cli：G-E2 的 LISA 侧，用镜像里的 Node 与固定版本的 LISA（T11 §8）；实际接在 ci.yml 的 lisa-compat（T11-14）
@@ -744,7 +745,7 @@ jobs:
           /repo/integrations/lisa/conformance/run.mjs --lisa /usr/lib/andromeda/lisa/node_modules/@oratis/lisa --mapping /repo/tests/policy-mapping.toml
       - run: tests/images/test-sbom.sh
       - run: sudo tests/images/test-container-boot.sh <镜像引用>
-      - uses: actions/upload-artifact@v4                  # if: always()；报告、日志、SBOM；PR 时含 image.tar 供 acceptance 复用
+      - uses: actions/upload-artifact@v4                  # if: always()；报告、日志、SBOM；不含镜像（acceptance.yml 自己构建）
   merge:                                                  # 仅 push main
     needs: container
     runs-on: ubuntu-24.04
@@ -777,10 +778,11 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
 | `test-layer-budget.sh image`、`test-display-packages.sh`（仅 `cli`）、`test-setuid.sh`、`test-secrets.sh` | 是 | 是 | 是 |
 | 安装 syft（T17-12）、生成 `out/sbom/andromeda-<profile>-<arch>.spdx.json`、`test-sbom.sh` | 是 | 是 | 是 |
 | `sudo test-container-boot.sh` | 是 | 是 | 是 |
-| `docker save` 并上传 `image-<profile>-<arch>`，保留 3 天，供 acceptance 复用 | 是 | 否 | 否 |
 | 上传 digest 文件 `digest-<profile>-<arch>` | 否 | 是 | 否 |
 | 从只创建、不启动的容器取出 `/var/lib/dpkg/status`，连同镜像 digest（main 上是推送的 digest，其余是本地镜像 ID）上传 `dpkg-<profile>-<arch>`（T12-14） | 是 | 是 | 是 |
 | 上传证据（各脚本输出、`layer-budget.json`、SBOM、buildx 元数据），`if: always()` | 是 | 是 | 是 |
+
+PR 的镜像不作为制品上传：原先每个 PR 都 `docker save` 并上传 `image-<profile>-<arch>` “供 acceptance 复用”，但没有工作流下载它，`acceptance.yml` 在自己的 `image` job 里用同一个 `build.sh` 构建（§4.8.3），所以去掉了。
 
 表中第 4 至 6 行的检查（层预算到启动测试）自 T17-14 起在复合 action [`.github/actions/image-checks`](../../../.github/actions/image-checks/action.yml) 里，
 `release.yml` 的 `images` job 跑同一个 action，发布的镜像与每次提交的镜像过的是同一组检查（§4.8.5）。
@@ -798,11 +800,12 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
   SBOM 证明（`cosign attest --type spdxjson`，把各架构的 SBOM 附到对应 digest 上）同样只在发布时做，见 §4.10；`images.yml` 里 SBOM 只作为 `evidence-<profile>-<arch>` 工件上传。`merge` 末尾的注释已随 T17-14 改为指向这一决定。
 - **跳过的步骤**：没有 G-E2 的 LISA 侧一致性步骤：它后来接在 `ci.yml` 的 `lisa-compat` 作业里（T11-14，用按镜像方式安装的同一个固定 LISA 与 Node），不在 `images.yml`。
   `test-sbom.sh` 已由 T12-6 与 T17-12 加入，见下文 T17-12 的现状。
-- **启动测试**：镜像里还没有 `andromeda-init`（T04-7）时，`test-container-boot.sh` 以 77 退出。工作流把 77 显示为一条 notice，并在 step summary 里写一行，job 不失败；其他非零退出码照常失败。
+- **启动测试**：镜像里没有 `andromeda-init` 时，`test-container-boot.sh` 以 77 退出：什么都没有启动。`image-checks` 把 77 与其他非零退出码一样判为失败，另给一条 error 与 step summary 里的一行。
+  T04-7 落地之前 77 只是一条 notice、job 不失败；`G-A3/container-start` 强制之后仍然如此，一个没启动过的镜像也会是绿的，所以改为失败（`tests/ci/test_images.py` 用一个退出 77 的替身跑这一步）。
   这一判断由脚本在镜像里查找 `/usr/bin/andromeda-init` 得出，工作流里不写这个路径（`check_layout_paths.py`）。
   有 `andromeda-init` 之后，镜像还做不到的启动步骤列在脚本的 `WAITING_*` 里（现在没有条目：`GENERATION` 随 T04-4 第三部分清空，`DAEMON` 随 T04-7 后续清空；`DOCTOR` 随 T10-6 成为硬检查）。依赖它们的检查各输出一行
   `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过；其余各项照常判定，任一失败就以 1 退出。全部通过而有 pending 项时，最后一行是 `ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL`
-  （不是 `…_OK`），退出码是 0。工作流为每个 pending 项发一条 `::warning`，并在 step summary 里列出 PARTIAL 与各项；整次运行的 `CONTAINER_BOOT_PENDING`（退出 77）不算一项，不重复报告。
+  （不是 `…_OK`），退出码是 0。工作流为每个 pending 项发一条 `::warning`，并在 step summary 里列出 PARTIAL 与各项；整次运行的 `CONTAINER_BOOT_PENDING`（退出 77）不是其中一项，它让 job 失败。
   脚本保证这些条目不会比步骤活得更久，也不会掩盖别的失败，见 T12 §6.2 的现状。
   **PARTIAL 不会让任务失败**（#242 review）：`G-A3/container-start` 直接接在 `images.yml#container` 上，不经 `run.sh`，所以 `STARTUP` 还是 pending 时把它设为 `enforced = true`，
   得到的是一个从没测过启动时间、却是绿色的强制 gate（与下文 `G-D1/live` 的问题相同）。因此 `tests/ci/test_images.py` 检查：脚本里的 `WAITING_DAEMON` 不为空时，这一部分不能是 enforced。
@@ -1052,7 +1055,7 @@ jobs:
 - **预检少一项**：“`gates.toml` 中里程碑已到的门全部 enforced”还没有实现，注册表里没有版本到里程碑的对应，随 `acceptance` 一起接（T17-8、T17-15）。
 - CLI 的 tar.gz 里多放了 `LICENSE`。
 
-尚未构建，各由对应的工作项接入（说明末尾也列出）：
+尚未构建，各由对应的工作项接入（说明末尾也列出；验收门一项由 `release_notes.py` 的 `pending()` 从 `gates.toml` 读出 M1、M2 里还没有强制的部分，不手写，所以不会过时）：
 
 | 产物或 job | 工作项 |
 |---|---|
@@ -1274,7 +1277,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-D2 | 假 key 的标记搜不到 | `g-d2-key-canary.sh` | `acceptance.yml` / `gates` | M1 |
 | G-D3 | 新增 OpenAI 兼容服务商只改 `providers.toml` | `g-d3-add-compat-provider.sh`（T17-8 第 2 部分；已强制，第一次跑绿是 #365 的 run 50640082121；#500 的 985462a9 上两个架构都绿（amd64 50729997207、arm64 50729950639），所以注册表写两个架构）：测试镜像只多一层，出厂 `models/providers.toml` 加入 `acme`（自己的主机、自己的 `x-acme-key` 鉴权头）。经 CLI 录入 key 并探测（`keys add acme --stdin`、`keys test acme`），再核对模拟上游以 `api.acme.test` 收到的模型列表请求：鉴权头恰为这把 key（按哈希前缀），没有别的凭据、没有网关令牌。不需要 LISA：探测与对话请求走网关的同一条上游路径（TLS、地址过滤、鉴权头注入）。M2 起改为 `andromeda change propose`；另有网关 crate 的集成测试 | 同上 | M1 |
 | G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa` 阶段对 `integrations/lisa/runtime/` 运行 `npm ci`（每个 tarball 按锁文件的 sha512 校验），`os-cli` 层的 `verify-lisa.py` 证明树等于锁文件、LISA 包与发布 tarball 逐文件一致（只少 `lisa-prune.txt`），并加载一次 LISA（T12 §4.2，#413） | `images.yml` / `container` | M1 起 |
-| G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（按镜像方式安装的固定 LISA：`integrations/lisa/runtime` 的 `npm ci`，T11-14） | `ci.yml` / `rust`；`ci.yml` / `lisa-compat` | M2 |
+| G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（按镜像方式安装的固定 LISA：`integrations/lisa/runtime` 的 `npm ci`，T11-14） | `ci.yml` / `rust`；`ci.yml` / `lisa-compat` | M2（两部分都已强制） |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
 | G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`crates/andromeda-cli/tests/cli_equivalents.rs`，`cargo test -p andromeda-cli --test cli_equivalents`） | `ci.yml` / `rust` | 两部分：`G-F2/cli` M2（v0.2.0，已强制）；`G-F2/viewer`（图形界面与 `--viewer`）M3 |
 | G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（LISA 机主那一项之外的全部尝试，已强制）、`agent-owner`（裸进程连 LISA 机主端口：有 nft 时判定，否则具名待定，等上游 L1/L4 或 `NET_ADMIN`）、`executor`（已强制）、`q3`（Q3 的机主隔离证据，发布阻塞项 36，已强制）、`lisa`（经 LISA 自己的工具调用，已强制）五部分（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |

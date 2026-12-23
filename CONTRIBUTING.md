@@ -9,7 +9,12 @@ cargo fmt --all -- --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 git diff --check
+python3 -m unittest discover -s tests/ci   # changes to tests/, .github/, images/ or docs/
 ```
+
+The last line needs Python 3.11 or later: with an older one, such as the 3.9
+macOS ships, it only prints `No module named 'tomllib'` for most files. Name
+a newer one (`python3.12 -m unittest …`); CI runs 3.12.
 
 ## Module designs and work items
 
