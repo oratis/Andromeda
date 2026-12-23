@@ -25,6 +25,12 @@ artifacts; nothing is published outside that workflow.
 
 ## Before tagging
 
+- The version: `[workspace.package].version` and the internal path dependencies
+  in `Cargo.toml`, the path dependencies that
+  `git grep -n '{ version = "<old>"' -- '*Cargo.toml'` lists, `Cargo.lock` and
+  the two `crates/*/fuzz/Cargo.lock`.
+- `docs/releases/v<version>.md`: what changed and what an upgrade needs, for
+  users. It opens the release notes; without it `tests/ci` fails.
 - The `release` environment exists and allows only `v*` tags, and the ghcr
   packages are public (repository owner's settings, T17 §5).
 - Dry run on the commit to be tagged: `gh workflow run release.yml --ref main`
@@ -43,6 +49,15 @@ targets) and `images` (amd64, arm64) → `release`: push images by digest,
 sign, attach SBOM attestations, sign `SHA256SUMS`, attest provenance, run the
 release notes' verification commands, then tag the images
 (`ghcr.io/oratis/andromeda:<version>-cli`) and create the GitHub release.
+
+## After a release
+
+In one pull request, with the index digest from the notes:
+
+- `RELEASED` in `tests/images/test-upgrade.sh`, so that the next image is
+  tested against this release;
+- the digest, version and limitations in `README.md`, `README.zh-CN.md`,
+  `SECURITY.md` and `docs/development/install-and-first-use.md`.
 
 ## Verify a release
 

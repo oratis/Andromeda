@@ -806,7 +806,7 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
 
 PR 的镜像不作为制品上传：原先每个 PR 都 `docker save` 并上传 `image-<profile>-<arch>` “供 acceptance 复用”，但没有工作流下载它，`acceptance.yml` 在自己的 `image` job 里用同一个 `build.sh` 构建（§4.8.3），所以去掉了。
 
-表中第 4 至 6 行的检查（层预算到启动测试）自 T17-14 起在复合 action [`.github/actions/image-checks`](../../../.github/actions/image-checks/action.yml) 里，
+表中第 4 至 6 行的检查（层预算到启动测试），以及从上一个正式版本升级的测试（T12 §6 的 `test-upgrade.sh`），自 T17-14 起在复合 action [`.github/actions/image-checks`](../../../.github/actions/image-checks/action.yml) 里，
 `release.yml` 的 `images` job 跑同一个 action，发布的镜像与每次提交的镜像过的是同一组检查（§4.8.5）。
 
 `sources`（T12-14，T12 §4.13）：每次运行都用 [`sources.py`](../../../images/linux/scripts/sources.py) 按 snapshot.debian.org 的清单取镜像里每个 Debian 包的源码包（文件先从 deb.debian.org 取），
@@ -1061,7 +1061,7 @@ jobs:
 4. `oras cp --from-oci-layout <归档>@<digest>` 按 digest 推各架构镜像；`oci_archive.py index` 在本地写出多架构 index，推之前就知道它的 digest；`oras manifest push` 推上去并核对 digest。此时都不带标签。
 5. `cosign sign --recursive` 签 index 与各平台镜像；`cosign attest --type spdxjson` 把各架构的 SBOM 附到对应的平台 digest 上。
 6. 对全部发布文件（CLI 的 tar.gz、CLI 与镜像的 SBOM）生成 `SHA256SUMS`，`cosign sign-blob --bundle SHA256SUMS.sigstore.json`；`actions/attest-build-provenance` 以 `SHA256SUMS` 为 subject 清单生成构建来源证明。
-7. [`release_notes.py`](../../../tests/ci/release_notes.py) 生成说明，然后把说明“Verify”一节的命令原样执行一遍，再对 `SHA256SUMS` 里每个文件跑 `gh attestation verify`。说明里的命令过不了，发布就停在这一步：镜像没有标签，也没有 release。
+7. [`release_notes.py`](../../../tests/ci/release_notes.py) 生成说明（开头是手写的 `docs/releases/v<版本>.md`：改了什么、升级要注意什么；缺这个文件就不渲染，`tests/ci` 也要求工作区当前版本有它），然后把说明“Verify”一节的命令原样执行一遍，再对 `SHA256SUMS` 里每个文件跑 `gh attestation verify`。说明里的命令过不了，发布就停在这一步：镜像没有标签，也没有 release。
 8. `oras tag` 打 `:<版本>-<profile>`，正式版另打 `:<主.次>-<profile>`。
 9. `gh release create --verify-tag --generate-notes`，标签含 “-” 加 `--prerelease`；重跑时 `gh release upload --clobber`。
 
