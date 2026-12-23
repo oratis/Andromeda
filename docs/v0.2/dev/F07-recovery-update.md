@@ -163,6 +163,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 ### 3.7 镜像升级
 
 原则是“换镜像，保留状态卷”（03 §2.5）。新镜像第一次启动时会自动迁移（如需）、生成 `factory_update` 代际、重放 agent 装过的系统软件包（§4.4）。
+容器这一行由 [`tests/images/test-upgrade.sh`](../../../tests/images/test-upgrade.sh) 在每次镜像检查与发布里从上一个正式版本实际走一遍，升级与退回各一次（T12 §6）。`state export` 与 `restore-backup` 不在其中。
 
 | 形态 | 升级 | 回到旧版本 |
 |---|---|---|
