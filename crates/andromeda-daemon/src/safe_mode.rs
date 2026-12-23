@@ -167,16 +167,22 @@ pub fn load(path: &Path) -> OnDisk {
 /// # Errors
 /// I/O.
 pub fn write(path: &Path, marker: &Marker) -> std::io::Result<()> {
+    write_bytes(
+        path,
+        &serde_json::to_vec(marker).map_err(std::io::Error::other)?,
+    )
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(".safe-mode.{}.tmp", uuid::Uuid::new_v4()));
-    let bytes = serde_json::to_vec(marker).map_err(std::io::Error::other)?;
     let written = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
         File::open(dir)?.sync_all()
@@ -851,12 +857,23 @@ impl SafeMode {
     /// A service the marker holds is released, and the marker is deleted
     /// with the last one (`safe_mode.cleared{how: "restarted"}`). A marker
     /// that cannot be read is deleted only by a critical service's restart
-    /// (#311 review minor 6). `false` when this restart released nothing.
+    /// (#311 review minor 6). `false` when this restart released nothing:
+    /// answered at once, without waiting for a rollback, since that never
+    /// adds a service.
     ///
     /// # Errors
     /// The marker could not be written or deleted, or the record not
-    /// audited.
+    /// audited: `service` is held as before, so it must not be started,
+    /// and this can be asked again.
     pub async fn clear(&self, service: &str, critical: bool) -> Result<bool, String> {
+        let held = match &*self.lock() {
+            OnDisk::Absent => false,
+            OnDisk::Unreadable(_) => critical,
+            OnDisk::Present(m) => m.held().iter().any(|s| s == service),
+        };
+        if !held {
+            return Ok(false);
+        }
         self.release(service, critical, Cleared::Restarted).await
     }
 
@@ -899,41 +916,73 @@ impl SafeMode {
         // Decided and done on the marker as it is under the lock: a failure
         // recorded meanwhile (step 1 does not wait for `ops`) is never
         // deleted with it.
-        let deleted = {
+        let held_before = {
             let mut state = self.lock();
+            let before = state.clone();
             match &*state {
                 OnDisk::Absent => return Ok(false),
                 OnDisk::Unreadable(_) if !critical => return Ok(false),
-                OnDisk::Unreadable(_) => {
-                    self.remove_locked(&mut state)?;
-                    true
-                }
+                OnDisk::Unreadable(_) => self.remove_locked(&mut state)?,
                 OnDisk::Present(m) => {
                     let mut held = m.held();
                     let Some(i) = held.iter().position(|s| s == service) else {
                         return Ok(false);
                     };
                     held.remove(i);
-                    if held.is_empty() {
-                        self.remove_locked(&mut state)?;
-                        true
-                    } else {
+                    if !held.is_empty() {
                         // Safe mode stays for the others; the restart
                         // itself is the supervisor's `service.restarted`.
+                        // Memory follows the file here, as it does for a
+                        // deletion: one that could not be written still
+                        // holds `service` at the next start.
                         let mut m = (**m).clone();
                         m.services = Some(held);
-                        let written = write(&self.path, &m);
+                        write(&self.path, &m)
+                            .map_err(|e| format!("cannot write the safe-mode marker: {e}"))?;
                         *state = OnDisk::Present(Box::new(m));
-                        written.map_err(|e| format!("cannot write the safe-mode marker: {e}"))?;
-                        false
+                        return Ok(true);
                     }
+                    self.remove_locked(&mut state)?;
                 }
             }
+            before
         };
-        if deleted {
-            self.cleared(service, how).await?;
+        if let Err(e) = self.cleared(service, how).await {
+            self.put_back(held_before);
+            return Err(e);
         }
         Ok(true)
+    }
+
+    /// Undo a deletion that could not be audited (`ops` held throughout):
+    /// safe mode does not end without its record. A failure recorded
+    /// meanwhile joins what was held, as in [`Self::mark`].
+    fn put_back(&self, deleted: OnDisk) {
+        let mut state = self.lock();
+        let (back, written) = match (&*state, deleted) {
+            (OnDisk::Absent, OnDisk::Present(m)) => {
+                let written = write(&self.path, &m);
+                (OnDisk::Present(m), written)
+            }
+            (OnDisk::Present(new), OnDisk::Present(mut m)) => {
+                let mut held = m.held();
+                for service in new.held() {
+                    if !held.contains(&service) {
+                        held.push(service);
+                    }
+                }
+                m.services = Some(held);
+                let written = write(&self.path, &m);
+                (OnDisk::Present(m), written)
+            }
+            // An empty file is what it was: a marker that cannot be read.
+            (OnDisk::Absent, unreadable) => (unreadable, write_bytes(&self.path, b"")),
+            _ => return,
+        };
+        if let Err(error) = written {
+            tracing::error!(%error, "the safe-mode marker could not be put back: safe mode stays only until the next start");
+        }
+        *state = back;
     }
 
     /// Delete the marker when `which` names a service for it as it is now

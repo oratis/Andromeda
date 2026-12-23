@@ -130,6 +130,9 @@ async fn v2(args: &Args) -> std::process::ExitCode {
             )
             .with_writer(std::io::stderr)
             .init();
+        // Before the start counts itself (step 8): until the handlers are
+        // there, a TERM ends the process as a crash would.
+        let stop = StopSignal::install();
         let env = andromeda_daemon::boot::BootEnv {
             layout,
             config_owner: andromeda_daemon::config::TrustedOwner::ROOT,
@@ -137,12 +140,21 @@ async fn v2(args: &Args) -> std::process::ExitCode {
             uid: rustix::process::geteuid().as_raw(),
             now: chrono::Utc::now(),
         };
-        let result = match andromeda_daemon::boot::boot(&config, env).await {
-            Ok(mut kernel) => {
+        let result = match andromeda_daemon::boot::boot_unless_stopped(
+            &config,
+            env,
+            andromeda_daemon::boot::StartRollback::ask_first(),
+            stop.clone().wait(),
+            andromeda_daemon::boot::STOPPED_START_GRACE,
+        )
+        .await
+        {
+            Ok(Some(mut kernel)) => {
                 // Step 14 tells systemd it is ready (T12: `Type=notify`).
                 kernel.notify_socket = std::env::var_os("NOTIFY_SOCKET");
-                kernel.serve(shutdown_signal()).await
+                kernel.serve(stop.wait()).await
             }
+            Ok(None) => Ok(()),
             Err(failure) => Err(failure),
         };
         return match result {
@@ -195,7 +207,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          auth_token_file>"
     );
     axum::serve(listener, andromeda_daemon::app(service, authenticator))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(StopSignal::install().wait())
         .await?;
     Ok(())
 }
@@ -242,44 +254,83 @@ fn load_admission(
     Ok(admission)
 }
 
-/// Completes when a shutdown signal (Ctrl+C, or SIGTERM on Unix) arrives.
-///
-/// A failure to install a signal handler must not shut the daemon down, so
-/// each failed installation is logged and replaced by a future that never
-/// resolves; the daemon then runs until it is killed externally.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::error!(%error, "failed to install Ctrl+C handler; running until killed");
+/// A stop asked for with Ctrl+C or, on Unix, SIGTERM. One that arrives
+/// before anyone waits for it is kept, so none is lost between the start's
+/// steps.
+#[derive(Clone)]
+struct StopSignal(tokio::sync::watch::Receiver<bool>);
+
+impl StopSignal {
+    /// Installs the handlers now, in the runtime this runs in.
+    ///
+    /// A failure to install one must not shut the daemon down: it is
+    /// logged, and without any the daemon runs until it is killed
+    /// externally.
+    fn install() -> Self {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            for (name, kind) in [
+                ("SIGTERM", SignalKind::terminate()),
+                ("SIGINT", SignalKind::interrupt()),
+            ] {
+                match signal(kind) {
+                    Ok(mut signals) => {
+                        let stop = stop.clone();
+                        tokio::spawn(async move {
+                            signals.recv().await;
+                            stop.send_replace(true);
+                        });
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "failed to install the {name} handler");
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        tokio::spawn(async move {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => {
+                    stop.send_replace(true);
+                }
+                Err(error) => tracing::error!(%error, "failed to install the Ctrl+C handler"),
+            }
+        });
+        Self(stopped)
+    }
+
+    /// Completes once a stop was asked for; never without a handler.
+    async fn wait(mut self) {
+        if self.0.wait_for(|stop| *stop).await.is_err() {
             std::future::pending::<()>().await;
         }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(error) => {
-                tracing::error!(%error, "failed to install SIGTERM handler; running until killed");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TERM that arrives while nobody waits yet (the start is running)
+    /// is found by whoever waits next, and by everyone who does. Were the
+    /// handler not installed from the start, it would end this process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_signal_during_the_start_is_kept() {
+        use rustix::process::{Signal, getpid, kill_process};
+        let stop = StopSignal::install();
+        let early = tokio::time::timeout(std::time::Duration::from_millis(50), stop.clone().wait());
+        assert!(early.await.is_err(), "nothing was asked yet");
+        kill_process(getpid(), Signal::TERM).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        for _ in 0..2 {
+            tokio::time::timeout(std::time::Duration::from_secs(10), stop.clone().wait())
+                .await
+                .expect("the signal is kept");
+        }
+    }
 
     /// Sentinel that marks the re-executed child process of the env test.
     const CHILD_SENTINEL: &str = "ANDROMEDA_TASKD_BOOLISH_ENV_CHILD";

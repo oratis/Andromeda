@@ -11,8 +11,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use andromeda_core::NetworkNeed;
+use andromeda_daemon::safe_mode::{AtStart, Earlier, Generations, OnDisk, Outcome, Rollback, load};
 use andromeda_daemon::supervisor::{
-    BasicRequests, Launch, ServiceAudit, ServiceEvent, ServiceProcess, Supervisor, SupervisorConfig,
+    BasicRequests, HELD_DETAIL, Launch, Parked, RELOADED, ServiceAudit, ServiceEvent,
+    ServiceProcess, ServiceState, Supervisor, SupervisorConfig,
 };
 use andromeda_executor::proto::{Requirements, SpawnRequest};
 use andromeda_harness::{ServiceManifest, ServiceSource};
@@ -108,6 +110,16 @@ fn requests(f: &Fixture) -> Vec<Value> {
 
 /// A supervisor of one service, `web`, auditing into the kernel's log.
 fn supervisor(kernel: &andromeda_daemon::boot::Booted, logs: &std::path::Path) -> Arc<Supervisor> {
+    supervisor_of(kernel, logs, false)
+}
+
+/// [`supervisor`], with the kernel's own `lisa` held by safe mode when
+/// `held_lisa`, as step 13 registers it.
+fn supervisor_of(
+    kernel: &andromeda_daemon::boot::Booted,
+    logs: &std::path::Path,
+    held_lisa: bool,
+) -> Arc<Supervisor> {
     let text = "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/svc\"]\n\
                 cwd = \"/workspace\"\nprofile = \"desktop\"\nrestart = \"always\"\n";
     let manifest =
@@ -118,6 +130,7 @@ fn supervisor(kernel: &andromeda_daemon::boot::Booted, logs: &std::path::Path) -
         crash_window: Duration::from_secs(60),
         crash_max: 3,
         ready_reset: Duration::from_secs(60),
+        stop_grace: Duration::from_secs(10),
         kill_wait: Duration::from_secs(5),
         log_max_bytes: 1024,
         log_keep: 2,
@@ -133,20 +146,65 @@ fn supervisor(kernel: &andromeda_daemon::boot::Booted, logs: &std::path::Path) -
             cgroup: true,
         },
     });
+    let mut services = vec![manifest];
+    let mut parked = std::collections::BTreeMap::new();
+    if held_lisa {
+        services.push(andromeda_daemon::start::lisa_manifest(&kernel.paths).unwrap());
+        parked.insert("lisa".to_owned(), Parked::Held);
+    }
     Arc::new(
-        Supervisor::start(
-            vec![manifest],
+        Supervisor::start_parked(
+            services,
             "cli",
             &(Arc::new(Runs) as Arc<dyn Launch>),
             &(requests as Arc<dyn andromeda_daemon::supervisor::ServiceRequests>),
             &(Arc::new(kernel.audit.clone()) as Arc<dyn ServiceAudit>),
             &cfg,
             logs,
+            &parked,
             None,
         )
         .unwrap(),
     )
 }
+
+async fn wait_for(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out: {what}");
+}
+
+/// `lisa` is listed as held by safe mode.
+fn lisa_held(sup: &Supervisor) -> bool {
+    let status = sup.status();
+    let lisa = status.iter().find(|s| s.name == "lisa").unwrap();
+    lisa.state == ServiceState::Failed && lisa.detail.as_deref() == Some(HELD_DETAIL)
+}
+
+/// A kernel started with `marker` as its safe-mode marker, and a
+/// supervisor that holds `lisa`.
+async fn holding_lisa(
+    f: &Fixture,
+    marker: &str,
+    logs: &std::path::Path,
+) -> (andromeda_daemon::boot::Booted, Arc<Supervisor>) {
+    f.boot().await.unwrap().stop("test").await;
+    std::fs::write(f.kernel().join("safe-mode"), marker).unwrap();
+    let mut kernel = f.boot().await.unwrap();
+    assert!(matches!(kernel.held, AtStart::Held(_)), "{:?}", kernel.held);
+    let sup = supervisor_of(&kernel, logs, true);
+    kernel.supervisor = Some(Arc::clone(&sup));
+    wait_for("lisa is held", || lisa_held(&sup)).await;
+    (kernel, sup)
+}
+
+const LISA_MARKER: &str = r#"{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa",
+    "reason":"crash_loop","restarts":5,"window_seconds":300,"last_exit":null,
+    "generation":1,"good":1,"auto_rollback":null}"#;
 
 /// T04 §4.12 row 1: until boot step 13 starts the supervisor, both
 /// endpoints say the sandbox is unavailable.
@@ -313,6 +371,7 @@ async fn the_viewer_sees_names_criticality_and_states_only() {
         let state = andromeda_daemon::services::ServicesState {
             supervisor: Some(Arc::clone(&sup)),
             audit: kernel.audit.clone(),
+            safe_mode: kernel.safe_mode.clone(),
         };
         let caller = Caller {
             principal,
@@ -345,5 +404,171 @@ async fn the_viewer_sees_names_criticality_and_states_only() {
     );
     let operator = list(andromeda_core::Principal::Operator, ListenerKind::Control).await;
     assert!(operator["services"][0].get("log").is_some(), "{operator}");
+    kernel.stop("test").await;
+}
+
+/// F07 §3.3, F07-A3: an operator's restart of the service safe mode holds
+/// ends safe mode: the marker goes, health says so and the next start holds
+/// nothing. What nobody asked for (a reload) and the restart of a service
+/// that is not held leave it. When the marker cannot be deleted, the answer
+/// is no success and `lisa` is not started; asked again later, it works.
+/// Before, the route started `lisa` and left the marker: health stayed
+/// `safe_mode`, no schedule ran and the next start held `lisa` again.
+#[tokio::test]
+async fn a_restart_of_the_held_service_ends_safe_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fixture!();
+    let logs = tempfile::tempdir().unwrap();
+    let (kernel, sup) = holding_lisa(&f, LISA_MARKER, logs.path()).await;
+    let marker = f.kernel().join("safe-mode");
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let restart = |name: &str| {
+        let path = format!("/v2/services/{name}/restart");
+        let router = router.clone();
+        async move { call(&router, operator, "POST", &path, "").await }
+    };
+    let health = || call(&router, operator, "GET", "/v2/health", "");
+    let cleared = || {
+        f.kinds()
+            .iter()
+            .filter(|k| *k == "safe_mode.cleared")
+            .count()
+    };
+    assert_eq!(health().await.1["status"], "safe_mode");
+
+    assert_eq!(restart("web").await.0, 200);
+    sup.restart_and_wait("lisa", RELOADED).await.unwrap();
+    assert!(marker.exists() && lisa_held(&sup));
+
+    let mode = |mode| {
+        std::fs::set_permissions(f.kernel(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    let (status, body) = restart("lisa").await;
+    mode(0o700);
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("storage_unavailable")),
+        "{body}"
+    );
+    assert!(marker.exists() && lisa_held(&sup), "nothing was started");
+    assert_eq!(health().await.1["status"], "safe_mode");
+    assert_eq!(cleared(), 0);
+
+    let (status, body) = restart("lisa").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"service": "lisa", "state": "starting"}));
+    assert!(!marker.exists());
+    let (_, now) = health().await;
+    assert_eq!(now["safe_mode"]["active"], false, "{now}");
+    assert_ne!(now["status"], "safe_mode");
+    // Released before the start: a new crash loop's marker could be the
+    // one deleted otherwise.
+    let of_lisa = |kind: &str| {
+        let is = |r: &Value| r["kind"] == kind && r["data"]["service"] == "lisa";
+        f.audit().iter().rposition(is)
+    };
+    wait_for("lisa was started", || of_lisa("service.started").is_some()).await;
+    assert!(of_lisa("service.restart_requested") < of_lisa("safe_mode.cleared"));
+    assert!(of_lisa("safe_mode.cleared") < of_lisa("service.started"));
+    assert_eq!(cleared(), 1);
+    let record = &f.audit()[of_lisa("safe_mode.cleared").unwrap()];
+    assert_eq!(record["data"]["how"], "restarted");
+
+    kernel.stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Normal, "the next start holds nothing");
+    kernel.stop("test").await;
+}
+
+/// A marker that cannot be read holds every critical service, and only a
+/// critical one's restart, as its manifest says, deletes it.
+#[tokio::test]
+async fn an_unreadable_marker_goes_with_a_critical_services_restart() {
+    let f = fixture!();
+    let logs = tempfile::tempdir().unwrap();
+    let (kernel, sup) = holding_lisa(&f, "{ cut off", logs.path()).await;
+    let router = kernel.control_router();
+    let restart = |path| call(&router, f.me + 3, "POST", path, "");
+    assert_eq!(restart("/v2/services/web/restart").await.0, 200);
+    assert!(f.kernel().join("safe-mode").exists());
+    assert!(kernel.safe_mode.active() && lisa_held(&sup));
+    assert_eq!(restart("/v2/services/lisa/restart").await.0, 200);
+    assert!(!f.kernel().join("safe-mode").exists());
+    assert!(!kernel.safe_mode.active());
+    wait_for("lisa was started", || !lisa_held(&sup)).await;
+    kernel.stop("test").await;
+}
+
+/// A rollback that ends when it is told to, without having helped.
+#[derive(Default)]
+struct Slow {
+    started: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+impl Rollback for Slow {
+    fn roll_back(
+        &self,
+        _: andromeda_core::GenerationId,
+        _: Earlier,
+    ) -> BoxFut<'_, Result<Outcome, String>> {
+        Box::pin(async move {
+            self.started.notify_one();
+            self.go.notified().await;
+            Ok(Outcome::NotMade("test".into()))
+        })
+    }
+}
+
+/// A restart that arrives during a long rollback waits for it (F07 §4.3):
+/// `lisa` is not started and the marker not touched before, and the
+/// rollback's last write does not bring the marker back. A caller that
+/// gives up waiting (the CLI does after 30 s) changes nothing: `lisa` is
+/// released and started all the same, never one without the other. A
+/// service that is not held does not wait.
+#[tokio::test]
+async fn a_restart_during_a_rollback_completes_without_its_caller() {
+    let f = fixture!();
+    let logs = tempfile::tempdir().unwrap();
+    let (kernel, sup) = holding_lisa(&f, LISA_MARKER, logs.path()).await;
+    let router = kernel.control_router();
+    let slow = Arc::new(Slow::default());
+    let rolling_back = {
+        let (safe_mode, slow) = (kernel.safe_mode.clone(), Arc::clone(&slow));
+        let generation = |n| andromeda_core::GenerationId::new(n).unwrap();
+        let generations = Generations {
+            current: generation(2),
+            good: Some(generation(1)),
+            rolled_back_to: None,
+        };
+        tokio::spawn(async move { safe_mode.roll_back(|| generations, &*slow).await })
+    };
+    slow.started.notified().await;
+    let mut restart = Box::pin(call(
+        &router,
+        f.me + 3,
+        "POST",
+        "/v2/services/lisa/restart",
+        "",
+    ));
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut restart).await;
+    assert!(waited.is_err(), "it waits for the rollback");
+    assert_eq!(requests(&f).len(), 1, "asked for, and recorded");
+    assert!(lisa_held(&sup) && kernel.safe_mode.active());
+    let web = call(&router, f.me + 3, "POST", "/v2/services/web/restart", "");
+    let web = tokio::time::timeout(Duration::from_secs(10), web).await;
+    assert_eq!(web.expect("web is not held: no wait").0, 200);
+
+    drop(restart);
+    slow.go.notify_one();
+    assert!(!rolling_back.await.unwrap().unwrap());
+    wait_for("lisa was started", || !lisa_held(&sup)).await;
+    assert!(!kernel.safe_mode.active());
+    assert!(matches!(
+        load(&f.kernel().join("safe-mode")),
+        OnDisk::Absent
+    ));
     kernel.stop("test").await;
 }

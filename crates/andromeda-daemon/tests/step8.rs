@@ -613,6 +613,79 @@ async fn a_graceful_stop_takes_its_attempt_back() {
     assert_eq!(count(&paths).attempts, 1);
 }
 
+/// A stop that comes while the kernel is still starting (a restart right
+/// after a restart) is not a failed start either: the start ends, its
+/// attempt is taken back, `daemon.stopping` is written and the volume is
+/// free for the next one. Before, three in a row were a boot loop.
+#[tokio::test]
+async fn a_stop_during_the_start_takes_its_attempt_back() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    generation_two(&paths);
+    for _ in 0..=FALLBACK_AFTER {
+        let grace = std::time::Duration::from_secs(60);
+        let stopped = boot::boot_unless_stopped(
+            &f.config,
+            f.env_as(f.me),
+            boot::StartRollback::ask_first(),
+            async {},
+            grace,
+        )
+        .await
+        .unwrap();
+        assert!(stopped.is_none(), "nothing to serve");
+        assert_eq!((count(&paths).generation, count(&paths).attempts), (2, 0));
+    }
+    assert!(matches!(load(&paths.safe_mode_file()), OnDisk::Absent));
+    let stopping = records(&f, "daemon.stopping");
+    assert_eq!(stopping.last().unwrap()["data"]["reason"], "signal");
+    f.boot().await.unwrap().stop("test").await;
+}
+
+/// A rollback that does not return, for a start that hangs.
+struct Hanging(tokio::sync::Notify);
+
+impl Rollback for Hanging {
+    fn roll_back(&self, _: GenerationId, _: Earlier) -> BoxFut<'_, Result<Outcome, String>> {
+        self.0.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A start that hangs when it is asked to stop is cut short after its
+/// grace (init would kill it), its attempt taken back all the same. It
+/// hangs in the fallback of a safe mode that `lisa` entered: the kernel's
+/// own boot loop would have cleared the count before it.
+#[tokio::test]
+async fn a_start_that_does_not_end_when_stopped_is_cut_short() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    generation_two(&paths);
+    let held = json!({
+        "v": 1, "entered_at": Utc::now(), "service": "lisa", "reason": "crash_loop",
+        "restarts": 5, "window_seconds": 300, "last_exit": null,
+        "generation": 2, "good": 1, "auto_rollback": null,
+    });
+    fs::write(paths.safe_mode_file(), held.to_string()).unwrap();
+    set_count(&paths, 2, 1);
+    let hanging = Hanging(tokio::sync::Notify::new());
+    let began = std::time::Instant::now();
+    let stopped = boot::boot_unless_stopped(
+        &f.config,
+        f.env_as(f.me),
+        &hanging,
+        hanging.0.notified(),
+        std::time::Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+    assert!(stopped.is_none());
+    assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(count(&paths).attempts, 1, "taken back");
+    // The volume's lock went with it.
+    f.boot().await.unwrap().stop("test").await;
+}
+
 fn marker(paths: &Paths) -> andromeda_daemon::safe_mode::Marker {
     match load(&paths.safe_mode_file()) {
         OnDisk::Present(m) => *m,

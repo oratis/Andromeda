@@ -682,6 +682,72 @@ async fn restarting_the_marked_service_clears_it() {
     assert!(!path.exists());
 }
 
+/// An audit log that takes no record while `down`.
+#[derive(Default)]
+struct Failing {
+    down: std::sync::atomic::AtomicBool,
+    taken: Audit,
+}
+
+impl ServiceAudit for Failing {
+    fn record(&self, kind: &'static str, s: &str, data: Value) -> BoxFut<'_, Result<(), String>> {
+        if self.down.load(Ordering::SeqCst) {
+            return Box::pin(async { Err("the audit log is full".into()) });
+        }
+        self.taken.record(kind, s, data)
+    }
+}
+
+/// A release that fails has not happened, in memory and in the file: the
+/// next start still holds the service, and asking again does not say that
+/// there was nothing to release. A marker that cannot be written keeps the
+/// service (with another one held too, so it is written and not deleted);
+/// one deleted without its record comes back, unreadable if it was.
+#[tokio::test]
+async fn a_release_that_fails_keeps_the_service_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("safe-mode");
+    let audit = Arc::new(Failing::default());
+    let load_it = || SafeMode::load(path.clone(), Arc::clone(&audit) as Arc<dyn ServiceAudit>);
+    let safe = load_it();
+    for service in ["lisa", "indexer"] {
+        safe.mark(&failure_of(service), good_current(), &NoRollback, now())
+            .await
+            .unwrap();
+    }
+    let both = on_disk(&path);
+    let mode = |mode| {
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    let refused = safe.clear("lisa", true).await;
+    mode(0o700);
+    if refused.is_ok() {
+        return; // running as root: nothing is unwritable
+    }
+    assert_eq!(safe.marker().as_ref(), Some(&both));
+    assert_eq!(on_disk(&path), both);
+    assert!(safe.clear("lisa", true).await.unwrap(), "still held");
+    let indexer = on_disk(&path);
+    assert_eq!(indexer.held(), ["indexer"]);
+
+    audit.down.store(true, Ordering::SeqCst);
+    safe.clear("indexer", true).await.unwrap_err();
+    assert_eq!(safe.marker().as_ref(), Some(&indexer));
+    assert_eq!(on_disk(&path), indexer);
+    std::fs::write(&path, b"garbage").unwrap();
+    let unreadable = load_it();
+    unreadable.clear("indexer", true).await.unwrap_err();
+    assert!(unreadable.active());
+    assert!(matches!(load(&path), OnDisk::Unreadable(_)));
+
+    audit.down.store(false, Ordering::SeqCst);
+    assert!(unreadable.clear("indexer", true).await.unwrap());
+    assert!(!unreadable.active() && !path.exists());
+    let cleared = |kinds: Vec<String>| kinds.iter().filter(|k| *k == "safe_mode.cleared").count();
+    assert_eq!(cleared(audit.taken.kinds()), 1);
+}
+
 /// #311 review minor 4: a marker that cannot be written still puts the
 /// kernel in safe mode in memory, so `/v2/health` shows it. Adversarial:
 /// setting the state only after a successful write fails here.

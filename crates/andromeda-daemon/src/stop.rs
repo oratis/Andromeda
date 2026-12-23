@@ -241,6 +241,16 @@ enum State {
     },
 }
 
+/// What a resume that is in effect and recorded has left to do: asked
+/// again, it does this and nothing else. A new stop starts over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Unfinished {
+    /// The gateway's switch, the helper's block and step 13's services.
+    services: bool,
+    /// `kernel/stopped.resuming` is still there.
+    flag_file: bool,
+}
+
 /// The emergency stop: its state, the flag the rest of the kernel reads,
 /// and what it drives.
 pub struct EmergencyStop {
@@ -248,7 +258,8 @@ pub struct EmergencyStop {
     flag: Arc<AtomicBool>,
     state: RwLock<State>,
     /// One stop or resume at a time; a stop sets the flag before it waits.
-    serial: tokio::sync::Mutex<()>,
+    /// It holds what the last resume could not finish.
+    serial: tokio::sync::Mutex<Unfinished>,
     /// The stops waiting for `serial`, oldest first, each under its own
     /// token: a resume about to lift the stop installs the oldest instead
     /// and removes it, and each stop removes only its own place
@@ -338,7 +349,7 @@ impl EmergencyStop {
             path: path.to_owned(),
             flag,
             state: RwLock::new(state),
-            serial: tokio::sync::Mutex::new(()),
+            serial: tokio::sync::Mutex::new(Unfinished::default()),
             waiting: std::sync::Mutex::new(VecDeque::new()),
             tokens: AtomicU64::new(0),
             audit,
@@ -480,7 +491,9 @@ impl EmergencyStop {
         record: StopRecord,
         now: DateTime<Utc>,
     ) -> Result<StopView, StopError> {
-        let _one = self.serial.lock().await;
+        let mut unfinished = self.serial.lock().await;
+        // Whatever a resume left undone, the next one does for this stop.
+        *unfinished = Unfinished::default();
         // Only this stop's place: a resume may have installed it already,
         // and a stop that came in since keeps its own (#249 re-review
         // minor 1).
@@ -584,15 +597,63 @@ impl EmergencyStop {
         }
     }
 
-    /// `POST /v2/resume` by `by`.
+    /// `POST /v2/resume` by `by`, on a task of its own like a stop: once
+    /// the stop is lifted, a caller that goes away does not leave the
+    /// services down. Asked again after [`StopError::ResumedIncomplete`],
+    /// it does what was left, without a second `resume` record.
     ///
     /// # Errors
     /// [`StopError::NotResumed`] when the flag file could not be set aside
     /// or the audit record written: still stopped.
     /// [`StopError::ResumedIncomplete`] when it is resumed and recorded
     /// but a hook failed, or the set-aside file could not be removed.
-    pub async fn resume(&self, by: Principal, now: DateTime<Utc>) -> Result<StopView, StopError> {
-        let _one = self.serial.lock().await;
+    pub async fn resume(
+        self: &Arc<Self>,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> Result<StopView, StopError> {
+        let this = Arc::clone(self);
+        let task = tokio::spawn(async move { this.resume_in_turn(by, now).await });
+        match task.await {
+            Ok(done) => done,
+            Err(e) => {
+                let (why, view) = (format!("the resume did not finish ({e})"), self.view());
+                Err(if view.stopped {
+                    StopError::NotResumed(why, view)
+                } else {
+                    StopError::ResumedIncomplete {
+                        code: "sandbox_unavailable",
+                        message: why,
+                        view,
+                    }
+                })
+            }
+        }
+    }
+
+    /// A resume once it has the lock: the stop lifted, then the rest.
+    async fn resume_in_turn(
+        &self,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> Result<StopView, StopError> {
+        let mut unfinished = self.serial.lock().await;
+        self.lift(by, now, &mut unfinished).await?;
+        if self.snapshot() != State::Running {
+            return Ok(self.view());
+        }
+        self.finish(&mut unfinished).await
+    }
+
+    /// Ends the stop in effect, if there is one: recorded, then the flag,
+    /// with the rest of the resume left in `unfinished`. A stop that came
+    /// in meanwhile takes its place.
+    async fn lift(
+        &self,
+        by: Principal,
+        now: DateTime<Utc>,
+        unfinished: &mut Unfinished,
+    ) -> Result<(), StopError> {
         let before = self.snapshot();
         let State::Stopped {
             since,
@@ -600,7 +661,7 @@ impl EmergencyStop {
             ..
         } = before.clone()
         else {
-            return Ok(self.view());
+            return Ok(());
         };
         let not_resumed = |why: String| StopError::NotResumed(why, self.view());
         // Set aside, not removed: until `resume` is recorded, a restart
@@ -626,8 +687,8 @@ impl EmergencyStop {
                 "its audit record could not be written ({e})"
             )));
         }
-        let resuming = resuming_path(&self.path);
-        let removed = blocking(move || remove_flag(&resuming)).await;
+        // Before the flag: a crash in between comes up running.
+        let flag_file = self.remove_set_aside().await.is_err();
         // Only the stop this resume read: one that came in meanwhile stays,
         // and the oldest still waiting for the lock takes its place (and
         // leaves the line), so nothing runs between them; it persists,
@@ -645,38 +706,56 @@ impl EmergencyStop {
             } else if *s == before {
                 self.flag.store(false, Ordering::SeqCst);
                 *s = State::Running;
+                *unfinished = Unfinished {
+                    services: true,
+                    flag_file,
+                };
             }
         }
-        if self.snapshot() != State::Running {
-            return Ok(self.view());
+        Ok(())
+    }
+
+    /// What `unfinished` says is left of a resume; what is done leaves it.
+    async fn finish(&self, unfinished: &mut Unfinished) -> Result<StopView, StopError> {
+        if unfinished.services {
+            let hooks = self.hooks();
+            let limit = self.hook_timeout();
+            let lifted = within(limit, async {
+                hooks.gateway(false).await?;
+                hooks.resume().await
+            })
+            .await;
+            if let Err(e) = lifted {
+                tracing::error!(error = %e, "startup step 13 did not complete after a resume");
+                return Err(StopError::ResumedIncomplete {
+                    code: "sandbox_unavailable",
+                    message: format!("the services did not come back ({e}); resume again to retry"),
+                    view: self.view(),
+                });
+            }
+            unfinished.services = false;
         }
-        let hooks = self.hooks();
-        let limit = self.hook_timeout();
-        let lifted = tokio::time::timeout(limit, async {
-            hooks.gateway(false).await?;
-            hooks.resume().await
-        })
-        .await
-        .unwrap_or_else(|_| Err(format!("timed out after {limit:?}")));
-        if let Err(e) = lifted {
-            tracing::error!(error = %e, "startup step 13 did not complete after a resume");
-            return Err(StopError::ResumedIncomplete {
-                code: "sandbox_unavailable",
-                message: format!("the services did not come back ({e})"),
-                view: self.view(),
-            });
-        }
-        if let Err(e) = removed {
-            return Err(StopError::ResumedIncomplete {
-                code: "storage_unavailable",
-                message: format!(
-                    "{} could not be removed ({e}); a restart comes up stopped",
-                    resuming_path(&self.path).display()
-                ),
-                view: self.view(),
-            });
+        if unfinished.flag_file {
+            if let Err(e) = self.remove_set_aside().await {
+                return Err(StopError::ResumedIncomplete {
+                    code: "storage_unavailable",
+                    message: format!(
+                        "{} could not be removed ({e}); a restart comes up stopped; resume again \
+                         to retry",
+                        resuming_path(&self.path).display()
+                    ),
+                    view: self.view(),
+                });
+            }
+            unfinished.flag_file = false;
         }
         Ok(self.view())
+    }
+
+    /// `kernel/stopped.resuming`, removed.
+    async fn remove_set_aside(&self) -> std::io::Result<()> {
+        let resuming = resuming_path(&self.path);
+        blocking(move || remove_flag(&resuming)).await
     }
 }
 

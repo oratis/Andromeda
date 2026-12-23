@@ -89,11 +89,16 @@ pub const SCHEDULER_SHUTDOWN: Duration = Duration::from_secs(5);
 /// How long the shutdown waits for the services, in all (T04 §4.6).
 ///
 /// Init gives the daemon 30 s after TERM (T12 §4.6; `TimeoutStopSec=30`).
-/// The shutdown keeps to it: the scheduler and the requests together
-/// (5 s), then the services (this), then LISA's token revoked (its retries
-/// take 0.6 s) and the gateway drained (`gateway::DRAIN_LIMIT` twice,
-/// 4 s), then `daemon.stopping`: at most about 25 s.
+/// The shutdown keeps to it: the scheduler, the requests and the
+/// background tasks together (5 s), then the services (this), then LISA's
+/// token revoked (its retries take 0.6 s) and the gateway drained
+/// (`gateway::DRAIN_LIMIT` twice, 4 s), then `daemon.stopping`: at most
+/// about 25 s.
 pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
+
+/// How long a start that is asked to stop may go on (T04 §4.3): most end
+/// within a second or two, and init gives the whole 30 s after TERM.
+pub const STOPPED_START_GRACE: Duration = Duration::from_secs(10);
 
 /// How often [`Booted::maintain`] runs while serving (T03 §4.9.4).
 pub const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
@@ -295,8 +300,7 @@ impl std::fmt::Debug for Booted {
 /// # Errors
 /// The first failing step.
 pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFailure> {
-    let gate = Arc::new(crate::fallback::AskFirst);
-    boot_with(config_path, env, StartRollback::Fallback(gate)).await
+    boot_with(config_path, env, StartRollback::ask_first()).await
 }
 
 /// How safe mode's decision at the start rolls back to `good` when its
@@ -308,6 +312,15 @@ pub enum StartRollback<'a> {
     Fallback(crate::fallback::Gate),
     /// A rollback of the caller's (tests).
     With(&'a dyn crate::safe_mode::Rollback),
+}
+
+impl StartRollback<'_> {
+    /// Production's: the fallback that asks a person first
+    /// ([`crate::fallback::AskFirst`]).
+    #[must_use]
+    pub fn ask_first() -> Self {
+        Self::Fallback(Arc::new(crate::fallback::AskFirst))
+    }
 }
 
 /// A caller's rollback as [`StartRollback::With`], so tests that pass one
@@ -331,6 +344,13 @@ pub async fn boot_with<'a>(
     let rollback = rollback.into();
     let LoadedConfig { paths, config, .. } =
         config::load(config_path, env.config_owner, &env.layout)?;
+    for setting in config.unused_settings() {
+        tracing::warn!(
+            config = %config_path.display(),
+            setting,
+            "this setting has no effect in this version"
+        );
+    }
     // Step 1 (rest): files are private unless created with explicit modes
     // (T04 §4.2), and no core dumps, so keys and tokens never reach one.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
@@ -362,6 +382,52 @@ pub async fn boot_with<'a>(
     }
     drop(held);
     result
+}
+
+/// [`boot_with`], unless `stop` resolves first: then `None`, and nothing
+/// was served. A start that is asked to stop did not fail, so its attempt
+/// is taken back (F07 §4.1): otherwise three restarts in a row, each
+/// stopped before the kernel serves, would be a boot loop and could fall
+/// back to `good`.
+///
+/// The start goes on for up to `grace` ([`STOPPED_START_GRACE`]), so its
+/// step ends as ever and `daemon.stopping` is written. What takes longer
+/// is cut short, as a kill would: the next start recovers from either.
+///
+/// # Errors
+/// As [`boot`], when the start fails before `stop` or within `grace`.
+pub async fn boot_unless_stopped<'a>(
+    config_path: &Path,
+    env: BootEnv,
+    rollback: impl Into<StartRollback<'a>>,
+    stop: impl std::future::Future<Output = ()>,
+    grace: Duration,
+) -> Result<Option<Booted>, StartupFailure> {
+    let (layout, owner, started_at) = (env.layout.clone(), env.config_owner, env.now);
+    let mut start = Box::pin(boot_with(config_path, env, rollback));
+    tokio::select! {
+        biased;
+        started = &mut start => return started.map(Some),
+        () = stop => {}
+    }
+    tracing::info!("asked to stop during the start");
+    if let Ok(started) = tokio::time::timeout(grace, &mut start).await {
+        let kernel = started?;
+        crate::start_recovery::forgive(&kernel.paths, started_at);
+        kernel.stop("signal").await;
+    } else {
+        tracing::warn!(
+            "the start did not end within {}s: cut short",
+            grace.as_secs()
+        );
+        drop(start);
+        // Only an attempt counted at `started_at` is taken back: none,
+        // when the start did not come to step 8.
+        if let Ok(loaded) = config::load(config_path, owner, &layout) {
+            crate::start_recovery::forgive(&loaded.paths, started_at);
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_lines)] // T04 §4.3's steps, in order
@@ -938,6 +1004,7 @@ impl SessionsStart<'_> {
         )
         .with_stop_flag(Arc::clone(self.stopped))
         .with_call_ttl_seconds(c.approvals.call_ttl_seconds)
+        .and_then(|cfg| cfg.with_change_ttl_seconds(c.approvals.change_ttl_seconds))
         .map_err(|e| fail("the approval broker", e))?;
         let audit: Arc<dyn ApprovalAudit> = Arc::new(self.storage.audit.clone());
         let broker = ApprovalBroker::open(broker_cfg, audit, now)
@@ -1021,13 +1088,38 @@ async fn catch_up_approvals(
     }
 }
 
-/// The changes' upkeep at shutdown: a panic, which stopped the changes
-/// from following the broker, is logged, never swallowed (#347 review).
-async fn upkeep_joined(upkeep: tokio::task::JoinHandle<()>) {
-    if let Err(err) = upkeep.await
-        && err.is_panic()
-    {
-        tracing::error!("the changes' upkeep panicked; changes did not follow the broker");
+/// The tasks that keep something current while the kernel serves and end
+/// with the stop signal: the automatic good mark, the posture's upkeep and
+/// the changes'.
+#[derive(Default)]
+struct Background(Vec<(&'static str, tokio::task::JoinHandle<()>)>);
+
+impl Background {
+    fn add(&mut self, name: &'static str, task: tokio::task::JoinHandle<()>) {
+        self.0.push((name, task));
+    }
+
+    /// Waits for every task, all within `limit`: one still at work then
+    /// (a disk or a helper that does not answer) is cut short, or the
+    /// shutdown would outlast init's patience before a service was asked to
+    /// stop and `daemon.stopping` written.
+    ///
+    /// A task that panicked is said: it stopped what it kept current
+    /// without a word (#313 review, #347 review).
+    async fn finish(self, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        for (name, mut task) in self.0 {
+            match tokio::time::timeout_at(deadline, &mut task).await {
+                Ok(Err(error)) if error.is_panic() => {
+                    tracing::error!("{name} panicked: it was not kept up since");
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::warn!("{name} did not end in time: cut short");
+                    task.abort();
+                }
+            }
+        }
     }
 }
 
@@ -2790,6 +2882,7 @@ impl Booted {
         let services = crate::services::ServicesState {
             supervisor: self.supervisor.clone(),
             audit: self.audit.clone(),
+            safe_mode: self.safe_mode.clone(),
         };
         let audit = crate::audit_api::AuditState {
             audit: self.audit.clone(),
@@ -2989,10 +3082,14 @@ impl Booted {
         let start_verify = self.verify_at_start();
         let pid_file = self.write_pid_file();
         let (tx, rx) = tokio::sync::watch::channel(false);
+        let mut background = Background::default();
         // T04-11: the drift scan while serving (T08 §4.9).
         let drift = Arc::clone(&self.drift).watch(self.drift_interval, rx.clone());
         // Release item 50: the automatic good mark (T08 §4.10).
-        let good_mark = tokio::spawn(self.good_sources().watch(rx.clone()));
+        background.add(
+            "the automatic good mark",
+            tokio::spawn(self.good_sources().watch(rx.clone())),
+        );
         let mut servers = tokio::task::JoinSet::new();
         // Maintenance every minute until the stop (T03 §4.9.4, F04 §5.2).
         servers.spawn(self.maintainer().every_minute(rx.clone()));
@@ -3014,7 +3111,7 @@ impl Booted {
         }
         let settling = self.settling();
         // The posture kept current (T07 §4.8) until shutdown.
-        let maintain = {
+        background.add("the posture's upkeep", {
             let mut rx = rx.clone();
             tokio::spawn(crate::posture::maintain(
                 Arc::clone(&self.posture),
@@ -3025,9 +3122,9 @@ impl Booted {
                     let _ = rx.wait_for(|s| *s).await;
                 },
             ))
-        };
+        });
         self.notify_ready();
-        let upkeep = self.change_upkeep(&rx);
+        background.add("the changes' upkeep", self.change_upkeep(&rx));
         shutdown.await;
         tracing::info!("shutting down");
         settling.stopped();
@@ -3037,20 +3134,7 @@ impl Booted {
             verifying.abort();
         }
         let _ = tx.send(true);
-        if let Err(err) = good_mark.await
-            && err.is_panic()
-        {
-            tracing::error!("the automatic good mark's task panicked");
-        }
-        // A panic would have stopped the posture from being kept current
-        // without a word (#313 review).
-        if let Err(err) = maintain.await
-            && err.is_panic()
-        {
-            tracing::error!("the posture task panicked; the posture was not kept current");
-        }
-        // The same for the changes' upkeep (#347 review).
-        self.shut_down(gateway, upkeep, servers, (drift, pid_file))
+        self.shut_down(gateway, background, servers, (drift, pid_file))
             .await;
         Ok(())
     }
@@ -3075,7 +3159,7 @@ impl Booted {
     async fn shut_down(
         &self,
         gateway: Option<tokio::task::JoinHandle<()>>,
-        upkeep: tokio::task::JoinHandle<()>,
+        background: Background,
         mut servers: tokio::task::JoinSet<()>,
         (drift, pid_file): (tokio::task::JoinHandle<()>, bool),
     ) {
@@ -3085,8 +3169,6 @@ impl Booted {
             gateway.abort();
             let _ = gateway.await;
         }
-        // The changes' upkeep ends with the stop signal (#347 review).
-        upkeep_joined(upkeep).await;
         // The scheduler stops (no new run, its runs killed and given back)
         // while the requests in flight get their grace: both within 5 s.
         let requests = async {
@@ -3105,6 +3187,8 @@ impl Booted {
         // short must have ended before the services stop: its verification
         // would find `lisa` gone and roll the generation back.
         tokio::join!(
+            // And so do the background tasks, the three together.
+            background.finish(SHUTDOWN_GRACE),
             self.stop_scheduler(SCHEDULER_SHUTDOWN),
             requests,
             self.stop_drift(drift, SHUTDOWN_GRACE),
@@ -3591,3 +3675,56 @@ fn lisa_ready_ends_safe_mode(
 
 /// How often step 13 looks whether `lisa` became ready after a rollback.
 const LISA_READY_POLL: Duration = Duration::from_millis(500);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shutdown's wait for the background tasks has one limit for all
+    /// of them: two that never end cost it once, not twice (or for ever,
+    /// as before), and are cut short; one that ends with the signal is
+    /// waited for, and one that panicked holds nothing up.
+    #[tokio::test]
+    async fn the_background_tasks_share_one_limit() {
+        struct Ended(Arc<std::sync::Mutex<Vec<&'static str>>>, &'static str);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push(self.1);
+            }
+        }
+        let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let guard = |name| Ended(Arc::clone(&ended), name);
+        let mut background = Background::default();
+        for name in ["hangs", "hangs too"] {
+            let guard = guard(name);
+            background.add(
+                name,
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                }),
+            );
+        }
+        let ends = guard("ends");
+        background.add(
+            "ends",
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(ends);
+            }),
+        );
+        background.add("panics", tokio::spawn(async { panic!("on purpose") }));
+        let began = std::time::Instant::now();
+        let limit = Duration::from_millis(500);
+        tokio::time::timeout(Duration::from_secs(20), background.finish(limit))
+            .await
+            .expect("the wait has a limit");
+        let took = began.elapsed();
+        assert!(took >= limit && took < 2 * limit, "{took:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut ended = ended.lock().unwrap().clone();
+        assert_eq!(ended.remove(0), "ends");
+        ended.sort_unstable();
+        assert_eq!(ended, ["hangs", "hangs too"], "cut short");
+    }
+}

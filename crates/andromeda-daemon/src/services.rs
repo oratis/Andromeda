@@ -17,6 +17,13 @@
 //!   is the supervisor's one `service.restarted{reason:"operator"}`. An
 //!   unknown name is 404 and writes nothing; a supervisor that no longer
 //!   takes commands (it is stopping) is 503 after the request was recorded.
+//! - A person's restart is also what releases a service safe mode holds
+//!   (F07 §3.3, [`SafeMode::clear`]), before it is started: a new crash
+//!   loop then writes a new marker, and no late clear deletes that one.
+//!   When it cannot be released (the marker or its record cannot be
+//!   written) the answer is 503 and nothing is started. Only this request
+//!   releases: a restart the kernel makes (a reload, new mounts, the end
+//!   of an emergency stop) goes to the supervisor directly.
 
 use std::sync::Arc;
 
@@ -32,6 +39,7 @@ use serde_json::{Value, json};
 
 use crate::endpoints::error;
 use crate::listen::Caller;
+use crate::safe_mode::SafeMode;
 use crate::supervisor::{ServiceState, ServiceStatus, Supervisor};
 
 /// What the service endpoints share.
@@ -40,6 +48,7 @@ pub struct ServicesState {
     /// `None` until boot step 13 starts the supervisor.
     pub supervisor: Option<Arc<Supervisor>>,
     pub audit: AuditLog,
+    pub safe_mode: SafeMode,
 }
 
 impl std::fmt::Debug for ServicesState {
@@ -136,14 +145,15 @@ pub async fn restart(
     let Some(supervisor) = s.supervisor else {
         return unavailable();
     };
-    if !supervisor.status().iter().any(|status| status.name == name) {
+    let status = supervisor.status();
+    let Some(critical) = status.iter().find(|s| s.name == name).map(|s| s.critical) else {
         return error(
             StatusCode::NOT_FOUND,
             "not_found",
             "no supervised service has this name",
             None,
         );
-    }
+    };
     let mut event = AuditEvent::new(
         "service.restart_requested",
         caller.principal,
@@ -158,14 +168,35 @@ pub async fn restart(
             None,
         );
     }
-    // The name was checked above, so `None` means the supervisor's task for
-    // it has ended: the supervisor is stopping.
-    match supervisor.restart(&name).await {
-        Some(state) => Json(json!({"service": name, "state": state})).into_response(),
-        None => error(
+    // On a task of its own: `clear` may wait for a rollback, and a caller
+    // that gives up meanwhile must not leave the service released but down.
+    let (safe_mode, service) = (s.safe_mode, name.clone());
+    let restarted = tokio::spawn(async move {
+        if safe_mode.clear(&service, critical).await? {
+            tracing::info!(%service, "released from safe mode by a person's restart");
+        }
+        Ok::<_, String>(supervisor.restart(&service).await)
+    });
+    match restarted.await {
+        Ok(Ok(Some(state))) => Json(json!({"service": name, "state": state})).into_response(),
+        // The name was checked above, so `None` means the supervisor's task
+        // for it has ended: the supervisor is stopping.
+        Ok(Ok(None)) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "sandbox_unavailable",
             "the service supervisor is not taking commands",
+            None,
+        ),
+        Ok(Err(e)) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            format!("{name} was not restarted: safe mode still holds it ({e})"),
+            None,
+        ),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            format!("the restart did not finish: {e}"),
             None,
         ),
     }

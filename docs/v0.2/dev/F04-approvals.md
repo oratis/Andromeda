@@ -308,7 +308,7 @@ files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`ef
 |---|---|---|
 | 创建 → `pending` | T02 / T08 判定为 ask，且不命中合并、冷却、上限（§3.4 第 4–6 条） | `approval.requested` |
 | `pending` → `approved` / `denied` | §4.2 | `approval.decided` |
-| `pending` → `expired` | 到期（单调时钟 + 启动时墙钟基准，T04 §4.12） | `approval.expired` |
+| `pending` → `expired` | 到期（按墙钟；单调时钟 + 启动时墙钟基准尚未实现，T04 §4.12） | `approval.expired` |
 | `pending` / `approved`（未用）→ `cancelled` | 会话关闭；变更被撤回或被取代（T08 §4.6）；同一 `(session, call)` 按新摘要重新登记（`replaced`）；代际或姿态变化使 `subject.generation` / `posture_digest` 不再是当前值 | `approval.cancelled`（§11 第 5 条） |
 | `approved` → 置 `consumed_at` | T03 写放行判定时；变更在新代际生效后，或应用后回滚（`rolled_back`，T08-7） | 体现在 `call.authorized` 的 `data.approval`；变更为 `change.applied` 或 `change.rejected`（`rolled_back`）的 `data.approval`（先写记录再置） |
 

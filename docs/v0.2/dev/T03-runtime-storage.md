@@ -1397,7 +1397,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 | 审计中段断裂 | §4.4.3 |
 | 写者队列满（1024） | 调用方最多等待 1 秒，仍满则 `Backpressure`（503 `storage_unavailable`）。T04 的按 UID 限速先挡住洪水 |
 | `ApprovalPort::request` 失败（如 T04 的 `too_many_pending`） | 不写判定，返回 `SessionError::Approval`（503 `storage_unavailable`，§4.7.3）；harness 稍后重试。原设计的“改判 `Deny too_many_pending`”不采用：确认代理暂时拒收不是策略拒绝，记成 Deny 会让重放返回一个永久的拒绝 |
-| 时钟回拨 | `ts` 照实记录，`seq` 单调；过期判断用 T04 提供的单调时钟换算 |
+| 时钟回拨 | `ts` 照实记录，`seq` 单调；过期按调用方给的墙钟时刻判断，回拨会让信封晚过期（原设计用 T04 提供的单调时钟换算，尚未实现，见 T04 §4.12） |
 
 ### 4.11 并发与持久化
 
@@ -1701,6 +1701,8 @@ arm64 为 Neoverse-N2（Linux 7.0.0-1020-azure），glibc 2.39，限制同上。
 | `[sessions]` | `checkpoint_every_records = 1000`、`cache_bytes = 16777216`、`idle_evict_seconds = 600`、`retain_closed_days = 7`、`retain_closed_max_bytes = 536870912`、`call_approval_ttl_seconds = 900`（F04 定稿后以其为准）、`subagent_idle_close_seconds = 900`（0 为不按闲置关闭） |
 | `[audit]` | `segment_max_bytes = 67108864`、`segment_max_age_hours = 24`、`head_every_records = 10000`、`retain_days = 90`、`retain_max_bytes = 1073741824`、`on_broken_chain = "refuse"`（或 `"quarantine"`）、`query_scan_max_records = 50000` |
 | `[usage]` | `raw_retain_days = 14`（≥ 2）、`aggregate_retain_days = 400`（≥ `raw_retain_days`）、`egress_reserve_chunk_bytes = 1048576` |
+
+其中 `checkpoint_every_records`、`cache_bytes` 与 `egress_reserve_chunk_bytes` 目前只校验、没有代码读它们；改成非默认值时启动与 `--check` 都会提示（T04 §4.2 现状）。
 
 ## 6. 测试计划
 

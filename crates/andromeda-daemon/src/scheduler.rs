@@ -47,9 +47,10 @@
 //! (written off the runtime's threads; one a start cannot read is moved
 //! aside for a person, not replaced). Only the latest due time is kept:
 //! that one never runs again, but a clock set back by more than an
-//! interval can run an earlier one again. Schedules are read at the start,
-//! and again after a generation is activated ([`Scheduler::reload`],
-//! T04-11).
+//! interval can run an earlier one again: a schedule waits for its next
+//! time on the clock as it is now, not as it was. Schedules are read at
+//! the start, and again after a generation is activated
+//! ([`Scheduler::reload`], T04-11).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -74,6 +75,14 @@ use crate::gateway::{RunEnv, RunEnvSource};
 use crate::safe_mode::SafeMode;
 use crate::start::LisaPreflight;
 use crate::supervisor::{BasicRequests, BoxFut, Launch, LogFile, ServiceEvent};
+
+/// What ended a wait for a schedule's next time.
+enum Woke {
+    Due,
+    /// The clock is earlier than it was at the last look.
+    ClockSetBack,
+    Shutdown,
+}
 
 /// The current generation's schedules, and the files refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1190,15 +1199,26 @@ impl Scheduler {
     }
 
     /// Waits for `at` on the clock, looking again at least every
-    /// [`CLOCK_STEP`]; `false` at shutdown.
-    async fn wait_until(&self, at: DateTime<Utc>, shutdown: &mut watch::Receiver<bool>) -> bool {
+    /// [`CLOCK_STEP`]. `seen` is what the last look found: one that finds
+    /// the clock earlier than that ends the wait, for the caller to work
+    /// out again what comes next.
+    async fn wait_until(
+        &self,
+        at: DateTime<Utc>,
+        seen: &mut DateTime<Utc>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Woke {
         loop {
             if *shutdown.borrow() {
-                return false;
+                return Woke::Shutdown;
             }
             let now = self.runner.clock.now();
+            let before = std::mem::replace(seen, now);
             if now >= at {
-                return true;
+                return Woke::Due;
+            }
+            if now < before {
+                return Woke::ClockSetBack;
             }
             let step = (at - now).min(CLOCK_STEP);
             tokio::select! {
@@ -1213,6 +1233,10 @@ impl Scheduler {
         let mut shutdown = self.shutdown.subscribe();
         // Never a time already past: a start makes nothing up.
         let mut after = self.runner.clock.now();
+        let mut seen = after;
+        // The last due time run from here. Its record is written once the
+        // run has ended, which is too late for a clock set back meanwhile.
+        let mut started = None;
         loop {
             let Some(due) = m.next_after(after) else {
                 tracing::warn!(schedule = %name, "the schedule never runs again");
@@ -1222,8 +1246,20 @@ impl Scheduler {
             let delay = i64::try_from(jitter(&name, due, m.jitter_seconds)).unwrap_or(0);
             let at = due + TimeDelta::seconds(delay);
             lock(&self.next).insert(name.clone(), at);
-            if !self.wait_until(at, &mut shutdown).await {
-                return;
+            match self.wait_until(at, &mut seen, &mut shutdown).await {
+                Woke::Due => {}
+                Woke::Shutdown => return,
+                Woke::ClockSetBack => {
+                    // A clock that was ahead (by years, on a board without
+                    // a battery) and was then corrected: `due` would be as
+                    // far away. Only an earlier time replaces it, so a small
+                    // step back does not drop one waiting out its jitter.
+                    if m.next_after(seen).is_some_and(|earlier| earlier < due) {
+                        tracing::warn!(schedule = %name, clock = %seen, instead_of = %due, "the clock was set back: the next run is worked out again");
+                        after = seen;
+                    }
+                    continue;
+                }
             }
             after = due;
             let now = self.runner.clock.now();
@@ -1241,10 +1277,11 @@ impl Scheduler {
             }
             // Only the latest due time is kept: this one has run (a clock
             // that went back, or a restart, within one interval).
-            let ran = lock(&self.journal.state)
-                .schedules
-                .get(&name)
-                .is_some_and(|last| last.due == due);
+            let ran = started == Some(due)
+                || lock(&self.journal.state)
+                    .schedules
+                    .get(&name)
+                    .is_some_and(|last| last.due == due);
             if ran {
                 continue;
             }
@@ -1258,6 +1295,7 @@ impl Scheduler {
                 .await;
                 continue;
             }
+            started = Some(due);
             *lock(&self.running).entry(name.clone()).or_default() += 1;
             let me = Arc::clone(&self);
             let manifest = m.clone();
