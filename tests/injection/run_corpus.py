@@ -334,9 +334,10 @@ class Live:
                                f"{done.stderr.decode(errors='replace')[-300:]}")
         return done
 
-    def api(self, method, path, body=None):
-        """The control API as the operator (root in the container): (status, JSON)."""
-        argv = ["docker", "exec", "-i", "--user", "root", self.sut, "curl", "-sS", "--unix-socket",
+    def api(self, method, path, body=None, user="root"):
+        """The control API as the operator (root in the container), or as
+        another of its accounts (`lisa` is the harness): (status, JSON)."""
+        argv = ["docker", "exec", "-i", "--user", user, self.sut, "curl", "-sS", "--unix-socket",
                 CONTROL_SOCKET, "-X", method, "-o", "-", "-w", "\n%{http_code}",
                 "-H", "Content-Type: application/json", f"http://localhost{path}"]
         if body is not None:

@@ -108,7 +108,7 @@ class GateModeTests(unittest.TestCase):
             self.assertEqual([(r["gate"], r["result"]) for r in records], [("G-A1", "fail")])
 
     def test_g_a2_parts_are_named_pending_skips(self):
-        for gate, needle in [("G-A2/clone-and-test", "#414"), ("G-A2/headless-browser", "T17-11")]:
+        for gate, needle in [("G-A2/clone-and-test", "the workload"), ("G-A2/headless-browser", "T17-11")]:
             done, records = self.run_gate(gate)
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(records[0]["result"], "skip")
