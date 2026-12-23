@@ -1406,6 +1406,11 @@ pub(crate) enum ApprovalsMsg {
     ChangeDiffers {
         what: String,
     },
+    /// The preview does not show these files of the change to their end
+    /// (T08 §4.11 cuts a file's diff at 64 KiB): never approved.
+    ChangeCut {
+        files: Vec<String>,
+    },
     /// The change the item is for is no longer awaiting approval.
     ChangeNotAwaiting {
         state: String,
@@ -3212,6 +3217,7 @@ mod tests {
                 ApprovalsMsg::DigestDiffers => "Approvals::DigestDiffers",
                 ApprovalsMsg::CannotVerify { .. } => "Approvals::CannotVerify",
                 ApprovalsMsg::ChangeDiffers { .. } => "Approvals::ChangeDiffers",
+                ApprovalsMsg::ChangeCut { .. } => "Approvals::ChangeCut",
                 ApprovalsMsg::ChangeNotAwaiting { .. } => "Approvals::ChangeNotAwaiting",
                 ApprovalsMsg::Approved { .. } => "Approvals::Approved",
                 ApprovalsMsg::Denied { .. } => "Approvals::Denied",
@@ -3604,6 +3610,7 @@ mod tests {
         "Approvals::Binds",
         "Approvals::Cancelled",
         "Approvals::CannotVerify",
+        "Approvals::ChangeCut",
         "Approvals::ChangeDiffers",
         "Approvals::ChangeNotAwaiting",
         "Approvals::CodePrompt",
@@ -4525,6 +4532,12 @@ mod tests {
                 },
                 ApprovalsMsg::ChangeDiffers {
                     what: "preview.files: andromeda:tools/repo_digest/tool.toml".into(),
+                },
+                ApprovalsMsg::ChangeCut {
+                    files: vec![
+                        "andromeda:tools/repo_digest/repo-digest".into(),
+                        "lisa:skills/digest/SKILL.md".into(),
+                    ],
                 },
                 ApprovalsMsg::ChangeNotAwaiting {
                     state: "withdrawn".into(),

@@ -1245,6 +1245,12 @@ fn approvals(message: &ApprovalsMsg) -> String {
             "andromedad's record of the change does not agree with the approval ({what}); nothing \
              was sent. Report this."
         ),
+        ApprovalsMsg::ChangeCut { files } => format!(
+            "This change cannot be approved: andromedad shows at most 64 KiB of a file's \
+             difference, and cuts it here ({}), so the rest would be approved unread. Nothing was \
+             sent. Deny it, and ask for the change in parts small enough to read.",
+            files.join(", ")
+        ),
         ApprovalsMsg::ChangeNotAwaiting { state } => {
             format!("The change is no longer awaiting approval (it is {state}); nothing was sent.")
         }

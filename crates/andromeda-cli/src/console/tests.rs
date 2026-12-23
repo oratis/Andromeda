@@ -498,7 +498,7 @@ fn change_daemon(record: Value, preview: Value) -> (tempfile::TempDir, std::path
 /// the console's own open path (`console::opened`), which checks it
 /// against andromedad's record and a fresh preview. Agreeing, the preview
 /// is shown and the change can be approved; with the details' digest
-/// intact but the preview disagreeing, it cannot, whatever is typed.
+/// intact but the preview disagreeing, or cut, it cannot, whatever is typed.
 #[test]
 fn opening_a_change_checks_it_against_andromedads_record_and_preview() {
     let proposal = proposal();
@@ -559,7 +559,7 @@ fn opening_a_change_checks_it_against_andromedads_record_and_preview() {
     assert_eq!(body["decision"], "approve");
     assert_eq!(body["digest"], proposal.digest.as_str());
 
-    let mut disagreeing = preview;
+    let mut disagreeing = preview.clone();
     disagreeing["files"][0]["sha256"] = json!("e".repeat(64));
     let mut app = open_through(disagreeing);
     assert!(detail(&app).unverified.is_some());
@@ -567,6 +567,31 @@ fn opening_a_change_checks_it_against_andromedads_record_and_preview() {
     typed(&mut app, "KQTW");
     assert_eq!(press(&mut app, &[KeyCode::Enter]), NONE);
     assert!(matches!(app.status, Some(ConsoleMsg::Refused { .. })));
+
+    // F04 §3.2 rule 3: agreeing, but one file's diff is cut at 64 KiB. Even
+    // with every row read it is not approved; it can be denied.
+    let mut cut = preview;
+    let index = cut["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|file| file["is_text"] == true)
+        .unwrap();
+    cut["files"][index]["truncated"] = json!(true);
+    let path = cut["files"][index]["path"].as_str().unwrap().to_owned();
+    let mut app = open_through(cut);
+    let why = detail(&app).unverified.clone().unwrap();
+    assert!(why.contains("64 KiB") && why.contains(&path), "{why}");
+    press(&mut app, &[KeyCode::Char('a')]);
+    typed(&mut app, "KQTW");
+    assert_eq!(press(&mut app, &[KeyCode::Enter]), NONE);
+    assert_eq!(app.status, Some(ConsoleMsg::Refused { reason: why }));
+    press(&mut app, &[KeyCode::Char('d')]);
+    let commands = press(&mut app, &[KeyCode::Enter]);
+    let [Command::Decide { body, .. }] = commands.as_slice() else {
+        panic!("{commands:?} {:?}", app.status)
+    };
+    assert_eq!(body["decision"], "deny");
 }
 
 /// Space marks, `D` denies the marked ones with the digests the list
