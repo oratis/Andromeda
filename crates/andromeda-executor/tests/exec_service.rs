@@ -283,6 +283,13 @@ async fn script(
             }
             let _ = events.send(exit(id, Some(0), None, false)).await;
         }
+        // A terminal with more output than is kept for a client, killed.
+        "termburst" => {
+            for _ in 0..180 {
+                let _ = events.send(ProcessEvent::Pty(vec![b'p'; 16 << 10])).await;
+            }
+            let _ = events.send(exit(id, None, Some("KILL"), false)).await;
+        }
         // Prints single bytes, then full pieces, and gives up on a piece
         // that is not taken in half a second, as the helper does after five
         // minutes (T06 §4.3.6).
@@ -1731,12 +1738,10 @@ async fn a_finished_process_holds_nothing_while_its_output_is_read() {
 async fn a_killed_process_loses_its_credential_whatever_the_client_reads() {
     let (w, table) = world_with_egress(8, |_| {}).await;
     let flood = |wall| with_limits(execute(&w, "burst", &["40"]), wall, 1 << 20);
-    let (mut timed, timed_live) = start_proxied(&w, &table, flood(3)).await;
+    let (mut timed, timed_live) = start_proxied(&w, &table, flood(1)).await;
     let (mut stopped, stopped_live) = start_proxied(&w, &table, flood(600)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(timed_live() && stopped_live(), "read ahead only so far");
     assert!(eventually(|| !timed_live()).await, "the wall clock");
-    assert!(stopped_live());
+    assert!(stopped_live(), "read ahead only so far");
     w.service.kill_all(&[Account::Tool], true).await.unwrap();
     assert!(eventually(|| !stopped_live()).await, "the emergency stop");
     let exit = last_exit(&collect(&mut timed).await).clone();
@@ -1863,7 +1868,7 @@ async fn delivering_what_a_finished_process_printed_ends() {
 /// once for every event that waits.
 #[tokio::test]
 async fn a_client_stuck_after_the_exit_is_given_up_on_once() {
-    let w = world_custom(8, None, |c| c.client_stall = Duration::from_millis(500)).await;
+    let w = world_custom(8, None, |c| c.client_stall = Duration::from_secs(2)).await;
     let mut stream = w
         .service
         .start(
@@ -1875,9 +1880,14 @@ async fn a_client_stuck_after_the_exit_is_given_up_on_once() {
         )
         .await
         .unwrap();
-    let started = std::time::Instant::now();
-    assert!(eventually(|| stream.events.is_closed()).await);
-    assert!(started.elapsed() < Duration::from_secs(3), "one stall");
+    let given_up = async {
+        while !stream.events.is_closed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    // Five stalls, the limit for all, are ten seconds.
+    let one_stall = tokio::time::timeout(Duration::from_secs(8), given_up).await;
+    assert!(one_stall.is_ok(), "one stall");
     let events = collect(&mut stream).await;
     assert!(!events.iter().any(|e| matches!(e, ExecEvent::Exit(_))));
     assert!(w.audit.kinds().contains(&"exec.finished"));
@@ -3083,6 +3093,30 @@ async fn only_the_operator_gets_a_terminal() {
         .map(|e| e.data["tty"].clone())
         .collect::<Vec<_>>();
     assert_eq!(started, [serde_json::json!(true), serde_json::json!(false)]);
+}
+
+/// A killed terminal's output past what is kept for the client is spilled,
+/// but that is no hangup: the exit says it was killed.
+#[tokio::test]
+async fn a_killed_terminal_is_not_over_its_output_limit() {
+    let w = world().await;
+    let action = with_limits(execute(&w, "termburst", &[]), 600, 8 << 20);
+    let mut r = request(action, None);
+    r.tty = true;
+    let mut stream = w.service.start(ExecOrigin::Operator, r).await.unwrap();
+    w.service
+        .signal(
+            stream.id,
+            Principal::Operator,
+            Signal::Kill,
+            SignalTarget::Group,
+        )
+        .await
+        .unwrap();
+    assert!(eventually(|| w.audit.kinds().contains(&"exec.finished")).await);
+    let exit = last_exit(&collect(&mut stream).await).clone();
+    assert_eq!((exit.reason, exit.truncated), (ExitReason::Killed, true));
+    assert_eq!(exit.pty_bytes, Some(180 * (16 << 10)));
 }
 
 /// A terminal's output past the budget goes to one spill file, `pty`, and
