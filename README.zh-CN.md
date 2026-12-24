@@ -6,7 +6,7 @@
 
 Andromeda 是一个小型 Linux 容器，用来运行一个能改动自身系统、但拿不到系统钥匙的 AI agent。Rust 写的内核服务保管模型 API key，用单独的账户运行 agent 的命令，在有风险的操作前征求你的同意，并记录发生过的事。里面的 agent 是同一作者的开源项目 [LISA](https://github.com/oratis/LISA)，没有打补丁。
 
-> **状态：v0.2.0，这套设计的第一个正式版本。** 它交付 Linux CLI 容器，面向一台机器一个所有者的用法。LISA 在容器里运行，但 v0.2.0 的镜像没有受支持的方式从容器外与它对话。`main` 已经有了（[第 4 步](#4-与-lisa-对话用-main-构建的镜像)），还没有发布。在让它接触不可信内容或重要凭据之前，请先读[已知限制](#已知限制)。
+> **状态：v0.2.1，早期版本。** 它交付 Linux CLI 容器，面向一台机器一个所有者的用法。LISA 在容器里运行，你在浏览器里和它对话（[第 4 步](#4-与-lisa-对话)）。还在用 v0.2.0 的话，建议[升级](https://github.com/oratis/Andromeda/releases/tag/v0.2.1)。在让它接触不可信内容或重要凭据之前，请先读[已知限制](#已知限制)。
 
 ## 为什么需要它
 
@@ -24,10 +24,10 @@ Andromeda 把边界设在机器内部：
 
 ### 1. 校验镜像
 
-需要 [cosign](https://github.com/sigstore/cosign) 3 或更新版本。下面的 digest 是 `0.2.0-cli` 的多架构索引。
+需要 [cosign](https://github.com/sigstore/cosign) 3 或更新版本。下面的 digest 是 `0.2.1-cli` 的多架构索引。
 
 ```sh
-IMAGE=ghcr.io/oratis/andromeda@sha256:f75d3a534e332e7be35d708342e3e09147339920e6368b0fc189c4759ca7d2f8
+IMAGE=ghcr.io/oratis/andromeda@sha256:b8469caac70744e04a23b4986c0979fb5dd371f81316d887fc97c0af6d954d99
 
 cosign verify "$IMAGE" \
   --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
@@ -60,11 +60,9 @@ docker exec andromeda andromeda audit tail                        # 这次运行
 docker exec -it andromeda andromeda console                       # 待批准的事项
 ```
 
-`0.2.0-cli` 镜像的用法到这里为止，第 4 步需要更新的镜像。
+### 4. 与 LISA 对话
 
-### 4. 与 LISA 对话（用 `main` 构建的镜像）
-
-`andromeda chat` 是 v0.2.0 之后加入的。请从 `main` [构建镜像](#从源码构建)，按第 2 步启动。在运行容器的机器上安装 `socat`，然后：
+在运行容器的机器上安装 `socat`，然后：
 
 ```sh
 docker exec andromeda andromeda chat     # LISA 是否就绪，以及接下来运行什么
@@ -79,11 +77,11 @@ CI 在真容器里检查转接命令 `andromeda chat pipe`；`socat` 加浏览�
 
 ### 独立的 CLI
 
-镜像里已经包含 `andromeda` CLI。[v0.2.0 Release](https://github.com/oratis/Andromeda/releases/tag/v0.2.0) 另外提供 Linux（x86-64、arm64，静态链接）和 macOS（arm64）的二进制。这些压缩包只有 CLI，不含内核服务。
+镜像里已经包含 `andromeda` CLI。[v0.2.1 Release](https://github.com/oratis/Andromeda/releases/tag/v0.2.1) 另外提供 Linux（x86-64、arm64，静态链接）和 macOS（arm64）的二进制。这些压缩包只有 CLI，不含内核服务。
 
 ```sh
-gh release download v0.2.0 --repo oratis/Andromeda \
-  --pattern 'andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz' --pattern 'SHA256SUMS*'
+gh release download v0.2.1 --repo oratis/Andromeda \
+  --pattern 'andromeda-v0.2.1-x86_64-unknown-linux-musl.tar.gz' --pattern 'SHA256SUMS*'
 
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
   --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
@@ -154,9 +152,8 @@ CI 在 amd64 和 arm64 上强制执行的验收门包括：
 
 ### 已知限制
 
-- **v0.2.0 的镜像没有受支持的对话入口。** LISA 的网页对话只监听容器内的 `127.0.0.1:5757`，`docker run -p` 到不了。`andromeda chat` 目前只在 `main` 里。
 - **网页对话没有登录。** 把它转发到你的机器上时（第 4 步），本机每个能连这个端口的用户和程序都能以你的身份和 LISA 说话。不要在多人共用的机器上这样做。
-- **不要自己在 v0.2.0 的容器里运行 `lisa`。** 那会以调用者的身份另起一个 LISA，不经过网关、策略门和执行器。`main` 里的这个命令会拒绝启动，并指向 `andromeda chat`。
+- **单个文件的改动超过 64 KiB 就批准不了**，只能拒绝，因为 Andromeda 显示不全。让 agent 拆小了再提。
 - **没有 `NET_ADMIN` 时，网络边界有一部分靠程序配合。** LISA 的子代理、任务引擎和连接器此时能绕过代理，直接抓取用 IP 地址写成的 URL。
 - **内核低于 6.7 且没有 `NET_ADMIN` 时**，命令可能连到 LISA 的网页端口并以机主身份操作。`doctor` 会以 `lisa_web_loopback_trusted` 报失败。
 - **LISA 的 `web_fetch`、`kb_ingest`、`watch_create` 会被拒绝**，它的远程 HTTP MCP 服务器也连不上。agent 改用执行器里的 `curl` 读网页。
@@ -165,14 +162,15 @@ CI 在 amd64 和 arm64 上强制执行的验收门包括：
 - **按会话的模型预算还不生效。** 每日和每月预算有效。
 - **服务商只用模拟服务器测试过。** 真实服务商的工作流还没有用真实 key 跑过。
 
-详情见[发布说明](https://github.com/oratis/Andromeda/releases/tag/v0.2.0)和[已知残余风险](./docs/v0.2/dev/README.md#8-已知残余风险)。
+详情见[发布说明](https://github.com/oratis/Andromeda/releases/tag/v0.2.1)和[已知残余风险](./docs/v0.2/dev/README.md#8-已知残余风险)。
 
 ## 状态与路线
 
 | 版本 | 范围 |
 |---|---|
-| **v0.2.0**（2026-12-21 发布） | amd64 与 arm64 的 Linux CLI 容器、独立 CLI |
-| v0.2.x（计划） | `andromeda chat`（已在 `main`）、经代理的 `web_fetch`、沙箱内的 MCP 服务器、LISA 按会话的网络权限 |
+| **v0.2.1**（2026-12-23 发布） | `andromeda chat`，以及对 v0.2.0 评审后的修复 |
+| v0.2.0（2026-12-21 发布） | amd64 与 arm64 的 Linux CLI 容器、独立 CLI |
+| v0.2.x（计划） | 经代理的 `web_fetch`、沙箱内的 MCP 服务器、LISA 按会话的网络权限 |
 | v0.3（计划） | 图形桌面与 macOS 应用 |
 | v0.4（计划） | FreeBSD 与 Android |
 

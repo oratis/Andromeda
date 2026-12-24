@@ -12,21 +12,25 @@
 | 3 打开对话 | `andromeda chat` 与 `chat pipe` ✅（取回 LISA 的首页）；`socat` 加浏览器 ⚠️ |
 | 4 批准 | ⚠️ |
 | 5 停止与恢复 | `docker stop`、`docker restart` ✅；`andromeda stop`、`resume` ⚠️ |
-| 6 备份与升级 | 同一组卷换镜像启动 ✅；`state export` 的容器写法 ⚠️ |
+| 6 备份与升级 | 同一组卷从上一个正式版本换镜像启动、再换回去 ✅（[`test-upgrade.sh`](../../tests/images/test-upgrade.sh)）；`state export` 的容器写法 ⚠️ |
 
 ## 0. 需要什么
 
 - Docker，能给容器 2 个 CPU 与 6 GB 内存，x86-64 或 arm64。宿主内核建议 Linux 6.7 或更新（见第 1 步的 `lisa_web_loopback_trusted`）；Docker Desktop 与 Colima 看的是它们虚拟机的内核。
 - 一家服务商的 API key。
 - 打开对话要在**运行容器的那台机器**上装 `socat`（`apt install socat`、`brew install socat`）。
-- 镜像。`andromeda chat` 晚于 v0.2.0：**`0.2.0-cli` 镜像里没有它，第 3 步在那个镜像上做不了**。从本仓库构建：
+- 镜像，v0.2.1 或更新（更早的没有 `andromeda chat`，第 3 步做不了）。按 digest 引用，用之前先验证签名，做法见[仓库首页](../../README.md)与该版本的发布说明：
+
+```sh
+IMAGE=ghcr.io/oratis/andromeda@sha256:b8469caac70744e04a23b4986c0979fb5dd371f81316d887fc97c0af6d954d99     # 0.2.1-cli
+```
+
+也可以从本仓库构建：
 
 ```sh
 images/linux/build.sh --target cli --arch amd64 --tag andromeda:dev     # 或 --arch arm64
 IMAGE=andromeda:dev
 ```
-
-用发布的镜像时按 digest 引用并先验证签名，做法见[仓库首页](../../README.md)与该版本的发布说明。
 
 ## 1. 启动
 

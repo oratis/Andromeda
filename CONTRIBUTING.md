@@ -1,6 +1,6 @@
 # Contributing to Andromeda
 
-Andromeda v0.2.0 is the first release of the Linux CLI edge machine. Contributions should reduce uncertainty while preserving explicit security and platform and isolation boundaries.
+Andromeda v0.2 is a Linux CLI edge machine. Contributions should reduce uncertainty while preserving explicit security and platform and isolation boundaries.
 
 ## Local checks
 

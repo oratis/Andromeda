@@ -19,8 +19,8 @@
 # included; tests/ci/check_timeout_budget.py reads it.
 set -euo pipefail
 
-# v0.2.0, 2026-12-21
-readonly RELEASED=ghcr.io/oratis/andromeda@sha256:f75d3a534e332e7be35d708342e3e09147339920e6368b0fc189c4759ca7d2f8
+# v0.2.1, 2026-12-23
+readonly RELEASED=ghcr.io/oratis/andromeda@sha256:b8469caac70744e04a23b4986c0979fb5dd371f81316d887fc97c0af6d954d99
 readonly UPGRADE_DEADLINE_SECONDS=600
 
 if [[ -z "${ANDROMEDA_UPGRADE_DEADLINE_ARMED:-}" ]] && command -v timeout >/dev/null 2>&1; then
