@@ -2,6 +2,7 @@
 //! step from one generation to another, does to each file, for a human to
 //! read before approving.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -34,6 +35,8 @@ pub struct FileDiff {
     pub path: String,
     /// `put` or `delete`.
     pub op: &'static str,
+    /// Whether the content is shown: text, also with some bytes that are
+    /// not (written out in `diff`).
     pub is_text: bool,
     /// Unified diff, for text.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,8 +198,77 @@ pub fn generation_diff(
     Ok(GenerationDiff { factory, files })
 }
 
-fn is_text(bytes: &[u8]) -> bool {
-    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+/// A file's content as a diff shows it.
+enum Shown<'a> {
+    Text(&'a str),
+    /// Text but for some bytes ([`escape`] writes those out).
+    Escaped,
+    /// Only its size and digest are shown.
+    Binary,
+}
+
+impl<'a> Shown<'a> {
+    /// What an approver can read must be shown, or a script would pass for
+    /// a binary, unread and with no limit on its length, for one byte that
+    /// is not text (F04 §3.2 rule 3). So content is binary only when it
+    /// holds a NUL, does not start as a script the kernel runs (`#!`), and
+    /// at least a tenth of it is not text, as in a compiled program or a
+    /// compressed archive. A script with an archive behind it (a Python
+    /// zipapp) is therefore shown, and past the limit can only be denied.
+    fn of(bytes: &'a [u8]) -> Self {
+        let nul = bytes.contains(&0);
+        match std::str::from_utf8(bytes) {
+            Ok(text) if !nul => Self::Text(text),
+            _ if nul
+                && !bytes.starts_with(b"#!")
+                && not_text(bytes) >= bytes.len().div_ceil(10) =>
+            {
+                Self::Binary
+            }
+            _ => Self::Escaped,
+        }
+    }
+}
+
+/// How many bytes are no part of a text: invalid UTF-8, and control
+/// characters but for tab, line feed and carriage return.
+fn not_text(bytes: &[u8]) -> usize {
+    let control = |b: &&u8| b.is_ascii_control() && !matches!(**b, b'\t' | b'\n' | b'\r');
+    bytes
+        .utf8_chunks()
+        .map(|chunk| {
+            chunk.valid().as_bytes().iter().filter(control).count() + chunk.invalid().len()
+        })
+        .sum()
+}
+
+/// `bytes` with every NUL and every byte that is not UTF-8 written `\xNN`,
+/// `\` written `\\`, and what a reader's terminal or the CLI would write in
+/// one of these ways itself (C1 controls, invisible characters) written
+/// `\u{…}`, so that no two contents read the same; and how many bytes were
+/// written `\xNN`.
+fn escape(bytes: &[u8]) -> (String, usize) {
+    let (mut out, mut escaped) = (String::with_capacity(bytes.len()), 0);
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\0' => {
+                    out.push_str("\\x00");
+                    escaped += 1;
+                }
+                '\\' => out.push_str("\\\\"),
+                c if (c.is_control() && !c.is_ascii()) || andromeda_core::text::is_invisible(c) => {
+                    let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+                }
+                c => out.push(c),
+            }
+        }
+        for b in chunk.invalid() {
+            let _ = write!(out, "\\x{b:02x}");
+            escaped += 1;
+        }
+    }
+    (out, escaped)
 }
 
 /// A path as a diff header shows it: quoted as git does when it holds a
@@ -232,6 +304,33 @@ fn header_path(path: &str) -> String {
     out
 }
 
+/// The two sides of a diff as text, and what its lines do not say
+/// themselves: each note on a line that starts as no line of a diff does.
+fn shown_texts<'a>(old: &'a [u8], new: &'a [u8]) -> (Cow<'a, str>, Cow<'a, str>, String) {
+    let old_shown = Shown::of(old);
+    if let (Shown::Text(old), Shown::Text(new)) = (&old_shown, Shown::of(new)) {
+        return ((*old).into(), new.into(), String::new());
+    }
+    let mut notes = String::new();
+    let (old_text, old_escaped) = if matches!(old_shown, Shown::Binary) {
+        let _ = writeln!(
+            notes,
+            "… (the old content is binary, {} bytes: not shown)",
+            old.len()
+        );
+        (String::new(), 0)
+    } else {
+        escape(old)
+    };
+    let (new_text, new_escaped) = escape(new);
+    let _ = writeln!(
+        notes,
+        "… (not all text: \\ is shown as \\\\, other bytes as \\xNN: {old_escaped} old, \
+         {new_escaped} new)"
+    );
+    (old_text.into(), new_text.into(), notes)
+}
+
 fn file_diff(
     domain: Domain,
     path: &str,
@@ -246,65 +345,11 @@ fn file_diff(
         (Some((m1, _)), Some((m2, _))) if m1 != m2 => Some(format!("{m1:04o}")),
         _ => None,
     };
-    if is_text(old) && is_text(new) {
-        let old_text = std::str::from_utf8(old).unwrap_or_default();
-        let new_text = std::str::from_utf8(new).unwrap_or_default();
-        let a = if before.is_some() {
-            header_path(&format!("a/{path}"))
-        } else {
-            "/dev/null".into()
-        };
-        let b = if after.is_some() {
-            header_path(&format!("b/{path}"))
-        } else {
-            "/dev/null".into()
-        };
-        let mut diff = TextDiff::configure()
-            .deadline(Instant::now() + DIFF_TIMEOUT)
-            .diff_lines(old_text, new_text)
-            .unified_diff()
-            .header(&a, &b)
-            .to_string();
-        if diff.is_empty() {
-            // No hunks (a delete of a path that has no content yet): the
-            // operation is still shown.
-            diff = format!("--- {a}\n+++ {b}\n");
-        }
-        // The mode, as git shows it: changed, of a new file, of a deleted
-        // one.
-        let modes = match (before, after) {
-            (Some((m1, _)), Some((m2, _))) if m1 != m2 => {
-                format!("old mode {m1:04o}\nnew mode {m2:04o}\n")
-            }
-            (None, Some((m, _))) => format!("new file mode {m:04o}\n"),
-            (Some((m, _)), None) => format!("deleted file mode {m:04o}\n"),
-            _ => String::new(),
-        };
-        diff.insert_str(0, &modes);
-        let truncated = diff.len() > MAX_DIFF_BYTES;
-        if truncated {
-            let mut cut = MAX_DIFF_BYTES;
-            while !diff.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            let at_line = diff[..cut].rfind('\n').map_or(cut, |i| i + 1);
-            diff.truncate(at_line);
-            diff.push_str("… (diff truncated at 64 KiB)\n");
-        }
-        FileDiff {
-            domain,
-            path: path.to_owned(),
-            op,
-            is_text: true,
-            diff: Some(diff),
-            truncated,
-            size: None,
-            sha256: None,
-            mode,
-            old_mode,
-        }
-    } else {
-        FileDiff {
+    // New content that can be shown is, whatever it replaces; with none (a
+    // delete), it is the old content that counts.
+    let counts = if after.is_some() { new } else { old };
+    if matches!(Shown::of(counts), Shown::Binary) {
+        return FileDiff {
             domain,
             path: path.to_owned(),
             op,
@@ -315,7 +360,61 @@ fn file_diff(
             sha256: after.map(|(_, b)| Digest::of(b)),
             mode,
             old_mode,
+        };
+    }
+    let (old_text, new_text, notes) = shown_texts(old, new);
+    let a = if before.is_some() {
+        header_path(&format!("a/{path}"))
+    } else {
+        "/dev/null".into()
+    };
+    let b = if after.is_some() {
+        header_path(&format!("b/{path}"))
+    } else {
+        "/dev/null".into()
+    };
+    let mut diff = TextDiff::configure()
+        .deadline(Instant::now() + DIFF_TIMEOUT)
+        .diff_lines(old_text.as_ref(), new_text.as_ref())
+        .unified_diff()
+        .header(&a, &b)
+        .to_string();
+    if diff.is_empty() {
+        // No hunks (a delete of a path that has no content yet): the
+        // operation is still shown.
+        diff = format!("--- {a}\n+++ {b}\n");
+    }
+    // The mode, as git shows it: changed, of a new file, of a deleted one.
+    let modes = match (before, after) {
+        (Some((m1, _)), Some((m2, _))) if m1 != m2 => {
+            format!("old mode {m1:04o}\nnew mode {m2:04o}\n")
         }
+        (None, Some((m, _))) => format!("new file mode {m:04o}\n"),
+        (Some((m, _)), None) => format!("deleted file mode {m:04o}\n"),
+        _ => String::new(),
+    };
+    diff.insert_str(0, &(modes + &notes));
+    let truncated = diff.len() > MAX_DIFF_BYTES;
+    if truncated {
+        let mut cut = MAX_DIFF_BYTES;
+        while !diff.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let at_line = diff[..cut].rfind('\n').map_or(cut, |i| i + 1);
+        diff.truncate(at_line);
+        diff.push_str("… (diff truncated at 64 KiB)\n");
+    }
+    FileDiff {
+        domain,
+        path: path.to_owned(),
+        op,
+        is_text: true,
+        diff: Some(diff),
+        truncated,
+        size: None,
+        sha256: None,
+        mode,
+        old_mode,
     }
 }
 

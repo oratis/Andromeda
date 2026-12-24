@@ -380,10 +380,15 @@ fn factory_only(
 /// (#435 re-review); a key, a table header or a value never begins with
 /// `#`, and a multi-line string or array opens on a line that is one of
 /// those, so nothing that means something leaves without a removed line
-/// that is not a comment.
+/// that is not a comment. A note in the header (`… (the old content is
+/// binary, …)`, T08 §4.11) says that the lines are not all there is.
 fn removes_only_comments(diff: &str) -> bool {
+    let header = |line: &&str| !line.starts_with("@@");
+    if diff.lines().take_while(header).any(|l| l.starts_with('…')) {
+        return false;
+    }
     diff.lines()
-        .skip_while(|line| !line.starts_with("@@"))
+        .skip_while(header)
         .filter_map(|line| line.strip_prefix('-'))
         .all(|removed| {
             let removed = removed.trim();
@@ -992,6 +997,10 @@ mod tests {
             "@@ -1,3 +1,1 @@\n-display_name = \"\"\"\n-# inside the string\n-\"\"\"\n+x\n"
         )));
         assert!(removes_only_comments("--- a/x\n+++ b/x\n"));
+        assert!(!removes_only_comments(&format!(
+            "… (the old content is binary, 9 bytes: not shown)\n{}",
+            diff("@@ -0,0 +1 @@\n+x\n")
+        )));
     }
 
     /// The routes file setup writes is the one T05 §4.5.1 describes, keeps

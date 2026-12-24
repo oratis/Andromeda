@@ -747,11 +747,13 @@ pub(crate) fn file_lines(output: Output, file: &Value) -> Vec<String> {
         mode: text("mode"),
     })];
     if file["is_text"] == true {
+        // Split at `\n` only: `lines` would drop the `\r` of a `\r\n`, which
+        // changes what a script does (`#!/bin/sh\r`); it shows as `\x0d`.
         lines.extend(
             file["diff"]
                 .as_str()
                 .unwrap_or_default()
-                .lines()
+                .split_terminator('\n')
                 .map(sanitize_line),
         );
         if file["truncated"] == true {
