@@ -623,13 +623,23 @@ enum Control {
 /// busy; more wait in the channel, and so the caller waits.
 const CONTROL_BACKLOG: usize = 16;
 
+/// How much output may wait for the client before the process connection is
+/// no longer read. As much as the helper keeps of a finished process's
+/// output (`spawner::tail`), so that an exit is seen when it happens and not
+/// when a slow client has read what came before it.
+const READ_AHEAD: usize = 256 * 1024;
+
 #[allow(clippy::struct_excessive_bools)] // independent flags of one execution's life
 struct Running {
     principal: Principal,
     session: Option<SessionId>,
     /// For the driver, which forwards it once the process exists.
     control: Option<mpsc::Sender<Control>>,
+    /// The process has ended and its record is written.
     exited: bool,
+    /// What it printed last is still on its way to the client: no process,
+    /// so no concurrency slot, but memory, and counted for that.
+    delivering: bool,
     killed: bool,
     stopped: bool,
     /// Killed because a personal mount appeared that its sandbox was not
@@ -1263,12 +1273,14 @@ impl ExecService {
         let id = ExecId::new();
         let reservation = {
             let mut running = lock(&inner.running);
+            let delivering = running.values().filter(|r| r.delivering).count();
             let live: Vec<&Running> = running.values().filter(|r| !r.exited).collect();
             let per_session = live
                 .iter()
                 .filter(|r| session.is_some() && r.session == session)
                 .count();
             if live.len() >= inner.config.max_concurrent_exec
+                || live.len() + delivering >= 2 * inner.config.max_concurrent_exec
                 || (session.is_some()
                     && per_session >= inner.config.max_concurrent_exec_per_session)
             {
@@ -1297,6 +1309,7 @@ impl ExecService {
                     session,
                     control: None,
                     exited: false,
+                    delivering: false,
                     killed: false,
                     stopped: false,
                     posture_changed: false,
@@ -1670,15 +1683,25 @@ impl ExecService {
         accounts: &[Account],
         block_new: bool,
     ) -> Result<KillAllOk, BackendError> {
+        let mut controls = Vec::new();
         if accounts.contains(&Account::Tool) {
             for entry in lock(&self.inner.running).values_mut() {
                 entry.stopped = true;
+                controls.extend(entry.control.clone());
             }
         }
-        self.inner
+        let killed = self
+            .inner
             .backend()
             .kill_all(accounts.to_vec(), block_new)
-            .await
+            .await;
+        // Each driver hears of it too, and reads its process's connection
+        // to the end whatever its client does (`Flow::ending`). Never
+        // waited for: a stop does not depend on a driver.
+        for control in controls {
+            let _ = control.try_send(Control::Signal(Signal::Kill, SignalTarget::Group));
+        }
+        killed
     }
 
     /// A new posture with personal mounts (T06 §4.14): every running
@@ -1864,12 +1887,14 @@ fn network_enforcement(
 
 /// Events on their way to the client. Nothing in an execution's loop
 /// awaits the client (T06 §4.12.7): an event is handed over only when the
-/// response channel has room, and while any event waits, the process
-/// connection is not read, so output backs up into the helper and finally
-/// the process. Signals, the wall clock, the grace timer and keepalives keep
-/// running meanwhile.
+/// response channel has room, and while [`READ_AHEAD`] bytes of output wait,
+/// the process connection is not read, so output backs up into the helper
+/// and finally the process. Signals, the wall clock, the grace timer and
+/// keepalives keep running meanwhile.
 struct Outbox {
     queue: VecDeque<ExecEvent>,
+    /// The output in `queue`, in bytes as sent.
+    bytes: usize,
     /// When the client last took an event: keepalives are due after
     /// `keepalive` without one, whatever the process printed meanwhile.
     last_sent: Instant,
@@ -1881,6 +1906,7 @@ impl Outbox {
     fn new() -> Self {
         Self {
             queue: VecDeque::new(),
+            bytes: 0,
             last_sent: Instant::now(),
             waiting_since: None,
         }
@@ -1890,15 +1916,29 @@ impl Outbox {
         if self.queue.is_empty() {
             self.waiting_since = Some(Instant::now());
         }
+        self.bytes += output_len(&event);
         self.queue.push_back(event);
     }
 
     fn sent(&mut self, permit: mpsc::Permit<'_, ExecEvent>) {
         if let Some(event) = self.queue.pop_front() {
+            self.bytes -= output_len(&event);
             permit.send(event);
         }
         self.last_sent = Instant::now();
         self.waiting_since = (!self.queue.is_empty()).then(Instant::now);
+    }
+}
+
+/// The output an event carries, in bytes as sent.
+fn output_len(event: &ExecEvent) -> usize {
+    match event {
+        ExecEvent::Stdout(o) | ExecEvent::Stderr(o) | ExecEvent::Pty(o) => o
+            .data
+            .as_ref()
+            .or(o.data_b64.as_ref())
+            .map_or(0, String::len),
+        _ => 0,
     }
 }
 
@@ -1948,6 +1988,10 @@ struct Flow {
     seq: u64,
     pid: u32,
     timed_out: bool,
+    /// The process was sent KILL. What is left of its output is bounded (by
+    /// what the helper keeps, and by the output budget), so its connection
+    /// is read to the exit however little the client reads.
+    ending: bool,
     /// The callers of `/stdin` whose input went to the helper, oldest
     /// first, with their turns: each `pty_written` answers the oldest and
     /// lets the next call go on.
@@ -2292,7 +2336,7 @@ async fn supervise(
                 Ok(permit) => flow.outbox.sent(permit),
                 Err(_) => break client_gone(),
             },
-            event = conn.events.recv(), if flow.outbox.queue.is_empty() => {
+            event = conn.events.recv(), if flow.ending || flow.outbox.bytes < READ_AHEAD => {
                 let Some(event) = event else {
                     break Outcome::failed(ExitReason::HelperLost, None, "helper_lost", None, "connection closed".into());
                 };
@@ -2318,6 +2362,7 @@ async fn supervise(
             // while the helper connection is busy.
             Some(message) = signals.recv(), if control.len() < CONTROL_BACKLOG => match message {
                 Control::Signal(signal, target) => {
+                    flow.ending |= signal == Signal::Kill;
                     control.push_back(ProcessControl::Signal(signal, target));
                 }
                 // One `/stdin` at a time (`Running::input_turn`, held
@@ -2338,6 +2383,7 @@ async fn supervise(
                 grace.as_mut().reset(Instant::now() + inner.config.kill_grace);
             }
             () = &mut grace => {
+                flow.ending = true;
                 control.push_back(ProcessControl::Signal(Signal::Kill, SignalTarget::Group));
                 grace.as_mut().reset(Instant::now() + far);
             }
@@ -2367,9 +2413,11 @@ fn client_gone() -> Outcome {
     )
 }
 
-/// Send one event, waiting at most `client_stall`.
-async fn deliver(inner: &Inner, tx: &mpsc::Sender<ExecEvent>, event: ExecEvent) {
-    let _ = tokio::time::timeout(inner.config.client_stall, tx.send(event)).await;
+/// Send one event, waiting at most `client_stall`; `false` when the client
+/// did not take it.
+async fn deliver(inner: &Inner, tx: &mpsc::Sender<ExecEvent>, event: ExecEvent) -> bool {
+    let sent = tokio::time::timeout(inner.config.client_stall, tx.send(event)).await;
+    matches!(sent, Ok(Ok(())))
 }
 
 /// The exit event, after `exec.finished` was recorded.
@@ -2472,6 +2520,7 @@ async fn drive(
         seq: 0,
         pid: 0,
         timed_out: false,
+        ending: false,
         written: VecDeque::new(),
         hangup: Hangup::No,
     };
@@ -2491,15 +2540,26 @@ async fn drive(
         }
     }
     let exit = record_exit(&inner, &job, &flow, outcome, started).await;
+    // What the process held goes now, not when the client has read its
+    // output: the credential (revoked with the record), the slot, the
+    // tool run's HOME.
+    drop(job);
+    if let Some(entry) = lock(&inner.running).get_mut(&id) {
+        entry.exited = true;
+        entry.delivering = !gone;
+        entry.control = None;
+    }
     if !gone {
         flow.outbox.push(ExecEvent::Exit(Box::new(exit)));
         while let Some(event) = flow.outbox.queue.pop_front() {
-            deliver(&inner, &tx, event).await;
+            // A client that took nothing for so long gets no more.
+            if !deliver(&inner, &tx, event).await {
+                break;
+            }
         }
-    }
-    if let Some(entry) = lock(&inner.running).get_mut(&id) {
-        entry.exited = true;
-        entry.control = None;
+        if let Some(entry) = lock(&inner.running).get_mut(&id) {
+            entry.delivering = false;
+        }
     }
     let retention = inner.config.retention;
     tokio::spawn(async move {

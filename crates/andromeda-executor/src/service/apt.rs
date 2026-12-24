@@ -222,6 +222,7 @@ impl super::ExecService {
                     session: None,
                     control: None,
                     exited: false,
+                    delivering: false,
                     killed: false,
                     stopped: false,
                     posture_changed: false,
