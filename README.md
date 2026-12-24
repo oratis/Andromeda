@@ -209,8 +209,10 @@ for injection through MCP and channels. The
 - **The chat has no login.** While you forward it to your machine (step 4),
   every local user and program that can connect to the port can talk to LISA
   as you. Do not do this on a machine you share.
-- **A file's change larger than 64 KiB cannot be approved**, only denied:
-  Andromeda does not show it in full. Have the agent split it.
+- **A file whose diff is over 64 KiB cannot be approved**, only denied:
+  Andromeda does not show it in full. Have the agent split it. Bytes that are
+  not text take four characters each, so keep a script and its archive in two
+  files.
 - **Without `NET_ADMIN`, the network boundary is partly cooperative.**
   LISA's subagents, task engine and connectors can then fetch a URL with a
   literal IP address directly, past the proxy.
@@ -239,7 +241,7 @@ the details.
 
 | Version | Scope |
 |---|---|
-| **v0.2.2** (released 2026-12-24) | Fixes from a review of v0.2.1, one of them in the model allowlist |
+| **v0.2.2** (released 2026-12-24) | Fixes from a review of v0.2.1; one closes a way around the model allowlist |
 | v0.2.1 (released 2026-12-23) | `andromeda chat`, and fixes from a review of v0.2.0 |
 | v0.2.0 (released 2026-12-21) | Linux CLI container for amd64 and arm64, standalone CLI |
 | v0.2.x (planned) | `web_fetch` through the proxy, sandboxed MCP servers, per-session network access for LISA |

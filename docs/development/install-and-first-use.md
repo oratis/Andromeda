@@ -139,6 +139,7 @@ docker start andromeda
 ```sh
 docker stop andromeda
 mkdir -p backup
+# 这里的 $IMAGE 要是正在用的旧镜像：新版本导出的包，旧版本不能导入
 docker run --rm -v andromeda-state:/var/lib/andromeda -v "$PWD/backup:/backup" \
   --entrypoint /usr/bin/andromeda "$IMAGE" state export /backup/andromeda-state.tar
 
