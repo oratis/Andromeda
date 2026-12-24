@@ -1745,6 +1745,28 @@ async fn a_killed_process_loses_its_credential_whatever_the_client_reads() {
     assert_eq!(exit.reason, ExitReason::Stopped);
 }
 
+/// Not even with more output on its way than is kept for a client: what is
+/// over goes to the spill file, as over the response budget.
+#[tokio::test]
+async fn a_killed_process_ends_with_more_output_than_is_kept_for_its_client() {
+    let (w, table) = world_with_egress(8, |_| {}).await;
+    let action = with_limits(execute(&w, "burst", &["180"]), 1, 8 << 20);
+    let (mut stream, live) = start_proxied(&w, &table, action).await;
+    assert!(eventually(|| !live()).await, "the wall clock");
+    let events = collect(&mut stream).await;
+    let exit = last_exit(&events);
+    assert_eq!(exit.reason, ExitReason::Timeout);
+    assert_eq!(exit.stdout_bytes, 180 * (16 << 10));
+    assert!(exit.truncated);
+    let read = events.iter().filter_map(|e| match e {
+        ExecEvent::Stdout(o) => o.data.as_ref().map(String::len),
+        _ => None,
+    });
+    let read = u64::try_from(read.sum::<usize>()).unwrap();
+    assert!(read <= (2 << 20) + (16 << 10) * 10, "{read}");
+    assert_eq!(read + exit.spill_bytes, exit.stdout_bytes);
+}
+
 /// Output on its way counts for its session too: one that reads nothing
 /// leaves the others their places.
 #[tokio::test]

@@ -628,10 +628,9 @@ const CONTROL_BACKLOG: usize = 16;
 /// output (`spawner::tail`), so that an exit is seen when it happens and not
 /// when a slow client has read what came before it.
 const READ_AHEAD: usize = 256 * 1024;
-/// The same for a process that was sent KILL, whose connection is read to
-/// the exit, and for a frame that has waited `client_stall`, which the
-/// helper gives up on after `tail::SEND_TIME`. What is left then is what the
-/// helper and the socket hold, well below this.
+/// The same for a frame that has waited `client_stall`, which the helper
+/// gives up on after `tail::SEND_TIME`; and what a process that was sent
+/// KILL, whose connection is read to the exit, may leave for its client.
 const READ_MAX: usize = 2 * 1024 * 1024;
 /// What one event costs beside its output, rounded up: a process that
 /// prints single bytes must not turn [`READ_AHEAD`] into many times that.
@@ -2003,8 +2002,9 @@ struct Flow {
     seq: u64,
     pid: u32,
     timed_out: bool,
-    /// The process was sent KILL: up to [`READ_MAX`] its connection is read
-    /// to the exit, however little the client reads.
+    /// The process was sent KILL: its connection is read to the exit,
+    /// however little the client reads; past [`READ_MAX`] the rest of the
+    /// output counts as over the response budget.
     ending: bool,
     /// When the process connection was last read.
     last_read: Instant,
@@ -2018,6 +2018,9 @@ struct Flow {
 impl Flow {
     /// Route output through the budget and the splitter into the outbox.
     fn output(&mut self, stream: Stream, bytes: &[u8], exec: ExecId) {
+        if self.ending && self.outbox.bytes >= READ_MAX {
+            self.budget.close();
+        }
         let routed = self.budget.route(stream, bytes);
         let splitter = &mut self.splitters[stream.index()];
         if !routed.stream.is_empty()
@@ -2036,7 +2039,7 @@ impl Flow {
             // The rest of a terminal's output only goes to the spill
             // file: the operator types blind from here, so the terminal
             // is hung up (`output_limit`).
-            if stream == Stream::Pty && self.hangup == Hangup::No {
+            if stream == Stream::Pty && self.hangup == Hangup::No && !self.ending {
                 self.hangup = Hangup::Due;
             }
         }
@@ -2348,7 +2351,9 @@ async fn supervise(
             |since| since + inner.config.client_stall,
         );
         // Looked at again at every keepalive tick at the latest.
-        let ahead = if flow.ending || flow.last_read.elapsed() >= inner.config.client_stall {
+        let ahead = if flow.ending {
+            usize::MAX
+        } else if flow.last_read.elapsed() >= inner.config.client_stall {
             READ_MAX
         } else {
             READ_AHEAD
