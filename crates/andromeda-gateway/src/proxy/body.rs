@@ -12,11 +12,12 @@ use serde_json::value::RawValue;
 
 use super::refusal::Refusal;
 use super::route::{Method, ProviderRef, Target, provider as enabled_provider, unknown_provider};
-use crate::registry::{CompiledProviders, Family};
+use crate::registry::{CompiledProviders, Family, names_preset};
 
 /// The top-level keys the gateway reads, of any family.
-const READ: [&str; 9] = [
+const READ: [&str; 10] = [
     "model",
+    "messages",
     "tools",
     "stream",
     "stream_options",
@@ -199,7 +200,7 @@ pub fn prepare(
     // The preset form of `OTHER_MODELS`: `openai/gpt-5@preset/x`, which an
     // entry `openai/*` would admit.
     if let Some(model) = &model
-        && fold(model).contains("@preset/")
+        && names_preset(model)
     {
         return Err(Refusal::bad_request(
             "other_models",
@@ -831,6 +832,7 @@ mod tests {
                 "key_case",
             ),
             (r#"{"model":"m","TOOLS":[]}"#, "key_case"),
+            (r#"{"model":"m","messages":[],"Messages":[]}"#, "key_case"),
         ] {
             let refusal = run("POST", CHAT, body).unwrap_err();
             assert_eq!(

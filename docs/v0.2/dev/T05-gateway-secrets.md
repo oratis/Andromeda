@@ -474,7 +474,7 @@ models = ["claude-*"]
 **警告**（不阻止）：服务商的密钥未录入（`secret_missing`）。
 
 现状（T05-5，[`registry/routes.rs`](../../../crates/andromeda-gateway/src/registry/routes.rs)）：写了任何路由或非空的 `[fallback].strong` 就必须写 `chat`（它是 strong 档，没有它 LISA 会用自带的默认模型，必被白名单拒绝）；
-`[fallback]` 的条目与路由同样校验；`[[allow]]` 的服务商必须已注册且启用、`models` 非空；`embed` 路由给 `embed_not_routed` 警告；
+`[fallback]` 的条目与路由同样校验；`[[allow]]` 的服务商必须已注册且启用、`models` 非空；`embed` 路由给 `embed_not_routed` 警告；路由、fallback 或 allow 里的预设（`@preset/`）给 `preset_refused` 警告，网关会拒绝它的每个请求（§4.6，G7）；
 `secret_missing` 对路由、fallback 与 allow 涉及的每个服务商各报一次，文案为 `provider <id> has no key; run "andromeda keys add <id>"`；
 `[[allow]]` 的模式与该服务商的 `models` 没有交集时报 `allow_ineffective`（网关 G11 本来就取交集，这样的条目不会扩大权限，只是不起作用）。
 `inherited` 只在该用途没写在文件里时为真。没有 `triage` 时 `summarize` 继承 `chat`，写了不同的模型时报错指向 `routes.chat`。
@@ -657,11 +657,11 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
   正文内存配额以 KiB 为单位的信号量实现，有长度按长度申请、分块按上限申请，`queue_timeout_seconds` 内申请不到回 503 `gateway_busy`；读入时按上限截断计数。
   配额许可随 `Admitted` 交给转发方，G16 结束时释放。
 - G7（`body::prepare`）：顶层按有序的原始成员读取，重复键 → 400（`reason = "duplicate_key"`），`stream_options` 里也查；
-  与网关要读的键（`model`、`stream`、`stream_options`、`max_tokens`、`max_completion_tokens`、`n`、`generationConfig`，`tools`，及 `stream_options`、`generationConfig` 里读的键）大小写折叠后相同而拼写不同的键，不论原键在不在都 → 400（`reason = "key_case"`）：
+  与网关要读的键（`model`、`stream`、`stream_options`、`max_tokens`、`max_completion_tokens`、`n`、`generationConfig`、`messages`、`tools`，及 `stream_options`、`generationConfig`、工具（`type`）、Anthropic 的消息（`content`）与内容块（`type`、`tool`、`tool_changes`、`definition`）里读的键）大小写折叠后相同而拼写不同的键，不论原键在不在都 → 400（`reason = "key_case"`）：
   不分大小写的解析器（如 Go 的 `encoding/json`）会把 `MODEL` 当成 `model`，绕过路由与计价；折叠含 `ſ`（U+017F）与 `K`（U+212A）。网关不读的键不管；
   `model` 须为字符串，`stream` 须为布尔或 null；
   **只有 `model` 可以作答**（v0.2.1 发布后评审）：G11 只准入一个模型、G16 只按一个模型计价，而有些服务商允许请求再点名别的模型。所以不分族、不分大小写，顶层出现下列键且不是 `null` → 400（`reason = "other_models"`）：
-  `models`（OpenRouter：`model` 出错时依次改用，按实际作答的模型收费）、`fallbacks`（Anthropic 的服务端回退，OpenRouter 也认）、`plugins`（OpenRouter：自动路由、融合等）、`preset`（OpenRouter：预设可以换模型）。预设的另一种写法，`model` 里带 `@preset/`（`openai/gpt-5@preset/x`，会命中 `openai/*` 这样的白名单条目），同样拒绝，写进路由也不行。
+  `models`（OpenRouter：`model` 出错时依次改用，按实际作答的模型收费）、`fallbacks`（Anthropic 的服务端回退，OpenRouter 也认）、`plugins`（OpenRouter：自动路由、融合等）、`preset`（OpenRouter：预设可以换模型）。预设的另一种写法，`model` 里带 `@preset/`（`openai/gpt-5@preset/x`，会命中 `openai/*` 这样的白名单条目），同样拒绝，写进路由也不行（编译时给 `preset_refused` 警告）。
   由服务商运行、会调用另一个模型的工具同样拒绝（也是 `other_models`）。OpenAI 族的对话接口只有几种工具，所以只放行认识的 `type`：`function`、`custom`、`builtin_function`（Moonshot）与 `web_search*`，其余拒绝；
   OpenRouter 自己运行的工具（`openrouter:advisor` 等）还有不带前缀的写法，列不全。Anthropic 族每个工具版本换一个 `type`，所以反过来，拒绝以 `advisor`（模型写在工具定义里）、`openrouter:`、`fusion`、`subagent`、`image_generation` 开头的。没有 `type` 的是调用方自己的工具，放行。
   Anthropic 的对话里追加的工具定义（beta `inline-tools`：`messages[].content[]` 里的 `tool.definition`，以及 `compaction` 块的 `tool_changes[]` 里的）也查。
