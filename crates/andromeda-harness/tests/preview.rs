@@ -196,6 +196,128 @@ fn long_diffs_are_cut_at_a_line_and_marked() {
     assert!(body.ends_with('\n'), "cut at a line");
 }
 
+/// F04 §3.2 rule 3: what can be read is shown. A byte that is not text does
+/// not make a script a binary (whose content an approver never sees, however
+/// long it is), and neither does the binary it replaces.
+#[test]
+fn a_script_cannot_pass_for_a_binary() {
+    let (_dir, layout, store) = home();
+    let one = |content: &[u8]| {
+        let p = proposed(
+            &store,
+            &layout,
+            vec![put("andromeda", "tools/t/bin", "0755", content)],
+        );
+        preview(&store, &layout, &p).unwrap().files[0].clone()
+    };
+    let long = |head: &[u8]| {
+        let mut script = head.to_vec();
+        while script.len() <= MAX_DIFF_BYTES {
+            script.extend_from_slice(b"echo a line of a script\n");
+        }
+        script
+    };
+    for (content, line) in [
+        (&b"#!/bin/sh\n# \xff\nrun me\n"[..], "+# \\xff\n+run me\n"),
+        (b"#!/bin/sh\n# \0\nrun me\n", "+# \\x00\n+run me\n"),
+        (
+            b"# caf\xe9, run by sh\nrun me\n",
+            "+# caf\\xe9, run by sh\n",
+        ),
+        (b"echo a script run by sh\n# \0\nrun me\n", "+# \\x00\n"),
+        // A script however much of it is not text: the kernel runs it.
+        (
+            b"#!/bin/sh\nrun me\nexit\n\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xff\xfe",
+            "+run me\n",
+        ),
+        // Bytes that are written out do not read as text that was there.
+        (
+            b"what is \\x00 and \0 and \\\n",
+            "+what is \\\\x00 and \\x00 and \\\\\n",
+        ),
+    ] {
+        let file = one(content);
+        assert!(file.is_text && !file.truncated, "{content:?}");
+        assert_eq!((file.size, file.sha256), (None, None), "{content:?}");
+        let diff = file.diff.unwrap();
+        assert!(diff.contains(line), "{content:?}: {diff}");
+        assert!(
+            diff.starts_with("new file mode 0755\n… (not all text: ")
+                && diff.contains(" new)\n--- /dev/null\n"),
+            "said before the content: {diff}"
+        );
+    }
+    for head in [
+        &b"#!/bin/sh\n# \xff\n"[..],
+        b"#!/bin/sh\n# \0\n",
+        b"# \xff\n",
+        b"# \0\n",
+    ] {
+        let file = one(&long(head));
+        assert!(file.is_text && file.truncated, "{head:?}: cut, and says so");
+    }
+    // What is no text stays a size and a digest.
+    let mut archive = b"PK\x03\x04".to_vec();
+    archive.extend((0..4096u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8));
+    for content in [
+        &b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0/lib/ld.so"[..],
+        &archive,
+    ] {
+        let file = one(content);
+        assert!(!file.is_text && file.diff.is_none());
+        assert_eq!(file.sha256, Some(Digest::of(content)));
+    }
+}
+
+/// The same, over content that was there: a script that replaces a binary
+/// is shown, a text whose bytes change only in how they would be written
+/// out has a diff, and a deleted file is what it was.
+#[test]
+fn a_script_over_a_binary_is_shown_whole() {
+    let (_dir, layout, store) = home();
+    let path = "tools/t/bin";
+    let elf = b"\x7fELF\x00\x01";
+    let script = |content: &[u8]| put("andromeda", path, "0755", content);
+    let delete = || json!({"op": "delete", "domain": "andromeda", "path": path});
+    let look = |base, op| {
+        let p = proposed_on(&store, &layout, base, vec![op]);
+        (preview(&store, &layout, &p).unwrap().files[0].clone(), p)
+    };
+    let p = proposed(&store, &layout, vec![script(elf)]);
+    let g2 = as_generation(&store, &p, 2, None);
+
+    let long = [b"#!/bin/sh\n".as_slice(), &vec![b'x'; 70_000]].concat();
+    let (file, _) = look(g2, script(&long));
+    assert!(file.is_text && file.truncated, "too long to read: cut");
+    assert!(!look(g2, delete()).0.is_text, "a deleted binary");
+    let (file, p) = look(g2, script(b"#!/bin/sh\nrun me\n"));
+    assert!(file.is_text && !file.truncated);
+    let diff = file.diff.unwrap();
+    assert!(
+        diff.starts_with("… (the old content is binary, 6 bytes: not shown)\n"),
+        "{diff}"
+    );
+    assert!(diff.contains("+#!/bin/sh\n+run me\n"), "{diff}");
+    let g3 = as_generation(&store, &p, 3, None);
+    // A generation diff shows files the same way.
+    let diff = generation_diff(&store, &layout, g2, g3).unwrap();
+    assert!(diff.files[0].is_text);
+
+    let (file, _) = look(g3, script(elf));
+    assert_eq!((file.is_text, file.size), (false, Some(6)));
+    let (_, p) = look(g3, script(b"#!/bin/sh\necho \\xff\n"));
+    let g4 = as_generation(&store, &p, 4, None);
+    let (file, p) = look(g4, script(b"#!/bin/sh\necho \xff\n"));
+    let diff = file.diff.unwrap();
+    assert!(
+        diff.contains("0 old, 1 new)\n") && diff.contains("-echo \\\\xff\n+echo \\xff\n"),
+        "{diff}"
+    );
+    let g5 = as_generation(&store, &p, 5, None);
+    let (file, _) = look(g5, delete());
+    assert!(file.is_text && file.diff.unwrap().contains("-echo \\xff\n"));
+}
+
 #[test]
 fn effects_name_restarts_and_package_changes() {
     let (_dir, layout, store) = home();
