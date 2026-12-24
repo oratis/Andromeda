@@ -141,9 +141,11 @@ impl SpawnerClient {
         let (requests, mut queue) = mpsc::channel::<(ClientMessage, Pending)>(16);
         let (events, first) = broadcast::channel(16);
         let (pending_tx, mut pending_rx) = mpsc::unbounded_channel::<Pending>();
+        let (unsent_tx, mut unsent) = mpsc::channel::<ClientError>(1);
 
         // Writer: forwards requests, sends the keepalive, and remembers
-        // whom to answer.
+        // whom to answer: before it sends, because the answer can be read
+        // before this task runs again.
         tokio::spawn(async move {
             let mut ping = tokio::time::interval(PING_INTERVAL);
             ping.tick().await;
@@ -158,11 +160,11 @@ impl SpawnerClient {
                         (ClientMessage::Ping {}, Pending { reply, timeout: REQUEST_TIMEOUT })
                     }
                 };
-                if let Err(err) = send(&mut writer, &message).await {
-                    let _ = pending.reply.send(Err(err));
+                if pending_tx.send(pending).is_err() {
                     break;
                 }
-                if pending_tx.send(pending).is_err() {
+                if let Err(err) = send(&mut writer, &message).await {
+                    let _ = unsent_tx.send(err).await;
                     break;
                 }
             }
@@ -201,12 +203,17 @@ impl SpawnerClient {
                         Some(Ok(HelperMessage::CapabilitiesChanged(update))) => {
                             let _ = pushed.send(ControlEvent::CapabilitiesChanged(update.capabilities));
                         }
-                        Some(Ok(message)) => match head.take() {
-                            Some((reply, _)) => {
-                                let _ = reply.send(Ok(message));
+                        // Nobody may be next in line yet, though the
+                        // request is registered.
+                        Some(Ok(message)) => {
+                            let next = head.take().map(|(reply, _)| reply);
+                            match next.or_else(|| pending_rx.try_recv().ok().map(|p| p.reply)) {
+                                Some(reply) => {
+                                    let _ = reply.send(Ok(message));
+                                }
+                                None => break,
                             }
-                            None => break,
-                        },
+                        }
                         Some(Err(_)) | None => break,
                     },
                     next = pending_rx.recv(), if head.is_none() => match next {
@@ -215,6 +222,11 @@ impl SpawnerClient {
                         }
                         None => break,
                     },
+                    // The last request could not be written.
+                    Some(err) = unsent.recv() => {
+                        failure = err;
+                        break;
+                    }
                     () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
                         failure = ClientError::Timeout;
                         break;
@@ -222,16 +234,24 @@ impl SpawnerClient {
                 }
             }
             let _ = pushed.send(ControlEvent::Disconnected);
-            let lost = |failure: &ClientError| match failure {
-                ClientError::Timeout => ClientError::Timeout,
-                _ => ClientError::Lost,
-            };
-            if let Some((reply, _)) = head {
-                let _ = reply.send(Err(lost(&failure)));
-            }
+            let timed_out = matches!(failure, ClientError::Timeout);
+            let mut waiting: Vec<Reply> = head.into_iter().map(|(reply, _)| reply).collect();
             pending_rx.close();
             while let Some(pending) = pending_rx.recv().await {
-                let _ = pending.reply.send(Err(lost(&failure)));
+                waiting.push(pending.reply);
+            }
+            // Why it could not be written, for the one that was not.
+            if !matches!(failure, ClientError::Timeout | ClientError::Lost)
+                && let Some(reply) = waiting.pop()
+            {
+                let _ = reply.send(Err(failure));
+            }
+            for reply in waiting {
+                let _ = reply.send(Err(if timed_out {
+                    ClientError::Timeout
+                } else {
+                    ClientError::Lost
+                }));
             }
         });
 
@@ -556,6 +576,59 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// An answer can be read before the task that writes the request runs
+    /// again. It belongs to that request and does not end the connection.
+    /// Here the request takes several writes, and its answer comes after
+    /// the first.
+    #[tokio::test]
+    async fn an_answer_faster_than_the_sender_is_not_a_lost_connection() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let dir = std::env::temp_dir().join(format!("andromeda-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("helper.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello = include_str!("../../tests/golden/hello_ok.json");
+            let hello = Frame::Control(hello.to_owned());
+            let _ = read_frame(&mut stream, Direction::ToHelper).await;
+            write_frame(&mut stream, &hello, Direction::ToClient)
+                .await
+                .unwrap();
+            let mut buf = vec![0; 1024];
+            assert!(stream.read(&mut buf).await.unwrap() > 0);
+            let ok = HelperMessage::Ok {}.to_frame().unwrap();
+            write_frame(&mut stream, &ok, Direction::ToClient)
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        });
+        let client = SpawnerClient::connect(&socket, "test/1").await.unwrap();
+        let accounts = vec![Account::Tool; 100_000];
+        client.unblock(&accounts).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A request that cannot be written says why, and ends the connection.
+    #[tokio::test]
+    async fn a_request_that_cannot_be_written_says_why() {
+        let dir = std::env::temp_dir().join(format!("andromeda-unsent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("helper.sock");
+        helper(&socket, vec![HelperMessage::Pong {}]);
+        let client = SpawnerClient::connect(&socket, "test/1").await.unwrap();
+        client.ping().await.unwrap();
+        let accounts = vec![Account::Tool; 1_000_000];
+        let refused = client.unblock(&accounts).await.unwrap_err();
+        assert!(matches!(refused, ClientError::Unexpected(_)), "{refused:?}");
+        assert!(matches!(client.ping().await, Err(ClientError::Lost)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `output_dropped` (T06 §4.3.6) is said about a spawn that ran: the
