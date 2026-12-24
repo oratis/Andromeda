@@ -623,13 +623,34 @@ enum Control {
 /// busy; more wait in the channel, and so the caller waits.
 const CONTROL_BACKLOG: usize = 16;
 
+/// How much output may wait for the client before the process connection is
+/// no longer read. As much as the helper keeps of a finished process's
+/// output (`spawner::tail`), so that an exit is seen when it happens and not
+/// when a slow client has read what came before it.
+const READ_AHEAD: usize = 256 * 1024;
+/// The same for a frame that has waited `client_stall`, which the helper
+/// gives up on after `tail::SEND_TIME`; and what a process that was sent
+/// KILL, whose connection is read to the exit, may leave for its client.
+const READ_MAX: usize = 2 * 1024 * 1024;
+/// What one event costs beside its output, rounded up: a process that
+/// prints single bytes must not turn [`READ_AHEAD`] into many times that.
+const EVENT_COST: usize = 256;
+/// How long the output of a finished process may take to reach its client,
+/// in `client_stall`s. It holds a place ([`Running::delivering`]), and a
+/// client that takes an event now and then never stalls.
+const DELIVERY_STALLS: u32 = 5;
+
 #[allow(clippy::struct_excessive_bools)] // independent flags of one execution's life
 struct Running {
     principal: Principal,
     session: Option<SessionId>,
     /// For the driver, which forwards it once the process exists.
     control: Option<mpsc::Sender<Control>>,
+    /// The process has ended and its record is written.
     exited: bool,
+    /// What it printed last is still on its way to the client: no process,
+    /// so no concurrency slot, but memory, and counted for that.
+    delivering: bool,
     killed: bool,
     stopped: bool,
     /// Killed because a personal mount appeared that its sandbox was not
@@ -1263,14 +1284,18 @@ impl ExecService {
         let id = ExecId::new();
         let reservation = {
             let mut running = lock(&inner.running);
-            let live: Vec<&Running> = running.values().filter(|r| !r.exited).collect();
-            let per_session = live
-                .iter()
-                .filter(|r| session.is_some() && r.session == session)
-                .count();
-            if live.len() >= inner.config.max_concurrent_exec
+            // As many again may still deliver their output (T06 §4.12.7),
+            // of all and of one session: one alone cannot take every place.
+            let full = |max: usize, of: &dyn Fn(&Running) -> bool| {
+                let live = running.values().filter(|r| of(r) && !r.exited).count();
+                let delivering = running.values().filter(|r| of(r) && r.delivering).count();
+                live >= max || live + delivering >= 2 * max
+            };
+            if full(inner.config.max_concurrent_exec, &|_| true)
                 || (session.is_some()
-                    && per_session >= inner.config.max_concurrent_exec_per_session)
+                    && full(inner.config.max_concurrent_exec_per_session, &|r| {
+                        r.session == session
+                    }))
             {
                 return Err(ExecError::Concurrency);
             }
@@ -1297,6 +1322,7 @@ impl ExecService {
                     session,
                     control: None,
                     exited: false,
+                    delivering: false,
                     killed: false,
                     stopped: false,
                     posture_changed: false,
@@ -1670,15 +1696,25 @@ impl ExecService {
         accounts: &[Account],
         block_new: bool,
     ) -> Result<KillAllOk, BackendError> {
+        let mut controls = Vec::new();
         if accounts.contains(&Account::Tool) {
             for entry in lock(&self.inner.running).values_mut() {
                 entry.stopped = true;
+                controls.extend(entry.control.clone());
             }
         }
-        self.inner
+        let killed = self
+            .inner
             .backend()
             .kill_all(accounts.to_vec(), block_new)
-            .await
+            .await;
+        // Each driver hears of it too, and reads its process's connection
+        // to the end whatever its client does (`Flow::ending`). Never
+        // waited for: a stop does not depend on a driver.
+        for control in controls {
+            let _ = control.try_send(Control::Signal(Signal::Kill, SignalTarget::Group));
+        }
+        killed
     }
 
     /// A new posture with personal mounts (T06 §4.14): every running
@@ -1864,12 +1900,14 @@ fn network_enforcement(
 
 /// Events on their way to the client. Nothing in an execution's loop
 /// awaits the client (T06 §4.12.7): an event is handed over only when the
-/// response channel has room, and while any event waits, the process
-/// connection is not read, so output backs up into the helper and finally
-/// the process. Signals, the wall clock, the grace timer and keepalives keep
-/// running meanwhile.
+/// response channel has room, and while [`READ_AHEAD`] bytes wait, the
+/// process connection is not read, so output backs up into the helper and
+/// finally the process. Signals, the wall clock, the grace timer and
+/// keepalives keep running meanwhile.
 struct Outbox {
     queue: VecDeque<ExecEvent>,
+    /// What `queue` holds ([`cost`]).
+    bytes: usize,
     /// When the client last took an event: keepalives are due after
     /// `keepalive` without one, whatever the process printed meanwhile.
     last_sent: Instant,
@@ -1881,6 +1919,7 @@ impl Outbox {
     fn new() -> Self {
         Self {
             queue: VecDeque::new(),
+            bytes: 0,
             last_sent: Instant::now(),
             waiting_since: None,
         }
@@ -1890,16 +1929,31 @@ impl Outbox {
         if self.queue.is_empty() {
             self.waiting_since = Some(Instant::now());
         }
+        self.bytes += cost(&event);
         self.queue.push_back(event);
     }
 
     fn sent(&mut self, permit: mpsc::Permit<'_, ExecEvent>) {
         if let Some(event) = self.queue.pop_front() {
+            self.bytes -= cost(&event);
             permit.send(event);
         }
         self.last_sent = Instant::now();
         self.waiting_since = (!self.queue.is_empty()).then(Instant::now);
     }
+}
+
+/// What an event holds in memory: its output as sent, and [`EVENT_COST`].
+fn cost(event: &ExecEvent) -> usize {
+    let output = match event {
+        ExecEvent::Stdout(o) | ExecEvent::Stderr(o) | ExecEvent::Pty(o) => o
+            .data
+            .as_ref()
+            .or(o.data_b64.as_ref())
+            .map_or(0, String::len),
+        _ => 0,
+    };
+    output + EVENT_COST
 }
 
 /// The exit reason of a process that exited on its own terms.
@@ -1948,6 +2002,12 @@ struct Flow {
     seq: u64,
     pid: u32,
     timed_out: bool,
+    /// The process was sent KILL: its connection is read to the exit,
+    /// however little the client reads; past [`READ_MAX`] the rest of the
+    /// output counts as over the response budget.
+    ending: bool,
+    /// When the process connection was last read.
+    last_read: Instant,
     /// The callers of `/stdin` whose input went to the helper, oldest
     /// first, with their turns: each `pty_written` answers the oldest and
     /// lets the next call go on.
@@ -1958,6 +2018,9 @@ struct Flow {
 impl Flow {
     /// Route output through the budget and the splitter into the outbox.
     fn output(&mut self, stream: Stream, bytes: &[u8], exec: ExecId) {
+        if self.ending && self.outbox.bytes >= READ_MAX {
+            self.budget.close();
+        }
         let routed = self.budget.route(stream, bytes);
         let splitter = &mut self.splitters[stream.index()];
         if !routed.stream.is_empty()
@@ -1976,7 +2039,7 @@ impl Flow {
             // The rest of a terminal's output only goes to the spill
             // file: the operator types blind from here, so the terminal
             // is hung up (`output_limit`).
-            if stream == Stream::Pty && self.hangup == Hangup::No {
+            if stream == Stream::Pty && self.hangup == Hangup::No && !self.ending {
                 self.hangup = Hangup::Due;
             }
         }
@@ -2287,12 +2350,21 @@ async fn supervise(
             || Instant::now() + far,
             |since| since + inner.config.client_stall,
         );
+        // Looked at again at every keepalive tick at the latest.
+        let ahead = if flow.ending {
+            usize::MAX
+        } else if flow.last_read.elapsed() >= inner.config.client_stall {
+            READ_MAX
+        } else {
+            READ_AHEAD
+        };
         tokio::select! {
             permit = tx.reserve(), if !flow.outbox.queue.is_empty() => match permit {
                 Ok(permit) => flow.outbox.sent(permit),
                 Err(_) => break client_gone(),
             },
-            event = conn.events.recv(), if flow.outbox.queue.is_empty() => {
+            event = conn.events.recv(), if flow.outbox.bytes < ahead => {
+                flow.last_read = Instant::now();
                 let Some(event) = event else {
                     break Outcome::failed(ExitReason::HelperLost, None, "helper_lost", None, "connection closed".into());
                 };
@@ -2318,6 +2390,7 @@ async fn supervise(
             // while the helper connection is busy.
             Some(message) = signals.recv(), if control.len() < CONTROL_BACKLOG => match message {
                 Control::Signal(signal, target) => {
+                    flow.ending |= signal == Signal::Kill;
                     control.push_back(ProcessControl::Signal(signal, target));
                 }
                 // One `/stdin` at a time (`Running::input_turn`, held
@@ -2338,6 +2411,7 @@ async fn supervise(
                 grace.as_mut().reset(Instant::now() + inner.config.kill_grace);
             }
             () = &mut grace => {
+                flow.ending = true;
                 control.push_back(ProcessControl::Signal(Signal::Kill, SignalTarget::Group));
                 grace.as_mut().reset(Instant::now() + far);
             }
@@ -2367,9 +2441,22 @@ fn client_gone() -> Outcome {
     )
 }
 
-/// Send one event, waiting at most `client_stall`.
-async fn deliver(inner: &Inner, tx: &mpsc::Sender<ExecEvent>, event: ExecEvent) {
-    let _ = tokio::time::timeout(inner.config.client_stall, tx.send(event)).await;
+/// Send what is left for the client of a finished process, waiting at most
+/// `client_stall` for each event and [`DELIVERY_STALLS`] of them for all. A
+/// client that does not take one in time gets no more.
+async fn deliver(inner: &Inner, tx: &mpsc::Sender<ExecEvent>, events: VecDeque<ExecEvent>) {
+    let stall = inner.config.client_stall;
+    let _ = tokio::time::timeout(stall * DELIVERY_STALLS, async {
+        for event in events {
+            if !matches!(
+                tokio::time::timeout(stall, tx.send(event)).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 /// The exit event, after `exec.finished` was recorded.
@@ -2472,6 +2559,8 @@ async fn drive(
         seq: 0,
         pid: 0,
         timed_out: false,
+        ending: false,
+        last_read: Instant::now(),
         written: VecDeque::new(),
         hangup: Hangup::No,
     };
@@ -2491,15 +2580,23 @@ async fn drive(
         }
     }
     let exit = record_exit(&inner, &job, &flow, outcome, started).await;
-    if !gone {
-        flow.outbox.push(ExecEvent::Exit(Box::new(exit)));
-        while let Some(event) = flow.outbox.queue.pop_front() {
-            deliver(&inner, &tx, event).await;
-        }
-    }
+    // What the process held goes now, not when the client has read its
+    // output: the credential (revoked with the record), the slot, the
+    // tool run's HOME, and the callers of `/stdin`, who are answered.
+    drop(job);
+    flow.written.clear();
+    drop(signals);
     if let Some(entry) = lock(&inner.running).get_mut(&id) {
         entry.exited = true;
+        entry.delivering = !gone;
         entry.control = None;
+    }
+    if !gone {
+        flow.outbox.push(ExecEvent::Exit(Box::new(exit)));
+        deliver(&inner, &tx, flow.outbox.queue).await;
+        if let Some(entry) = lock(&inner.running).get_mut(&id) {
+            entry.delivering = false;
+        }
     }
     let retention = inner.config.retention;
     tokio::spawn(async move {
@@ -2573,6 +2670,20 @@ mod tests {
             "echo a\\u{202e}b c\\u{200b}d\\u{7}"
         );
         assert_eq!(sanitize("echo", &args, 9).chars().count(), 9);
+    }
+
+    /// Small events are not free: a process that prints single bytes fills
+    /// the read-ahead with about a thousand of them, not a quarter million.
+    #[test]
+    fn small_events_fill_the_outbox_too() {
+        let id = ExecId::new();
+        let mut outbox = Outbox::new();
+        while outbox.bytes < READ_AHEAD {
+            let byte = output_event(id, 1, Chunk::Text("x".into()));
+            outbox.push(ExecEvent::Stdout(byte));
+        }
+        assert!(outbox.queue.len() <= READ_AHEAD / EVENT_COST);
+        assert!(std::mem::size_of::<ExecEvent>() + 64 <= EVENT_COST);
     }
 
     /// A tool run's HOME is 0555 under andromedad's umask (0077), and the

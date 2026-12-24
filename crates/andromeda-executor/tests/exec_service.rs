@@ -11,7 +11,7 @@ use andromeda_core::{
     InstallLayout, MachineBoundary, NetworkNeed, Paths, PathsConfig, Posture, PostureKind,
     Principal, PrincipalSeparation, SessionId,
 };
-use andromeda_executor::api::{ExecEvent, ExecRequest, ExitReason, StdinMode};
+use andromeda_executor::api::{ExecEvent, ExecRequest, ExecState, ExitReason, StdinMode};
 use andromeda_executor::backend::{BackendError, BoxFut, NoneBackend, SandboxBackend};
 use andromeda_executor::profile::builtin::FACTORY;
 use andromeda_executor::profile::{PathContext, ProfileSet};
@@ -272,6 +272,46 @@ async fn script(
                 }
             });
             wait_for_signal(id, &events, &mut control, &log, false).await;
+        }
+        // So many full pieces of output, then a normal exit at once.
+        "burst" => {
+            let pieces: usize = request.args[0].parse().unwrap();
+            for _ in 0..pieces {
+                let _ = events
+                    .send(ProcessEvent::Stdout(vec![b'b'; 16 << 10]))
+                    .await;
+            }
+            let _ = events.send(exit(id, Some(0), None, false)).await;
+        }
+        // A terminal with more output than is kept for a client, killed.
+        "termburst" => {
+            for _ in 0..180 {
+                let _ = events.send(ProcessEvent::Pty(vec![b'p'; 16 << 10])).await;
+            }
+            let _ = events.send(exit(id, None, Some("KILL"), false)).await;
+        }
+        // Prints single bytes, then full pieces, and gives up on a piece
+        // that is not taken in half a second, as the helper does after five
+        // minutes (T06 §4.3.6).
+        "drip" => {
+            let taken = async || {
+                while events.capacity() < events.max_capacity() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            for _ in 0..1030 {
+                let _ = events.send(ProcessEvent::Stdout(vec![b'd'])).await;
+            }
+            taken().await;
+            for _ in 0..4 {
+                let piece = ProcessEvent::Stdout(vec![b'e'; 16 << 10]);
+                let _ = events.send(piece).await;
+                let limit = Duration::from_millis(500);
+                if tokio::time::timeout(limit, taken()).await.is_err() {
+                    return;
+                }
+            }
+            let _ = events.send(exit(id, Some(0), None, false)).await;
         }
         // Keeps printing past the response budget for a while.
         "chatty" => {
@@ -664,7 +704,16 @@ fn request(action: Action, call: Option<(SessionId, CallId)>) -> ExecRequest {
 }
 
 fn authorize(w: &World, action: &Action, decided_at: DateTime<Utc>) -> (SessionId, CallId) {
-    let ids = (SessionId::default(), CallId::default());
+    authorize_in(w, SessionId::default(), action, decided_at)
+}
+
+fn authorize_in(
+    w: &World,
+    session: SessionId,
+    action: &Action,
+    decided_at: DateTime<Utc>,
+) -> (SessionId, CallId) {
+    let ids = (session, CallId::default());
     let Action::Execute {
         limits,
         network,
@@ -1563,6 +1612,285 @@ async fn a_client_stuck_for_client_stall_is_disconnected() {
         .cloned()
         .unwrap();
     assert_eq!(finished.data["reason"], "client_disconnected");
+}
+
+/// A world whose executions may get proxy credentials, and their table.
+async fn world_with_egress(
+    max_concurrent: usize,
+    edit: impl FnOnce(&mut ExecConfig),
+) -> (World, Arc<andromeda_executor::egress::CredentialTable>) {
+    let table = Arc::new(andromeda_executor::egress::CredentialTable::default());
+    let shared = Arc::clone(&table);
+    let w = world_custom(max_concurrent, None, move |c| {
+        c.egress = Some(andromeda_executor::service::EgressConfig {
+            credentials: shared,
+            listen: "127.0.0.1:7780".parse().unwrap(),
+        });
+        edit(c);
+    })
+    .await;
+    (w, table)
+}
+
+/// Start `action` for the operator with a proxy credential; whether that
+/// credential is still live.
+async fn start_proxied(
+    w: &World,
+    table: &Arc<andromeda_executor::egress::CredentialTable>,
+    mut action: Action,
+) -> (andromeda_executor::ExecStream, impl Fn() -> bool + use<>) {
+    if let Action::Execute { network, .. } = &mut action {
+        *network = NetworkNeed::Allowlist;
+    }
+    let stream = w
+        .service
+        .start(ExecOrigin::Operator, request(action, None))
+        .await
+        .unwrap();
+    let backend = Arc::clone(&w.backend);
+    let find = move |id| {
+        let spawned = backend.spawned.lock().unwrap();
+        let request = spawned.iter().find(|s| s.spawn_id == id)?;
+        let url = request.env["HTTPS_PROXY"].strip_prefix("http://")?;
+        let (user, password) = url.split_once('@')?.0.split_once(':')?;
+        Some((user.to_owned(), password.to_owned()))
+    };
+    let id = stream.id;
+    assert!(eventually(|| find(id).is_some()).await);
+    let (user, password) = find(id).unwrap();
+    let table = Arc::clone(table);
+    let live = move || table.authenticate(&user, &password).is_some();
+    (stream, live)
+}
+
+/// T06 §4.9.3, §4.12.7: what a process held goes when it ends, not when a
+/// slow client has read its output: the proxy credential and the
+/// concurrency slot. The client still gets all of it, and an exit that is
+/// the process's own, with the wall clock long past.
+#[tokio::test]
+async fn a_finished_process_holds_nothing_while_its_output_is_read() {
+    let (w, table) = world_with_egress(1, |_| {}).await;
+    let burst = || with_limits(execute(&w, "burst", &["12"]), 1, 1 << 20);
+    let (mut first, live) = start_proxied(&w, &table, burst()).await;
+    // Nothing is read, and 12 pieces are more than the response channel holds.
+    assert!(eventually(|| w.audit.kinds().contains(&"exec.finished")).await);
+    assert!(eventually(|| !live()).await, "the credential");
+    let signalled = w
+        .service
+        .signal(
+            first.id,
+            Principal::Operator,
+            Signal::Term,
+            SignalTarget::Group,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (signalled.delivered, signalled.state),
+        (false, ExecState::Exited)
+    );
+    let (second, _) = start_proxied(&w, &table, burst()).await;
+
+    // Output that waits is memory: as many executions again may, not more.
+    let finished = || {
+        w.audit
+            .kinds()
+            .iter()
+            .filter(|k| **k == "exec.finished")
+            .count()
+    };
+    assert!(eventually(|| finished() == 2).await);
+    let third = || {
+        w.service
+            .start(ExecOrigin::Operator, request(burst(), None))
+    };
+    assert_eq!(third().await.err().map(|e| e.status()), Some(429));
+    drop(second);
+    let mut again = None;
+    for _ in 0..100 {
+        again = third().await.ok();
+        if again.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(again.is_some(), "a client that left frees its place");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let events = collect(&mut first).await;
+    let exit = last_exit(&events);
+    assert_eq!((exit.reason, exit.exit_code), (ExitReason::Exited, Some(0)));
+    assert_eq!(exit.stdout_bytes, 12 * (16 << 10));
+    let read: usize = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::Stdout(o) => o.data.as_ref().map(String::len),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(read, 12 * (16 << 10));
+}
+
+/// A process that is killed with more output on its way than is read ahead:
+/// the credential goes with it, by the wall clock or an emergency stop,
+/// though the client reads nothing.
+#[tokio::test]
+async fn a_killed_process_loses_its_credential_whatever_the_client_reads() {
+    let (w, table) = world_with_egress(8, |_| {}).await;
+    let flood = |wall| with_limits(execute(&w, "burst", &["40"]), wall, 1 << 20);
+    let (mut timed, timed_live) = start_proxied(&w, &table, flood(1)).await;
+    let (mut stopped, stopped_live) = start_proxied(&w, &table, flood(600)).await;
+    assert!(eventually(|| !timed_live()).await, "the wall clock");
+    assert!(stopped_live(), "read ahead only so far");
+    w.service.kill_all(&[Account::Tool], true).await.unwrap();
+    assert!(eventually(|| !stopped_live()).await, "the emergency stop");
+    let exit = last_exit(&collect(&mut timed).await).clone();
+    assert_eq!(exit.reason, ExitReason::Timeout);
+    let exit = last_exit(&collect(&mut stopped).await).clone();
+    assert_eq!(exit.reason, ExitReason::Stopped);
+}
+
+/// Not even with more output on its way than is kept for a client: what is
+/// over goes to the spill file, as over the response budget.
+#[tokio::test]
+async fn a_killed_process_ends_with_more_output_than_is_kept_for_its_client() {
+    let (w, table) = world_with_egress(8, |_| {}).await;
+    let action = with_limits(execute(&w, "burst", &["180"]), 1, 8 << 20);
+    let (mut stream, live) = start_proxied(&w, &table, action).await;
+    assert!(eventually(|| !live()).await, "the wall clock");
+    let events = collect(&mut stream).await;
+    let exit = last_exit(&events);
+    assert_eq!(exit.reason, ExitReason::Timeout);
+    assert_eq!(exit.stdout_bytes, 180 * (16 << 10));
+    assert!(exit.truncated);
+    let read = events.iter().filter_map(|e| match e {
+        ExecEvent::Stdout(o) => o.data.as_ref().map(String::len),
+        _ => None,
+    });
+    let read = u64::try_from(read.sum::<usize>()).unwrap();
+    assert!(read <= (2 << 20) + (16 << 10) * 10, "{read}");
+    assert_eq!(read + exit.spill_bytes, exit.stdout_bytes);
+}
+
+/// Output on its way counts for its session too: one that reads nothing
+/// leaves the others their places.
+#[tokio::test]
+async fn one_session_cannot_take_every_place_with_unread_output() {
+    let w = world_custom(4, None, |c| c.max_concurrent_exec_per_session = 1).await;
+    let action = with_limits(execute(&w, "burst", &["12"]), 600, 1 << 20);
+    let session = SessionId::default();
+    let start = |n: usize| {
+        let (w, action) = (&w, action.clone());
+        async move {
+            let (_, call) = authorize_in(w, session, &action, Utc::now());
+            let origin = ExecOrigin::Authorized { session, call };
+            let started = w
+                .service
+                .start(origin, request(action, Some((session, call))))
+                .await;
+            let finished = || {
+                let kinds = w.audit.kinds();
+                kinds.iter().filter(|k| **k == "exec.finished").count()
+            };
+            assert!(started.is_err() || eventually(|| finished() == n).await);
+            started
+        }
+    };
+    let held = (start(1).await.unwrap(), start(2).await.unwrap());
+    assert_eq!(start(3).await.err().map(|e| e.status()), Some(429));
+    let other = request(execute(&w, "burst", &["1"]), None);
+    assert!(w.service.start(ExecOrigin::Operator, other).await.is_ok());
+    drop(held);
+}
+
+/// The helper gives a frame of a finished process a time limit, on the
+/// promise that it is taken however much still waits for a slow client
+/// (T06 §4.3.6): with many small events ahead of it, too.
+#[tokio::test]
+async fn a_frame_is_taken_in_time_from_behind_many_small_events() {
+    let w = world_custom(8, None, |c| {
+        c.client_stall = Duration::from_millis(200);
+        c.keepalive = Duration::from_millis(50);
+    })
+    .await;
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(with_limits(execute(&w, "drip", &[]), 600, 1 << 20), None),
+        )
+        .await
+        .unwrap();
+    // A slow client that never stalls: it is far from the end when the
+    // process's own exit is on record.
+    for _ in 0..100 {
+        assert!(stream.events.recv().await.is_some());
+        if w.audit.kinds().contains(&"exec.finished") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let finished = w.audit.events.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(finished.kind, "exec.finished");
+    assert_eq!(finished.data["reason"], "exited", "{finished:?}");
+    let events = collect(&mut stream).await;
+    let exit = last_exit(&events);
+    assert_eq!(exit.stdout_bytes, 1030 + 4 * (16 << 10));
+}
+
+/// Nor may a client that takes an event now and then hold its place with
+/// the output of a finished process for good.
+#[tokio::test]
+async fn delivering_what_a_finished_process_printed_ends() {
+    let w = world_custom(8, None, |c| c.client_stall = Duration::from_millis(200)).await;
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(
+                with_limits(execute(&w, "burst", &["14"]), 600, 1 << 20),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(eventually(|| w.audit.kinds().contains(&"exec.finished")).await);
+    // Five stalls are one second; at this pace the rest takes two.
+    let mut last = None;
+    while let Some(event) = stream.events.recv().await {
+        last = Some(event);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(matches!(last, Some(ExecEvent::Stdout(_))), "{last:?}");
+}
+
+/// A client that takes nothing for `client_stall` is given up on once, not
+/// once for every event that waits.
+#[tokio::test]
+async fn a_client_stuck_after_the_exit_is_given_up_on_once() {
+    let w = world_custom(8, None, |c| c.client_stall = Duration::from_secs(2)).await;
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(
+                with_limits(execute(&w, "burst", &["15"]), 600, 1 << 20),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    let given_up = async {
+        while !stream.events.is_closed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    // Five stalls, the limit for all, are ten seconds.
+    let one_stall = tokio::time::timeout(Duration::from_secs(8), given_up).await;
+    assert!(one_stall.is_ok(), "one stall");
+    let events = collect(&mut stream).await;
+    assert!(!events.iter().any(|e| matches!(e, ExecEvent::Exit(_))));
+    assert!(w.audit.kinds().contains(&"exec.finished"));
 }
 
 /// The helper dropped the end of the output (T06 §4.3.6): the client hears
@@ -2765,6 +3093,30 @@ async fn only_the_operator_gets_a_terminal() {
         .map(|e| e.data["tty"].clone())
         .collect::<Vec<_>>();
     assert_eq!(started, [serde_json::json!(true), serde_json::json!(false)]);
+}
+
+/// A killed terminal's output past what is kept for the client is spilled,
+/// but that is no hangup: the exit says it was killed.
+#[tokio::test]
+async fn a_killed_terminal_is_not_over_its_output_limit() {
+    let w = world().await;
+    let action = with_limits(execute(&w, "termburst", &[]), 600, 8 << 20);
+    let mut r = request(action, None);
+    r.tty = true;
+    let mut stream = w.service.start(ExecOrigin::Operator, r).await.unwrap();
+    w.service
+        .signal(
+            stream.id,
+            Principal::Operator,
+            Signal::Kill,
+            SignalTarget::Group,
+        )
+        .await
+        .unwrap();
+    assert!(eventually(|| w.audit.kinds().contains(&"exec.finished")).await);
+    let exit = last_exit(&collect(&mut stream).await).clone();
+    assert_eq!((exit.reason, exit.truncated), (ExitReason::Killed, true));
+    assert_eq!(exit.pty_bytes, Some(180 * (16 << 10)));
 }
 
 /// A terminal's output past the budget goes to one spill file, `pty`, and

@@ -167,6 +167,11 @@ impl OutputBudget {
         !std::mem::replace(&mut self.truncated, true)
     }
 
+    /// Stream nothing more: what comes from here on is over the budget.
+    pub const fn close(&mut self) {
+        self.limit = self.streamed;
+    }
+
     /// Bytes sent in the response so far.
     #[must_use]
     pub const fn streamed(&self) -> u64 {
