@@ -1393,10 +1393,7 @@ impl UsageStore {
         let today = now.date_naive();
         let raw_cutoff = today - chrono::Days::new(u64::from(raw_retain_days));
         let agg_cutoff = today - chrono::Days::new(u64::from(aggregate_retain_days));
-        let (current, mut through) = {
-            let inner = self.lock();
-            (inner.day, inner.snapshot_through.clone())
-        };
+        let current = self.lock().day;
         let removed: Vec<PathBuf> = ledger_files(&self.dir)?
             .into_iter()
             .take_while(|(day, _)| *day < raw_cutoff && *day < current)
@@ -1405,9 +1402,19 @@ impl UsageStore {
         if removed.is_empty() {
             return Ok(removed);
         }
-        let mut folded = seeded(read_snapshot(&self.dir)?.as_ref());
+        let last = read_snapshot(&self.dir)?;
+        let mut folded = seeded(last.as_ref());
+        let mut through = last.map_or_else(
+            || self.lock().snapshot_through.clone(),
+            |s| (s.through_seq, s.through_hash),
+        );
         for path in &removed {
             for (line, hash) in read_lines(path)? {
+                // In the snapshot already: a run that replaced it could not
+                // delete this file, and counting it again would double it.
+                if line.seq <= through.0 {
+                    continue;
+                }
                 folded.apply(&line.rec, line.ts)?;
                 through = (line.seq, hash);
             }
@@ -1434,14 +1441,18 @@ impl UsageStore {
         file.sync_all().map_err(io(&tmp))?;
         let path = self.dir.join(AGGREGATES);
         fs::rename(&tmp, &path).map_err(io(&path))?;
+        // The snapshot is in place: whatever becomes of the files, the
+        // chain is read on from its end.
+        {
+            let mut inner = self.lock();
+            inner.snapshot_through = through;
+            inner.totals.days.retain(|d, _| *d >= agg_cutoff);
+        }
         sync_dir(&self.dir)?;
         for file in &removed {
             fs::remove_file(file).map_err(io(file))?;
             sync_dir(&self.dir)?;
         }
-        let mut inner = self.lock();
-        inner.snapshot_through = through;
-        inner.totals.days.retain(|d, _| *d >= agg_cutoff);
         Ok(removed)
     }
 }

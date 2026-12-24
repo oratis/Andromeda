@@ -581,7 +581,7 @@ v0.2.0 及之前写的键名与这张表不一致：`call.authorized` 写 `reaso
 - 只读校验（T10-18）：`verify_ledger(dir)` 做 `open_ledger` 的全部检查（快照、跨日的链、只有最后一个文件可以有撕裂尾、以本版本的类型重放全部记录）而不修复、不删文件，
   给出每个日文件已验证的长度；`state export` 只带到这个长度（撕裂的半条不带，已折进快照的日文件不带），`state import` 用它校验暂存的账本且不接受撕裂尾。
 - 折叠：`compact(now, raw_retain_days, aggregate_retain_days)` 要求 `raw_retain_days ≥ 2` 且聚合保留期不短于原始保留期；把早于原始保留期、早于当前文件的日文件按上述规则折进 `aggregates.json`，
-  先原子替换快照，再逐个删文件并同步目录。会话与授权合计只由原始文件重建：会话存续 ≤ 24 小时，远小于原始保留期。`compact` 是阻塞 I/O，`maintain`（T03-8）在阻塞池里调用。
+  先原子替换快照，再逐个删文件并同步目录。删不掉的文件下一轮还在，其中快照已覆盖的记录（`seq ≤ through_seq`）不再折叠，否则用量会算两遍（v0.2.1 发布后评审）。会话与授权合计只由原始文件重建：会话存续 ≤ 24 小时，远小于原始保留期。`compact` 是阻塞 I/O，`maintain`（T03-8）在阻塞池里调用。
 - 子会话划拨（Q14 (b)）：`allocate_if(parts, now, check) -> Option<Vec<String>>`（全部或全无）、`release(id, actual, by, now)`、`allocations()`；
   `Allocation { child, from: AllocatedFrom::{Session(父会话), Grant { parent, child }}, usage }`，`SettledBy` 增加 `released` 与 `reconciled`。
   `release` 只结算划拨，不结算预留，同一划拨只能结算一次。快照的 `held` 带着折叠点上仍未结算的划拨（为空时省略，旧快照照常读入），启动时重新计入父方。

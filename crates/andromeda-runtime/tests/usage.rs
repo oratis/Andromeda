@@ -442,6 +442,43 @@ async fn an_interrupted_compaction_is_finished_at_start() {
     s2.writer.shutdown().unwrap();
 }
 
+/// A folded file that could not be deleted is still there for the next run
+/// (`maintain` compacts every minute): it is deleted then, and what the
+/// snapshot already holds of it is not counted again.
+#[tokio::test]
+async fn a_file_a_compaction_could_not_delete_is_not_folded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let s = SessionId::default();
+    for n in 0..5 {
+        let t = store
+            .reserve(model_reservation(s, 10), day(n))
+            .await
+            .unwrap();
+        t.settle(usage(1, 10, 10), SettledBy::Gateway, day(n))
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    let left = dir.path().join("2026-12-04.jsonl");
+    let bytes = fs::read(&left).unwrap();
+    assert_eq!(store.compact(day(3), 2, 400).unwrap().len(), 1);
+    // Left alone a minute later, and with the next file due a day later.
+    for (now, due) in [(day(3), 1), (day(4), 2)] {
+        fs::write(&left, &bytes).unwrap();
+        assert_eq!(store.compact(now, 2, 400).unwrap().len(), due);
+        assert!(!left.exists());
+    }
+    writer.shutdown().unwrap();
+    let s2 = start(dir.path(), day(4));
+    assert_eq!((s2.leftovers, s2.recovery), (0, Recovery::Clean));
+    assert_eq!(
+        s2.store.between(day(0).date_naive(), day(4).date_naive()),
+        usage(5, 50, 50)
+    );
+    s2.writer.shutdown().unwrap();
+}
+
 /// `maintain` compacts every minute; with no file due, the snapshot (years
 /// of totals) is not read: one that cannot be read is no matter then, and
 /// stops the run that needs it before any file goes.
