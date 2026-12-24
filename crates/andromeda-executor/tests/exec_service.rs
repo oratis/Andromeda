@@ -283,6 +283,29 @@ async fn script(
             }
             let _ = events.send(exit(id, Some(0), None, false)).await;
         }
+        // Prints single bytes, then full pieces, and gives up on a piece
+        // that is not taken in half a second, as the helper does after five
+        // minutes (T06 §4.3.6).
+        "drip" => {
+            let taken = async || {
+                while events.capacity() < events.max_capacity() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            for _ in 0..1030 {
+                let _ = events.send(ProcessEvent::Stdout(vec![b'd'])).await;
+            }
+            taken().await;
+            for _ in 0..4 {
+                let piece = ProcessEvent::Stdout(vec![b'e'; 16 << 10]);
+                let _ = events.send(piece).await;
+                let limit = Duration::from_millis(500);
+                if tokio::time::timeout(limit, taken()).await.is_err() {
+                    return;
+                }
+            }
+            let _ = events.send(exit(id, Some(0), None, false)).await;
+        }
         // Keeps printing past the response budget for a while.
         "chatty" => {
             for _ in 0..20 {
@@ -674,7 +697,16 @@ fn request(action: Action, call: Option<(SessionId, CallId)>) -> ExecRequest {
 }
 
 fn authorize(w: &World, action: &Action, decided_at: DateTime<Utc>) -> (SessionId, CallId) {
-    let ids = (SessionId::default(), CallId::default());
+    authorize_in(w, SessionId::default(), action, decided_at)
+}
+
+fn authorize_in(
+    w: &World,
+    session: SessionId,
+    action: &Action,
+    decided_at: DateTime<Utc>,
+) -> (SessionId, CallId) {
+    let ids = (session, CallId::default());
     let Action::Execute {
         limits,
         network,
@@ -1699,7 +1731,7 @@ async fn a_finished_process_holds_nothing_while_its_output_is_read() {
 async fn a_killed_process_loses_its_credential_whatever_the_client_reads() {
     let (w, table) = world_with_egress(8, |_| {}).await;
     let flood = |wall| with_limits(execute(&w, "burst", &["40"]), wall, 1 << 20);
-    let (mut timed, timed_live) = start_proxied(&w, &table, flood(1)).await;
+    let (mut timed, timed_live) = start_proxied(&w, &table, flood(3)).await;
     let (mut stopped, stopped_live) = start_proxied(&w, &table, flood(600)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(timed_live() && stopped_live(), "read ahead only so far");
@@ -1711,6 +1743,98 @@ async fn a_killed_process_loses_its_credential_whatever_the_client_reads() {
     assert_eq!(exit.reason, ExitReason::Timeout);
     let exit = last_exit(&collect(&mut stopped).await).clone();
     assert_eq!(exit.reason, ExitReason::Stopped);
+}
+
+/// Output on its way counts for its session too: one that reads nothing
+/// leaves the others their places.
+#[tokio::test]
+async fn one_session_cannot_take_every_place_with_unread_output() {
+    let w = world_custom(4, None, |c| c.max_concurrent_exec_per_session = 1).await;
+    let action = with_limits(execute(&w, "burst", &["12"]), 600, 1 << 20);
+    let session = SessionId::default();
+    let start = |n: usize| {
+        let (w, action) = (&w, action.clone());
+        async move {
+            let (_, call) = authorize_in(w, session, &action, Utc::now());
+            let origin = ExecOrigin::Authorized { session, call };
+            let started = w
+                .service
+                .start(origin, request(action, Some((session, call))))
+                .await;
+            let finished = || {
+                let kinds = w.audit.kinds();
+                kinds.iter().filter(|k| **k == "exec.finished").count()
+            };
+            assert!(started.is_err() || eventually(|| finished() == n).await);
+            started
+        }
+    };
+    let held = (start(1).await.unwrap(), start(2).await.unwrap());
+    assert_eq!(start(3).await.err().map(|e| e.status()), Some(429));
+    let other = request(execute(&w, "burst", &["1"]), None);
+    assert!(w.service.start(ExecOrigin::Operator, other).await.is_ok());
+    drop(held);
+}
+
+/// The helper gives a frame of a finished process a time limit, on the
+/// promise that it is taken however much still waits for a slow client
+/// (T06 §4.3.6): with many small events ahead of it, too.
+#[tokio::test]
+async fn a_frame_is_taken_in_time_from_behind_many_small_events() {
+    let w = world_custom(8, None, |c| {
+        c.client_stall = Duration::from_millis(200);
+        c.keepalive = Duration::from_millis(50);
+    })
+    .await;
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(with_limits(execute(&w, "drip", &[]), 600, 1 << 20), None),
+        )
+        .await
+        .unwrap();
+    // A slow client that never stalls: it is far from the end when the
+    // process's own exit is on record.
+    for _ in 0..100 {
+        assert!(stream.events.recv().await.is_some());
+        if w.audit.kinds().contains(&"exec.finished") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let finished = w.audit.events.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(finished.kind, "exec.finished");
+    assert_eq!(finished.data["reason"], "exited", "{finished:?}");
+    let events = collect(&mut stream).await;
+    let exit = last_exit(&events);
+    assert_eq!(exit.stdout_bytes, 1030 + 4 * (16 << 10));
+}
+
+/// Nor may a client that takes an event now and then hold its place with
+/// the output of a finished process for good.
+#[tokio::test]
+async fn delivering_what_a_finished_process_printed_ends() {
+    let w = world_custom(8, None, |c| c.client_stall = Duration::from_millis(200)).await;
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(
+                with_limits(execute(&w, "burst", &["14"]), 600, 1 << 20),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(eventually(|| w.audit.kinds().contains(&"exec.finished")).await);
+    // Five stalls are one second; at this pace the rest takes two.
+    let mut last = None;
+    while let Some(event) = stream.events.recv().await {
+        last = Some(event);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(matches!(last, Some(ExecEvent::Stdout(_))), "{last:?}");
 }
 
 /// A client that takes nothing for `client_stall` is given up on once, not

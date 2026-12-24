@@ -20,10 +20,11 @@ pub(super) const READ_TIME: Duration = Duration::from_secs(2);
 /// How many bytes may wait for the client: twice what two pipes of the
 /// usual 64 KiB hold. While they do, the pipes are not read.
 pub(super) const BUFFER: usize = 256 * 1024;
-/// How long the client may take for one frame. `andromedad` takes a frame
-/// once its own client took the events of the one before (at most two), and
-/// allows that client `client_stall` (120 s) for each. So it gives up
-/// first, and its closed connection ends the wait here.
+/// How long the client may take for one frame. `andromedad` takes one at
+/// the latest `client_stall` (120 s) and a keepalive after the one before,
+/// however much still waits for its own client, or gives that client up
+/// (`service::supervise`). So it is always first, and its closed connection
+/// ends the wait here.
 pub(super) const SEND_TIME: Duration = Duration::from_secs(300);
 
 /// What is still to be read.
