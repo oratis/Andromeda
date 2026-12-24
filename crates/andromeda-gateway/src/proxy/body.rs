@@ -200,7 +200,7 @@ pub fn prepare(
     // The preset form of `OTHER_MODELS`: `openai/gpt-5@preset/x`, which an
     // entry `openai/*` would admit.
     if let Some(model) = &model
-        && names_preset(model)
+        && names_preset(&fold(model))
     {
         return Err(Refusal::bad_request(
             "other_models",
@@ -761,6 +761,7 @@ mod tests {
             (CHAT, r#"{"model":"m","preset":"p"}"#.to_owned()),
             (CHAT, r#"{"model":"@preset/p"}"#.to_owned()),
             (CHAT, r#"{"model":"openai/gpt-5@Preset/p"}"#.to_owned()),
+            (CHAT, r#"{"model":"openai/gpt-5@pre\u017fet/p"}"#.to_owned()),
             (AUTO, r#"{"model":"@openrouter/v/m@preset/p"}"#.to_owned()),
             (CHAT, r#"{"model":"m","fallbacks":["other"]}"#.to_owned()),
             (AUTO, r#"{"model":"@openrouter/m","models":["other"]}"#.to_owned()),
