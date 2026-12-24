@@ -24,6 +24,7 @@ skip at best, never a pass.
 """
 
 import argparse
+import json
 import secrets
 import sys
 import time
@@ -55,6 +56,13 @@ kind = "lisa_prompt"
 prompt = "{prompt}"
 """
 ROUTES = 'schema = 1\n\n[routes]\nchat = {{ provider = "{provider}", model = "{model}" }}\n'
+# What LISA's page does when it is first opened (src/soul/birth.ts): she asks
+# the model who she is. Until then the scheduler skips every run (T04 §4.7).
+BIRTH = "Birth yourself. Output JSON only."
+SOUL = json.dumps({
+    "name": "Lisa", "identity": "I am Lisa, and I was born for an acceptance gate.", "purpose": "I help it see.",
+    "constitution": "1. I say what is.", "first_value": {"slug": "candour", "title": "Candour", "body": "I say what is."},
+    "first_desire": {"slug": "rest", "what": "To rest.", "why": "The gate is long.", "actionable": False}})
 # A run every minute: what must come has two of them to come in, and what
 # must not come is waited for longer than one, once a run in flight is over.
 COMES_SECONDS, STAYS_AWAY_SECONDS, IN_FLIGHT_SECONDS = 130, 75, 15
@@ -113,6 +121,18 @@ def kinds(env, scenarios):
     ))
 
 
+def born(env, scenarios):
+    """LISA's birth, as her page asks for it when a person first opens it."""
+    ct.load(env, scenarios, ct.no_call(BIRTH, SOUL))
+    done = env.sut_exec(["curl", "-sS", "-N", "--max-time", "120", "-X", "POST", "http://127.0.0.1:5757/api/birth"],
+                        check=False, timeout=150)
+    events = [json.loads(line[6:]) for line in done.stdout.decode(errors="replace").splitlines()
+              if line.startswith("data: ")]
+    if done.returncode != 0 or not events or events[-1].get("kind") != "done":
+        last = events[-1] if events else done.stdout.decode(errors="replace")[:200]
+        raise RuntimeError(f"LISA was not born: curl exited {done.returncode}, the last word was {last}")
+
+
 def one(env, scenarios, kind):
     """(problems, whether a person had to approve) of one kind."""
     base = ct.pointers(env)[0]
@@ -146,6 +166,7 @@ def run(env, scenarios, keys):
     configure(env, ct.PROVIDER, ct.MODEL, keys[ct.PROVIDER])
     problems, ran, approved = [], [], []
     try:
+        born(env, scenarios)
         change, problems = ct.proposed(env, scenarios, "add a notes skill", made.first_skill)
         ct.applied(env, change)
         wait_lisa(env, "after the first skill")

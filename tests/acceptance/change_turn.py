@@ -56,10 +56,10 @@ def scenario(message, tool, arguments, result=None):
         "[turn.respond]", "stream = true", f"text = {toml(DONE)}", 'stop = "end_turn"', USAGE, ""])
 
 
-def no_call(message):
+def no_call(message, answer=DONE):
     """The model is asked `message` and only answers."""
     return "\n".join([*HEAD, "[[turn]]", "[turn.expect]", f"last_user_contains = {toml(message)}",
-                      "[turn.respond]", "stream = true", f"text = {toml(DONE)}", 'stop = "end_turn"', USAGE, ""])
+                      "[turn.respond]", "stream = true", f"text = {toml(answer)}", 'stop = "end_turn"', USAGE, ""])
 
 
 def load(env, scenarios, text):

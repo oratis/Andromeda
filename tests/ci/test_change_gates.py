@@ -202,7 +202,7 @@ class Machine(Containers):
 
     def __init__(self, scenarios, broken=None):
         super().__init__(scenarios, broken)
-        self.live, self.minute, self.kind, self.keys = {}, 0, None, {}
+        self.live, self.minute, self.kind, self.keys, self.born = {}, 0, None, {}, False
 
     def take_effect(self, when):
         if not self.is_(f"the {self.kind} {when}"):
@@ -225,7 +225,7 @@ class Machine(Containers):
     def mock_control(self, method, path):
         minute, before = self.clock.now // 60, self.minute
         self.minute = minute
-        if path == "/_mock/requests" and minute > before and "schedules/gb2_minute.toml" in self.live:
+        if path == "/_mock/requests" and minute > before and "schedules/gb2_minute.toml" in self.live and self.born:
             text = tomllib.loads(self.live["schedules/gb2_minute.toml"])["action"]["prompt"]
             self.ask(0, f"A scheduled run.\n{text}")
             if self.is_("the schedule's question fails"):
@@ -236,6 +236,16 @@ class Machine(Containers):
         if argv[1:3] == ["keys", "add"]:
             self.keys = {argv[3]: stdin.decode(), "anthropic": KEY}
             return subprocess.CompletedProcess(argv, 0, b"", b"")
+        if argv[-1].endswith("/api/birth"):
+            soul = self.ask(0, "Seed:\n{}\n\nBirth yourself. Output JSON only.")
+            self.born = soul is not None and {"name", "identity", "purpose", "constitution", "first_value",
+                                              "first_desire"} <= set(json.loads(soul["text"]))
+            if self.is_("LISA is not born"):
+                self.born = False
+            end = {"kind": "done"} if self.born or self.is_("the birth is only said") else {"kind": "error", "code": "network"}
+            self.born = self.born and not self.is_("the birth is only said")
+            out = f"data: {json.dumps({'kind': 'step', 'name': 'seed'})}\n\n: ping\n\ndata: {json.dumps(end)}\n\n"
+            return subprocess.CompletedProcess(argv, 0, out.encode(), b"")
         return super().sut_exec(argv, stdin, **kwargs)
 
     def api(self, method, path, body=None, user="root"):
@@ -293,6 +303,8 @@ class FiveKindsGateTests(unittest.TestCase):
             "the skill never arrives": "skill: applied: the mock saw a mismatch: tool result for",
             "the skill outlives the rollback": "skill: rolled back: the mock saw a mismatch: tool result for",
             "the schedule never arrives": "schedule: applied: the scheduled prompt reached the model [], not with 200",
+            "the birth is only said": "schedule: applied: the scheduled prompt reached the model [], not with 200",
+            "LISA is not born": "after nothing: LISA was not born: curl exited 0, the last word was {'kind': 'error'",
             "the schedule outlives the rollback": f"schedule: rolled back: {away}",
             "the schedule's question fails": "schedule: applied: the scheduled prompt reached the model [502]",
             "the model never arrives": f"model: applied: another model was asked: {ct.MODEL}",
