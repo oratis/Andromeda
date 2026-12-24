@@ -1256,6 +1256,13 @@ async fn an_emergency_stop_holds_until_an_operator_resumes() {
     let hooks = std::sync::Arc::new(Hooks::default());
     kernel.emergency.set_hooks(hooks.clone());
 
+    // What a resume left is asked for without ending the stop.
+    let unfinished_only = r#"{"unfinished_only": true}"#;
+    let (status, body) = call(&router, operator, "POST", "/v2/resume", unfinished_only).await;
+    assert_eq!((status, &body["stopped"]), (200, &true.into()), "{body}");
+    assert!(kernel.stopped.load(Ordering::SeqCst) && flag.exists());
+    assert_eq!(hooks.calls(), [""; 0]);
+
     // Resume: human only; the flag goes, startup steps 13 and 14 run again.
     assert_eq!(
         call(&router, f.me + 1, "POST", "/v2/resume", "").await.0,
@@ -4164,6 +4171,7 @@ impl andromeda_daemon::supervisor::Launch for Blocking {
 async fn blocking_kernel(
     f: &Fixture,
     blocked: bool,
+    refuse_after_ms: u64,
 ) -> (Booted, std::sync::Arc<Blocking>, tempfile::TempDir) {
     use andromeda_daemon::posture::{HelperLink, connect_helper};
     f.boot().await.unwrap().stop("test").await;
@@ -4186,7 +4194,7 @@ async fn blocking_kernel(
         runs: StepHelper::new(60_000),
         blocked: blocked.into(),
         broken: false.into(),
-        refuse_after_ms: 0.into(),
+        refuse_after_ms: refuse_after_ms.into(),
     });
     let dir = tempfile::tempdir_in("/var/tmp").unwrap();
     let socket = dir.path().join("helper.sock");
@@ -4220,7 +4228,7 @@ async fn a_repeated_resume_starts_what_the_block_refused() {
     use andromeda_daemon::supervisor::{BLOCKED_PREFIX, ServiceState};
     use std::sync::atomic::Ordering::SeqCst;
     let f = fixture!();
-    let (kernel, helper, _dir) = blocking_kernel(&f, false).await;
+    let (kernel, helper, _dir) = blocking_kernel(&f, false, 0).await;
     let web = || service_state(&kernel, "web");
     let spawned = |label: &str| {
         let runs = helper.runs.spawned();
@@ -4273,33 +4281,35 @@ async fn a_repeated_resume_starts_what_the_block_refused() {
 
 /// The helper's block outlives an andromedad that ended before a resume
 /// could lift it: with nothing stopped, a resume lifts it and starts what
-/// it refused, once.
+/// it refused, or is about to refuse, once.
 #[tokio::test]
 async fn a_resume_after_a_restart_lifts_a_block_that_was_left() {
-    use andromeda_core::Principal;
     use andromeda_daemon::supervisor::{BLOCKED_PREFIX, ServiceState};
     use std::sync::atomic::Ordering::SeqCst;
-    let f = fixture!();
-    let (kernel, helper, _dir) = blocking_kernel(&f, true).await;
-    wait_until("web refused", || {
-        service_state(&kernel, "web").1.starts_with(BLOCKED_PREFIX)
-    })
-    .await;
-    assert!(!kernel.emergency.view().stopped);
-    let runs = || helper.runs.spawned().len();
-    wait_until("lisa started", || runs() == 1).await;
-    let now = chrono::Utc::now();
-    let resume = async || kernel.emergency.resume(Principal::Operator, now).await;
-    resume().await.unwrap();
-    assert!(!helper.blocked.load(SeqCst));
-    wait_until("web is back", || {
-        service_state(&kernel, "web").0 == ServiceState::Ready
-    })
-    .await;
-    resume().await.unwrap();
-    assert_eq!(runs(), 2, "lisa ran on, and web was started once");
-    kernel.supervisor.as_ref().unwrap().stop_all().await;
-    kernel.stop("test").await;
+    for refuse_after_ms in [0, 1_000] {
+        let f = fixture!();
+        let (kernel, helper, _dir) = blocking_kernel(&f, true, refuse_after_ms).await;
+        let web = || service_state(&kernel, "web");
+        let runs = || helper.runs.spawned().len();
+        wait_until("web asked for, lisa started", || {
+            let (state, detail) = web();
+            let asked = if refuse_after_ms == 0 {
+                detail.starts_with(BLOCKED_PREFIX)
+            } else {
+                state == ServiceState::Starting
+            };
+            asked && runs() == 1
+        })
+        .await;
+        assert!(!kernel.emergency.view().stopped);
+        kernel.emergency.finish_resume().await.unwrap();
+        assert!(!helper.blocked.load(SeqCst));
+        wait_until("web is back", || web().0 == ServiceState::Ready).await;
+        kernel.emergency.finish_resume().await.unwrap();
+        assert_eq!(runs(), 2, "lisa ran on, and web was started once");
+        kernel.supervisor.as_ref().unwrap().stop_all().await;
+        kernel.stop("test").await;
+    }
 }
 
 /// #314 re-review: a service that only waits for one it comes after is

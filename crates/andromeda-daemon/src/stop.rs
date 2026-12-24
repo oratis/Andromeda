@@ -628,8 +628,27 @@ impl EmergencyStop {
         by: Principal,
         now: DateTime<Utc>,
     ) -> Result<StopView, StopError> {
+        self.resume_as(Some((by, now))).await
+    }
+
+    /// `POST /v2/resume` with `unfinished_only`: what an earlier resume
+    /// left, and nothing else. A stop in effect stays, also one that came
+    /// just before: whoever asks this confirmed nothing.
+    ///
+    /// # Errors
+    /// [`StopError::ResumedIncomplete`], as for [`resume`](Self::resume).
+    pub async fn finish_resume(self: &Arc<Self>) -> Result<StopView, StopError> {
+        self.resume_as(None).await
+    }
+
+    /// A resume, on a task of its own: `lift` says who ends the stop and
+    /// when, `None` that nobody does.
+    async fn resume_as(
+        self: &Arc<Self>,
+        lift: Option<(Principal, DateTime<Utc>)>,
+    ) -> Result<StopView, StopError> {
         let this = Arc::clone(self);
-        let task = tokio::spawn(async move { this.resume_in_turn(by, now).await });
+        let task = tokio::spawn(async move { this.resume_in_turn(lift).await });
         match task.await {
             Ok(done) => done,
             Err(e) => {
@@ -650,11 +669,12 @@ impl EmergencyStop {
     /// A resume once it has the lock: the stop lifted, then the rest.
     async fn resume_in_turn(
         &self,
-        by: Principal,
-        now: DateTime<Utc>,
+        lift: Option<(Principal, DateTime<Utc>)>,
     ) -> Result<StopView, StopError> {
         let mut unfinished = self.serial.lock().await;
-        self.lift(by, now, &mut unfinished).await?;
+        if let Some((by, now)) = lift {
+            self.lift(by, now, &mut unfinished).await?;
+        }
         if self.snapshot() != State::Running {
             return Ok(self.view());
         }
@@ -885,10 +905,14 @@ struct StopBody {
     reason: Option<String>,
 }
 
-/// The body of `resume`: empty, or `{}`.
+/// The body of `resume`: empty, or `{"unfinished_only": …}`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResumeBody {}
+struct ResumeBody {
+    /// [`EmergencyStop::finish_resume`]: lift no stop.
+    #[serde(default)]
+    unfinished_only: bool,
+}
 
 fn parse<T: Default + serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
     if body.iter().all(u8::is_ascii_whitespace) {
@@ -938,10 +962,13 @@ pub async fn resume(
     Extension(caller): Extension<Caller>,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = parse::<ResumeBody>(&body) {
-        return r;
+    match parse::<ResumeBody>(&body) {
+        Err(r) => r,
+        Ok(ResumeBody {
+            unfinished_only: true,
+        }) => answer(stop.finish_resume().await),
+        Ok(_) => answer(stop.resume(caller.principal, Utc::now()).await),
     }
-    answer(stop.resume(caller.principal, Utc::now()).await)
 }
 
 #[cfg(test)]

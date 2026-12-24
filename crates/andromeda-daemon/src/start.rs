@@ -648,8 +648,9 @@ pub struct KernelStopHooks {
     /// once the resume has seen to it, so a resume that is cut short leaves
     /// the rest to the next.
     stopped: StdMutex<BTreeSet<String>>,
-    /// The last resume ran with the helper's block still on: a tool service
-    /// whose start is under way at the next one may yet be refused.
+    /// The last resume ran with the helper's block still on, or none ran
+    /// since the start, when an earlier andromedad may have left it: a tool
+    /// service whose start is under way at the next one may yet be refused.
     still_blocked: std::sync::atomic::AtomicBool,
 }
 
@@ -675,7 +676,7 @@ impl KernelStopHooks {
             executor: None,
             gateway,
             stopped: StdMutex::new(stopped),
-            still_blocked: false.into(),
+            still_blocked: true.into(),
         }
     }
 

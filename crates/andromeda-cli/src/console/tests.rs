@@ -1227,8 +1227,11 @@ fn the_stop_takes_two_presses_and_the_resume_a_code() {
     app.on_polled(Polled::Health(json!({"stopped": {"active": false}})));
     press(&mut app, &[KeyCode::Char('7')]);
     assert!(draw(&mut app).contains("State: ● running"));
-    press(&mut app, &[KeyCode::Char('U')]);
-    assert_eq!(app.status, Some(ConsoleMsg::NotStopped));
+    // Only what an earlier resume left: no code, and no stop is lifted.
+    let commands = press(&mut app, &[KeyCode::Char('U')]);
+    let left = json!({"unfinished_only": true});
+    let done = &ConsoleMsg::NotStopped;
+    assert_eq!(act(&commands), ("/v2/resume", Some(&left), done));
     assert_eq!(
         press(&mut app, &[KeyCode::Char('S'), KeyCode::Char('x')]),
         NONE

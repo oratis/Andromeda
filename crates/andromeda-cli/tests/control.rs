@@ -484,20 +484,53 @@ fn without_a_terminal_resume_needs_yes() {
 
 #[test]
 fn nothing_stopped_is_nothing_to_confirm() {
-    let server = serve(Daemon::default().answer("GET /v2/health", 200, &health(false)));
+    let running = json!({"stopped": false, "since": null, "by": null});
+    let server = serve(
+        Daemon::default()
+            .answer("GET /v2/health", 200, &health(false))
+            .answer("POST /v2/resume", 200, &running),
+    );
     let output = andromeda(&server.path, &["resume"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "Andromeda is not in emergency stop; nothing to resume.\n"
+        "Andromeda is not in emergency stop; no resume is left unfinished.\n"
     );
     let output = andromeda(&server.path, &["--json", "resume"]);
     let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(answer, json!({"stopped": false, "since": null, "by": null}));
+    assert_eq!(answer, running);
+    let asked = ["GET /v2/health", "POST /v2/resume"];
+    assert_eq!(server.daemon.requests(), [asked, asked].concat());
+    // Unconfirmed, so it must not lift a stop that came meanwhile.
+    let unfinished_only = Some(json!({"unfinished_only": true}));
     assert_eq!(
-        server.daemon.requests(),
-        ["GET /v2/health", "GET /v2/health"]
+        server.daemon.bodies("POST /v2/resume"),
+        [unfinished_only.clone(), unfinished_only]
     );
+}
+
+/// T04 §4.9: a resume that did not finish is asked again though nothing is
+/// stopped, and says when it still did not; a stop that came between the
+/// two requests stays, and is said.
+#[test]
+fn an_unfinished_resume_is_retried_without_a_stop() {
+    let unfinished = json!({"error": "sandbox_unavailable",
+        "message": "resumed, but no privileged helper is connected: agents stay blocked",
+        "details": {"stopped": false, "since": null, "by": null}});
+    for (status, answer, exit, says) in [
+        (503, &unfinished, 1, "agents stay blocked"),
+        (200, &stopped_answer(), 9, "Still in emergency stop"),
+    ] {
+        let server = serve(
+            Daemon::default()
+                .answer("GET /v2/health", 200, &health(false))
+                .answer("POST /v2/resume", status, answer),
+        );
+        let output = andromeda(&server.path, &["resume"]);
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(exit), "{stderr}");
+        assert!(stderr.contains(says), "{stderr}");
+    }
 }
 
 /// T04 §4.9: a reason is at most 256 characters. A longer one is left out

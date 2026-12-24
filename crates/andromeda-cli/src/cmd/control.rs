@@ -7,7 +7,8 @@
 //! - `resume` asks for a 4-character confirmation code on the terminal
 //!   (F04 §6.2.3's alphabet, from `/dev/urandom`, typed-ahead input flushed
 //!   first); `--yes` skips it, and without a terminal it is required. When
-//!   the daemon says nothing is stopped there is nothing to confirm.
+//!   the daemon says nothing is stopped there is nothing to confirm, and
+//!   it is asked only for what an earlier resume left undone.
 //! - The answer is read, not only its status (#259 review): a stop that
 //!   is not on, or a resume that left it on, does not exit 0; a 503 says
 //!   from its `details.stopped` (#249) whether the stop is in effect, since
@@ -275,16 +276,13 @@ fn stopped(output: Output, answer: &Value) -> Result<(), CliError> {
 pub(crate) fn resume(context: &Context) -> Result<(), CliError> {
     let output = context.output;
     let client = context.client();
-    // Nothing stopped, nothing to confirm (`/v2/health`'s `stopped`).
-    if let Ok(health) = client.send(Method::Get, "/v2/health", None)
-        && health["stopped"]["active"] == Value::Bool(false)
-    {
-        if output.json {
-            return Output::data(&json!({"stopped": false, "since": null, "by": null}));
-        }
-        return output.line(&Msg::Ops(OpsMsg::NotStopped));
-    }
-    if !context.yes {
+    // Nothing stopped (`/v2/health`'s `stopped`), nothing to confirm: ask
+    // only for what an earlier resume left. That lifts no stop, so one that
+    // came since the answer stays.
+    let running = client
+        .send(Method::Get, "/v2/health", None)
+        .is_ok_and(|health| health["stopped"]["active"] == Value::Bool(false));
+    if !running && !context.yes {
         if !std::io::stdin().is_terminal() {
             return Err(failed(output, exit::CONFLICT, OpsMsg::ResumeNeedsYes));
         }
@@ -292,8 +290,13 @@ pub(crate) fn resume(context: &Context) -> Result<(), CliError> {
             return Err(failed(output, exit::RUNTIME, OpsMsg::ResumeCancelled));
         }
     }
+    let unfinished_only = json!({"unfinished_only": true});
     let body = client
-        .send_raw(Method::Post, "/v2/resume", None)
+        .send_raw(
+            Method::Post,
+            "/v2/resume",
+            running.then_some(&unfinished_only),
+        )
         .map_err(|error| state_failure(output, &client, &error, true))?;
     let answer: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if output.json {
@@ -315,7 +318,11 @@ pub(crate) fn resume(context: &Context) -> Result<(), CliError> {
     if output.json {
         return Ok(());
     }
-    output.line(&Msg::Ops(OpsMsg::Resumed))
+    output.line(&Msg::Ops(if running {
+        OpsMsg::NotStopped
+    } else {
+        OpsMsg::Resumed
+    }))
 }
 
 fn failed(output: Output, exit: u8, message: OpsMsg) -> CliError {
