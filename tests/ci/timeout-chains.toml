@@ -21,6 +21,7 @@ stages = [
   { name = "layer budget, display packages, setuid and secret scans", assume_minutes = 3, observed = "About 20 seconds in total against the local arm64 build on 2026-12-05." },
   { name = "syft install, SBOM and its checks", assume_minutes = 3, observed = "Locally on 2026-12-05: syft 1.57.2 scanned the arm64 cli image in 8 seconds and test-sbom.sh took 8 seconds; the 29 MB download is the rest." },
   { name = "container boot test", parse = { file = "tests/images/test-container-boot.sh", var = "BOOT_DEADLINE_SECONDS" } },
+  { name = "upgrade from the last release", parse = { file = "tests/images/test-upgrade.sh", var = "UPGRADE_DEADLINE_SECONDS" } },
   { name = "evidence upload", assume_minutes = 1, observed = "Initial allowance; reports only." },
 ]
 
@@ -35,5 +36,6 @@ stages = [
   { name = "layer budget, display packages, setuid and secret scans", assume_minutes = 3, observed = "As images.yml#container: about 20 seconds in total locally on 2026-12-05." },
   { name = "syft install, SBOM and its checks", assume_minutes = 3, observed = "As images.yml#container: syft 8 s and test-sbom.sh 8 s locally on 2026-12-05." },
   { name = "container boot test", parse = { file = "tests/images/test-container-boot.sh", var = "BOOT_DEADLINE_SECONDS" } },
+  { name = "upgrade from the last release", parse = { file = "tests/images/test-upgrade.sh", var = "UPGRADE_DEADLINE_SECONDS" } },
   { name = "archive, SBOM and evidence uploads", assume_minutes = 5, observed = "Initial allowance for the archive of about 330 MB compressed (T12 §4.8) plus reports." },
 ]

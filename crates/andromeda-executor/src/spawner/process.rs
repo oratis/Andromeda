@@ -12,11 +12,12 @@ use rustix::fs::{CWD, Mode};
 use rustix::process::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::pty::{self, Master, Terminal, Written};
 use super::server::HelperState;
+use super::tail::{self, Tail};
 use crate::launcher::spec::{
     LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
 };
@@ -33,8 +34,6 @@ pub const FALLBACK_NPROC: u64 = 2048;
 pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Grace added to `wall_seconds` before the backstop (T06 §4.3.6).
 pub const BACKSTOP_GRACE: Duration = Duration::from_secs(5 + 30);
-/// How long to drain pipes after the main process exited.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a launcher that reported `failed` gets to exit with its own
 /// code before it is killed (it closes the status FIFO first).
 const FAILED_EXIT_GRACE: Duration = Duration::from_secs(1);
@@ -787,6 +786,44 @@ fn stdin_writer(stdin: Option<tokio::process::ChildStdin>) -> Option<mpsc::Sende
     Some(tx)
 }
 
+/// The output of a spawn whose main process exited. A terminal ends with
+/// `EIO` once the last process holding its slave is gone.
+struct Ends {
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    master: Option<Master>,
+    bufs: [Vec<u8>; 3],
+}
+
+impl tail::Source for Ends {
+    async fn next(&mut self) -> Option<Frame> {
+        let [out, err, pty] = &mut self.bufs;
+        while self.stdout.is_some()
+            || self.stderr.is_some()
+            || self.master.as_ref().is_some_and(Master::readable)
+        {
+            tokio::select! {
+                read = read_some(&mut self.stdout, out) => match read {
+                    Ok(n) if n > 0 => return Some(Frame::Stdout(out[..n].to_vec())),
+                    _ => self.stdout = None,
+                },
+                read = read_some(&mut self.stderr, err) => match read {
+                    Ok(n) if n > 0 => return Some(Frame::Stderr(err[..n].to_vec())),
+                    _ => self.stderr = None,
+                },
+                read = pty::read_some(&mut self.master, pty) => {
+                    if let Ok(n) = read
+                        && n > 0
+                    {
+                        return Some(Frame::Pty(pty[..n].to_vec()));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Resolves at `deadline`; never without one.
 async fn until(deadline: Option<tokio::time::Instant>) {
     match deadline {
@@ -990,34 +1027,17 @@ async fn run(
     if !leftovers.is_empty() {
         deliver(&at, Signal::Kill, SignalTarget::Group);
     }
-    // Bounded: a client that stopped reading only loses the tail.
-    let drain = async {
-        if let Some(frame) = pending.take() {
-            emit(&mut sink, frame).await;
-        }
-        // A terminal ends with `EIO` once the last process holding its
-        // slave is gone.
-        while stdout.is_some() || stderr.is_some() || master.as_ref().is_some_and(Master::readable)
-        {
-            tokio::select! {
-                read = read_some(&mut stdout, &mut out_buf) => match read {
-                    Ok(n) if n > 0 => emit(&mut sink, Frame::Stdout(out_buf[..n].to_vec())).await,
-                    _ => stdout = None,
-                },
-                read = read_some(&mut stderr, &mut err_buf) => match read {
-                    Ok(n) if n > 0 => emit(&mut sink, Frame::Stderr(err_buf[..n].to_vec())).await,
-                    _ => stderr = None,
-                },
-                read = pty::read_some(&mut master, &mut pty_buf) => {
-                    if let Ok(n) = read && n > 0 {
-                        emit(&mut sink, Frame::Pty(pty_buf[..n].to_vec())).await;
-                    }
-                }
-            }
-        }
+    // Two seconds at most, whatever the client does: `kill_all` waits for
+    // `finish` below. The client gets what is left after it.
+    let mut ends = Ends {
+        stdout,
+        stderr,
+        master,
+        bufs: [out_buf, err_buf, pty_buf],
     };
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
-    drop(master);
+    let out = sink.as_ref().map(|s| &s.out);
+    let tail = Tail::gather(&mut ends, pending.take(), out).await;
+    drop(ends);
 
     let (exit_code, signal) = match &status {
         Ok(status) => (status.code(), status.signal().map(signal_name)),
@@ -1049,7 +1069,16 @@ async fn run(
     };
     let keep = detached && sink.is_none() && request.on_disconnect == OnDisconnect::Detach;
     state.finish(id, &exit, keep);
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, finish_sink(sink, HelperMessage::Exit(exit))).await;
+    if tail.dropped() {
+        eprintln!("andromeda-sandbox spawner: {id}: the end of its output was dropped");
+    }
+    // Only an execution's client is told: to `andromedad`'s supervisor any
+    // `error` means that the service never ran.
+    if let Some(Sink { out, done }) = sink
+        && tail.send(&out, exit, request.kind == SpawnKind::Exec).await
+    {
+        let _ = done.send(());
+    }
 }
 
 #[cfg(test)]

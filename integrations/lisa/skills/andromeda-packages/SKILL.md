@@ -30,8 +30,8 @@ name = "httpx"
 name = "just"
 ```
 
-- Installing a package needs a person's confirmation, unless the policy's
-  allowlist covers it; the preview says which.
+- Installing or removing a package always needs a person's confirmation; no
+  allowlist waives it.
 - `pip` and `cargo` entries are refused (`manager_unavailable`) when the
   image has no pip or cargo; the preview says so.
 - Only what changed runs: new entries are installed, removed ones

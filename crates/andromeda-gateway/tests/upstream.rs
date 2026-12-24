@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use andromeda_core::{Principal, SecretName};
@@ -24,8 +24,8 @@ use andromeda_gateway::upstream::{
 };
 use andromeda_gateway::usage::{Metered, Source, UsageTap};
 use andromeda_gateway::{
-    FileBackend, GatewayConfig, SecretIndex, SecretSource, SecretStore, SecretValue, TokenLabel,
-    TokenStore,
+    BackendKind, FileBackend, GatewayConfig, SecretBackend, SecretError, SecretIndex, SecretMeta,
+    SecretSource, SecretStore, SecretValue, TokenLabel, TokenStore,
 };
 use andromeda_mock_upstream::{HOSTS, Mock, scenario, serve, tls, upstream};
 use chrono::Utc;
@@ -77,8 +77,12 @@ const EXTRA_SCENARIOS: [(&str, &str); 6] = [
 const PEER: u32 = 1001;
 
 /// Maps every name to `127.0.0.1` on the asked port, counting lookups (one
-/// per new connection).
-struct Loopback(AtomicUsize);
+/// per new connection); while `stuck`, a lookup never ends.
+#[derive(Default)]
+struct Loopback {
+    lookups: AtomicUsize,
+    stuck: AtomicBool,
+}
 
 impl Resolve for Loopback {
     fn resolve(
@@ -86,8 +90,13 @@ impl Resolve for Loopback {
         _: &str,
         port: u16,
     ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send + '_>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]) })
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if self.stuck.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+        })
     }
 }
 
@@ -143,6 +152,14 @@ id = "stall"
 display_name = "Stall"
 family = "openai"
 base_url = "http://127.0.0.1:{stall_port}/v1"
+network = "local"
+require_stream_usage = false
+
+[[provider]]
+id = "mute"
+display_name = "Mute"
+family = "openai"
+base_url = "https://api.openai.com:{stall_port}/v1"
 network = "local"
 require_stream_usage = false
 
@@ -291,7 +308,7 @@ async fn start_inner(
     )
     .unwrap()
     .0;
-    let resolver = Arc::new(Loopback(AtomicUsize::new(0)));
+    let resolver = Arc::new(Loopback::default());
     let roots = roots.unwrap_or_else(|| Roots::load(Some(&ca)));
     let client = Client::new(
         roots,
@@ -736,7 +753,7 @@ async fn connections_are_reused() {
         // Let the finished connection reach the pool.
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(harness.resolver.0.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.resolver.lookups.load(Ordering::SeqCst), 1);
     assert_eq!(harness.mock.requests().len(), 3);
 }
 
@@ -1482,6 +1499,210 @@ async fn a_request_stopped_before_it_is_sent_is_not_charged() {
     assert_eq!(response.status(), 503);
     assert_eq!(take(&seen).outcomes, vec![Outcome::NotSent]);
     assert!(harness.mock.requests().is_empty(), "nothing was sent");
+}
+
+/// T05 §4.6.6: while the name resolves or the connection is made, nothing
+/// has been sent and nothing can be billed. A client that leaves then, the
+/// emergency stop and the first-byte timeout all finish the request
+/// `NotSent`. Once a connection has the request it may have been: `stall`
+/// accepts it and never answers.
+#[tokio::test]
+async fn nothing_is_charged_before_a_connection_has_the_request() {
+    let config = GatewayConfig {
+        first_byte_timeout_seconds: 2,
+        ..GatewayConfig::default()
+    };
+    for (provider, stuck, sent) in [
+        // The lookup never ends.
+        ("mute", true, false),
+        // TCP is accepted; the TLS handshake is never answered.
+        ("mute", false, false),
+        ("stall", false, true),
+    ] {
+        let when = |ended: Outcome| if sent { ended } else { Outcome::NotSent };
+        let (seen, taps) = recording();
+        let harness = start_with("local", None, config.clone(), Some(taps)).await;
+        harness.resolver.stuck.store(stuck, Ordering::SeqCst);
+        let path = format!("/compat/{provider}/chat/completions");
+        let bearer = format!("Bearer {}", harness.token);
+        let headers = [
+            ("authorization", bearer.as_str()),
+            ("content-type", "application/json"),
+        ];
+        let body = r#"{"model":"m","messages":[]}"#;
+        let what = format!("{provider}, stuck lookup: {stuck}");
+
+        let leaving = write_request(harness.address, &path, &headers, body).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(leaving);
+        assert_eq!(
+            finished(&seen).await,
+            [when(Outcome::ClientAborted)],
+            "{what}"
+        );
+
+        let reply = send(harness.address, &path, &headers, body).await;
+        assert_eq!(reply.status, 504, "{what}: {}", reply.body);
+        assert_eq!(finished(&seen).await, [when(Outcome::TimedOut)], "{what}");
+
+        let waiting = write_request(harness.address, &path, &headers, body).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        harness.stop.set(true);
+        let reply = read_reply(waiting, Vec::new()).await;
+        assert_eq!(reply.status, 503, "{what}: {}", reply.body);
+        assert_eq!(finished(&seen).await, [when(Outcome::Stopped)], "{what}");
+    }
+}
+
+/// A request given to a kept idle connection may have been written at
+/// once: a client that leaves before the answer is charged, although no
+/// connection was made for it.
+#[tokio::test]
+async fn a_request_on_a_kept_connection_counts_as_sent() {
+    let (seen, taps) = recording();
+    let harness = start_with("local", None, GatewayConfig::default(), Some(taps)).await;
+    let headers = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let path = "/anthropic/v1/messages";
+    let first = anthropic_body("claude-mock-smoke", false);
+    assert_eq!(
+        send(harness.address, path, &headers, &first).await.status,
+        200
+    );
+    assert_eq!(finished(&seen).await, [Outcome::Complete]);
+    // Let the finished connection reach the pool.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A new connection could not be made any more.
+    harness.resolver.stuck.store(true, Ordering::SeqCst);
+    let arrived = harness.mock.arrived();
+    let held = anthropic_body("claude-mock-held_head", false);
+    let leaving = write_request(harness.address, path, &headers, &held).await;
+    let since = std::time::Instant::now();
+    while harness.mock.arrived() == arrived {
+        assert!(since.elapsed() < Duration::from_secs(30), "never arrived");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(leaving);
+    assert_eq!(finished(&seen).await, [Outcome::ClientAborted]);
+    assert_eq!(harness.resolver.lookups.load(Ordering::SeqCst), 1);
+}
+
+/// T05 §4.6.6: resolving the name is part of connecting: a resolver that
+/// never answers ends at the connect timeout (502 `dns`), long before the
+/// first-byte one.
+#[tokio::test]
+async fn a_lookup_that_never_ends_is_cut_at_the_connect_timeout() {
+    let (seen, taps) = recording();
+    let config = GatewayConfig {
+        connect_timeout_seconds: 1,
+        first_byte_timeout_seconds: 20,
+        ..GatewayConfig::default()
+    };
+    let harness = start_with("local", None, config, Some(taps)).await;
+    harness.resolver.stuck.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let reply = send(
+        harness.address,
+        "/compat/mute/chat/completions",
+        &[
+            ("authorization", &format!("Bearer {}", harness.token)),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"m","messages":[]}"#,
+    )
+    .await;
+    assert_eq!(reply.status, 502, "{}", reply.body);
+    assert_eq!(json(&reply.body)["details"]["reason"], "dns");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(finished(&seen).await, [Outcome::NotSent]);
+}
+
+/// A secret file on a slow disk: writing metadata says it began, then waits
+/// for the test (10 s at most), and notes whether the test answered.
+struct SlowDisk {
+    files: FileBackend,
+    began: tokio::sync::mpsc::UnboundedSender<()>,
+    go_on: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    answered: Arc<AtomicBool>,
+}
+
+impl SecretBackend for SlowDisk {
+    fn kind(&self) -> BackendKind {
+        self.files.kind()
+    }
+    fn writable_by(&self, principal: Principal) -> bool {
+        self.files.writable_by(principal)
+    }
+    fn load_all(&self) -> Result<Vec<(SecretMeta, SecretValue)>, SecretError> {
+        self.files.load_all()
+    }
+    fn put(&self, meta: &SecretMeta, value: &SecretValue) -> Result<(), SecretError> {
+        self.files.put(meta, value)
+    }
+    fn update_meta(&self, meta: &SecretMeta) -> Result<(), SecretError> {
+        let _ = self.began.send(());
+        let waited = self
+            .go_on
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        self.answered.store(waited.is_ok(), Ordering::SeqCst);
+        self.files.update_meta(meta)
+    }
+    fn delete(&self, name: &SecretName) -> Result<bool, SecretError> {
+        self.files.delete(name)
+    }
+}
+
+/// A probe's `last_probe` is written (and another writer waited for) off
+/// the async threads: the only one here goes on while the disk is slow.
+#[tokio::test]
+async fn a_probe_result_is_written_off_the_async_threads() {
+    let harness = start_metered(Arc::new(Kept::default()), Arc::new(Audited::default())).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let (files, _) = FileBackend::open(&dir.path().join("secrets")).unwrap();
+    let (began, mut writing) = tokio::sync::mpsc::unbounded_channel();
+    let (go_on, waits) = std::sync::mpsc::channel();
+    let answered = Arc::new(AtomicBool::new(false));
+    let slow = SlowDisk {
+        files,
+        began,
+        go_on: std::sync::Mutex::new(waits),
+        answered: Arc::clone(&answered),
+    };
+    let secrets = Arc::new(SecretStore::open(Box::new(slow)).unwrap());
+    let key = SecretName::new("anthropic_api_key").unwrap();
+    secrets
+        .put(
+            key.clone(),
+            SecretValue::new(ANTHROPIC_KEY.as_bytes().to_vec()).unwrap(),
+            Principal::Operator,
+            SecretSource::Stdin,
+            Utc::now(),
+        )
+        .unwrap();
+    let metering = Arc::clone(harness.metering.as_ref().unwrap());
+    let prober = andromeda_gateway::probe::Prober::new(metering, Arc::clone(&secrets));
+    let provider = andromeda_core::ProviderId::new("anthropic").unwrap();
+    let (result, ()) = tokio::join!(
+        prober.probe(
+            &harness.models,
+            &provider,
+            None,
+            Principal::Operator,
+            Utc::now()
+        ),
+        async {
+            writing.recv().await;
+            let _ = go_on.send(());
+        }
+    );
+    assert!(result.unwrap().ok);
+    assert!(answered.load(Ordering::SeqCst), "the write held the thread");
+    assert!(secrets.meta(&key).unwrap().last_probe.unwrap().ok);
 }
 
 /// T05-12 (T05 §4.11.3): probes through the metered gateway against the

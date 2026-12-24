@@ -803,6 +803,72 @@ async fn while_an_activation_is_verified_the_lock_is_free_and_nothing_else_activ
     k.booted.stop("test").await;
 }
 
+/// The change that restarts its own caller: `lisa` asks for the apply, the
+/// activation restarts `lisa`, and the request goes with it while the new
+/// generation is being verified. The activation still ends as any other
+/// ([`settled`]): verified, `applied`, its journal acknowledged, so the
+/// next change applies instead of answering `recovery_pending`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_dropped_while_it_is_verified_is_settled() {
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let _mock = mock_provider(&f).await;
+    let mut k = kernel(f).await;
+    let held = Arc::new(Held::default());
+    k.serve_with(Arc::clone(&held) as _);
+    k.lisa_up().await;
+    let before = k.generation();
+    let ops = vec![put(
+        "models/routes.toml",
+        &routes("gpt-mock-usage_omitted"),
+        "0644",
+    )];
+    let change = k.submit("another default model", ops).await;
+    if change["state"] == "awaiting_approval" {
+        k.approve(&change).await;
+    }
+    let applying = k.applying(&change);
+    tokio::time::timeout(Duration::from_secs(20), held.reached.notified())
+        .await
+        .expect("lisa was restarted while the activation was verified");
+    applying.abort();
+    assert!(applying.await.is_err_and(|e| e.is_cancelled()));
+    held.release.notify_one();
+
+    let path = format!("/v2/changes/{}", change["id"].as_str().unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let answer = loop {
+        let (status, shown) = call(&k.router, k.operator(), "GET", &path, "").await;
+        assert_eq!(status, 200, "{shown}");
+        if shown["change"]["state"] != "applying" {
+            break shown;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dropped apply never ended: {shown}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let checks = ["model.route", "lisa.health"];
+    settled(&k, &change, &answer, before + 1, &checks).await;
+    no_journal_pending(&k);
+
+    let next = put(
+        "schedules/beat.toml",
+        "schema = 1\nname = \"beat\"\nevery = \"1h\"\n[action]\nkind = \"lisa_heartbeat\"\n",
+        "0644",
+    );
+    let next = k.submit("a heartbeat", vec![next]).await;
+    if next["state"] == "awaiting_approval" {
+        k.approve(&next).await;
+    }
+    let (status, answer) = k.apply(&next).await;
+    assert_eq!(status, 200, "{answer}");
+    k.booted.stop("test").await;
+}
+
 /// Item 45's re-check: should the store move while the lock is free (here
 /// `current` set back under the store's own lock, which the activation's
 /// journal otherwise keeps every activation from doing), the verification

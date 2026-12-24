@@ -30,9 +30,9 @@ use crate::envbuild::{self, EnvContext};
 use crate::output::{Chunk, OutputBudget, Stream, Utf8Splitter};
 use crate::profile::{MemoryFallback, Profile, ProfileSet, related, within};
 use crate::proto::{
-    Account, Applied, HelperCapabilities, InetRule, KillAllOk, LandlockStatus, OnDisconnect,
-    ProfileName, PtySize, Requirements, Signal, SignalTarget, SpawnKind, SpawnLimits, SpawnRequest,
-    Started, StdioMode, StdioPlan,
+    Account, Applied, ErrorCode, HelperCapabilities, InetRule, KillAllOk, LandlockStatus,
+    OnDisconnect, ProfileName, PtySize, Requirements, Signal, SignalTarget, SpawnKind, SpawnLimits,
+    SpawnRequest, Started, StdioMode, StdioPlan,
 };
 use crate::spawner::{ProcessControl, ProcessEvent};
 use crate::store::{
@@ -1981,6 +1981,18 @@ impl Flow {
             }
         }
     }
+
+    /// The helper dropped the end of the output (T06 §4.3.6): the client
+    /// must not take what it has for all of it.
+    fn cut(&mut self, exec: ExecId) {
+        if self.budget.cut() {
+            self.outbox.push(ExecEvent::Truncated {
+                exec,
+                streamed_bytes: self.budget.streamed(),
+                spill: self.budget.spill_paths(),
+            });
+        }
+    }
 }
 
 fn output_line(stream: Stream, event: OutputEvent) -> ExecEvent {
@@ -2170,6 +2182,7 @@ async fn on_process_event(
                 f.message,
             ));
         }
+        ProcessEvent::Rejected(e) if e.code == ErrorCode::OutputDropped => flow.cut(id),
         ProcessEvent::Rejected(e) => {
             return Some(Outcome::failed(
                 ExitReason::SpawnFailed,
@@ -2392,6 +2405,8 @@ async fn record_exit(
     let mut data = serde_json::to_value(&exit).unwrap_or_default();
     if let Some(map) = data.as_object_mut() {
         map.remove("audit_seq");
+        // The audit's name for it (T03 §4.4.4: a viewer sees this one).
+        map.insert("duration_ms".into(), wall_ms.into());
         map.insert("session".into(), serde_json::json!(job.session));
         map.insert("call".into(), serde_json::json!(job.call));
         // The credential dies with the process (§4.9.3).

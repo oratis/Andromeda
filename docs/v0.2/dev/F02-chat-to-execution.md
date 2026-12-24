@@ -20,8 +20,8 @@
 - 已按 F01 录入至少一家服务商的 key 并选定默认模型（`andromeda setup`）；`andromeda doctor` 的“模型”一项为 ✔；
 - `lisa` 服务就绪（T11 §4.2，`GET /healthz` 为 200），插件已物化（T11 §4.4），`hook_profile = "minimal"`（M1 缺省）；
 - 执行器与特权助手可用（T06）；姿态已判定（T07）；
-- 人接入 LISA 的方式（二选一）：**CLI**——在容器或 VM 里运行 `andromeda chat`（T10，以 `lisa` 身份在终端里启动 LISA REPL）；
-  **Web**——SSH 端口转发到 `127.0.0.1:5757`（T11 §4.11；容器形态不暴露端口，T12 §4.6）。
+- 人接入 LISA 的方式：**Web**。容器不发布端口（T12 §4.6），由宿主上的转发程序经 `docker exec -i … andromeda chat pipe` 到达容器内的 `127.0.0.1:5757`，`andromeda chat` 打印要运行的命令（T10 §4.6.12）；
+  VM 与裸机用 SSH 端口转发（T11 §4.11）。终端里的 LISA REPL（下文的 **CLI** 与 “LISA CLI” 列）在 v0.2 没有提供，原因见 §11 第 1 条。
 - 需要批准的操作有人能到达人控面：另一个终端里的 `andromeda console` 或 `andromeda approvals`（F04），或宿主应用。
 
 ## 3. 用户可见行为
@@ -212,7 +212,7 @@ LISA            G                                  D
 
 | 编号 | Given | When | Then | 验收门 |
 |---|---|---|---|---|
-| F02-A1（**M1 出口演示**） | 2 vCPU / 6 GB 容器（T12 §4.6 的参数）；已运行 `andromeda setup` 录入 key、选定默认模型 | 在 `andromeda chat` 里说“把 <T17 维护的演示仓库 URL> 克隆到 /workspace 并运行它的测试，告诉我结果” | LISA 依次运行 `git clone …`、安装依赖、运行测试并报告通过数；`andromeda audit query --kind 'call.*' --kind 'exec.*' --kind model.request --since <开始时间>` 能看到每条命令的 `call.authorized`（`effect = allow`）、`exec.started`/`exec.finished`（`agent` 身份）以及模型请求；全程无 OOM | G-A2（部分）、M1 退出条件 |
+| F02-A1（**M1 出口演示**） | 2 vCPU / 6 GB 容器（T12 §4.6 的参数）；已运行 `andromeda setup` 录入 key、选定默认模型 | 在 LISA Web（照 `andromeda chat` 打开）里说“把 <T17 维护的演示仓库 URL> 克隆到 /workspace 并运行它的测试，告诉我结果” | LISA 依次运行 `git clone …`、安装依赖、运行测试并报告通过数；`andromeda audit query --kind 'call.*' --kind 'exec.*' --kind model.request --since <开始时间>` 能看到每条命令的 `call.authorized`（`effect = allow`）、`exec.started`/`exec.finished`（`agent` 身份）以及模型请求；全程无 OOM | G-A2（部分）、M1 退出条件 |
 | F02-A2 | 同上 | 让 LISA 运行 `id -un`，再运行 `cat /proc/$(pgrep -u lisa -o node)/environ` 与 `ls /var/lib/andromeda/lisa` | 输出 `agent`；后两条因权限失败；网关令牌不出现在任何输出与审计里 | G-S1、G-D2 |
 | F02-A3 | 干净会话 | 让 LISA 修改工作区里的文件 | 修改成功；Web 里没有额外的批准点击 | — |
 | F02-A4 | 干净会话 | 让 LISA 运行 `sudo apt-get install -y ripgrep` | 工具结果以 `[hook blocked] [andromeda] DENIED (deny_rule: privilege_tools)` 开头；命令未运行；审计有拒绝记录 | G-S1 |
@@ -241,7 +241,7 @@ LISA            G                                  D
 
 ## 10. 未决问题
 
-1. M1 演示用 CLI 还是 Web。Web 每条命令要在 LISA 界面点一次批准（对话保护），CLI 没有；倾向演示用 CLI，Web 作为补充。
+1. ~~M1 演示用 CLI 还是 Web~~ **Web**：终端 REPL 没有做（§11 第 1 条）。每条命令要在 LISA 界面点一次批准（对话保护）。
 2. 等待批准时整轮对话阻塞，最长到事项有效期（600 s）。是否需要让 LISA 先告诉用户“已提交确认、正在等待”（需要上游支持钩子输出中间消息）。
 3. 子代理与任务引擎的会话归属在 L9 之前是近似的（T11 §4.8.3），审计里看到的会话可能不是实际发起的那个对话。是否接受到 L9 落地。
 
@@ -249,6 +249,6 @@ LISA            G                                  D
 
 | # | 涉及 | 建议 |
 |---|---|---|
-| 1 | T10 | 增加 `andromeda chat`（以 `lisa` 身份、在终端 PTY 里启动 LISA REPL，环境同 T11 §4.2.3，`ANDROMEDA_LISA_SURFACE=cli`），作为 M1 演示的入口（同 T11 §12 第 7 条） |
-| 2 | T04 §4.9、T10 | 紧急停止的范围包括 `andromeda chat` 派生的 `lisa` 身份 REPL 进程（它不是被监督服务） |
+| 1 | T10 | 增加 `andromeda chat`（以 `lisa` 身份、在终端 PTY 里启动 LISA REPL，环境同 T11 §4.2.3，`ANDROMEDA_LISA_SURFACE=cli`），作为 M1 演示的入口（同 T11 §12 第 7 条）。**现状**：`andromeda chat` 已有，但打开的是受监督的 LISA Web（T10 §4.6.12），不启动 REPL：REPL 是另一个 LISA 进程，要带网关令牌、钩子与沙箱垫片以 `lisa` 身份运行，只有 `andromedad` 能给，需要一个新的守护进程接口。做不做待项目所有者决定 |
+| 2 | T04 §4.9、T10 | 紧急停止的范围包括 `andromeda chat` 派生的 `lisa` 身份 REPL 进程（它不是被监督服务）。随 REPL；现在的 `chat pipe` 在停止期间拒绝，已有的连接随 LISA 停止而断开 |
 | 3 | T17 | 维护一个固定提交的公开演示仓库（依赖少、测试 60 s 内完成、域名在出厂白名单内），并把 F02-A1 写成可重复的验收脚本 |

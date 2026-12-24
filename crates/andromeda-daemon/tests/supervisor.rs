@@ -226,6 +226,7 @@ fn cfg() -> SupervisorConfig {
         crash_window: Duration::from_secs(60),
         crash_max: 3,
         ready_reset: Duration::from_secs(60),
+        stop_grace: Duration::from_secs(10),
         kill_wait: Duration::from_secs(5),
         log_max_bytes: 1024,
         log_keep: 2,
@@ -370,6 +371,34 @@ async fn every_service_is_stopped_at_once() {
         took < Duration::from_millis(1800),
         "one grace, not two: {took:?}"
     );
+}
+
+/// `[supervisor] stop_grace_seconds` is what a built-in service gets, as
+/// `lisa` is (its manifest is the kernel's own, not a file an operator
+/// could change). A generation's service has its manifest's, as above.
+#[tokio::test]
+async fn a_built_in_service_gets_the_deployments_grace() {
+    let fake = Fake::new(Script::Run { stubborn: true });
+    let mut builtin = service("builtin", "[stop]\ngrace_seconds = 10\n");
+    builtin.source = ServiceSource::Builtin;
+    let deployment = andromeda_daemon::config::Supervisor {
+        stop_grace_seconds: 1,
+        ..Default::default()
+    };
+    let paths = andromeda_core::Paths::for_layout(&andromeda_core::InstallLayout::LinuxFhs);
+    let from_file = SupervisorConfig::from_config(&deployment, &paths.unwrap());
+    let cfg = SupervisorConfig {
+        stop_grace: from_file.stop_grace,
+        ..cfg()
+    };
+    let r = start(vec![builtin], Arc::clone(&fake), &cfg);
+    wait_for("it started", || fake.spawned().len() == 1).await;
+    let started = std::time::Instant::now();
+    r.sup.stop_all().await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    assert!(took < Duration::from_secs(5), "not its own 10 s: {took:?}");
+    assert_eq!(fake.signals(), [Signal::Term, Signal::Kill]);
 }
 
 /// The daemon's shutdown stops in reverse start order, one after the other

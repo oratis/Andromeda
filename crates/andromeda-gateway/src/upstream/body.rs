@@ -19,10 +19,12 @@ use tokio::time::{Instant, Sleep};
 pub enum Outcome {
     /// The provider's whole answer was relayed (whatever its status).
     Complete,
-    /// Nothing reached the provider (refused before sending, or no
-    /// connection could be made).
+    /// Nothing reached the provider: refused before sending, no connection
+    /// could be made, or it ended (client gone, stop, timeout) before one
+    /// had the request.
     NotSent,
-    /// The client went away first: what was seen is still metered.
+    /// The client went away once the provider may have had the request:
+    /// what was seen is still metered.
     ClientAborted,
     /// The provider's stream broke.
     UpstreamError,

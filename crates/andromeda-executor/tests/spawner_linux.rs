@@ -2351,6 +2351,12 @@ fn assert_robustness(result: &Value) {
             ["hello_ok", "error:invalid_request:H1", "closed"]
         ])
     );
+    // A client slower than the process gets all of its output and the
+    // exit; the spawn has ended for the helper before that.
+    assert_eq!(
+        result["slow_client"],
+        json!({"listed": false, "bytes": SLOW_BYTES, "terminal": 0})
+    );
     // A client that stops reading cannot stall signals; a process that
     // does not read its input cannot either.
     assert_eq!(result["flood"], json!({"signal": "KILL"}));
@@ -2453,6 +2459,39 @@ async fn collect(conn: &mut ProcessConnection, stop: impl Fn(&Collected) -> bool
             return c;
         }
     }
+}
+
+/// More than every buffer between a process and its client holds.
+const SLOW_BYTES: usize = 2_000_000;
+
+/// The process has exited, its last output fills the pipe, and the client
+/// takes nothing for longer than the helper reads the pipes (T06 §4.3.6;
+/// the output and the exit used to be lost after two seconds).
+async fn slow_client(client: &SpawnerClient) -> Value {
+    let bytes = SLOW_BYTES.to_string();
+    let mut conn = client
+        .spawn(request("workspace", "head", &["-c", &bytes, "/dev/zero"]))
+        .await
+        .unwrap();
+    let c = collect(&mut conn, |c| c.started_uid.is_some()).await;
+    let pid = c.started_pid.unwrap();
+    // Everything stays full while the client takes a piece at a time.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut taken = 0;
+    while Path::new(&format!("/proc/{pid}")).exists() {
+        if let ProcessEvent::Stdout(piece) = next(&mut conn).await {
+            taken += piece.len();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let listed = client.list().await.unwrap().iter().any(|s| s.pid == pid);
+    let rest = collect(&mut conn, |_| false).await;
+    let terminal = match &rest.terminal {
+        Some(ProcessEvent::Exit(exit)) => json!(exit.exit_code),
+        other => json!(format!("{other:?}")),
+    };
+    json!({"listed": listed, "bytes": taken + rest.stdout.len(), "terminal": terminal})
 }
 
 fn exit_of(c: &Collected) -> &andromeda_executor::proto::Exit {
@@ -3103,6 +3142,7 @@ async fn scenarios(socket: &Path) -> Value {
         other => json!(format!("{other:?}")),
     };
 
+    let slow_client = slow_client(&client).await;
     let (raw, flood, stdin_overflow, rate) = robustness(&client, socket).await;
     let egress = if caps.egress_filter.installed {
         egress_scenario(&client).await
@@ -3173,7 +3213,7 @@ async fn scenarios(socket: &Path) -> Value {
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
            "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "placement": placement, "origin": origin, "kill_all": kill_all, "kernel_control": kernel_control,
            "kill_all_starting": kill_all_starting, "after": after,
-           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate, "egress": egress,
+           "raw": raw, "slow_client": slow_client, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate, "egress": egress,
            "selftest": selftest})
 }
 

@@ -104,7 +104,7 @@ socket = "/run/andromeda/spawner.sock"
 [posture]
 personal_mounts = []                    # 声明为个人数据的挂载点
 force_kind = ""                         # "" 或 "personal"；只能调严
-memory_limit_bytes = 0                  # 0 = 自动探测；探测不到限额的平台（如 FreeBSD 宿主）在此声明（T07、T15）
+memory_limit_bytes = 0                  # 0 = 自动探测；探测不到限额的平台（如 FreeBSD 宿主）在此声明（T07、T15；尚未接线，见下）
 
 [host_channel]
 kind = "none"                           # none | vsock | token；v0.2.0 只接受 none（vsock 为 T04-14，token 为 T04-15）
@@ -114,7 +114,7 @@ vsock_port = 7790
 restart_backoff_ms = [500, 1000, 2000, 5000, 15000, 60000]
 crash_loop_window_seconds = 300
 crash_loop_max_restarts = 5
-stop_grace_seconds = 10
+stop_grace_seconds = 10                 # 内置服务（lisa）；代际的服务见各自的清单
 
 [limits]
 max_connections = 256
@@ -151,7 +151,12 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - 语义校验：三个用户账户两两不同、两个组不同；账户名合法；控制口、只读口与特权助手的套接字路径绝对且**三者两两不同**；
   网关与 v0.1 兼容口必须是端口非 0 的回环地址（IPv4 映射的 IPv6 地址按规范化后的地址判断与比较）；`force_kind` 只接受 `""` 与 `"personal"`；
   `host_channel.kind` 只接受 `none`（令牌模式必须保证从不产生 `operator`，未实现前不能配置）；退避序列非空、为正、不递减；
+  `approvals.change_ttl_seconds` 在 600–604 800 之内，由启动交给确认代理（以前只校验，从没用上：变更类事项总是等满默认的一天）；
   除 `posture.memory_limit_bytes`（0 = 自动探测）与 `storage.group_commit_max_delay_ms`（0 = 不等待）外，各上限、有效期与保留期都必须为正（保留期为 0 等于放宽审计保留）。
+- **没有效果的键**：下面这些键照常解析与校验，但这个版本里没有代码读它们：`listen.legacy_tasks_tcp`（v0.1 的 TCP 监听没有接到 v2 内核上）、`posture.memory_limit_bytes`、`host_channel.vsock_port`（T04-14）、
+  `sessions.checkpoint_every_records`、`sessions.cache_bytes`（T03）、`usage.egress_reserve_chunk_bytes`，以及整个 `[executor]` 段（执行器仍用 T06 §5 的默认值，段里的键也还没有校验）。
+  文件里把它们改成非默认值（`[executor]` 是写了任何内容）时，启动各记一条告警，`--check` 各打印一行 `warning: <键> is set, but has no effect in this version`（`DeploymentConfig::unused_settings`）；谁接上某个键，谁就把它从那个列表里去掉。
+- `supervisor.stop_grace_seconds` 是内置服务（`lisa`）从停止信号到 `KILL` 的宽限；代际声明的服务用各自清单的 `[stop] grace_seconds`。
 - 属主检查：文件本身必须属 root（测试可指定其他属主）且组与其他用户不可写，元数据与内容取自同一个打开的句柄。
   文件经符号链接解析后的**每一级上层目录**都必须属 root 或该属主，且组与其他用户不可写；带 sticky 位的目录（如 `/tmp`）例外，因为别人无法替换不属于自己的条目。
   相对路径同样按解析后的目录检查。打开前先 `stat`，FIFO、设备等非普通文件直接报 `config_unreadable`，不会卡住。
@@ -192,15 +197,18 @@ change_ttl_seconds = 86400              # 变更类（F04）
 （实现与此的出入：第 14 步照常启动调度器，停止期间每次触发都跳过并记下，所以恢复时调度器不用再启动，见 §4.7 的现状。）
 
 **关闭**（收到 SIGTERM 或 SIGINT）：停止接受新连接 → 停调度器 → 让进行中的请求在 5 秒内结束 →
-经特权助手向被管进程发 TERM，等待 `stop_grace_seconds` 后 KILL → 写 `daemon.stopping` 并 fsync → 退出。
+经特权助手向被管进程发 TERM，等过宽限（`lisa` 是 `stop_grace_seconds`，代际的服务是各自清单的 `grace_seconds`）后 KILL → 写 `daemon.stopping` 并 fsync → 退出。
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
+
+启动途中（第 12 步之前）收到的信号不等启动做完再关闭：见 F07 §4.1 的“退回计数”（`boot::boot_unless_stopped`）。
 
 关闭的时间预算：init 在 TERM 之后只给 30 秒（T12 §4.6，systemd 单元的 `TimeoutStopSec=30`），所以各段都有上限（`boot.rs` 的常量）：
 
 | 段 | 上限 | 说明 |
 |---|---|---|
+| 后台任务：自动良好标记、姿态的维护、变更的跟随 | 5 秒（`SHUTDOWN_GRACE`），三者共用一个期限 | 与下面两段**同时**进行；到时中止并记日志。以前没有上限，又排在停服务之前：磁盘或助手不应答时，init 的 30 秒可能在这里用完，服务没被停下、`daemon.stopping` 也没写 |
 | 停调度器 | 5 秒（`SCHEDULER_SHUTDOWN`） | 与下一段**同时**进行：不再触发，在跑的运行收到 `KILL`，撤令牌、关会话；还剩 1 秒（`scheduler::ABANDON_WAIT`）时仍没结束的运行被放弃，由调度器自己撤它们的令牌、关会话、记 `killed`，进程在守护进程断开时由助手杀掉（`kind = exec`，断开即杀） |
-| 进行中的请求 | 5 秒（`SHUTDOWN_GRACE`） | 到时中止 |
+| 进行中的请求 | 5 秒（`SHUTDOWN_GRACE`） | 到时中止；进行中的应用与回滚（各在自己的任务里）同在这 5 秒内等，到时在停服务之前切断，由下次启动第 8 步收尾 |
 | 被管服务 | 15 秒（`SERVICES_SHUTDOWN`） | 按启动顺序的逆序，见 §4.6 |
 | LISA 的令牌、网关排空 | 约 0.6 秒加至多 2 × 2 秒（`gateway::DRAIN_LIMIT`） | 吊销的重试、用量与审计的排空 |
 | 删 pid 文件、写 `daemon.stopping` | — | |
@@ -501,9 +509,10 @@ change_ttl_seconds = 86400              # 变更类（F04）
   读不出（存储、`harness` 链接后的树，或没有当前代际）答 503 `storage_unavailable`、`details.reason` 为 `harness_view`，原始错误只进日志（含内核路径）。测试 `get_harness_serves_the_view_to_every_principal_but_tool`。
   `/v2/changes` 的服务（`Booted.changes`）在第 10 步末尾、会话服务之后打开，读不出的变更记录让启动以 `sessions_unavailable` 失败；`serve` 期间每 30 秒跟随一次确认代理、每天清理一次结束的变更；确认代理的决定、取消、过期与会话关闭在回答之前就推进对应的变更（`ChangeFollower`，T08 §4.6 的现状）。
   全部监听口共用 `limits.max_connections`（默认 256，§4.13）个连接，每个对端 UID 最多占其中四分之一（至少 1），超出的连接一接受就关闭；
-  所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接 30 秒内两个方向都没有字节即关闭
-  （[`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs) 的 `ConnLimits` 与 `LimitedListener`）。这个超时也会切断一个 30 秒内不读不写的正在处理的请求
-  （hyper 在处理期间仍读连接以发现客户端挂断），而对方从不读取导致阻塞的写不会超时；等待确认之类的慢端点与长轮询、流式端点落地时都需要豁免。`GET /v2/health` 按 F06 §3.2 的键给出，本版填不了的（`build`、`image`、`posture`、`approvals`、`disk` 等）为 `null`（`generation` 见 T04-16 的现状）。
+  所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接轮到客户端动作时 30 秒内两个方向都没有字节即关闭
+  （[`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs) 的 `ConnLimits` 与 `LimitedListener`）：不发请求、请求头或请求体发到一半停住、拿到回答后不再发、不取走回答的客户端都算。
+  内核正在处理请求时轮不到客户端，不计时（`Activity`）：从请求头收齐到给出回答的头，等待请求体的时间除外；流式回答暂时没有内容可发时也不计。所以应用变更、等待确认、长轮询与流都不会被它切断，
+  测试在 [`tests/listen_limits.rs`](../../../crates/andromeda-daemon/tests/listen_limits.rs)。`GET /v2/health` 按 F06 §3.2 的键给出，本版填不了的（`build`、`image`、`posture`、`approvals`、`disk` 等）为 `null`（`generation` 见 T04-16 的现状）。
   绑定成功后删除 `logs/startup-failure.json`。
 - **失败**：取得 `kernel/.lock` 之后的失败写 `logs/startup-failure.json`（F07 §3.5 的形状，0600，尽力而为），写完才释放锁（同一打开文件的第二个句柄）。第 1、2 步与锁本身的失败只打到 stderr、不碰状态卷：
   以 root 或别的账户误启动不会在卷上留下内核账户无法替换的文件，第二个实例也不会覆盖正在运行的实例的记录。`daemon.started` 之后的失败（第 8、9、10、12 步）
@@ -732,7 +741,7 @@ Stopped ──start──► Starting ──ready──► Ready
     列表按 F06 §3.3 的形状给出监督器知道的字段，运行中的服务另给 `uptime_seconds`；`memory_bytes`、`memory_source`、`cpu_seconds`、`cpu_millis`、`cpu_interval_ms`、`limits`、`latency` 暂为 `null`，
     `components`、`groups` 暂为空，随 cgroup 读取与其他部件的状态补上；在 `spawner` 出现在 `components` 里之前，doctor 的 `sandbox` 一项照旧跳过，镜像测试仍把它列为待做（`T04-6:spawner-not-reported`）。重启是人的操作：请求先以调用者的主体同步写一条 `service.restart_requested{service}`（00 §7，#266 评审后新增的事件类型），再交给监督器；
     重启本身只有监督器写的那一条 `service.restarted{reason:"operator"}`（评审前路由另写一条 `service.restarted{reason:"requested"}`，每次重启出现两条，已改）。
-    写不进审计时答 503 `storage_unavailable` 且不重启；名字不存在时答 404 且不写审计；监督器已不再接受命令（正在停止）时答 503 `sandbox_unavailable`；请求体只能为空或 `{}`。
+    写不进审计时答 503 `storage_unavailable` 且不重启；安全模式拉住的服务先放开再拉起，放不开时同样答 503 且不拉起（T04-12，见下文的“退出”）；名字不存在时答 404 且不写审计；监督器已不再接受命令（正在停止）时答 503 `sandbox_unavailable`；请求体只能为空或 `{}`。
     列表另有监督器的 `detail`（F06 §3.3）。两种应答的完整形状锁在 `crates/andromeda-daemon/tests/golden/services-*.json`。
 
 **现状（T04-12 第一部分：安全模式）**：[`safe_mode.rs`](../../../crates/andromeda-daemon/src/safe_mode.rs)，测试在 [`tests/safe_mode.rs`](../../../crates/andromeda-daemon/tests/safe_mode.rs)、
@@ -748,8 +757,11 @@ Stopped ──start──► Starting ──ready──► Ready
 - **启动时**（第 8 步之后、第 9 步之前，`boot_with` 的 `StartRollback`：生产中 `boot` 用 T08-11 的回退，见下面的第二部分，测试可换闸门或整个端口）：有标记且第 2 步的条件成立时回滚，然后重新读当前代际，第 9 步的规则是回滚后代际的。
   回滚做成不等于结束：LISA 还没运行，标记保留（`rolled_back`），`Booted.held` 为 `AtStart::Recovered`，第 13 步在 `lisa` 就绪后调用 `safe_mode.lisa_ready()` 才删除；在那之前重启，仍是 `Recovered`、不再回滚。
   否则第 13 步不得拉起标记拉住的全部服务（`AtStart::Held(Some(services))`）。发现 `started` 说明回滚中途停了，记为 `failed`（`interrupted`）。标记读不了（损坏、版本不认识、未知字段）时按处于安全模式处理，所有关键服务都不拉起，也不据此回滚（fail closed）。
-- **退出**：`SafeMode::clear(service, critical)`（`services restart <名>` 调用）放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`。内核在自己的启动循环之后稳定时，`SafeMode::settled("andromedad")` 同样放开，审计 `how: "settled"`（第 8 步的启动计数，#345）。标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
-- **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
+- **退出**：`SafeMode::clear(service, critical)` 放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`。`POST /v2/services/{name}/restart` 在交给监督器**之前**调用它（`critical` 取清单里的值），
+  所以再次崩溃循环写的是新标记，不会被迟到的清除删掉。以前这条路由没有调用它：LISA 被拉起，标记却留着，健康状态一直是 `safe_mode`，调度器一直暂停，下次启动又拉住 LISA。
+  标记写不了、删不掉，或 `safe_mode.cleared` 写不进审计时，放开不算数（内存与文件都保持原样，已删的标记放回），路由答 503 `storage_unavailable`，不拉起，可以再试。
+  清除与拉起在一个独立的任务里做，调用方断开不会只做一半。没被拉住的服务照常重启，也不等回滚。只有这个请求会放开服务：重载、挂载变化与紧急停止的恢复直接找监督器，什么都不清除。内核在自己的启动循环之后稳定时，`SafeMode::settled("andromedad")` 同样放开，审计 `how: "settled"`（第 8 步的启动计数，#345）。标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
+- **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间对被拉住的服务的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
 - **`GET /v2/health`**：`safe_mode` 为 `{active, since, service, needs_person}`（`service` 是仍被拉住的第一个服务），状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态。
   `needs_person` 是给人的待处理项（#336 review 阻塞）：标记的 `auto_rollback.result = needs_person` 时为 `{generation, to, why}`（`generation` 是 `attempted_for`，`to` 是 `good`，`why` 是 T08-11 的原话），否则为 `null`。
   `why` 是自由文本（错误里可能有路径），viewer 看到的是 `null`（F06 §3.7 不给 viewer 理由文本）；其余主体相同。golden 在 `tests/golden/health_safe_mode.json`（`needs_person`、`needs_person_viewer`）。
@@ -1008,6 +1020,8 @@ requests = 20
   - **时间**：下一个时间点（cron 或 `every`，UTC）加抖动。抖动是日程名与时间点的散列，取 0 到 `jitter_seconds`，所以同时到期的日程会错开，重启也不会挪动某次运行。
   - **不补跑**：启动时从“现在之后”的第一个时间点算起；醒得比该运行的时间晚 60 秒以上（机器休眠、时钟跳变）记为 `missed` 并跳到现在之后。
     时钟通过 `Clock` 读取，生产中每 60 秒至少看一次墙钟。
+  - **时钟回拨**：这次看到的时钟比上次早时，从现在的时钟重新算下一个时间点，比原来等的早才换（只往回走几秒、原来那次正等着抖动时，不会丢掉它）。
+    否则启动时时钟快了一年、随后被校正的机器，日程要等一年才再跑。正在跑、还没写记录的到期时间也不会因此再跑一次（`a_clock_set_back_does_not_hold_a_schedule`、`a_clock_set_back_during_the_jitter_keeps_the_run`）。
   - **一次运行**（`Runner::run_once`，T11 §4.3）：
     - 跳过，什么都不建：正在关闭、紧急停止期间、安全模式生效（`safe_mode.health().active`；F07 §4.3 第 3 步，#325 复审阻塞 2：`lisa` 因坏包崩溃循环被扣住时，不再每个间隔拉起同一个 LISA）、
       LISA 未出生（`schedule::born`；读不到也算未出生）、T11 §4.2.4 的预检 P1 不过（`InstalledLisa`，与第 13 步每次拉起 `lisa` 前跑的是同一个，#325 复审次要 3）；
@@ -1218,8 +1232,11 @@ impl ApprovalBroker {
   5. 推送网关、解除助手的派生冻结、重跑第 13、14 步，时限 `HOOK_TIMEOUT`（60 秒）。
   - 审计写不成时改名回去，仍处于停止，返回 503。即使改名回去也失败（或在两步之间崩溃），`stopped.resuming` 仍让下次启动处于停止。所以没有一种失败能让下次启动以运行状态起来而没有 `resume` 记录。
   - 第 5 步失败或超时返回 503 `sandbox_unavailable`（已恢复，但服务没回来）。改名后的文件删不掉返回 503 `storage_unavailable`（已恢复，但重启会回到停止）。
+  - **没做完的可以重试**：上面两种 503 之后再次 `resume`，只补没做完的部分（重跑第 5 步、再删那个文件），不再写一条 `resume`；都做完了就什么也不做。以前状态已经是运行，再次 `resume` 直接答 200，服务仍停着，只能先停止再恢复。
+    中间来了新的停止就从头算（`EmergencyStop` 的 `Unfinished`，随串行锁）。
+  - 恢复与停止一样在独立的任务里运行：调用方断开（CLI 的 IO 超时 30 秒，短于 `HOOK_TIMEOUT`）不会让已经解除的停止留下没拉起来的服务。
   - 恢复只结束它读到的那次停止：执行期间进来的新停止保留，新停止的钩子在恢复的钩子之后运行。
-  - 未处于停止时 `resume` 返回当前状态，不写审计。
+  - 未处于停止、也没有没做完的恢复时，`resume` 返回当前状态，不写审计。
 - **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`、`stop_services`（监督器）、`kill_harness`、`resume`（`unblock` 与第 13 步；调度器从不停止，停止期间每次触发都跳过）。
   第 13 步建好监督器后装上生产实现 `start::KernelStopHooks`（§4.3 第 13 步）。经助手的部分随第 7 步的链接：
   代理的执行以 tool 账户运行（00 §2.2），所以 `kill_agents` 是 `kill_all{tool, block_new}`，`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`。
@@ -1344,7 +1361,7 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 | 审计写入失败（磁盘满） | 拒绝一切会产生审计的操作，返回 503；GET 仍可用。**宁可不可用，不可无审计** |
 | 被管进程拉不起来 | 不影响守护进程；状态可查；关键服务按 §4.6 进入安全模式 |
 | 配置或代际里出现未知字段 | 拒绝，不忽略 |
-| 时钟回拨 | 审计时间戳照实记录，序号单调；信封过期判断用单调时钟加启动时的墙钟基准 |
+| 时钟回拨 | 审计时间戳照实记录，序号单调；日程从回拨后的时钟重新算下一次（§4.7）。信封、会话与待确认事项的过期都按墙钟判断：回拨多久，它们就晚多久过期；向前跳则提前过期。用单调时钟加启动时的墙钟基准来判断是原设计，尚未实现 |
 
 ### 4.13 并发、限额与性能预算
 
@@ -1352,7 +1369,7 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 |---|---|---|
 | 工作线程 | 2 | 设计 |
 | 同时连接数 | 256，超出直接拒绝 | 设计 |
-| 单连接读超时 | 30 秒（流式执行除外） | 设计 |
+| 单连接空闲超时 | 30 秒，只计轮到客户端动作的时间；内核处理请求期间不计（§4.3 的现状） | 设计 |
 | 每个 UID 的请求速率 | 令牌桶，默认每秒 200，突发 400；`tool` 主体每秒 20，突发 40 | 设计 |
 | 空闲常驻内存 | ≤ 50 MB（含网关） | 目标值 |
 | 空闲 CPU | 无轮询；仅定时器与事件驱动 | 设计 |

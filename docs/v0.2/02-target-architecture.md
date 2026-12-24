@@ -371,7 +371,7 @@ L3 动作与需确认的变更由确认代理处理，它把**参数摘要**与�
 
 | | `cli` profile | `gui` profile |
 |---|---|---|
-| 内容 | `andromeda` CLI、`andromeda console`（TUI）、`lisa` 交互式终端 | `cli` 的全部，加轻量图形桌面与 Console 应用 |
+| 内容 | `andromeda` CLI、`andromeda console`（TUI） | `cli` 的全部，加轻量图形桌面与 Console 应用 |
 | 显示相关软件包 | **零**（CI 断言） | 见 §9.3 |
 | 人如何接入 | SSH、容器 exec、平台控制台 | 远程桌面协议、宿主应用窗口；也可同时用 CLI |
 
@@ -384,12 +384,13 @@ L3 动作与需确认的变更由确认代理处理，它把**参数摘要**与�
 | `andromeda setup` | 首次向导：选服务商、录入 key、选默认模型、选姿态 |
 | `andromeda keys add / list / rm` | 密钥管理（只在人控面可用） |
 | `andromeda doctor` | 环境探测与姿态报告：边界类型、CPU 与内存限额、可用的沙箱后端、出网控制等级 |
+| `andromeda chat` | 告诉操作员怎样从机器外面打开与 LISA 的对话；`chat pipe` 把一个连接转接到 LISA Web，供宿主上的转发程序用（T10 §4.6.12） |
 | `andromeda console` | TUI：待确认事项、任务、审计、预算、代际、紧急停止 |
 | `andromeda gen …` | 代际查看、对比、回滚、固定 |
 | `andromeda harness describe` | 按 harness 部件列出当前能力 |
 | `andromeda rescue` | 不依赖 LISA 的恢复入口：回滚代际、重置模型路由、检查服务 |
 | `andromeda task …` | 沿用 v0.1 的任务命令 |
-| `lisa` | LISA 自己的交互式终端与子命令 |
+| `lisa` | 只有 `--version` 与 `--help`：其余一律拒绝。直接运行会以调用者的身份另起一个 LISA，绕过模型网关、策略门与执行器（T12 §4.2） |
 
 ### 9.3 基础图形桌面（“Desktop Lite”）
 

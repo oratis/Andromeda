@@ -25,8 +25,10 @@
 //! minute either), a jitter larger than the interval (for a cron, the
 //! shortest gap between two of its runs), a cron that never runs (a 31
 //! February), and a name that is not the file's.
-//! T11-12's checks of the task name and the prompt (`schedule::validate`)
-//! are the scheduler's, which knows the LISA crate.
+//! T11-12's checks of the task name and the prompt
+//! (`andromeda_lisa::schedule::validate`, on
+//! [`ScheduleManifest::lisa_action`]) come after, by whoever loads one: the
+//! scheduler, and the validation of a change (T08 §4.7).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -172,6 +174,21 @@ impl ScheduleManifest {
             action,
             budget: raw.budget,
         })
+    }
+
+    /// T11-12's view of the action.
+    #[must_use]
+    pub fn lisa_action(&self) -> andromeda_lisa::schedule::Action<'_> {
+        use andromeda_lisa::schedule::Action;
+        match &self.action {
+            ScheduleAction::Heartbeat { task } => Action::Heartbeat {
+                task: task.as_deref(),
+            },
+            ScheduleAction::Prompt { prompt } => Action::Prompt {
+                schedule: self.name.as_str(),
+                prompt,
+            },
+        }
     }
 
     /// The first time it fires strictly after `after` (before jitter);

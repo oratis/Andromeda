@@ -232,6 +232,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 |---|---|---|---|
 | `setup` | `/v2/posture`、`/v2/models/providers`、`PUT /v2/secrets/{name}`、`/v2/models/probe`、`/v2/changes` | operator | M1 |
 | `keys add\|list\|rm\|test` | `PUT`/`GET`/`DELETE /v2/secrets…`、`POST /v2/models/probe`、`GET /v2/models/providers`、`GET /v2/models/routes` | operator | M1 |
+| `chat`、`chat pipe` | `GET /v2/services`、`GET /v2/whoami`、`GET /v2/health`；之后 `chat pipe` 转接到 `127.0.0.1:5757`（不是端点） | operator | v0.2.x |
 | `doctor` | `/v2/health`、`/v2/whoami`、`/v2/posture`、`/v2/services`、`/v2/models/providers` | 任意（内容随主体缩减） | M1 |
 | `whoami` | `GET /v2/whoami` | 任意 | M1 |
 | `console` | 下列各项的只读端点 + 决定类端点 | operator（`--viewer`：任意） | M2 |
@@ -423,7 +424,7 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 ✔ posture.lisa_web              工具账户（agent）连不到 LISA 的机主端口：数据包过滤（nft）拒绝它的连接
 ✔ posture.package_channel       包管理通道报告正常
 ✔ sandbox                       linux-landlock 就绪
-✔ services                      1 个服务就绪
+✔ services                      1 个服务就绪（与 LISA 对话：andromeda chat）
 ✔ providers                     最近一次探测通过：anthropic
 ✔ generation                    3（已标记良好）
 ✔ approvals                     没有待确认事项
@@ -655,6 +656,9 @@ harness 自述（不可信）  git push origin main
   批准变更之前还要 `andromedad` 对这个变更的记录与一次新的预览都与事项一致（`approvals::live_change`）：`GET /v2/changes/{id}` 的变更必须仍是 `awaiting_approval`（否则退出 6），从记录重算的摘要等于事项的，记录的 id 就是事项的 `change`；
   `POST /v2/changes/{id}/preview` 的 `digest` 等于事项的，`files` 与记录的 `operations` 一一对应、次序相同（domain、path、op 相同，put 的 mode 相同，二进制文件的 size 与 sha256 等于操作的；`is_text` 必须是布尔值，凡不是 `true` 的都按二进制显示、也按二进制核对）；任一处不符退出 1，说出哪一处，不发送。
   文本文件的新内容只以差异给出，它的 sha256 由摘要绑定（`andromedad` 生成预览时按 sha256 从对象库读内容，不符即拒绝）。显示给人看的是这次新的预览：每个文件的差异（或二进制的大小与摘要）、`classification`、`effects`、T08-6 的发现、原因（`details.why`，含 `tool_program_exposed` 关于主机范围的说明）。
+  预览里任何一个文件的差异被截断（`truncated`，单文件超过 64 KiB，T08 §4.11；文件本身可到 2 MiB）时不批准，退出 1，列出这些文件，不发送：没给人看到的内容不能算读过（F04 §3.2 第 3 条）。
+  `truncated` 不是布尔值时按截断算。拒绝不受影响。代价：文本差异超过 64 KiB 的变更（含删除一个大文本文件，以及操作员自己提出、需要确认的）在本版本里批准不了，只能拆小；要放开得先让 `andromedad` 能分段给出完整差异。
+  `setup` 的预览证明本来就拒绝截断的预览（§4.6.1）。`rescue reset-routes` 的在线形式不需要批准时不经这里；需要批准而 `models/routes.toml` 的差异又超过 64 KiB 时，用它的离线形式。
   不认识的 `digest_kind` 仍然只拒不批（退出 1）；拒绝照常发送它显示的摘要。`--scope` 必须在事项的 `scopes` 里（退出 2）。
 - 交互式批准：打印与 `show` 相同的详情，**一律写到 stderr**、紧挨提示（stdout 被重定向时也看得到要批准的内容，#280 评审后），清掉已键入的输入后提示 4 位确认码（与 `resume` 同一个生成器与提示函数，F04 §6.2.3），带污点时前面加一句提醒；
   输入别的（含提前键入的）即取消，退出 1。拒绝打印详情后要一次回车，输入结束（Ctrl-D）取消。没有终端时两者都必须给完整 ID 与 `--digest`（退出 2），`--yes` 不能代替。
@@ -669,6 +673,7 @@ harness 自述（不可信）  git push origin main
   - 无终端与不发送：无终端时要求完整 ID 与摘要；五种不发送的情形（动作被改过、摘要不符、已不待定、范围未提供、harness 上下文）；
   - 变更（发布事项 35）：以 harness 的金样本（`crates/andromeda-harness/tests/golden/change_digest.json`，从文件读）为事项，`--digest` 与终端确认码两种批准，详情在确认码之前列出预览的每个文件、分类、影响、发现与原因（`a_change_is_approved_once_its_record_and_preview_agree`）；
     十四种不批准、不发送的情形：`details` 被改过、记录不同、记录是另一个变更、变更已撤回（退出 6）、预览摘要不同、二进制 sha256 不同、mode 不同、domain 不同、path 不同、op 不同、文件次序不同、二进制 size 不同、`is_text` 为空、少一个文件（`a_change_that_does_not_check_out_is_not_approved`，变异核对过）；
+    预览被截断的五种写法（一个、两个文件，二进制文件上的标志，`truncated` 为空或字符串）都不批准、点名文件，有终端时也不问确认码，拒绝照常，`truncated: false` 照常批准（`a_change_whose_preview_is_cut_is_denied_or_nothing`，去掉检查即失败）；
     拒绝变更与不认识的摘要种类只拒不批（`changes_are_denied_with_the_digest_shown_and_unknown_kinds_never_approved`）；单元测试 `a_change_digest_is_the_harness_golden_vector`；
   - 守护进程的拒绝：`revision_conflict`、`agent_surface`、`approval_digest_mismatch`（退出 6）、503 `stopped`（退出 9）；
   - `--watch`：长轮询；数量不变、只换了 ID 时也响铃；同一 `rev` 立即返回时与守护进程不应答（重启）时都不会紧密循环；
@@ -1171,6 +1176,45 @@ stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪
 守护进程版本取 `GET /v2/health` 的 `version` 字段，连不上时照常以 0 退出。`--json` 形状：`{"cli_version","build_commit","target","daemon_version"}`。
 `whoami` 的人读输出为 `operator (uid 1001, listener control)` 一行。
 
+#### 4.6.12 `chat`
+
+```text
+andromeda chat          与 LISA 对话的入口：检查能不能连，告诉你在宿主上运行什么
+andromeda chat pipe     把一个连接转接到 LISA Web（标准输入输出），给宿主上的转发程序用
+```
+
+LISA Web 只在机器内部监听 `127.0.0.1:5757`（T11 §4.11），`docker run -p` 发布不到容器的回环。所以由宿主上的转发程序为每个连接运行一次 `chat pipe`，与 F08 §3.2 的 `desktop pipe` 同一个办法：
+
+```sh
+socat TCP-LISTEN:5757,bind=127.0.0.1,reuseaddr,fork EXEC:'docker exec -i andromeda andromeda chat pipe'
+```
+
+然后在宿主的浏览器里打开 `http://127.0.0.1:5757/`。本地端口可以换：LISA 只看 `Host` 的名字是不是回环，不看端口。
+
+实现在 [`cmd/chat.rs`](../../../crates/andromeda-cli/src/cmd/chat.rs)：
+
+- **不改变的**：容器内没有新的监听端口，LISA 的监听地址不变，不读任何 key 或令牌（包括 `lisa_web_token`）。目标写死，没有参数、环境变量或配置能改（不是通用转发）。LISA 之后的模型请求照常经网关，命令照常经策略门与执行器。
+- **谁能用**：由 `andromedad` 按 socket 的对端凭据决定，在连 LISA 之前：`GET /v2/services` 对 `agent` 与 `lisa` 回 403、对不认识的账户回 401（端点表，§4.3 的解释），`GET /v2/whoami` 还须是 `operator`（viewer 与 host 也读得到服务列表）。都退出 4。CLI 不自己判断调用者是谁。
+- **这不是挡住 `agent` 的那道墙**。命令以调用者自己的身份连接，没有 setuid 或代为连接的进程，所以谁都没有因此到达原来到不了的端口；`agent` 完全可以不用这条命令、自己去连 5757，挡住它的是内核：`NET_ADMIN` 时 nft 按 UID 拒绝，否则 Landlock（ABI ≥ 4）对执行器启动的进程只放行 7780（T06 §4.9，`G-S1/q3`）。
+  两者都没有时姿态报告 `lisa_web_loopback_trusted`、`doctor` 失败，这条命令既不造成也不修补它。
+- **连的确实是 LISA**：`lisa` 没在监听时，`agent` 也能绑定 5757，等操作员连上来套他的话。所以连接前后各读一次 `/proc/net/tcp`：恰好监听 `127.0.0.1:5757` 的 socket 必须属于 `andromedad` 所报告的 `lisa` 进程的账户（`/proc/<pid>/status`），而且前后是同一个 inode，在此之前一个字节都不转。读不到或读不懂按“不是”处理（ADR 0007），所以在没有 `/proc` 的平台上总是拒绝。
+- **状态**：紧急停止中退出 9 并说明何时、谁停的（只有 `stopped.active` 明确为 `false` 才继续）；`lisa` 不是 `ready` 退出 1，带上状态与原因（`lisa_not_ready`）；另有 `lisa_unverified`、`lisa_unreachable`、`lisa_connection_lost`，都是 1；连不上 `andromedad` 退出 3；标准输入或输出是终端（`docker exec -it`）退出 2。所有说明都在 stderr，stdout 只有 LISA 的字节。
+  紧急停止会结束 LISA，已有的连接随之断开。
+- **转接**：逐块读，读到就写并冲刷，不按行缓冲（事件流）；没有读写超时（安静几小时的对话不会被切断）；输入结束只关闭朝 LISA 的方向，继续送完回答；LISA 关闭即结束，哪怕输入还开着；客户端不再读不算失败。
+- **`andromeda chat`** 做同样的检查（包括连一次），然后打印上面的命令、要打开的地址、谁还能用这个端口、批准在哪里做。`--json` 为 `{"address","ready"}`。
+- 测试：`src/cmd/chat.rs` 用临时端口与自造的 `/proc`：十种不该连接的回答、十四种“不是 LISA 的端口”、连接前后换了 socket、两个方向同时各 8 MiB 加半关闭、三种结束方式、经真实标准输入输出的事件流（无换行、安静一段之后）；目标等于 `andromeda_lisa::launch::PORT`。
+  [`tests/chat.rs`](../../../crates/andromeda-cli/tests/chat.rs) 对着模拟的 `andromedad` 运行二进制：六种拒绝的退出码、说明与先后问了什么，终端，任何别的参数都是用法错误。
+- **真容器**：启动测试的 `CHAT` 项（T12 §6.2）在两个架构的镜像上，像转发程序那样为每个连接运行一次 `docker exec -i … andromeda chat pipe`：取回 LISA 的首页、外来 `Host` 被拒（403）、断开后不留进程、`agent` 与 `lisa` 退出 4。**还没有跑过的**是宿主上的 `socat` 加浏览器，步骤见[安装与首次使用](../../development/install-and-first-use.md)。
+
+**剩余风险**（转发开着的时候）：
+
+1. 宿主上任何能连 `127.0.0.1:<端口>` 的用户或程序都成为 LISA 的机主：能驱动对话、点 LISA 界面里的批准。它批准不了 Andromeda 的事项（那要操作员身份），也读不到 key。多人共用的宿主上不要转发；用完就停。
+2. Docker Desktop 与 Colima 上，别的容器可能经 `host.docker.internal` 一类的名字连到宿主回环。Andromeda 自己的 `agent` 经执行器只能连 7780，`andromedad` 的出网代理也拒绝本地目标，所以这条路只对别的容器有意义（以及姿态已降级时）。
+3. 浏览器里的其他网页：LISA 自己拒绝非回环的 `Host`（DNS 重绑定）与跨站请求，Andromeda 不另设防。
+4. 打开转接不留审计记录；之后 LISA 做了什么照常有。
+
+彻底的办法不在 CLI 里：LISA 给机主级加令牌或 UNIX socket（L1/L4），或由 `andromedad` 在控制 socket 上提供这条转接（按端点表决定主体，并记审计）。
+
 ### 4.7 console TUI
 
 #### 运行条件
@@ -1349,7 +1393,7 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
   - 每次重绘都按当时的时间重建正文，详情里的剩余时间是活的；再按正文宽度换行：非 ASCII 字符按两列计，换出的行只会比屏幕窄、不会被边缘截断。窗口宽度变了，或某一行换出的行数变了（行首位置移动），就重新换行，已读的标记作废。
   - `a` 与 `s` 只在换行后的**每一行**都上过屏之后有效，也就是逐页翻过；`G`、`Tab` 跳过的行不算（F04 §3.2 第 1、3 条：长命令的尾巴、变更的每个文件都要看到）。宽度变了要重新翻，读原始 JSON 不算。还要求事项提供该范围，并输入随机确认码：输错不发送，生成不了码就不能批准，没有固定的后备码。
   - 发送前在本地核对摘要，与 `approvals approve` 走同一条路（`approvals::checked`）：调用重算 `call_subject`；变更用 harness 自己的 `DigestInput`（#427）从 `details` 重算（F04 §3.2 第 5 条要求两个界面都重算）。
-    打开待确认的变更时，还像 `approvals approve` 一样对照 `andromedad` 的变更记录与一次新的预览（`approvals::live_change`），正文显示的是这次预览；对不上时照样显示并可以拒绝，但不能批准，状态行说明原因（`a_change_that_did_not_check_out_is_never_approved`；经 console 自己的打开路径、对着模拟的 `andromedad`：`opening_a_change_checks_it_against_andromedads_record_and_preview`，打开时不核对的改动会让它失败）。文件之前有一行说明差异由 `andromedad` 绘出、摘要按 sha256 绑定每个文件的内容。
+    打开待确认的变更时，还像 `approvals approve` 一样对照 `andromedad` 的变更记录与一次新的预览（`approvals::live_change`），正文显示的是这次预览；对不上时照样显示并可以拒绝，但不能批准，状态行说明原因（`a_change_that_did_not_check_out_is_never_approved`；经 console 自己的打开路径、对着模拟的 `andromedad`：`opening_a_change_checks_it_against_andromedads_record_and_preview`，打开时不核对的改动会让它失败；同一个测试也核对差异被截断的变更翻完了也不能批准、可以拒绝）。文件之前有一行说明差异由 `andromedad` 绘出、摘要按 sha256 绑定每个文件的内容。
   - 决定体带 `"surface": "console"`。结果，以及失败时与 `approvals` 相同的说明（`decision_failed`），显示在状态行。事项在别处被决定后，打开的详情变为不可决定；只有翻完全部分页的列表才算数。`s` 只在事项提供会话范围时出现在按键提示里。
 - **终端加固**（F04 §6.2.1）：
   - 运行期间去掉终端设备的组和其他用户写权限（等价于 `mesg n`），退出时恢复。改不了时（例如 `su` 之后终端属于别人）在状态行说明后照常运行，关卡仍是内核一侧的 F04 §6.2.2。

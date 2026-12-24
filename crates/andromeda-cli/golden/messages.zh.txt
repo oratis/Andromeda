@@ -201,7 +201,7 @@
 [Keys::WizardPlanRestart] LISA 会重启一次以使用新路由；进行中的对话由 LISA 自行恢复。
 [Keys::WizardConfirm] 继续？[Y/n]: 
 [Keys::WizardActivated] 已激活代际 2（变更 0b6f2c1e），验证通过。
-[Keys::WizardDone] 完成。查看用量：andromeda usage。管理 key：andromeda keys list。
+[Keys::WizardDone] 完成。与 LISA 对话：andromeda chat 告诉你怎样打开对话。查看用量：andromeda usage。管理 key：andromeda keys list。
 [Keys::WizardEnded] 已中止：已录入的 key 保留（anthropic_api_key）；没有写路由。再运行 andromeda setup 选择默认模型。
 [Keys::WizardCannotEnable] 无法在这里启用 local：models/providers.toml 已有别的覆盖，向导不改写它们。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。
 [Keys::WizardCannotEnablePriced] 无法在这里启用 local：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。请改用对 models/providers.toml 的变更来启用它（`andromeda change propose`）。
@@ -421,6 +421,7 @@
 [Approvals::DigestDiffers] 该事项的摘要与本 CLI 按它绑定的内容算出的不符；没有发出任何决定。请报告此问题。
 [Approvals::CannotVerify] 本 CLI 不能核对 some_future_kind 类的摘要，所以不批准这个事项。拒绝可以在这里做。
 [Approvals::ChangeDiffers] andromedad 对这个变更的记录与该事项不符（preview.files: andromeda:tools/repo_digest/tool.toml）；没有发出任何决定。请报告此问题。
+[Approvals::ChangeCut] 不能批准这个变更：andromedad 对每个文件至多显示 64 KiB 的差异，这里被截断了（andromeda:tools/repo_digest/repo-digest、lisa:skills/digest/SKILL.md），批准就等于放行没看到的内容。没有发出任何决定。请拒绝它，并让提出者拆成读得完的几个变更。
 [Approvals::ChangeNotAwaiting] 这个变更已不在等待批准（现在是 withdrawn）；没有发出任何决定。
 [Approvals::Approved] 已批准（once）。审计序号 48231。
 [Approvals::Approved] 已批准（session）。
@@ -520,6 +521,17 @@
 [View::RowsHeader] 日期	请求	失败	输入 token	其中缓存	输出 token	估算	花费
 [View::RowsTitle] 按 week
 [View::RowsHeader] week	请求	失败	输入 token	其中缓存	输出 token	估算	花费
+[Chat::Ready] LISA 已就绪。它只在这台机器内部监听 127.0.0.1:5757。
+[Chat::Forward] 要与它对话，在运行容器的那台电脑上执行（需要 socat；把 <container> 换成容器名）：
+[Chat::Browse] 运行期间，在那台电脑的浏览器里打开 http://127.0.0.1:5757/ 。按 Ctrl-C 结束。
+[Chat::Exposure] 只要它还开着，那台电脑上的每个用户和程序都能以你的身份与 LISA 对话：用完就停，不要改为监听 127.0.0.1 以外的地址。
+[Chat::Approvals] Andromeda 要你确认的事在 `andromeda console` 里处理，不在对话里。
+[Chat::PipeTerminal] chat pipe 转接的是浏览器的连接，不是终端：请由转发程序用 `docker exec -i`（不是 `-it`）运行它。`andromeda chat` 会告诉你怎么做。
+[Chat::NotReady] LISA 还没就绪（现在是 backoff：exited with 1; next start in 4 s）。`andromeda services list` 看它何时就绪，`andromeda doctor` 看哪里不对。
+[Chat::NotReady] LISA 还没就绪（现在是 starting）。`andromeda services list` 看它何时就绪，`andromeda doctor` 看哪里不对。
+[Chat::NotLisa] andromedad 说 LISA 已就绪，但无法确认 127.0.0.1:5757 是 LISA 自己的端口，所以没有向它发送任何内容。过几秒再试；一直如此时看 `andromeda doctor`。
+[Chat::ConnectFailed] 连不上 127.0.0.1:5757 的 LISA：Connection refused (os error 111)
+[Chat::Broken] 与 LISA 的连接中断：Connection reset by peer (os error 104)
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉
@@ -624,7 +636,7 @@
 [Doctor::SandboxReady] linux-landlock 就绪
 [Doctor::SandboxReady] 就绪
 [Doctor::SandboxUnavailable] 沙箱未就绪（unknown）：执行类请求会得到 sandbox_unavailable
-[Doctor::ServicesReady] 3 个服务就绪
+[Doctor::ServicesReady] 3 个服务就绪（与 LISA 对话：andromeda chat）
 [Doctor::ServicesNotReady] 未就绪：notes backoff
 [Doctor::ServicesFailed] 关键服务失败：lisa
 [Doctor::SafeMode] 处于安全模式（因 lisa）

@@ -396,7 +396,9 @@ cache_read_usd_micros_per_mtok = 100000
 cache_write_usd_micros_per_mtok = 1250000
 ```
 
-价格行的 `cache_read_usd_micros_per_mtok`、`cache_write_usd_micros_per_mtok` 可省略，缺省取输入费率（只会高估）；`provider` 必须已注册；
+价格行的 `cache_read_usd_micros_per_mtok`、`cache_write_usd_micros_per_mtok` 可省略：读缺省取输入费率，写缺省取输入费率的 **2 倍**，都只会高估。
+写不能也取输入费率：Anthropic 的缓存写入比输入贵，5 分钟缓存是输入价的 1.25 倍、1 小时缓存是 2 倍（读是 0.025–0.1 倍；[官方价格页](https://platform.claude.com/docs/en/about-claude/pricing) 的 “Prompt caching”，2026-12-22 核对），
+而网关读到的用量不分是哪一种，所以取较贵的；其他族不上报缓存写入。想要准确的估算就把两项都写出来。`provider` 必须已注册；
 同一模型命中多行时取文件中的第一行；四类费用的乘积相加时饱和，不会回绕成少计。内置层不得含价格表（现状，[`registry/pricing.rs`](../../../crates/andromeda-gateway/src/registry/pricing.rs)）。
 
 `models_direction(old, new)` 给出 Ring 1 方向（T08 V12 调用；原则同 T02 §4.10：证明不了不更宽的按放宽）：
@@ -626,7 +628,7 @@ LISA ─► accept ─► G1..G13 ─► 上游 ─► 流式回传（G15 抽用
 | G4 | 令牌（§4.6.2） | 401 `principal_unknown` |
 | G5 | 方法与后缀在族白名单与 `provider.paths` 内；查询参数在白名单内（§4.6.4） | 404 `not_found`；方法不符 400 |
 | G6 | POST 必须 `content-type: application/json`；有 `content-length` 时须 ≤ `request_body_bytes`，按长度申请正文内存配额后读入；分块上传时按上限申请配额、边读边计数 | 400 `bad_request`（`details.reason = "body_too_large"`） |
-| G7 | 解析 JSON 顶层对象（**重复键即拒绝**，防止网关与上游取到不同的 `model`）；取模型；`_auto` 分发并改写；读 `stream`；`openai` 族检查 `include_usage` | 400 `bad_request` |
+| G7 | 解析 JSON 顶层对象（**重复键、与网关要读的键只差大小写的键都拒绝**，防止网关与上游取到不同的 `model`）；取模型；`_auto` 分发并改写；读 `stream`；`openai` 族检查 `include_usage` | 400 `bad_request` |
 | G8 | 服务商存在且启用 | 422 `provider_unknown` |
 | G9 | 密钥已录入（`network = local` 且无 `secret` 的跳过） | 422 `secret_missing` |
 | G10 | 归属（§4.7） | 403 `forbidden` |
@@ -654,7 +656,10 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
 - G6：POST 的 `content-type` 本体须为 `application/json`（允许 `charset` 等参数）；`content-length` 超限直接 400 `body_too_large`；
   正文内存配额以 KiB 为单位的信号量实现，有长度按长度申请、分块按上限申请，`queue_timeout_seconds` 内申请不到回 503 `gateway_busy`；读入时按上限截断计数。
   配额许可随 `Admitted` 交给转发方，G16 结束时释放。
-- G7（`body::prepare`）：顶层按有序的原始成员读取，重复键 → 400（`reason = "duplicate_key"`），`stream_options` 里也查；`model` 须为字符串，`stream` 须为布尔或 null；
+- G7（`body::prepare`）：顶层按有序的原始成员读取，重复键 → 400（`reason = "duplicate_key"`），`stream_options` 里也查；
+  与网关要读的键（`model`、`stream`、`stream_options`、`max_tokens`、`max_completion_tokens`、`n`、`generationConfig`，及后两个对象里读的键）大小写折叠后相同而拼写不同的键，不论原键在不在都 → 400（`reason = "key_case"`）：
+  不分大小写的解析器（如 Go 的 `encoding/json`）会把 `MODEL` 当成 `model`，绕过路由与计价；折叠含 `ſ`（U+017F）与 `K`（U+212A）。网关不读的键不管；
+  `model` 须为字符串，`stream` 须为布尔或 null；
   `_auto`：`@<id>/<m>` 发往 `<id>`、模型改为 `<m>`，没有 `@` 发往 `openai`，只能到 OpenAI 族服务商；改写只替换 `model` 的值，其余成员的字节与顺序不变，模型不变时正文原样。
   OpenAI 族流式请求在 `require_stream_usage` 的服务商上须带 `stream_options.include_usage: true`（`reason = "include_usage"`）。GET 不得带正文。
   T05-9 起 G7 还读出输出上限与回答数（`Prepared.limits`），读不出时 400（`reason = "output_limit"`，§4.8.1 现状）。
@@ -751,7 +756,8 @@ T05-10 起，监听器的 `Forward` 是包在它外面的 `meter::Metering`（G1
   `ring` 的提供者显式指定，不取进程默认值（rustls 0.23.48 因 ring 没有后量子密钥交换而把 `ring::default_provider` 标为弃用，`aws-lc-rs` 有意不用）。
 - **地址**：主机、端口、协议只来自注册表；名字经解析器（生产为系统 `getaddrinfo`，测试可注入）解析后，按类别过滤每个地址，只连接留下的地址：`public` 只留公网单播，
   `local` 只留回环、RFC 1918、ULA，并去掉元数据地址与本地控制端口。全部被滤掉 → 502（`reason = "address_not_allowed"`）；解析失败 → 502（`reason = "dns"`）；
-  每个地址都连不上（含 TLS 失败、证书不受信任）→ 502（`reason = "connect_failed"`）。连接含握手受 `connect_timeout_seconds` 限制，逐个地址尝试。
+  每个地址都连不上（含 TLS 失败、证书不受信任）→ 502（`reason = "connect_failed"`）。连接含握手受 `connect_timeout_seconds` 限制，逐个地址尝试；
+  解析名字算在第一个地址的时限里，解析不出来（也不报错）的解析器因此在同一时限回 502（`reason = "dns"`），不会拖到首字节时限。
 - **连接池**：按（协议, 主机, 端口, 类别）各至多 4 条空闲连接，空闲 90 秒丢弃；响应体读完后连接才回池，中途放弃的连接关闭。池里的连接已经断开、而请求**还没写出**
   （hyper 的 `try_send_request` 把请求交还）时换一条新连接重发一次；请求可能已写出时从不重发。
 - **头**（T05-8 评审后补充：上游 `connection` 头点名的头也删；值里出现已存密钥的响应头整条删掉）：按 §4.6.5 的白名单转发；`host` 设为注册表里的主机（非默认端口时带端口）；`accept-encoding: identity`；`extra_headers`；按 `auth` 模板注入真实凭据，
@@ -764,9 +770,11 @@ T05-10 起，监听器的 `Forward` 是包在它外面的 `meter::Metering`（G1
 - **超时**：首字节按 `first_byte_timeout_seconds` 计（504 `upstream_timeout`）；之后相邻两帧间隔按 `idle_timeout_seconds`，整个响应按 `total_timeout_seconds`
   （服务商 `limits.total_timeout_seconds` 只能更紧）。帧间或总时长超时时流以错误结束，客户端看到被截断的响应。
 - **用量旁路**：每帧先交给 `Tap::observe`；收到响应头时 `Tap::status`；每个请求恰好一次 `Tap::finish(Outcome)`，任何路径都不例外：
-  `Complete`（上游的整个回答已转回，不论状态码；长度已知的正文在最后一帧时就算完成，因为 hyper 不会再来取）、`NotSent`（发出之前被拒或连不上）、
+  `Complete`（上游的整个回答已转回，不论状态码；长度已知的正文在最后一帧时就算完成，因为 hyper 不会再来取）、`NotSent`（发出之前被拒、连不上，或者解析、TCP、TLS 期间就结束）、
   `ClientAborted`（请求可能已发出后客户端离开）、`UpstreamError`、`TimedOut`。T05-9 提供抽取用量的 `Tap`；工厂只拿到 `TapRequest`（服务商、路由、模型、是否流式、令牌记录，
   T05-9 起还有估算要用的 `RequestFacts`，§4.8.1 现状），拿不到请求头与正文。请求正文从 `Admitted` 里移出（不复制），内存配额在请求写出后（拿到响应头时）归还。
+- **什么时候算可能已发出**：请求交给一条连接的那一刻起（`Client::send` 的 `written`），新连接在握手完成之后，池里的空闲连接立即算；空闲连接把没写出的请求交还时又退回“没发出”。
+  在那之前客户端离开、急停（503 `stopped`）或首字节超时（504）都按 `NotSent` 结束，不计费；之后分别是 `ClientAborted`、`Stopped`、`TimedOut`，没有用量时按估算计费。
 - **已知局限**：帧间与总时限都只在 hyper 取下一帧时检查，也就是客户端在读的时候；客户端停止读取（不断开）时，上游连接可能一直开着，直到客户端断开。
 - T05-8 复审后：请求可能已经写出、却没等到响应头就断了的失败是 `UpstreamError`（502 `reason = "upstream_reset"`，服务商可能已经计费），只有发出之前的失败才是 `NotSent`；
   空正文的 2xx（204、`content-length: 0`）在 hyper 来取之前就已结束，记 `Complete`；错误正文读取时上游出错记 `UpstreamError`。
@@ -1066,7 +1074,7 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
   - **事件中途截断**：上游的帧是任意字节块，最后转发的一帧可能停在事件中间。追加的 `event: error` 前面总先加一个空行，先结束那个半截事件（没有待处理内容时空行不派发任何东西），否则错误会拼进半截的事件名，被 SDK 当作未知事件忽略，流看似正常结束。
   - **消息只存一份、有上限**：族形状里的消息只在该族的 `error.message`，`andromeda` 成员只留码与 `details`；消息最多 1 KiB（`MESSAGE_BYTES`），回显客户端模型名的消息另截到 256 字节。
   - **族在路径前缀就定下**：方法、路由白名单、查询参数、未知的 `/compat/<id>` 这些在前缀之后的拒绝也用该族的形状（`/compat/` 属 OpenAI）。
-  - **停止时尚未发出的请求不计费**：在 G13 排队、停止之后才到转发器的请求，回 503 `stopped`，按 `NotSent` 结束；发送途中才停止的仍记 `Stopped`，因为请求可能已到服务商。
+  - **停止时尚未发出的请求不计费**：在 G13 排队、停止之后才到转发器的请求，回 503 `stopped`，按 `NotSent` 结束；请求已交给一条连接之后才停止的仍记 `Stopped`，因为它可能已到服务商；还在解析、建连接时停止的也是 `NotSent`（§4.6.6）。
   - **接线**：`Upstream::new` 必须带 `StopSwitch`，不再有可漏掉的 `with_stop`。
   - 服务商的 503/529 映射为过载，扣下的 429 保留服务商的 `retry-after`；`Refusal` 的码集中在 `proxy::refusal::CODES`，测试检查每个码都有表中一行，且 crate 不用表外的码。
 - **测试**：
@@ -1201,7 +1209,7 @@ T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(
   - `secret_missing` → `secret_missing`；`provider_unknown`（被禁用）→ `disabled`；`upstream_auth_failed` → `auth_failed`；`upstream_unavailable` → `network`；`upstream_timeout` → `timeout`；`budget_exhausted`、`gateway_busy` → `rate_limited`；
   - 服务商的 401/403 → `auth_failed`，404 → `not_found`，429 → `rate_limited`，其余 → `upstream_error`；
   - 被禁用与没有 key 的服务商不发任何请求。
-- **`last_probe`**：只在 key 没被替换时写入（测试：探测中途替换 key，结果不写入；对照组不替换时写入）。写入失败时保留旧的 `last_probe`，本次结果照样返回给调用方。
+- **`last_probe`**：只在 key 没被替换时写入（测试：探测中途替换 key，结果不写入；对照组不替换时写入）。写入失败时保留旧的 `last_probe`，本次结果照样返回给调用方。写入（等另一个写者、落盘）在阻塞池里做，不占异步线程（`a_probe_result_is_written_off_the_async_threads`）。
   #210 复审后：只有真正问过服务商的探测才写入。网关自己拒绝的（应答带不是 `upstream_*` 的错误码，例如 G11 的 403）或请求根本没构造出来的不写入，否则 harness 能让一个好 key 在 `keys list` 里显示为失败；超时仍写入（请求已发出）。
   缓存条目持有它那一代注册表的 `Arc`，所以缓存键里的注册表地址在条目存在期间不会被新的代际复用。
 - **线上格式**：`ProbeResult` 有 golden（`golden/probe_results.json`）。探测的内存许可是本地临时造的，每次至多 4 MiB 的列表缓冲不计入网关 48 MiB 的正文预算（已知局限）。
@@ -1329,7 +1337,7 @@ A 模式（`with_sessions`，T05-16）还没有接，所以请求都记为无归
 | 令牌被发往公网 | 预设 key 变量一律不设（§4.5.4）；不跟随重定向；代理变量只指向 T06 的出网代理，`NO_PROXY` 让守规矩的客户端直连回环基址；不理会它的客户端（LISA 016c44cf）把请求以绝对 URI 发到 7780，7780 把指向自身来源的请求当作网关请求处理（#403），其他回环目的地（含回环 `CONNECT`）一律拒绝，令牌不离开本机（§4.5.4，T11 §9 第 13 条） |
 | 借网关做 SSRF | 主机来自注册表、路径白名单、地址过滤与 DNS 重绑定防护（§4.6.6）；改注册表是 Ring 1 放宽，需人确认 |
 | 用 key 调非模型接口（文件、微调、账单） | 路径白名单（§4.6.4） |
-| 解析差异绕过模型白名单 | 拒绝重复键；Gemini 只认路径里的模型；`_auto` 改写后上游看到的就是网关校验过的值 |
+| 解析差异绕过模型白名单 | 拒绝重复键，以及与所读的键只差大小写的键；Gemini 只认路径里的模型；`_auto` 改写后上游看到的就是网关校验过的值 |
 | 逃避计量 | 用量取自上游响应而非 LISA；`require_stream_usage`；抽不到时按保守估计记账 |
 | 头注入、请求走私 | 密钥字节限定为可见 ASCII；鉴权模板编译期校验；上游请求由网关重建，长度重算；hyper 严格解析 |
 | 对网关的拒绝服务 | 连接、并发、正文内存上限；请求头读超时；鉴权失败限流 |

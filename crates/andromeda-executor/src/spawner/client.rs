@@ -12,7 +12,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use super::codec::{read_frame, read_frame_in, write_frame, write_frame_in};
 use crate::proto::{
     Account, Applied, AptDone, AptPhaseStarted, AptRequest, Attach, Attached, CapabilitiesQuery,
-    ClientMessage, DecodeError, Direction, ErrorMessage, Exit, Frame, Hello, HelloOk,
+    ClientMessage, DecodeError, Direction, ErrorCode, ErrorMessage, Exit, Frame, Hello, HelloOk,
     HelperCapabilities, HelperMessage, KillAll, KillAllOk, LiveSpawn, PROTOCOL_VERSION, PtySize,
     ReadFrameError, Role, Signal, SignalRequest, SignalTarget, SpawnFailed, SpawnId, SpawnRequest,
     Spawned, Started, StreamMode, Unblock,
@@ -453,7 +453,7 @@ impl SpawnerClient {
                         | ProcessEvent::Lost(_)
                 );
                 let rejected = matches!(&event, ProcessEvent::Rejected(m)
-                    if !matches!(m.code, crate::proto::ErrorCode::AlreadyAttached | crate::proto::ErrorCode::NotFound));
+                    if !matches!(m.code, ErrorCode::AlreadyAttached | ErrorCode::NotFound | ErrorCode::OutputDropped));
                 if event_tx.send(event).await.is_err() || terminal || rejected {
                     break;
                 }
@@ -482,7 +482,9 @@ pub enum ProcessEvent {
     AptPhase(AptPhaseStarted),
     /// An apt run ended (`apt_done`): the last event of its connection.
     AptDone(Box<AptDone>),
-    /// The helper refused the request (`error`).
+    /// The helper refused the request (`error`). With the code
+    /// `output_dropped` it did not: the end of an execution's output is
+    /// missing, and the `Exit` follows.
     Rejected(ErrorMessage),
     /// The connection broke before a terminal event.
     Lost(String),
@@ -525,4 +527,80 @@ pub enum ProcessControl {
 pub struct ProcessConnection {
     pub events: mpsc::Receiver<ProcessEvent>,
     pub control: mpsc::Sender<ProcessControl>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::ExitUsage;
+
+    /// A helper that answers every `attach` with `answers`.
+    fn helper(socket: &Path, answers: Vec<HelperMessage>) {
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let answers = answers.clone();
+                tokio::spawn(async move {
+                    let hello = include_str!("../../tests/golden/hello_ok.json");
+                    let mut frames = vec![Frame::Control(hello.to_owned())];
+                    // `hello`, then `attach` on a process connection.
+                    while let Ok(Some(_)) = read_frame(&mut stream, Direction::ToHelper).await {
+                        for frame in std::mem::take(&mut frames) {
+                            write_frame(&mut stream, &frame, Direction::ToClient)
+                                .await
+                                .unwrap();
+                        }
+                        frames.extend(answers.iter().map(|a| a.to_frame().unwrap()));
+                    }
+                });
+            }
+        });
+    }
+
+    /// `output_dropped` (T06 §4.3.6) is said about a spawn that ran: the
+    /// connection goes on to its `exit`. After any other refusal nothing
+    /// follows.
+    #[tokio::test]
+    async fn an_exit_follows_output_dropped() {
+        let dir = std::env::temp_dir().join(format!("andromeda-client-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = SpawnId::new();
+        let exit = Exit {
+            spawn_id: id,
+            exit_code: Some(3),
+            signal: None,
+            usage: ExitUsage {
+                cpu_user_ms: None,
+                cpu_sys_ms: None,
+                memory_peak_bytes: None,
+            },
+            oom_kill: false,
+            leftovers_killed: 0,
+            backstop: false,
+        };
+        for (code, followed) in [
+            (ErrorCode::OutputDropped, true),
+            (ErrorCode::Blocked, false),
+        ] {
+            let socket = dir.join(code.as_str());
+            let answers = vec![
+                HelperMessage::error(code, None, "said"),
+                HelperMessage::Exit(exit.clone()),
+            ];
+            helper(&socket, answers);
+            let client = SpawnerClient::connect(&socket, "test/1").await.unwrap();
+            let mut conn = client.attach(id).await.unwrap();
+            let Some(ProcessEvent::Rejected(said)) = conn.events.recv().await else {
+                panic!("no error");
+            };
+            assert_eq!(said.code, code);
+            match conn.events.recv().await {
+                Some(ProcessEvent::Exit(got)) => assert!(followed && got == exit),
+                other => assert!(!followed && other.is_none(), "{other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

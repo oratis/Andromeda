@@ -1,7 +1,8 @@
 //! G6 and G7 (T05 §4.6.3, §4.6.4): the request body. The top level is read
-//! as ordered raw members with duplicate keys refused, so the gateway and the
-//! upstream can never read different `model` or `stream` values, and an
-//! `_auto` rewrite changes only the bytes of `model`.
+//! as ordered raw members with duplicate keys refused, and so is a key that
+//! a parser which ignores case would take for one the gateway reads, so the
+//! gateway and the upstream can never read different `model` or `stream`
+//! values, and an `_auto` rewrite changes only the bytes of `model`.
 
 use std::fmt;
 
@@ -12,6 +13,27 @@ use serde_json::value::RawValue;
 use super::refusal::Refusal;
 use super::route::{Method, ProviderRef, Target, provider as enabled_provider, unknown_provider};
 use crate::registry::{CompiledProviders, Family};
+
+/// The top-level keys the gateway reads, of any family.
+const READ: [&str; 8] = [
+    "model",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_completion_tokens",
+    "n",
+    "generationConfig",
+    "generation_config",
+];
+/// The keys it reads in `stream_options`.
+const READ_IN_STREAM_OPTIONS: [&str; 1] = ["include_usage"];
+/// The keys it reads in `generationConfig`.
+const READ_IN_GENERATION_CONFIG: [&str; 4] = [
+    "maxOutputTokens",
+    "max_output_tokens",
+    "candidateCount",
+    "candidate_count",
+];
 
 /// The provider `_auto` uses for a model without `@<id>/` (T05 §4.6.1).
 const AUTO_DEFAULT: &str = "openai";
@@ -76,8 +98,9 @@ impl Default for OutputLimits {
 ///
 /// # Errors
 /// 400 `bad_request` for a body that is not one JSON object, has a duplicate
-/// key, lacks a string `model` where one is needed, has a non-boolean
-/// `stream`, or streams an OpenAI-family provider that needs usage without
+/// key or one that differs only in case from a key the gateway reads, lacks
+/// a string `model` where one is needed, has a non-boolean `stream`, or
+/// streams an OpenAI-family provider that needs usage without
 /// `stream_options.include_usage: true`; 422 `provider_unknown` for an
 /// `_auto` provider that is not registered.
 pub fn prepare(
@@ -105,6 +128,7 @@ pub fn prepare(
         });
     }
     let members = top_level(&body)?;
+    exact_keys(&members, &READ)?;
     let field = |name: &str| {
         members
             .iter()
@@ -229,6 +253,7 @@ fn output_limits(
                         "generationConfig must be an object without repeated keys",
                     )
                 })?;
+                exact_keys(&config, &READ_IN_GENERATION_CONFIG)?;
                 let max = spelled(&config, "maxOutputTokens", "max_output_tokens")?;
                 let count = spelled(&config, "candidateCount", "candidate_count")?;
                 (
@@ -314,10 +339,44 @@ fn include_usage(raw: Option<&str>) -> Result<bool, Refusal> {
     };
     let members = top_level(raw.as_bytes())
         .map_err(|_| Refusal::bad_request("include_usage", "stream_options must be an object"))?;
+    exact_keys(&members, &READ_IN_STREAM_OPTIONS)?;
     Ok(members
         .iter()
         .find(|(key, _)| key == "include_usage")
         .is_some_and(|(_, value)| value.get().trim() == "true"))
+}
+
+/// Refuses a key that is one of `read` but for its case (`MODEL`), alone
+/// or beside the real one. A provider whose parser ignores case (Go's
+/// `encoding/json` does, and takes the last of `model` and `MODEL`) would
+/// read a value the gateway did not check, route or price.
+///
+/// # Errors
+/// 400 `bad_request` (`key_case`).
+fn exact_keys(members: &[(String, Box<RawValue>)], read: &[&str]) -> Result<(), Refusal> {
+    for (key, _) in members {
+        if read.contains(&key.as_str()) {
+            continue;
+        }
+        let folded = fold(key);
+        if let Some(name) = read.iter().find(|name| fold(name) == folded) {
+            return Err(Refusal::bad_request(
+                "key_case",
+                format!("the key {key:?} must be written {name:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `key` without its case: upper case first, so that the letters whose
+/// lower case is not ASCII but whose fold is (`ſ`, U+017F, is an `s`) meet
+/// the plain ones; U+212A, the Kelvin sign, lowers to `k`.
+fn fold(key: &str) -> String {
+    key.chars()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// The members of a top-level JSON object, in order, values unparsed.
@@ -442,6 +501,55 @@ mod tests {
                 matches!(refusal.reason, Some("duplicate_key" | "include_usage")),
                 "{body}: {refusal:?}"
             );
+        }
+    }
+
+    /// Adversarial (G7): a key that a parser which ignores case takes for
+    /// one the gateway reads is refused, beside the real key or alone, in
+    /// the objects the gateway looks into too, Unicode's odd case pairs
+    /// included (`ſ` is an `s`, the Kelvin sign a `k`).
+    #[test]
+    fn keys_that_differ_only_in_case_are_refused() {
+        const CHAT: &str = "/openai/chat/completions";
+        const MESSAGES: &str = "/anthropic/v1/messages";
+        const GEMINI: &str = "/gemini/v1beta/models/gemini-2.5-pro:generateContent";
+        for (target, body) in [
+            (CHAT, r#"{"model":"gpt-5","MODEL":"o3"}"#),
+            (CHAT, r#"{"Model":"o3","model":"gpt-5"}"#),
+            (CHAT, r#"{"model":"gpt-5","Stream":true}"#),
+            (CHAT, "{\"model\":\"gpt-5\",\"\u{17f}tream\":true}"),
+            (CHAT, r#"{"model":"gpt-5","\u017Ftream":true}"#),
+            (CHAT, "{\"model\":\"gpt-5\",\"max_to\u{212a}ens\":9}"),
+            (CHAT, r#"{"model":"gpt-5","Max_Completion_Tokens":9}"#),
+            (CHAT, r#"{"model":"gpt-5","N":9}"#),
+            (CHAT, r#"{"model":"gpt-5","Stream_Options":{}}"#),
+            (
+                CHAT,
+                r#"{"model":"gpt-5","stream":true,"stream_options":{"include_usage":true,"Include_Usage":false}}"#,
+            ),
+            (MESSAGES, r#"{"model":"claude-a","MAX_TOKENS":9}"#),
+            (GEMINI, r#"{"GenerationConfig":{}}"#),
+            (GEMINI, r#"{"generationConfig":{"MaxOutputTokens":9}}"#),
+            (GEMINI, r#"{"generation_config":{"CANDIDATE_COUNT":9}}"#),
+            (
+                "/compat/_auto/chat/completions",
+                r#"{"model":"gpt-5","MODEL":"@openrouter/x"}"#,
+            ),
+        ] {
+            let refusal = run("POST", target, body).unwrap_err();
+            assert_eq!(
+                (refusal.status, refusal.reason),
+                (400, Some("key_case")),
+                "{body}: {refusal:?}"
+            );
+        }
+        // Keys the gateway does not read are the provider's business.
+        for (target, body) in [
+            (CHAT, r#"{"model":"gpt-5","Temperature":1,"temperature":0}"#),
+            (CHAT, r#"{"model":"gpt-5","models":["a"],"streams":1}"#),
+            (GEMINI, r#"{"generationConfig":{"topK":1,"TopK":2}}"#),
+        ] {
+            assert!(run("POST", target, body).is_ok(), "{body}");
         }
     }
 

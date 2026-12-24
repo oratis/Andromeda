@@ -186,8 +186,9 @@ impl Lease<'_> {
     }
 
     /// Resolves when the credential is revoked.
-    pub async fn revoked(&mut self) {
-        while self.alive.changed().await.is_ok() {}
+    pub async fn revoked(&self) {
+        let mut alive = self.alive.clone();
+        while alive.changed().await.is_ok() {}
     }
 }
 
@@ -427,7 +428,7 @@ mod tests {
         );
         let user = format!("exec-{id}");
         table.set_byte_limit(CredentialKind::Exec, id, Some(100));
-        let mut lease = table.lease(&user).unwrap();
+        let lease = table.lease(&user).unwrap();
         assert!(lease.add_bytes(60));
         assert!(!table.over_budget(&user));
         assert!(!lease.add_bytes(60));

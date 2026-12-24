@@ -268,6 +268,16 @@ pub struct ClosedEntry {
     pub bytes: u64,
 }
 
+/// When the sessions in `closed/` closed, as their checkpoints say, kept
+/// between two retention passes ([`SessionDirs::closed_inventory_with`]):
+/// a checkpoint holds the whole state (up to 256 grants) and is read again
+/// only when the file changed, by its modification time and size.
+#[derive(Debug, Default)]
+pub struct ClosedTimes(HashMap<SessionId, (Stamp, DateTime<Utc>)>);
+
+/// A file's modification time and size.
+type Stamp = (std::time::SystemTime, u64);
+
 /// A session's state with its log, ready to hand to the writer.
 #[derive(Debug)]
 pub struct LoadedSession {
@@ -637,11 +647,37 @@ impl SessionDirs {
     /// # Errors
     /// The directory cannot be listed.
     pub fn closed_inventory(&self) -> Result<Vec<ClosedEntry>, SessionStoreError> {
+        self.closed_inventory_with(&mut ClosedTimes::default())
+    }
+
+    /// [`Self::closed_inventory`], reading only the checkpoints `known` has
+    /// no time for, or that changed since; `known` then has the sessions
+    /// listed and no other. Sizes are always looked up.
+    ///
+    /// # Errors
+    /// As [`Self::closed_inventory`].
+    pub fn closed_inventory_with(
+        &self,
+        known: &mut ClosedTimes,
+    ) -> Result<Vec<ClosedEntry>, SessionStoreError> {
         let mut out = Vec::new();
+        let mut seen = HashMap::new();
         for id in session_ids(&self.closed)? {
             let dir = self.closed_dir(id);
-            let at = read_checkpoint(&dir)
-                .and_then(|cp| cp.state.closed.map(|c| c.at))
+            // Before the read: a checkpoint replaced in between is read
+            // again next time.
+            let stamp: Option<Stamp> = fs::metadata(dir.join(CHECKPOINT))
+                .and_then(|m| Ok((m.modified()?, m.len())))
+                .ok();
+            let closed_at = stamp.and_then(|stamp| {
+                let at = match known.0.get(&id) {
+                    Some((was, at)) if *was == stamp => *at,
+                    _ => read_checkpoint(&dir)?.state.closed?.at,
+                };
+                seen.insert(id, (stamp, at));
+                Some(at)
+            });
+            let at = closed_at
                 .or_else(|| {
                     fs::metadata(&dir)
                         .and_then(|m| m.modified())
@@ -664,6 +700,7 @@ impl SessionDirs {
             let bytes = size(&dir) + size(&dir.join(super::callindex::CALLS_DIR));
             out.push(ClosedEntry { id, at, bytes });
         }
+        known.0 = seen;
         out.sort_by_key(|e| (e.at, e.id));
         Ok(out)
     }
@@ -1228,6 +1265,12 @@ impl SessionDirs {
             report.session_records_dropped += end.seq - kept.seq;
             trimmed += end.offset - kept.offset;
         }
+        // Records past the checkpoint (a late taint or outcome) may have
+        // been written by a process that died before their sync: from here
+        // on they count as recorded.
+        if kept.offset > start {
+            log.sync().map_err(|e| chain_fault(id, e))?;
+        }
         drop(log);
         if trimmed > 0 {
             report.closed_trimmed.push((id, trimmed));
@@ -1286,17 +1329,23 @@ impl SessionDirs {
             report.session_records_dropped += end.seq - kept.seq;
             trimmed += end.offset - kept.offset;
         }
-        drop(log);
         if trimmed > 0 {
             report.trimmed.push((id, trimmed));
         }
         let Some(state) = state else {
+            drop(log);
             return self.forget(id, report);
         };
         report.sessions_recovered += 1;
+        // No checkpoint may name a record that a power loss can still take:
+        // the log's process may have died between a write and its sync.
+        let mut checkpoint = || {
+            log.sync().map_err(|e| chain_fault(id, e))?;
+            self.write_checkpoint(&state, &kept)
+        };
         if state.closed.is_some() {
             // With a checkpoint, later starts check only its late records.
-            self.write_checkpoint(&state, &kept)?;
+            checkpoint()?;
             self.move_to_closed(id)?;
             report.moved_to_closed.push(id);
             return Ok(None);
@@ -1305,7 +1354,7 @@ impl SessionDirs {
         let current = read_checkpoint(&dir)
             .is_some_and(|cp| cp.fits(id) && cp.head() == kept && cp.state == state);
         if !current {
-            self.write_checkpoint(&state, &kept)?;
+            checkpoint()?;
         }
         // Its ID lists are written (or rewritten) now; one that cannot be
         // leaves the session without an index, to be built by its first

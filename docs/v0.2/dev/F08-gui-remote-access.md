@@ -102,7 +102,7 @@ LISA 注入输入时，Console 状态条显示“LISA 正在操作桌面”。�
 
 | 想做的事 | CLI（SSH 登录，操作员） | GUI（远程桌面，agent 工作面） |
 |---|---|---|
-| 与 LISA 对话 | `lisa` 交互终端，或经 SSH 隧道打开 LISA Web（机主令牌，T11） | Console 左侧（桌面级） |
+| 与 LISA 对话 | `andromeda chat` 说明怎样打开 LISA Web：容器经 `andromeda chat pipe`（T10 §4.6.12），VM 与裸机经 SSH 隧道 | Console 左侧（桌面级） |
 | 看待确认事项 | `andromeda console` | Console 状态条与“待确认”面板 |
 | **批准或拒绝** | `andromeda console` | **不能** |
 | 录入或删除 key | `andromeda keys add / rm` | **不能** |
@@ -223,7 +223,7 @@ LISA（guest）   andromedad（guest）     Andromeda.app（宿主）           
 | 机器是 `cli` 镜像 | `andromeda desktop info` 报“当前 profile 为 cli，没有桌面” | 换 `gui` 镜像 |
 | 桌面服务起不来 | `desktop info` 显示失败的服务与原因 | 看 `logs/desktop_*.log`；`andromeda console` 里重启服务 |
 | 紧急停止后 | VNC 断开；macOS 窗口显示“已紧急停止”遮罩 | 在 console 或宿主菜单恢复 |
-| Console 显示“LISA 视图未启用” | 左侧没有对话 | 部署的 LISA 版本不满足桌面级要求；经 SSH 隧道或 `lisa` 终端对话 |
+| Console 显示“LISA 视图未启用” | 左侧没有对话 | 部署的 LISA 版本不满足桌面级要求；照 `andromeda chat` 说的打开 LISA Web 对话 |
 | 人和 LISA 同时动鼠标 | 光标乱跳 | 点“我来接管” |
 | 剪贴板不同步 | 复制粘贴无效 | 默认两向关闭，有意为之；部署方可改 `clipboard` |
 | 经 VNC 输入中文 | 输入法组合的文字送不进去（依客户端而定） | 让 LISA 写入，或开启剪贴板，或安装 `fcitx5` |

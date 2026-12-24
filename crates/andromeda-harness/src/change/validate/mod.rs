@@ -36,6 +36,7 @@ pub use manifests::AfterOrder;
 
 use super::propose::{ChangeError, Operation, Proposal};
 use super::table::classify_path;
+use crate::manifest::harness::UNUSED_SETTING;
 use crate::manifest::{ManifestError, parse};
 use crate::store::{Domain, GenerationStore};
 use crate::view::Layout;
@@ -63,8 +64,8 @@ pub enum Severity {
 pub struct Finding {
     pub severity: Severity,
     /// Stable: `manifest_invalid`, `reference_invalid`, `embedded_secret`
-    /// for errors; `secret_missing`, `cost_budget_without_pricing` or a
-    /// T05 code for warnings.
+    /// for errors; `secret_missing`, `cost_budget_without_pricing`,
+    /// `unused_setting` or a T05 code for warnings.
     pub code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<Domain>,
@@ -715,10 +716,30 @@ impl Check<'_, '_, '_> {
         match segments.as_slice() {
             ["harness.toml"] => {
                 let text = self.text(D, path)?.unwrap_or_default();
-                let (_, warnings) =
+                let (new, warnings) =
                     HarnessToml::parse(&text, self.v.pricing_enabled).map_err(|e| manifest(&e))?;
                 for w in warnings {
                     self.warn(w.code(), Some(path), format!("{path}: {}", w.code()));
+                }
+                // A base that does not parse says nothing: every key set to
+                // other than its default counts as changed.
+                let base = self.old.read(D, path)?;
+                let base = base
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .and_then(|t| HarnessToml::parse(&t, true).ok())
+                    .map_or_else(|| HarnessToml::parse("schema = 1\n", true), Ok)
+                    .map_err(|e| manifest(&e))?;
+                let unused = HarnessToml::unused_changes(&base.0, &new);
+                if !unused.is_empty() {
+                    self.warn(
+                        UNUSED_SETTING,
+                        Some(path),
+                        format!(
+                            "{path}: nothing in this version reads {}: the change will be \
+                             recorded as applied and have no effect",
+                            unused.join(", ")
+                        ),
+                    );
                 }
             }
             ["packages.toml"] => {

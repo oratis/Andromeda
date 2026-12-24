@@ -1,6 +1,6 @@
 # Contributing to Andromeda
 
-Andromeda is in an early architecture and prototype phase. Contributions should reduce uncertainty while preserving explicit security and platform and isolation boundaries.
+Andromeda v0.2 is a Linux CLI edge machine. Contributions should reduce uncertainty while preserving explicit security and platform and isolation boundaries.
 
 ## Local checks
 
@@ -53,4 +53,4 @@ Material decisions should include an ADR under [`docs/adr/`](docs/adr/) — copy
 
 Contributions are accepted under Apache-2.0. New dependencies must have a compatible license and a clear upstream source. Firmware, fonts, codecs, model weights, proprietary SDKs, and data files require artifact-level review rather than assumptions based on the surrounding project.
 
-T17-1 introduces `cargo deny check` for dependency and license policy in CI.
+CI runs `cargo deny check bans licenses sources` for dependency and license policy, and `cargo audit` for advisories.

@@ -3,6 +3,7 @@
 //! 4 per provider origin, dropped after 90 s). No HTTP proxy is ever used.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,11 @@ impl Client {
     /// written is replaced once; a request that may have been written is
     /// never sent again.
     ///
+    /// `written` becomes `true` once the request may have reached the
+    /// provider, so a caller that stops waiting (this future dropped) knows
+    /// whether it can have been billed: from the moment a connection, kept
+    /// or new, is given it. Resolving, connecting and TLS come before.
+    ///
     /// # Errors
     /// [`ConnectError`] when no connection could be made, or the request
     /// failed before any response.
@@ -79,11 +85,13 @@ impl Client {
         &self,
         provider: &Provider,
         request: Request<Full<Bytes>>,
+        written: &AtomicBool,
     ) -> Result<Response<Incoming>, ConnectError> {
         let base = &provider.base_url;
         let origin: Origin = (base.scheme, base.host.clone(), base.port, provider.network);
         let mut request = request;
         if let Some(mut sender) = self.take_idle(&origin) {
+            written.store(true, Ordering::Release);
             match sender.try_send_request(request).await {
                 Ok(response) => {
                     self.reuse_later(origin, sender);
@@ -91,12 +99,16 @@ impl Client {
                 }
                 Err(mut error) => match error.take_message() {
                     // Not written: the pooled connection had died.
-                    Some(unsent) => request = unsent,
+                    Some(unsent) => {
+                        written.store(false, Ordering::Release);
+                        request = unsent;
+                    }
                     None => return Err(ConnectError::Broken(error.into_error().to_string())),
                 },
             }
         }
         let mut sender = self.connect(base, provider.network).await?;
+        written.store(true, Ordering::Release);
         let response = sender
             .send_request(request)
             .await
@@ -134,6 +146,9 @@ impl Client {
         });
     }
 
+    /// A new connection, ready for a request. Each address has the connect
+    /// timeout for TCP and TLS; resolving the name takes its time from the
+    /// first one's.
     async fn connect(
         &self,
         base: &BaseUrl,
@@ -143,8 +158,11 @@ impl Client {
             Scheme::Https => Some(self.roots.tls.clone().ok_or(ConnectError::NoRoots)?),
             Scheme::Http => None,
         };
-        let candidates = addresses(self.resolver.as_ref(), base, network)
+        let mut deadline = tokio::time::Instant::now() + self.connect_timeout;
+        let resolving = addresses(self.resolver.as_ref(), base, network);
+        let candidates = tokio::time::timeout_at(deadline, resolving)
             .await
+            .unwrap_or_else(|_| Err(NoAddress::Unresolved("timed out".into())))
             .map_err(ConnectError::NoAddress)?;
         let mut last = String::from("no address");
         for address in candidates {
@@ -169,11 +187,12 @@ impl Client {
                     }
                 }
             };
-            match tokio::time::timeout(self.connect_timeout, attempt).await {
+            match tokio::time::timeout_at(deadline, attempt).await {
                 Ok(Ok(sender)) => return Ok(sender),
                 Ok(Err(error)) => last = format!("{address}: {error}"),
                 Err(_) => last = format!("{address}: timed out"),
             }
+            deadline = tokio::time::Instant::now() + self.connect_timeout;
         }
         Err(ConnectError::Unreachable(last))
     }

@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{
-    Action, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope, Evidence,
-    ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus, PermissionMode,
-    Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin, TaintKind, TaintSource,
-    TaintState, Usage,
+    Action, ApprovalId, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope,
+    EnvelopeId, Evidence, ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus,
+    PermissionMode, Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin,
+    TaintKind, TaintSource, TaintState, Usage, describe,
 };
 use andromeda_policy::{
     ApprovalFacts, ApprovalStatus, EvalContext, IsolationFacts, ReasonCode, Verdict, egress_hosts,
@@ -40,7 +40,8 @@ use super::record::{
 };
 use super::state::{CallEntry, ClosedInfo, RECENT_CALLS, SessionState, merge_taint};
 use super::store::{
-    IndexEntry, RefLink, SessionDirs, SessionStoreError, SessionSummary, log_id, op, op_after_audit,
+    ClosedTimes, IndexEntry, RefLink, SessionDirs, SessionStoreError, SessionSummary, log_id, op,
+    op_after_audit,
 };
 use crate::audit::{AuditError, AuditEvent, AuditLog};
 use crate::usage::{
@@ -576,6 +577,37 @@ struct Unissued {
     refused: IssueError,
 }
 
+/// What `call.authorized` says of a decision.
+struct Judged<'a> {
+    effect: Effect,
+    risk: Option<RiskLevel>,
+    reason_codes: Vec<&'a str>,
+    /// The item an `Ask` waits for, or the approval an allowed call used.
+    approval: Option<ApprovalId>,
+    /// The envelope it was decided under, or the last one of a session
+    /// that takes no more calls.
+    envelope: EnvelopeId,
+    generation: Option<GenerationId>,
+    request_digest: &'a str,
+    sync: bool,
+}
+
+/// How long a call ran by the harness's own two times; `None` unless it
+/// gave both, in order.
+fn duration_ms(started: Option<DateTime<Utc>>, finished: Option<DateTime<Utc>>) -> Option<u64> {
+    let ran = finished?.signed_duration_since(started?);
+    u64::try_from(ran.num_milliseconds()).ok()
+}
+
+/// The name of a decision's durability, in its record and in the audit.
+fn record_durability(sync: bool) -> RecordDurability {
+    if sync {
+        RecordDurability::Sync
+    } else {
+        RecordDurability::Batched
+    }
+}
+
 type Slot = Arc<Mutex<Option<Live>>>;
 
 #[derive(Debug)]
@@ -739,6 +771,8 @@ struct Inner {
     cold_reads: Arc<tokio::sync::Semaphore>,
     /// [`INDEX_READS`] permits: lookups through a call index.
     index_reads: Arc<tokio::sync::Semaphore>,
+    /// For `maintain`'s retention pass, which looks every minute.
+    closed_times: StdMutex<ClosedTimes>,
     /// Test hook (`fault-injection`): whole-log reads in flight now, and
     /// the most ever at once.
     #[cfg(feature = "fault-injection")]
@@ -989,6 +1023,7 @@ impl SessionService {
                 }),
                 cold_reads: Arc::new(tokio::sync::Semaphore::new(COLD_READS)),
                 index_reads: Arc::new(tokio::sync::Semaphore::new(INDEX_READS)),
+                closed_times: StdMutex::default(),
                 #[cfg(feature = "fault-injection")]
                 cold_gauge: Default::default(),
                 #[cfg(feature = "fault-injection")]
@@ -2645,11 +2680,19 @@ impl SessionService {
             }
         }
         let head = i.writer.remove_log(log_id(id)).await?;
-        i.dirs.write_checkpoint(state, &head)?;
-        crash_point!(S1);
-        i.dirs.move_to_closed(id)?;
-        let closed = state.closed.clone().ok_or(SessionError::NotFound(id))?;
+        let filed = i.dirs.write_checkpoint(state, &head).and_then(|()| {
+            crash_point!(S1);
+            i.dirs.move_to_closed(id)
+        });
+        let closed = state.closed.clone();
+        // The writer has let go of the log, so what is in memory is no use
+        // to a later request either way. When the session could not be
+        // filed, the next one reads the disk again (`ready`): the log goes
+        // back to the writer and the close is finished, or the directory is
+        // found in `closed/` (moved, its parent not synced).
         *guard = None;
+        filed?;
+        let closed = closed.ok_or(SessionError::NotFound(id))?;
         drop(guard);
         self.open().remove(id);
         // Its approvals end with it (F04 §5.2); the close stands either way.
@@ -3658,6 +3701,7 @@ impl SessionService {
     async fn resign_refused(
         &self,
         id: SessionId,
+        envelope: EnvelopeId,
         req: &CallRequest,
         unissued: Unissued,
         now: DateTime<Utc>,
@@ -3665,6 +3709,7 @@ impl SessionService {
         self.close_unissued(unissued, now).await?;
         self.deny_audited(
             id,
+            envelope,
             req,
             ReasonCode::EnvelopeStale,
             "the envelope predates the current generation or posture and cannot be re-issued",
@@ -3799,8 +3844,9 @@ impl SessionService {
         }
         // Closed but still in memory (a close that failed after its record
         // was written): refused like any closed session, never decided.
-        if guard.as_ref().is_some_and(|l| l.state.closed.is_some()) {
-            return self.deny_closed_audited(id, &req, now).await;
+        if let Some(l) = guard.as_ref().filter(|l| l.state.closed.is_some()) {
+            let envelope = l.state.envelope.id;
+            return self.deny_closed_audited(id, envelope, &req, now).await;
         }
         // In memory, or on the cold path for a call the window dropped.
         let prior = match self.open_call(id, &mut guard, req.call).await {
@@ -3837,8 +3883,9 @@ impl SessionService {
             match self.resign(state, &snap, reason, &[], now).await? {
                 Ok(()) => {}
                 Err(unissued) => {
+                    let envelope = state.envelope.id;
                     drop(guard);
-                    return self.resign_refused(id, &req, unissued, now).await;
+                    return self.resign_refused(id, envelope, &req, unissued, now).await;
                 }
             }
         }
@@ -3907,10 +3954,20 @@ impl SessionService {
             constraints: verdict.constraints.clone(),
             audit_seq: 0,
         };
-        let mut event = self.call_event(id, &req, &decision, &digest, state.envelope.generation);
-        if let Some(a) = used {
-            event.data["approval"] = serde_json::json!(a);
-        }
+        let event = self.call_event(
+            id,
+            &req,
+            &Judged {
+                effect: decision.effect,
+                risk: decision.risk,
+                reason_codes: decision.reasons.iter().map(|r| r.code.as_str()).collect(),
+                approval: used.or(decision.approval),
+                envelope: state.envelope.id,
+                generation: Some(state.envelope.generation),
+                request_digest: &digest,
+                sync,
+            },
+        );
         // An allowed call may be claimed by the hooked tool that runs it
         // (T03 §4.8 `claim`): by its tool and input digest; by its argv and
         // directory only when it is the shim's (`bash`).
@@ -4257,26 +4314,35 @@ impl SessionService {
         })
     }
 
-    fn call_event(
-        &self,
-        id: SessionId,
-        req: &CallRequest,
-        decision: &Decision,
-        digest: &str,
-        generation: GenerationId,
-    ) -> AuditEvent {
-        let summary = self.scrub(&req.summary);
-        let mut event = AuditEvent::new("call.authorized", Principal::Harness, summary);
+    /// `call.authorized` (T03 §4.4.1). What the call asks for is the
+    /// kernel's own account, from the actions ([`describe`]): the harness's
+    /// `summary` is an agent's free text, shown to a person as such in the
+    /// approval, and never becomes part of the audit.
+    fn call_event(&self, id: SessionId, req: &CallRequest, judged: &Judged<'_>) -> AuditEvent {
+        let actions: Vec<serde_json::Value> = req
+            .actions
+            .iter()
+            .map(|a| serde_json::to_value(a).unwrap_or_default())
+            .collect();
+        let summary = describe::line(&actions).unwrap_or_else(|| "no actions".into());
+        let mut event =
+            AuditEvent::new("call.authorized", Principal::Harness, self.scrub(&summary));
         event.session = Some(id);
         event.call = Some(req.call);
-        event.generation = Some(generation);
+        event.generation = judged.generation;
         event.data = serde_json::json!({
             "tool": req.tool,
-            "effect": decision.effect,
-            "risk": decision.risk,
-            "reasons": decision.reasons.iter().map(|r| r.code.clone()).collect::<Vec<_>>(),
-            "approval": decision.approval,
-            "request_digest": digest,
+            "effect": judged.effect,
+            "risk": judged.risk,
+            "reason_codes": judged.reason_codes,
+            // Its name until v0.2.0, for readers of one more version.
+            "reasons": judged.reason_codes,
+            "action_kinds": describe::kinds(&actions),
+            "envelope": judged.envelope,
+            "input_digest": req.input_digest,
+            "request_digest": judged.request_digest,
+            "approval": judged.approval,
+            "durability": record_durability(judged.sync),
         });
         event
     }
@@ -4296,11 +4362,7 @@ impl SessionService {
             tool: req.tool.clone(),
             request_digest: digest,
             input_digest: req.input_digest.clone(),
-            durability: if sync {
-                RecordDurability::Sync
-            } else {
-                RecordDurability::Batched
-            },
+            durability: record_durability(sync),
             charges: verdict
                 .charges
                 .iter()
@@ -4372,17 +4434,20 @@ impl SessionService {
         if state.created_by != Principal::Harness {
             return Err(SessionError::NotFound(id));
         }
-        self.deny_closed_audited(id, req, now).await
+        self.deny_closed_audited(id, state.envelope.id, req, now)
+            .await
     }
 
     async fn deny_closed_audited(
         &self,
         id: SessionId,
+        envelope: EnvelopeId,
         req: &CallRequest,
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
         self.deny_audited(
             id,
+            envelope,
             req,
             ReasonCode::EnvelopeExpired,
             "the session is closed",
@@ -4396,23 +4461,27 @@ impl SessionService {
     async fn deny_audited(
         &self,
         id: SessionId,
+        envelope: EnvelopeId,
         req: &CallRequest,
         code: ReasonCode,
         text: &str,
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
         let reasons = vec![code.reason(text)];
-        let mut event = AuditEvent::new(
-            "call.authorized",
-            Principal::Harness,
-            self.scrub(&req.summary),
+        let event = self.call_event(
+            id,
+            req,
+            &Judged {
+                effect: Effect::Deny,
+                risk: None,
+                reason_codes: vec![code.as_str()],
+                approval: None,
+                envelope,
+                generation: None,
+                request_digest: &request_digest(req),
+                sync: true,
+            },
         );
-        event.session = Some(id);
-        event.call = Some(req.call);
-        event.data = serde_json::json!({
-            "tool": req.tool, "effect": "deny", "risk": null,
-            "reasons": [code.as_str()], "approval": null,
-        });
         let audit_seq = self
             .inner
             .audit
@@ -4606,7 +4675,10 @@ impl SessionService {
             "matched": false,
             "tool": self.scrub(tool).chars().take(256).collect::<String>(),
             "input_digest": input_digest,
+            "duration_ms": duration_ms(report.started_at, report.finished_at),
             "exit_code": report.exit_code,
+            "evidence_count": report.evidence.len(),
+            // As in `outcome_into`.
             "evidence": report.evidence.len(),
         });
         match self.inner.audit.append(event, Durability::Sync, now).await {
@@ -4667,8 +4739,12 @@ impl SessionService {
         event.data = serde_json::json!({
             "status": rec.status,
             "authorized": authorized,
+            "duration_ms": duration_ms(rec.started_at, rec.finished_at),
             "exec": rec.exec,
             "exit_code": rec.exit_code,
+            "output_bytes": rec.output_bytes,
+            "evidence_count": rec.evidence.len(),
+            // Its name until v0.2.0, for readers of one more version.
             "evidence": rec.evidence.len(),
         });
         let durability = if sync {
@@ -5057,8 +5133,9 @@ impl SessionService {
         Ok(report)
     }
 
-    /// Step 2 (a close that failed after its `closed` record, still in
-    /// memory) and step 5 (sessions with no record for
+    /// Step 2 (a close that failed after its `closed` record, in memory or
+    /// not: `close_one` empties the slot when it fails past the release of
+    /// the log) and step 5 (sessions with no record for
     /// `idle_evict_seconds`: checkpoint, release the log, empty the slot;
     /// the next request loads them again). Busy sessions are skipped; a
     /// session that fails is reported and the others still run.
@@ -5067,17 +5144,26 @@ impl SessionService {
             .ok()
             .and_then(chrono::TimeDelta::try_seconds)
             .and_then(|d| now.checked_sub_signed(d));
-        let entries: Vec<(SessionId, Slot, DateTime<Utc>)> = self
+        let entries: Vec<(SessionId, Slot, DateTime<Utc>, bool)> = self
             .open()
             .sessions
             .values()
-            .map(|e| (e.index.id, Arc::clone(&e.slot), e.index.active_at))
+            .map(|e| {
+                (
+                    e.index.id,
+                    Arc::clone(&e.slot),
+                    e.index.active_at,
+                    e.index.summary.closed,
+                )
+            })
             .collect();
-        for (id, slot, active_at) in entries {
+        for (id, slot, active_at, closed) in entries {
             let Ok(mut guard) = slot.try_lock() else {
                 continue;
             };
-            if guard.is_none() {
+            // Not in memory, and not a close that failed once the writer had
+            // let go of the log (`close_one` empties the slot then).
+            if guard.is_none() && !closed {
                 continue;
             }
             // After a writer failure memory may be ahead of the disk: decide
@@ -5090,10 +5176,7 @@ impl SessionService {
                     continue;
                 }
             }
-            let Some(live) = guard.as_ref() else {
-                continue;
-            };
-            if live.state.closed.is_some() {
+            if guard.as_ref().is_some_and(|l| l.state.closed.is_some()) {
                 drop(guard);
                 match self.close_inner(Principal::Kernel, id, None, now).await {
                     Ok(_) => report.finished.push(id),
@@ -5112,21 +5195,26 @@ impl SessionService {
                     continue;
                 }
             };
-            // A checkpoint that cannot be written (or does not match the
-            // head) only makes the next load replay more of the log.
-            let _ = self.inner.dirs.write_checkpoint(&live.state, &head);
-            // The call index's kernel-held anchors wait in the index for the
-            // next load (T03 §4.4.6), as startup recovery's do: a reload
-            // does not fall back to a full scan, nor accept a rebuilt index
-            // without them. Only if they end at the writer's head.
-            let parked = live
-                .state
-                .calls
-                .get()
-                .filter(|index| index.at_head(&head))
-                .cloned();
-            *guard = None;
-            if let Some(index) = parked
+            let Some(live) = guard.take() else {
+                continue;
+            };
+            let s = self.clone();
+            // The slot's lock is held to the end: a request that comes
+            // meanwhile loads the session after it.
+            let parked = tokio::task::spawn_blocking(move || {
+                // A checkpoint that cannot be written (or does not match the
+                // head) only makes the next load replay more of the log.
+                let _ = s.inner.dirs.write_checkpoint(&live.state, &head);
+                // The call index's kernel-held anchors wait in the index for
+                // the next load (T03 §4.4.6), as startup recovery's do: a
+                // reload does not fall back to a full scan, nor accept a
+                // rebuilt index without them. Only if they end at the
+                // writer's head.
+                let index = live.state.calls.get();
+                index.filter(|index| index.at_head(&head)).cloned()
+            })
+            .await;
+            if let Ok(Some(index)) = parked
                 && let Some(e) = self.open().sessions.get_mut(&id)
             {
                 e.index.calls = Some(Arc::new(index));
@@ -5140,51 +5228,90 @@ impl SessionService {
     /// session is skipped (until the next run) while its closed-log lock is
     /// held, while it is still in memory, or while the writer still holds
     /// its log (a late append whose release failed): its directory is never
-    /// deleted under an open log.
+    /// deleted under an open log. The disk is read and written on the
+    /// blocking pool; a checkpoint is read once ([`ClosedTimes`]).
     async fn prune_closed(&self, now: DateTime<Utc>, report: &mut MaintainReport) {
-        // What a deletion a crash interrupted left (renamed, not removed).
-        if let Err(e) = self.inner.dirs.remove_stale_deletions() {
-            report.fail("retention", None, &e);
-        }
-        let cfg = &self.inner.cfg;
-        let cutoff = now - chrono::TimeDelta::days(i64::from(cfg.retain_closed_days));
-        let inventory = match self.inner.dirs.closed_inventory() {
-            Ok(i) => i,
+        let s = self.clone();
+        let listed = tokio::task::spawn_blocking(move || {
+            // What a deletion a crash interrupted left (renamed, not
+            // removed).
+            let stale = s.inner.dirs.remove_stale_deletions();
+            let mut known = s
+                .inner
+                .closed_times
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (stale, s.inner.dirs.closed_inventory_with(&mut known))
+        })
+        .await;
+        let inventory = match listed {
+            Ok((stale, inventory)) => {
+                if let Err(e) = stale {
+                    report.fail("retention", None, &e);
+                }
+                match inventory {
+                    Ok(i) => i,
+                    Err(e) => return report.fail("retention", None, &e),
+                }
+            }
             Err(e) => return report.fail("retention", None, &e),
         };
+        let cfg = &self.inner.cfg;
+        let cutoff = now - chrono::TimeDelta::days(i64::from(cfg.retain_closed_days));
         let mut total: u64 = inventory.iter().map(|e| e.bytes).sum();
         let due =
             |at: DateTime<Utc>, total: u64| at < cutoff || total > cfg.retain_closed_max_bytes;
         if !inventory.iter().any(|e| due(e.at, total)) {
             return;
         }
-        let held = match self.inner.writer.heads().await {
-            Ok(heads) => heads,
-            Err(e) => return report.fail("retention", None, &e),
-        };
         for entry in inventory {
             if !due(entry.at, total) {
                 continue;
             }
-            if held.contains_key(&log_id(entry.id)) || self.slot(entry.id).is_some() {
-                continue;
-            }
             let lock = self.closed_lock(entry.id);
-            let removed = match lock.try_lock() {
-                Ok(_held) => Some(self.inner.dirs.delete_closed(entry.id)),
+            let removed = match Arc::clone(&lock).try_lock_owned() {
+                Ok(held) => self.delete_closed(entry.id, held).await,
                 // A late record is being appended now: next time.
-                Err(_) => None,
+                Err(_) => Ok(false),
             };
             self.release_closed_lock(entry.id, lock);
             match removed {
-                Some(Ok(())) => {
+                Ok(true) => {
                     total = total.saturating_sub(entry.bytes);
                     report.deleted_closed.push(entry.id);
                 }
-                Some(Err(e)) => report.fail("retention", Some(entry.id), &e),
-                None => {}
+                Ok(false) => {}
+                Err(e) => report.fail("retention", Some(entry.id), &e),
             }
         }
+    }
+
+    /// Delete the closed session `id`, whose closed-log lock is `held`
+    /// until it is gone; `false` while something still holds its log. The
+    /// writer is asked under that lock: a late append takes it first.
+    async fn delete_closed(
+        &self,
+        id: SessionId,
+        held: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<bool, SessionError> {
+        let heads = self.inner.writer.heads().await?;
+        if heads.contains_key(&log_id(id)) || self.slot(id).is_some() {
+            return Ok(false);
+        }
+        let dirs = self.inner.dirs.clone();
+        tokio::task::spawn_blocking(move || {
+            let deleted = dirs.delete_closed(id);
+            drop(held);
+            deleted
+        })
+        .await
+        .map_err(|e| {
+            SessionError::from(SessionStoreError::Io {
+                path: self.inner.dirs.closed_dir(id),
+                source: std::io::Error::other(e),
+            })
+        })??;
+        Ok(true)
     }
 
     /// The ids of the open sessions, for T04 and `maintain`.

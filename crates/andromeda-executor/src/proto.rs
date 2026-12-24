@@ -268,6 +268,9 @@ string_enum! {
         NotFound => "not_found",
         /// The root apt channel is off or not available (H13, §4.4.3).
         PackageManagerUnavailable => "package_manager_unavailable",
+        /// The end of an execution's output was dropped (§4.3.6). The
+        /// `exit` still follows.
+        OutputDropped => "output_dropped",
         Internal => "internal",
     }
 }

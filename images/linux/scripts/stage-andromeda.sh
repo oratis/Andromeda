@@ -23,8 +23,9 @@
 # set by whoever installs the tree (the image's last RUN, the T15 package
 # manifest), because the build stage has no `andromeda` group.
 #
-# A source that does not exist yet is reported by name and skipped, so the
-# image can be built while other work items are still open.
+# A piece that is missing is reported by name and skipped, or fails the run
+# with --strict, as in the image build. Without it a tree can be staged while
+# other work items are still open (a new profile or platform, T12-9, T15).
 set -eu
 
 die() {

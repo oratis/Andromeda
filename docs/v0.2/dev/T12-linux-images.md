@@ -83,7 +83,7 @@ images/linux/
 │   ├── andromedad.macos.toml     # profile = "gui"，host_channel.kind = "vsock"（§4.16）
 │   ├── desktop.gui.toml          # T13 的 /etc/andromeda/desktop.toml；lisa_view 由构建填入
 │   ├── desktop.macos.toml        # backend = "drm"、rfb = false
-│   └── lisa.sh                   # /usr/bin/lisa
+│   └── lisa.sh                   # /usr/bin/lisa：只有 --version 与 --help
 ├── scripts/
 │   ├── read-lock.py              # 读 integrations/lisa/lisa.lock.toml，输出 build.sh 用的构建参数
 │   ├── apt-sources.sh            # 在“快照源”与“滚动源”之间切换
@@ -229,10 +229,10 @@ FROM debian-base AS payload-cli
 ARG ANDROMEDA_VERSION GIT_SHA BUILD_ID SOURCE_DATE_EPOCH DEBIAN_SNAPSHOT NODE_VERSION LISA_TAG TARGETARCH
 COPY --from=rust-builder /out/ /stage/
 # 经 .dockerignore 过滤的上下文整体只读挂到 /src，即 --src 是仓库根，数据文件按仓库内的相对路径读取（源位置见 §4.4 的表与 §10 第 2 条）。
-# 还不存在的来源（例如 crates/andromeda-harness/defaults/）不会让 COPY 失败，由脚本按名报告
+# --strict：缺任何一个二进制、子命令或数据文件都让构建失败，由脚本按名报告
 RUN --mount=type=bind,target=/src \
     sh /src/images/linux/scripts/stage-andromeda.sh --profile cli --arch "${TARGETARCH}" \
-      --stage /stage --src /src --dest /out
+      --stage /stage --src /src --dest /out --strict
 
 FROM payload-cli AS payload-gui
 RUN --mount=type=bind,target=/src \
@@ -308,12 +308,14 @@ CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   #
   在本镜像里 UID 1000 是 `agent`，原样保留会让 `agent` 能改写 root 与 `lisa` 运行的 Node。
 - `measure-lisa` 基于 `measure-base`（即 T12-1 的最小 `os-cli`，内容未变），不基于完整的 `os-cli`，理由见草图注释。
 
-`/usr/bin/lisa`（`config/lisa.sh`）供操作员使用 LISA 自己的终端（02 §9.2），不依赖 `PATH`；以谁的身份、用哪个 `LISA_HOME` 运行由 T11 规定：
+`/usr/bin/lisa`（[`config/lisa.sh`](../../../images/linux/config/lisa.sh)）只回答 `lisa --version` 与 `lisa --help`（及 `-v`、`-h`，恰好一个参数），路径写死，不依赖 `PATH`；
+其余参数，以及不带参数，都说明原因、给出能用的命令，退出 2，什么都不启动。
 
-```sh
-#!/bin/sh
-exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js "$@"
-```
+它早先把所有参数原样交给 LISA。那样 `docker exec -it <容器> lisa` 会以调用者（通常是 root）的身份、用调用者自己的 `LISA_HOME` 另起一个 LISA：没有网关令牌，所以向人要真实的 key 并写进自己的 `config.env`；
+没有接入 `gate`，所以工具调用不经策略门；命令直接以调用者的身份运行，不经执行器。机器上的 LISA 只由 `andromedad` 启动和监督（T11 §4.2.2，直接运行 `node … cli.js`，不经这个脚本），构建中的版本检查也直接运行 `cli.js`，所以没有内部流程依赖它。
+与 LISA 对话用 `andromeda chat`（T10 §4.6.12）。不要为了交互式终端放开这个脚本：缺的是只有 `andromedad` 能给的环境（网关令牌、钩子、沙箱垫片），加一个参数给不了。
+
+测试：[`tests/lisa_wrapper.rs`](../../../crates/andromeda-cli/tests/lisa_wrapper.rs) 运行镜像里的这份脚本，把库目录换成替身：十四种参数都不启动 LISA、不写调用者的家目录；四个允许的参数原样且单独传给 `cli.js`；路径等于 `andromeda_lisa::launch` 的；说明里提到的每条命令 CLI 都有。
 
 ### 4.3 `cli` 软件包清单
 
@@ -385,7 +387,7 @@ Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复�
 - `/etc/andromeda` 为 `0750 root:andromeda`（00 §3.1、T06 §10 第 9 条），不是 §4.2 早先草图的 `0755 root:root`；payload 阶段没有账户，属组由 `cli` 的最后一个 `RUN` 设置。
 - 账户的 HOME 按 00 §2.2：`andromeda` 为 `/nonexistent`，`lisa` 为 `$LISA_HOME/.home`（早先草图分别写成状态卷根与 `LISA_HOME`）；三个账户都以 `--no-log-init` 建、口令锁定。镜像不建 `agent` 的家目录 `/workspace/.home`（它在工作区卷里，构建时不存在）：由 `andromeda-init` 第 3 步建（T04 §4.11，发布项 57）。
 - 垫片由脚本按 T11 §4.8.1 生成，名单（`bwrap git gh npm npx pnpm yarn`）写在脚本里：`integrations/lisa/` 还没有单独的名单文件。
-- 还不存在的来源按名报告、跳过，不让构建失败（`--strict` 时失败）；脚本也运行暂存的 `andromeda` 探测它是否已有 `lisa-shim` 与 `completions` 子命令。待办清单见 §7 后的说明。
+- 缺少的部分按名报告；带 `--strict` 时以 1 退出，`cli` 镜像的构建带着它（见 §7 后的说明）。脚本也运行暂存的 `andromeda`，探测它有没有 `lisa-shim` 与 `completions` 子命令。
 - `/usr/bin/lisa` 的源文件 [`config/lisa.sh`](../../../images/linux/config/lisa.sh) 按 §4.2 写死 Linux 路径，因此与 Containerfile 一样列入 `tests/ci/check_layout_paths.py` 的豁免。
 - 部署配置 [`config/andromedad.cli.toml`](../../../images/linux/config/andromedad.cli.toml) 不写任何路径键，路径全部取平台布局；构建中的 `andromedad --check` 对它报告“配置有效、状态卷没有 `kernel/`，首次启动时初始化”并以 0 退出。
 
@@ -417,7 +419,7 @@ Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复�
 - **健康检查**：`andromeda --quiet whoami`，只证明控制接口在服务。不用 `doctor`：它会探测服务商，产生出网与花费；也不把紧急停止当成不健康，
   否则编排平台会反复重启一个被操作员有意停下的系统（停止状态跨重启保持，T04 §4.9）。OCI 格式的镜像配置是否保留 `HEALTHCHECK`
   取决于构建工具与媒体类型（**待核实**；T12-3 实测 `buildx --load` 产出的 Docker 媒体类型镜像保留了它，OCI 媒体类型仍未核实）；Kubernetes 本来就不读它，用下文的探针。
-- **不 `EXPOSE` 任何端口**：00 §4.2 的 TCP 监听全部在回环上，远程查看与 LISA Web 经端口转发或隧道（T13）。
+- **不 `EXPOSE` 任何端口**：00 §4.2 的 TCP 监听全部在回环上，远程查看经端口转发或隧道（T13），与 LISA 对话经 `andromeda chat pipe`（T10 §4.6.12）。
 - **`image.json`**（F06 的 `image` 字段与 F07 §4.4 的镜像变化判定读它；姿态由 T07 探测，不读它）。`build_id` = sha256（`GIT_SHA`、
   全部固定值、profile、arch）的前 16 位十六进制，输入相同即相同：
 
@@ -427,7 +429,7 @@ Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复�
  "built_at":"<由 SOURCE_DATE_EPOCH 得出>"}
 ```
 
-推荐的运行参数（写进安装指南）：
+推荐的运行参数（已写进[安装与首次使用](../../development/install-and-first-use.md)）：
 
 ```sh
 docker volume create andromeda-state && docker volume create andromeda-ws
@@ -1063,6 +1065,7 @@ v0.2.0 的 `andromedad` 本身也默认不开它（协调方决定，2026-12-06�
 | 9 | `docker restart` 后当前代际不变；`andromeda audit verify`（M2 起）通过 |
 | 10 | `docker stop` 在 45 秒内结束，退出码 0，审计里有 `daemon.stopping`。第 5 步已由 T04-7 落地，所以要求 0。`DAEMON` 等待期间 `andromedad` 从没运行，`andromeda-init` 以 128 + TERM 即 143 退出（T04 §4.11），那时要求 143、把退出码 0 记为 pending（`STOP_EXIT`） |
 | 11 | （M2）`packages.toml` 含一个 `[[apt]]` 包：重启容器后已安装；换成 `BUILD_ID` 不同的镜像、挂同一组卷再启动后仍已安装 |
+| 12 | 直接运行 `lisa` 不启动任何东西（退出 2，指向 `andromeda chat`，不生成 `/root/.lisa`），`lisa --version` 仍可用（`LISA_DIRECT`）；宿主经 `docker exec -i … andromeda chat pipe` 取回 LISA 的首页，外来 `Host` 回 403，断开后不留进程，`agent` 与 `lisa` 退出 4（`CHAT`，T10 §4.6.12） |
 
 足迹（G-A1、G-A2）由 T17 的足迹门负责，本脚本不测。
 
@@ -1076,8 +1079,9 @@ v0.2.0 的 `andromedad` 本身也默认不开它（协调方决定，2026-12-06�
 | [`test-display-packages.sh`](../../../tests/images/test-display-packages.sh) + [`display-packages.deny`](../../../tests/images/display-packages.deny) | 第 6 项、G-F1 | 读镜像的 `/var/lib/dpkg/status`（`docker cp`），范围与 `dpkg-query -W` 相同（除 not-installed 以外的全部包）；拒绝表的每行是包名或 shell 通配，并带理由 |
 | [`test-setuid.sh`](../../../tests/images/test-setuid.sh) + [`setuid.allow`](../../../tests/images/setuid.allow) | 第 8 项 | 见 §4.15 |
 | [`test-secrets.sh`](../../../tests/images/test-secrets.sh) + [`secrets.allow`](../../../tests/images/secrets.allow) | 第 8 项 | 见 §4.15 |
-| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10、11 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK`、`INIT`（init 第 1–4 步：特权助手的 socket 出现）与 `DOCTOR`；第 2 项里除 init 外允许的 root 常驻进程是特权助手及其 apt 工作进程（T06 §4.4.3，且必须是助手的子进程、程序是 `andromeda-sandbox` 或 `/proc/self/exe`、参数以 `apt-worker` 开头），两者的能力集从 `/proc/<pid>/status` 断言；`DAEMON` 另从 `andromedad` 的 `/proc/<pid>/status` 与 `/proc/<pid>/limits` 断言它没有任何能力（`CapInh`、`CapPrm`、`CapEff`、`CapAmb` 为 0）、`NoNewPrivs` 为 1、附加组恰为内核账户的组（`id -G` 去掉主组）、core 为 0、nofile 为 65536（#278 评审）；第 4 项另查 `/var/lib/andromeda-sandbox` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败。脚本里的 `WAITING_*` 列出镜像还做不到的启动步骤及落地它的任务：现在没有条目：第 11 项的 `PACKAGE_STEP`（T08-10，#378 的生产 `Applier` 与 #380 的软件包步骤）已清空；原来的 `APPROVALS`（T04-10，`/v2/approvals`）已删掉而不是清空：`DOCTOR` 要求完全主体分离，这时操作员自己的变更直接允许（T02 §4.10 第 3 行），本测试走不到批准，也就判断不了这一步（#389 评审 M1），见下面第 11 项的现状。`GENERATION`（`andromedad` 第 8 步激活当前代际、把 `$ANDROMEDA_HOME/harness` 指向它的视图）随 T04-4 第三部分（#274）清空，`harness` 链接成为硬检查；等待期间它报为待定 `STATE_LAYOUT_HARNESS`，而且不得存在、出现即失败，这一绊线改在恢复了该条目的脚本副本上测（`run_with_waiting`）。`DAEMON`（init 第 5 步）随 T04-7 后续（#278，init 经 T06-15 的启动器启动 `andromedad`）清空，第 5 步的各项已是硬检查，`DOCTOR` 也随之走在线分支。现状（T10-6）：`DOCTOR` 已是硬检查：`andromedad` 未启动时要求 `doctor` 走离线分支（退出 3、JSON 报告里 `daemon` 失败并带 `offline`，socket 不存在、`andromedad --check` 以 0 退出、没有 `startup_failure`）；启动后要求退出 0 或 8，`daemon`、`api_version`、`identity` 通过，`providers` 必须失败（`GET /v2/models/providers` 已挂上，#453；新容器还没有 key，doctor 报 `ProvidersNoKey`），此外没有失败项，`skip` 只允许脚本里 `PENDING_SKIPS` 列出、并写明落地任务的检查（`posture` T07-10，`sandbox` 与 `services` T04-6，`approvals`、`disk` T04-3；`providers` 随 T05-13（#453）成为硬检查；`generation` 随 T04-16 的 health `generation` 对象成为硬检查），每项经 `pending_item` 报为 `DOCTOR_<名称>` 待定，所以还有这样的检查时整次运行是 `…_PARTIAL`，不会是 `…_OK`；`operator_tty`（`docker exec` 下没有终端）是允许的 skip，不是待定步骤；列着的检查不再 skip 时测试失败，条目不会比步骤活得更久。依赖这些步骤的检查输出 `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过，最后一行是 `…_PARTIAL` 而不是 `…_OK`；`images.yml` 为每一项发一条 `::warning`，并在 step summary 里列出（退出 77 时只有整次运行的那一条 notice）。落地某一步的 PR 清掉对应条目，这些检查随之变成硬检查。条目不会比步骤活得更久，也不会掩盖别的失败（#242 review）：`DAEMON` 列着时，每次启动（含 restart）init 记录的第 5 步结果都必须是它为该任务给出的拒绝（#214 的 `StartFailed("andromedad", "… needs T06-15 …")`；`Started` 或别的 `StartFailed` 立即失败），首次启动后与 `docker stop` 之前都不能有 `andromedad` 进程或 `andromedad.sock`。`DAEMON` 列着时 `G-A3/container-start` 不能是 enforced（`tests/ci/test_images.py`，见 T17 §4.8.2）；它清空后这一部分已改为 enforced，等待机制改在恢复了 `WAITING_DAEMON` 的脚本副本上测（`run_waiting`） |
+| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9–12 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK`、`INIT`（init 第 1–4 步：特权助手的 socket 出现）与 `DOCTOR`；第 2 项里除 init 外允许的 root 常驻进程是特权助手及其 apt 工作进程（T06 §4.4.3，且必须是助手的子进程、程序是 `andromeda-sandbox` 或 `/proc/self/exe`、参数以 `apt-worker` 开头），两者的能力集从 `/proc/<pid>/status` 断言；`DAEMON` 另从 `andromedad` 的 `/proc/<pid>/status` 与 `/proc/<pid>/limits` 断言它没有任何能力（`CapInh`、`CapPrm`、`CapEff`、`CapAmb` 为 0）、`NoNewPrivs` 为 1、附加组恰为内核账户的组（`id -G` 去掉主组）、core 为 0、nofile 为 65536（#278 评审）；第 4 项另查 `/var/lib/andromeda-sandbox` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败。脚本里的 `WAITING_*` 列出镜像还做不到的启动步骤及落地它的任务：现在没有条目：第 11 项的 `PACKAGE_STEP`（T08-10，#378 的生产 `Applier` 与 #380 的软件包步骤）已清空；原来的 `APPROVALS`（T04-10，`/v2/approvals`）已删掉而不是清空：`DOCTOR` 要求完全主体分离，这时操作员自己的变更直接允许（T02 §4.10 第 3 行），本测试走不到批准，也就判断不了这一步（#389 评审 M1），见下面第 11 项的现状。`GENERATION`（`andromedad` 第 8 步激活当前代际、把 `$ANDROMEDA_HOME/harness` 指向它的视图）随 T04-4 第三部分（#274）清空，`harness` 链接成为硬检查；等待期间它报为待定 `STATE_LAYOUT_HARNESS`，而且不得存在、出现即失败，这一绊线改在恢复了该条目的脚本副本上测（`run_with_waiting`）。`DAEMON`（init 第 5 步）随 T04-7 后续（#278，init 经 T06-15 的启动器启动 `andromedad`）清空，第 5 步的各项已是硬检查，`DOCTOR` 也随之走在线分支。现状（T10-6）：`DOCTOR` 已是硬检查：`andromedad` 未启动时要求 `doctor` 走离线分支（退出 3、JSON 报告里 `daemon` 失败并带 `offline`，socket 不存在、`andromedad --check` 以 0 退出、没有 `startup_failure`）；启动后要求退出 0 或 8，`daemon`、`api_version`、`identity` 通过，`providers` 必须失败（`GET /v2/models/providers` 已挂上，#453；新容器还没有 key，doctor 报 `ProvidersNoKey`），此外没有失败项，`skip` 只允许脚本里 `PENDING_SKIPS` 列出、并写明落地任务的检查（`posture` T07-10，`sandbox` 与 `services` T04-6，`approvals`、`disk` T04-3；`providers` 随 T05-13（#453）成为硬检查；`generation` 随 T04-16 的 health `generation` 对象成为硬检查），每项经 `pending_item` 报为 `DOCTOR_<名称>` 待定，所以还有这样的检查时整次运行是 `…_PARTIAL`，不会是 `…_OK`；`operator_tty`（`docker exec` 下没有终端）是允许的 skip，不是待定步骤；列着的检查不再 skip 时测试失败，条目不会比步骤活得更久。依赖这些步骤的检查输出 `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过，最后一行是 `…_PARTIAL` 而不是 `…_OK`；`images.yml` 为每一项发一条 `::warning`，并在 step summary 里列出（退出 77 时只有整次运行的那一条 notice）。落地某一步的 PR 清掉对应条目，这些检查随之变成硬检查。条目不会比步骤活得更久，也不会掩盖别的失败（#242 review）：`DAEMON` 列着时，每次启动（含 restart）init 记录的第 5 步结果都必须是它为该任务给出的拒绝（#214 的 `StartFailed("andromedad", "… needs T06-15 …")`；`Started` 或别的 `StartFailed` 立即失败），首次启动后与 `docker stop` 之前都不能有 `andromedad` 进程或 `andromedad.sock`。`DAEMON` 列着时 `G-A3/container-start` 不能是 enforced（`tests/ci/test_images.py`，见 T17 §4.8.2）；它清空后这一部分已改为 enforced，等待机制改在恢复了 `WAITING_DAEMON` 的脚本副本上测（`run_waiting`） |
 | [`test-sbom.sh`](../../../tests/images/test-sbom.sh) | §4.13（T12-6） | 参数是镜像与它的 SPDX JSON SBOM；检查 SBOM 的内容与镜像里的许可说明，见 §4.13 的现状 |
+| [`test-upgrade.sh`](../../../tests/images/test-upgrade.sh) + [`upgrade.py`](../../../tests/images/upgrade.py) | F07 §3.7 | 用已发布的上一版镜像（按 digest 固定在脚本里）启动，录入一把假 key、应用一个变更、在沙箱里写一个文件；同一组卷换成被测镜像，再换回上一版。每次启动后：代际不倒退、变更仍生效、key 仍在、文件仍在且沙箱能续写、审计链完整并且变长、`doctor` 没有新的失败项；被测镜像上 `andromeda chat` 可用。总时限 600 秒。每次发布之后把脚本里的 digest 换成新版本的 |
 
 **第 11 项的现状（T12-8）**：在第 10 项之后、`andromedad` 运行时才做（`DAEMON` 等待时报为待定）。变更经控制 socket 由镜像里的 Python 提出。CLI 的 `andromeda change`（T10-13，#303）已在 main 上，但不能直接替换：`change propose --from DIR` 把整个域目录按当前代际的有效内容算成 put 与 delete，只加一个文件就得在这里重建整个 andromeda 域（出厂层加覆盖层）；直接走 socket 只 put `packages.toml` 一个文件，并在同一个进程里以 JSON 读到记录的状态、决定、校验与 `result`（#389 评审 M5）。
 - 以 `$ANDROMEDA_HOME/generations/current` 为基础代际，在当前的 `packages.toml` 末尾加一个 `[[apt]]`（GNU `hello`：小，只依赖 libc，镜像里没有；改之前已安装即失败）。
@@ -1166,18 +1170,14 @@ ANDROMEDA_VM_E2E_OK
 
 合计约 41 人日。
 
-**现状（T12-2、T12-3 之后仍缺的部分）**：`build.sh --target cli` 能构建，构建中的 `andromedad --check` 通过，但**容器还不能启动**：
-入口 `/usr/bin/andromeda-init`（T04-7）还不存在，`docker run` 直接报 `stat /usr/bin/andromeda-init: no such file or directory`；
-即使有了它，`andromedad --config` 在 v2 启动序列（T04-4）落地前也只支持 `--check`。`rust-builder` 一旦在 workspace 里看到名为 `andromeda-init` 的二进制就会构建并装入，不需要改 Containerfile。
-`stage-andromeda.sh` 在构建日志里逐项报告以下缺口（`--strict` 时构建失败）：
+**现状（`cli` 目标没有缺口）**：T04-7 的 `andromeda-init`、T11-9 的 `lisa-shim` 与 T10-19 的 `completions` 都已落地，`build.sh --target cli` 构建的镜像能启动，由[启动测试](../../../tests/images/test-container-boot.sh)在两个架构上核对（§6.2 的现状）。
+`payload-cli` 因此以 `--strict` 运行 `stage-andromeda.sh`：四个二进制（`andromeda`、`andromedad`、`andromeda-sandbox`、`andromeda-init`）、上面两个子命令、`crates/andromeda-harness/defaults` 与 `third-party/rust.html` 缺任何一项，脚本都按名报告并以 1 退出，构建失败。
+早先不带它，缺了 `andromeda-init` 或特权助手也能构建出镜像，要等启动测试才发现，而那项测试把没有 `andromeda-init` 的镜像当作 pending（77），不是失败。
 
-| 缺口 | 所属 | 现在镜像里是什么 |
-|---|---|---|
-| `/usr/bin/andromeda-init` | T04-7 | 没有该文件；不放占位程序 |
-| `andromeda lisa-shim` 子命令 | T11-9 | 七个垫片已装，调用时以用法错误退出（失败即拒绝，不会落到真实程序） |
+- 没有调用者依赖宽松模式：仓库里只有 `payload-cli` 调用这个脚本（`measure-lisa` 不经过它），`main` 上 2026-12-22 的 [`images.yml` 运行 50968494460](https://github.com/oratis/Andromeda/actions/runs/50968494460) 里两个架构都暂存了 46 个文件、没有报告缺口。
+- `test_linux_image.py` 的 `StageScriptTests` 用替身二进制，不带 `--strict`。宽松模式留给还没做完的 profile 与平台（T12-9 的 `gui`、T15）。
 
-不在本批范围、也未装入的：`gui` 与 VM 目标（T12-9 起）。T12-6 装入了 `/usr/share/doc/andromeda/third-party/**`，并补上了 SBOM 的内容断言（§4.13 的现状）。
-T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，启动测试一直以 77（pending）退出。
+不在本批范围、也未装入的：`gui` 与 VM 目标（T12-9 起）。
 
 ## 8. 完成定义
 

@@ -238,6 +238,8 @@ impl Gateway {
                 self.audit.unauthenticated();
                 continue;
             };
+            // Small writes go out at once, a tunnel's too (T06 §4.9.3).
+            let _ = stream.set_nodelay(true);
             let gateway = Arc::clone(&self);
             tokio::spawn(async move {
                 gateway.connection(stream, remote, permit).await;

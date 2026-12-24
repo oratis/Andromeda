@@ -55,6 +55,7 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
    变更事项按文件清单与差异渲染。harness 写的 `summary`（变更是 `title` 与 `rationale`）单独一行，标注“harness 自述（不可信）”。
 2. **污点置顶**：会话带污点时，在动作之前列出污点来源（种类、引用、时间），并说明“该会话读入过不可信内容”。
 3. **读到末尾才能批准**：详情没有滚动到末尾时批准键无效（T10 §4.7）；变更的每个文件都要翻过。
+   差异被截断的变更（单文件超过 64 KiB，T08 §4.11）没有末尾可读，所以 CLI 与 console 都不批准它，只能拒绝（T10 §4.6.3）；由提出者拆成几个变更。
 4. **不可信文本一律转义**：控制字符、ESC、双向控制符、零宽字符显示为可见转义（T10 §4.4 第 7 条）。
 5. **摘要可见、回传完整**：界面显示摘要前 16 位与后 4 位；决定请求回传完整摘要。CLI 与 console 在发出决定前**本地重算摘要**
    （调用：对 `subject` 按 §5.3 的规则；变更：对 `details` 中的基础代际、提出者、操作清单与归类，即 §5.3 的变更摘要），与 `digest` 不符即报内部错误、不发送决定。
@@ -308,7 +309,7 @@ files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`ef
 |---|---|---|
 | 创建 → `pending` | T02 / T08 判定为 ask，且不命中合并、冷却、上限（§3.4 第 4–6 条） | `approval.requested` |
 | `pending` → `approved` / `denied` | §4.2 | `approval.decided` |
-| `pending` → `expired` | 到期（单调时钟 + 启动时墙钟基准，T04 §4.12） | `approval.expired` |
+| `pending` → `expired` | 到期（按墙钟；单调时钟 + 启动时墙钟基准尚未实现，T04 §4.12） | `approval.expired` |
 | `pending` / `approved`（未用）→ `cancelled` | 会话关闭；变更被撤回或被取代（T08 §4.6）；同一 `(session, call)` 按新摘要重新登记（`replaced`）；代际或姿态变化使 `subject.generation` / `posture_digest` 不再是当前值 | `approval.cancelled`（§11 第 5 条） |
 | `approved` → 置 `consumed_at` | T03 写放行判定时；变更在新代际生效后，或应用后回滚（`rolled_back`，T08-7） | 体现在 `call.authorized` 的 `data.approval`；变更为 `change.applied` 或 `change.rejected`（`rolled_back`）的 `data.approval`（先写记录再置） |
 
@@ -352,7 +353,7 @@ sha256 就变，`apply` 的 `expected_digest` 对不上；基础代际变了，�
 | `kind` | `call`、`change` | 全部 | 过滤 |
 | `session` | 会话 ID | 全部 | 过滤；harness 只能看到自己创建的会话 |
 | `since_rev` | 非负整数 | 无 | **只决定是否阻塞**：全局 `rev` 大于它就立即返回，否则最多等 `wait_seconds`。不做增量：响应总是当前完整的过滤结果 |
-| `wait_seconds` | 0–25 | 0 | 长轮询上限；大于 25 返回 400（守护进程单连接读超时 30 秒） |
+| `wait_seconds` | 0–25 | 0 | 长轮询上限；大于 25 返回 400（留在客户端 30 秒的读超时之内） |
 | `limit` | 1–200 | 50 | 按 `rev` 倒序取前若干条 |
 | `before_rev` | 正整数 | 无 | 翻页：只返回 `rev` 小于它的 |
 
@@ -426,6 +427,7 @@ sha256 就变，`apply` 的 `expected_digest` 对不上；基础代际变了，�
 
 `approval.requested` 的摘要写第一个动作的种类与主要目标：程序的完整路径与参数、主机（给了端口才带端口）、文件路径（移动为“源 -> 目标”）、包管理器、操作与包名、键；
 多个动作时加 `(+N more)`。目标至多 120 个字符，截断处以 `…` 标明；控制字符与隐藏或重排文本的字符（双向控制符、零宽字符等，同 §3.2 第 4 条）转义为 `\u{…}`（#298 评审）。
+`call.authorized` 的摘要用同一份渲染（[`describe.rs`](../../../crates/andromeda-core/src/describe.rs)，T03 §4.4.1），不带事项 ID 前缀。
 `taint_kinds` 是各种来源各一次，按出现顺序；会话有没保留的来源时末尾加 `unknown`（它们的种类已无从得知），个数见 `taint_dropped`。
 因批准而放行时，`call.authorized` 的 `data.approval` 指向事项（T03 §4.4.1）；冷却拒绝时其 `reason_codes` 为 `approval_denied`，被拒事项的 ID 写在原因说明里。
 在 `approval.cancelled` 登记进 00 §7 之前，取消写成 `approval.expired` 且 `data.cause` 为取消原因。

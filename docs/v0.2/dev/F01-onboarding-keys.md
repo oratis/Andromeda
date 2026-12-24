@@ -88,7 +88,7 @@ LISA 会重启一次以使用新路由；进行中的对话由 LISA 自行恢复
 继续？[Y/n]: y
 已激活代际 2。验证：model.route 通过 · lisa.health 通过。审计序号 37。
 
-完成。和 LISA 对话：运行 lisa（见 F02）。查看用量：andromeda usage。管理 key：andromeda keys list。
+完成。与 LISA 对话：andromeda chat 告诉你怎样打开对话。查看用量：andromeda usage。管理 key：andromeda keys list。
 ```
 
 交互规则：
@@ -131,6 +131,7 @@ andromeda setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <
 # andromeda setup --non-interactive --provider anthropic --key-file /root/anthropic.key --model <model-id>
 anthropic_api_key 已保存（source=file）。探测 anthropic … 通过（HTTP 200，190 ms）
 已激活代际 2：chat · plan · execute · triage · summarize → anthropic <model-id>。验证通过。
+完成。与 LISA 对话：andromeda chat 告诉你怎样打开对话。查看用量：andromeda usage。管理 key：andromeda keys list。
 提示：/root/anthropic.key 已不再需要，建议删除。
 
 # <你的密钥管理工具> get openrouter | andromeda setup --non-interactive --provider openrouter --key-file -

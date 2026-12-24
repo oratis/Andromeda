@@ -324,15 +324,15 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | `capabilities` / `capabilities_ok` | → / ← | `{refresh}`（缺省 `false`）；回 `{capabilities}`，形状同 §4.3.3 |
 | `ping` / `pong` | → / ← | 无字段 |
 | `capabilities_changed` | ← | `{capabilities}`：控制连接上的主动推送 |
-| `error` | ← | `{code, rule?, message}`；`code` 取 §4.3.5 的错误码，另有 `internal` |
+| `error` | ← | `{code, rule?, message}`；`code` 取 §4.3.5 的错误码，另有 `internal` 与 `output_dropped`（不是拒绝：执行末尾的输出丢了一部分，`exit` 随后照常发出） |
 
 `exit.exit_code` 在被信号终止时为 `null`；`exit.signal` 是去掉 `SIG` 前缀的信号名（如 `KILL`、`SEGV`），可以是上表 `signal` 取值以外的信号。`oom_kill` 为布尔值：本次执行的 cgroup `oom_kill` 计数是否增加。
 
 消息方向写死在类型里：`andromedad` 一侧只解码助手的消息，助手只解码客户端的消息。收到属于反方向的 `type` 按“方向错误”回 `bad_frame`；其余解码失败（未知 `type`、未知字段、非法取值）回 `invalid_request`，`rule = "H1"`。标量枚举只接受字符串形式。实现与 golden 测试：[`proto.rs`](../../../crates/andromeda-executor/src/proto.rs)、[`tests/proto.rs`](../../../crates/andromeda-executor/tests/proto.rs)。
 
-`spawn_failed` 与 `exit` 一样是进程连接上的最后一条消息：发出 `spawn_failed` 之后不再补发 `exit`。助手读状态 FIFO 时，没有任何写端的 FIFO 读到的也是 EOF，所以在收到第一个字节之前，空读只表示启动器还没打开写端，除非启动器已经退出；启动器 10 秒内没有报告即按失败处理。`started` 只在 `applied.launch_digest` 与助手自己算出的摘要相等时发出，否则按组 KILL 并以 `step = "launch_digest"` 报告 `spawn_failed`。主进程退出后，同一进程组或同一会话里残留的成员一律 KILL（§4.10.2），个数记入 `leftovers_killed`，随后最多再等 2 秒把管道里剩余的输出转发完，`exit` 本身也最多等 2 秒。`andromedad` 一侧的客户端是 [`spawner/client.rs`](../../../crates/andromeda-executor/src/spawner/client.rs) 的 `SpawnerClient`（控制连接，按序应答，`capabilities_changed` 经广播推送，30 秒一次 `ping`）与 `ProcessConnection`（每个进程一条连接，丢弃即断开）。
+`spawn_failed` 与 `exit` 一样是进程连接上的最后一条消息：发出 `spawn_failed` 之后不再补发 `exit`。助手读状态 FIFO 时，没有任何写端的 FIFO 读到的也是 EOF，所以在收到第一个字节之前，空读只表示启动器还没打开写端，除非启动器已经退出；启动器 10 秒内没有报告即按失败处理。`started` 只在 `applied.launch_digest` 与助手自己算出的摘要相等时发出，否则按组 KILL 并以 `step = "launch_digest"` 报告 `spawn_failed`。主进程退出后，同一进程组或同一会话里残留的成员一律 KILL（§4.10.2），个数记入 `leftovers_killed`，随后收尾（[`spawner/tail.rs`](../../../crates/andromeda-executor/src/spawner/tail.rs)）：先在 2 秒内把管道读完，客户端在读就边读边发，来不及发的留在 256 KiB 的缓冲里；读完即登记进程已结束，所以 `kill_all`（§4.12.8）只等这 2 秒，不等客户端；然后把缓冲与 `exit` 按客户端的速度发完，每帧至多等 300 秒，比 `andromedad` 对它自己的客户端的耐心（`client_stall` 120 秒，一帧至多变成两个事件）更长，所以总是 `andromedad` 先放弃。2 秒到了管道里还有数据（客户端不读而进程把管道调得很大，或逃逸的进程仍在写），才丢弃它们，并在 `exit` 之前发 `error{code: "output_dropped"}`；只对 `exec` 发，服务的丢弃只记在助手的日志里。`andromedad` 一侧的客户端是 [`spawner/client.rs`](../../../crates/andromeda-executor/src/spawner/client.rs) 的 `SpawnerClient`（控制连接，按序应答，`capabilities_changed` 经广播推送，30 秒一次 `ping`）与 `ProcessConnection`（每个进程一条连接，丢弃即断开）。
 
-**对端不读时不能卡住监管。** 监管循环里没有任何对客户端的等待：输出以 16 KiB 为单位读取，上一块交给连接之后才读下一块，最多一块在等客户端；等的同时信号、`child.wait()` 与兜底照常运行。客户端不读时管道写满，目标进程自然阻塞在写上，直到 `andromedad` 按墙钟终止它或兜底触发。标准输入由单独的任务写入，队列 4 帧；目标不读输入导致队列写满时，助手关闭它的标准输入（目标读到 EOF），而不是阻塞，因为信号与输入走同一条连接。每条进程连接发往客户端的队列 4 帧、收自客户端的队列 8 帧，使 256 个进程的最坏占用保持在几十 MiB 以内（§4.16）。
+**对端不读时不能卡住监管。** 监管循环里没有任何对客户端的等待：输出以 16 KiB 为单位读取，上一块交给连接之后才读下一块，最多一块在等客户端；等的同时信号、`child.wait()` 与兜底照常运行。客户端不读时管道写满，目标进程自然阻塞在写上，直到 `andromedad` 按墙钟终止它或兜底触发。墙钟算到输出交完为止：进程已退出、末尾输出还在等慢客户端时墙钟到点，`exit.reason` 仍是 `timeout`，退出码与输出是完整的。标准输入由单独的任务写入，队列 4 帧；目标不读输入导致队列写满时，助手关闭它的标准输入（目标读到 EOF），而不是阻塞，因为信号与输入走同一条连接。每条进程连接发往客户端的队列 4 帧、收自客户端的队列 8 帧，使 256 个进程的最坏占用保持在几十 MiB 以内（§4.16）。
 
 **客户端的超时。** 连接加 `hello` 交换 5 秒；控制连接上的请求按序应答，每个请求从轮到它（前面的请求都已应答）开始计时，`capabilities{refresh:true}` 180 秒（要重跑自检），其他请求与 30 秒一次的 `ping` 都是 30 秒。超时即认为助手卡住：断开控制连接、向订阅者发 `Disconnected`、所有未决请求以 `Timeout` 失败（应答已无法再与请求对应），由 T04 的监管重连。帧在单独的任务里整帧读取，等待超时不会丢弃读了一半的帧。
 
@@ -574,6 +574,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
   - `remove` 带 `--no-download`，之前清空缓存的归档：预检拒绝过的归档不会被删除时的求解器装进来。
   - 预检的列表超过 16 MiB 时失败（此前截断后只查前一段）；路径从日期时间之后取，属主名带空格不会错位；合并 `/usr` 的 `./bin/`、`./lib/` 按落地位置判断。
   - 清单截断写进结果（`inventory_truncated`）。
+  - 遍历途中消失的文件与目录按不存在处理，不论是读元数据时还是列目录、读内容时才发现：`andromedad` 运行期间一直在它的私有目录里增删文件，会话目录恰好在复核时被删，曾被当作“状态卷读不了”而撤回通道（`what_goes_away_during_a_walk_is_not_there`）。
   - 运行后的树读不了（或超过节点上限）时按快照整体放回，并删除快照里没有的项；账户文件读不了时四个文件照样放回。保存了内容的锚点另按内容比较：`ctime` 按 jiffy 计，同一刻同样大小的改写不改变比较的字段。
   - 账户规则：空密码是无密码登录而不是锁定；新组按 `SYS_GID_*` 判断；`login.defs` 在运行之前读；改短的旧行不再让检查 panic。
   - 启动器在设置 `no_new_privs` 之后从 `/proc/self/status` 核对它。
@@ -722,7 +723,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | `pm_sockets` | （仅 apt 通道）`socketpair(AF_UNIX)`、`socket(AF_UNIX)`、`socket(AF_INET, SOCK_DGRAM)` 都是 `EPERM` |
 | `pm_connect` | （仅 apt 通道）TCP 连接代理端口的下一个端口为 `EACCES`（Landlock），不是 `ECONNREFUSED` |
 
-apt 通道（§4.4.3）的自检由工作进程以启动器的 root 模式运行：网络计划、代理端口 9、`--package-manager 9`，另有 `kernel_dir`、`spawner_sock`、`landlock_write`（探测目录 `/var/tmp/andromeda-pm-probe-<id>`）、`seccomp`。对有 `DAC_OVERRIDE` 的 root，这几项只有 Landlock 与 seccomp 能让它们通过。结果记在 `selftest.package_manager`，不通过则 `root_package_manager.available` 为假；运行中的 apt 占着工作进程时，刷新保留上一次的结果。
+apt 通道（§4.4.3）的自检由工作进程以启动器的 root 模式运行：网络计划、代理端口 9、`--package-manager 9`，另有 `kernel_dir`、`spawner_sock`、`landlock_write`（探测目录 `/var/tmp/andromeda-pm-probe-<id>`）、`seccomp`。对有 `DAC_OVERRIDE` 的 root，这几项只有 Landlock 与 seccomp 能让它们通过。结果记在 `selftest.package_manager`，不通过则 `root_package_manager.available` 为假；运行中的 apt 占着工作进程时，刷新保留上一次的结果。主助手最多等 69 秒，比工作进程自己的最坏情况多 15 秒：每次自检 20 秒墙钟、2 秒读完管道、5 秒清场，第一次通过时为定模式再跑一遍，共 54 秒（此前只等 30 秒，启动慢一点就误判工作进程卡住）。超时或工作进程已不在时，通道停用到助手重启，日志写明原因，结果记为 `not_run`，不留着上一次的通过（`the_slowest_selfcheck_is_waited_for`、`a_selfcheck_without_an_answer_did_not_run`）。
 
 实现（T06-9）：检查在 [`launcher/selfcheck.rs`](../../../crates/andromeda-executor/src/launcher/selfcheck.rs)，助手一侧在 [`spawner/selftest.rs`](../../../crates/andromeda-executor/src/spawner/selftest.rs)。
 
@@ -744,7 +745,7 @@ apt 通道（§4.4.3）的自检由工作进程以启动器的 root 模式运行
 
 对抗测试（[`tests/launcher_linux.rs`](../../../crates/andromeda-executor/tests/launcher_linux.rs)，需要 root）：在 DAC 处处放行（内核目录可读、socket 可连、探测目录可写）的目录树上，不经沙箱以 `nobody` 运行，每一项检查都必须失败；以 root 运行时 `uid` 写明“running as root”；经启动器施加 Landlock 与 seccomp 后，同样的检查全部通过。[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 断言两个身份的自检都通过、重跑不改变报告；缺少 `service-lisa` 档位时 harness 的自检记为 `spawn`，`uid_separation`、Landlock、seccomp 全部撤回，`backend` 为 `linux-uid`；内核目录对所有人可读时，即使 Landlock 的拒绝集合挡住了它，不施加 Landlock 的那一轮仍让两个身份记 `kernel_dir` 失败、撤回 `uid_separation`（`landlock_does_not_mask_a_dac_hole_in_the_uid_checks`）。不存在的路径与没人监听的 socket 不算拒绝（`a_missing_path_or_a_dead_socket_is_not_a_refusal`）；`deny_all` 下 `socket()` 被拒时 `egress` 失败（`a_refused_socket_does_not_confirm_the_egress_filter`）。单元测试：被杀、退出码与报告矛盾、重复或未请求的检查名、无法解析的输出都作废（`only_an_honest_report_counts`）；握手后立刻到达的推送不丢（`a_push_right_after_the_handshake_is_not_lost`）。
 
-未做：在启动器路径里单独弄坏一个机制、看是否只撤回那一项的助手级测试（需要专门的档位），以及启动器某一步失败后的重试路径的端到端测试；撤回本身由 `apply` 的单元测试与上面的端到端测试覆盖。最坏情况下 `READY=1` 之前的自检时间是 2 个身份 ×（至多 4 次尝试 + 1 次不施加 Landlock 的 UID 检查）×（15 秒 + 5 秒宽限），超过 systemd 默认的 `TimeoutStartSec`（90 秒），T12 的单元文件需要设置它。
+未做：在启动器路径里单独弄坏一个机制、看是否只撤回那一项的助手级测试（需要专门的档位），以及启动器某一步失败后的重试路径的端到端测试；撤回本身由 `apply` 的单元测试与上面的端到端测试覆盖。最坏情况下 `READY=1` 之前的自检时间是 2 个身份 ×（至多 4 次尝试 + 1 次不施加 Landlock 的 UID 检查）×（15 秒 + 5 秒宽限），apt 通道开着时再加至多 10 秒等它就绪与 69 秒自检（§4.4.3），超过 systemd 默认的 `TimeoutStartSec`（90 秒），T12 的单元文件需要设置它。
 
 ### 4.6 crate 选型（提案）
 
@@ -889,8 +890,8 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 - **凭据**：`CredentialTable` 只在内存里，口令为 32 字节的十六进制：三个 v4 UUID（各 122 位来自操作系统的随机数）经 SHA-256 得到，确实是 256 位（#158 review：此前两个 UUID 只有 244 位）。比较与时间无关，`CredentialTable` 与 `ProxyUrl` 的 `Debug` 输出都不含口令。`ExecService` 为 `allowlist` 与 `full` 的执行签发 `exec-<id>`：授权的 `allowlist` 取 `AuthorizedExecute.egress_hosts`（T03 存下的信封 `Network` 授权快照）；operator 的 `allowlist` 每次请求按当前代际判定（`EgressGrant::Live`）；`full` 放行任意主机。凭据在启动失败与执行结束时作废，计数写进 `exec.finished.egress`；执行的凭据由 `Job` 持有，`Job` 被丢弃（包括 panic 展开）时同样作废（#158 review）。`exec.started.network.allow_hosts` 是快照里的主机数，`full` 与按当前代际判定时为 `null`，没有凭据时为 0。`svc-*` 与 `harness-*` 由 T04 在派生服务与 LISA 时以同一个表签发（出网接线第二部分，见 §4.12.11 的"还没有的"）。
 - **判定**：主机归一化、`deny_host` 与授权匹配由 `andromedad` 实现的 `EgressPolicy` 完成（用 T02 的 `hosts.rs`），本 crate 不依赖 T02。代理先把 IP 字面量换成规范写法（`::ffff:a.b.c.d` → `a.b.c.d`）再交给 `decide`。授权条目本身是 IP 字面量时，`Decision::Allow { literal }` 带上它，只有这个地址可以落在禁止的网段里。`EgressPolicy::deny_address(addr, port)` 对每个解析结果（同样规范化）判 `deny_host`，`andromedad` 用 T02 的 `denied_address` 实现（#158 review：此前解析结果从不对照 `deny_host`，`evil.example` 的 A 记录、`CONNECT 3405803783:443` 这种 `getaddrinfo` 认而 Rust 不认的数字写法、`[::ffff:a.b.c.d]` 都能绕过）。
 - **地址与 DNS**：解析在 `andromedad` 内完成，先判 `deny_host`（`rule` 为命中的规则），再判禁止网段（`rule = "forbidden_address"`），只连接检查过的地址。禁止网段与 T05 的 `is_public_unicast` 相同，[`egress/addr.rs`](../../../crates/andromeda-executor/src/egress/addr.rs) 是一份拷贝（本 crate 不依赖网关），[`tests/egress_addr_parity.rs`](../../../crates/andromeda-executor/tests/egress_addr_parity.rs) 要求两个文件里这几个判断的源码逐字相同，另把网关的源文件编进测试、逐个样本比对两边（#158 re-review：只比样本时，一边新加的网段发现不了）。云元数据地址即使授权条目是这个字面量也拒绝。
-- **超时**：请求头 10 秒（它在认证之前读）；解析 10 秒，超时回 504；隧道两个方向都 300 秒没有数据即关闭。隧道里的每次写也受空闲超时与作废约束（#158 re-review：写在 `select!` 的处理体里，窗口为 0 的对端能让它永远卡住，作废也唤不醒，描述符随之泄漏）。拿到租约之后、进入隧道之前的写同样如此：回给客户端的 200 或拒绝、转给上游的请求头、请求头之后已读到的字节；连接上游的过程也随作废结束。否则一个接受连接却从不读的上游能让租约一直占着 256 个名额之一，直到 `andromedad` 重启（#158 第二次 re-review）。期限集中在 `egress::Timeouts`，`EgressProxy::with_timeouts` 只供测试缩短。
-- **计数与作废**：隧道每转发一块（16 KiB 以内）就计入字节数，连接以错误结束也不丢已转发的部分。256 的总数按打开的隧道计，凭据作废后还开着的隧道照样计入，直到关闭；`harness-*`、`svc-*` 不计入也不受它限制，执行占满时 LISA 与服务照样能出网（#158 re-review）。字节上限可能被超出：每条隧道每个方向至多一块，64 条隧道约 2 MiB。凭据作废时它的隧道随即关闭（之前任其运行到进程结束、且不再计数）；作废那一刻每个方向至多一块在途数据不计入。`CredentialTable::set_byte_limit` 给凭据设字节上限，供 `Budget.egress_bytes` 使用：用完后隧道关闭，新请求回 403（`egress_budget`）。由 T03/T05 在签发后按会话剩余预算设置（尚未接入）。
+- **超时**：请求头 10 秒（它在认证之前读）；解析 10 秒，超时回 504；隧道两个方向都 300 秒没有数据移动即关闭。两个方向各有一个复制循环，共用字节计数、作废与空闲计时：一端暂时不读只停住发往它的方向，它发出的照样转发（原来一个方向写阻塞时另一个方向也不再读，先写完再读的一端会与隧道互等到 300 秒；`a_direction_that_waits_does_not_stop_the_other`）；只要另一个方向还在动，被堵住的方向就不算空闲。两侧的套接字都设 `TCP_NODELAY`（客户端一侧由 T05 的监听器设）。隧道里的每次写也受空闲超时与作废约束（#158 re-review：写在 `select!` 的处理体里，窗口为 0 的对端能让它永远卡住，作废也唤不醒，描述符随之泄漏）。拿到租约之后、进入隧道之前的写同样如此：回给客户端的 200 或拒绝、转给上游的请求头、请求头之后已读到的字节；连接上游的过程也随作废结束。否则一个接受连接却从不读的上游能让租约一直占着 256 个名额之一，直到 `andromedad` 重启（#158 第二次 re-review）。期限集中在 `egress::Timeouts`，`EgressProxy::with_timeouts` 只供测试缩短。
+- **计数与作废**：隧道每写出一段（16 KiB 以内）就计入字节数，连接以错误结束也不丢已转发的部分。256 的总数按打开的隧道计，凭据作废后还开着的隧道照样计入，直到关闭；`harness-*`、`svc-*` 不计入也不受它限制，执行占满时 LISA 与服务照样能出网（#158 re-review）。字节上限可能被超出：每条隧道每个方向至多一块，64 条隧道约 2 MiB。凭据作废时它的隧道随即关闭（之前任其运行到进程结束、且不再计数）；作废那一刻每个方向至多一块在途数据不计入。`CredentialTable::set_byte_limit` 给凭据设字节上限，供 `Budget.egress_bytes` 使用：用完后隧道关闭，新请求回 403（`egress_budget`）。由 T03/T05 在签发后按会话剩余预算设置（尚未接入）。
 - **转发**：`CONNECT` 回 `200 Connection Established` 后双向转发。绝对 URI 改写为 origin-form 转发，`Host` 换成 URI 里的主机（RFC 9112 §3.2.2），去掉 `Proxy-*` 与逐跳头，并加 `Connection: close`，每个连接只处理一个请求。请求行或头里出现单独的 CR 或 LF 回 400，否则它们会被原样转发、在上游被当作换行；NUL、换页等其余控制字符同样回 400（头的值里允许制表符，RFC 9110 §5.5）。请求行的方法、目标、版本只能是可见 ASCII（RFC 9112 §3）：目标里的制表符或非 ASCII 空白在宽松的上游那里是分词处，主机名带着它还会原样交给策略、解析器和转发的 `Host` 头（T06-19 模糊测试发现：`GET http://debian\f/ …`）。主机为空的 authority（`http://:80/`、`CONNECT :443`）回 400（RFC 9110 §4.2.1）。`https://` 的绝对 URI 回 400：HTTPS 走 `CONNECT`。
 - **状态码**：凭据缺失或不符回 407；策略拒绝、地址禁止或字节预算用完回 403（响应体如上）；超过 64 条隧道（或合计 256 条）回 429；解析或连接失败回 502，解析超时回 504；请求头 10 秒内没读完回 408；请求头畸形或超过 16 KiB 回 400。
 - **与 T05 监听器的关系**：网关自己的源站以绝对形式到达（`POST http://127.0.0.1:7780/…`）时归网关，不交给 `Handoff`：LISA 的全局 undici `ProxyAgent` 不理会 `NO_PROXY`（`cli/pair.ts:95-98`），
@@ -1187,6 +1188,7 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 #### 4.12.7 截断与落盘
 
 - `limits.output_bytes` 是 stdout 与 stderr 合计**进入响应**的上限。达到后发一次 `truncated`，之后两路输出分别追加到 `$ANDROMEDA_HOME/cache/exec/<id>/{stdout,stderr}`。目录 0750、文件 0640，属主 `andromeda`、组 `lisa`：harness 与操作员可读，`agent` 读不到其他执行的输出。落盘文件只含截断点之后的部分。有终端的执行只有一路输出，计入同一上限，截断后追加到 `…/<id>/pty`，`truncated.spill` 为 `{"pty": …}`；同时挂断终端，以 `output_limit` 结束（§4.12.10）：操作员看不到的终端不再接受输入。
+- 助手报告 `output_dropped`（§4.3.6）时，执行同样算截断：还没发过 `truncated` 就发一次（`spill` 为 `null`），`exit.truncated` 与审计里的 `truncated` 为真；丢了多少不知道，不计入任何字节数。退出原因仍是进程自己的。
 - 单次执行落盘上限 `spill_max_bytes`（256 MiB），超出部分丢弃并计入 `spill_dropped_bytes`；目录在 `spill_retention_hours`（24 小时）后清理；磁盘写满时停止落盘，不影响进程。
 - 背压：响应写不出去时 `andromedad` 停止读该进程连接，进程最终阻塞在写管道上；每个执行在内存里的输出缓冲 ≤ 1 MiB。实现上，每个执行的循环从不等待客户端：事件先进一个小的待发队列，响应通道有空位时才交出一条；队列里有事件等待时不读进程连接。墙钟、宽限后的 KILL、`/signal` 转发与保活照常运行（发往助手的信号也经队列，在连接有空位时发出）。保活按“上一次交给客户端的时间”计，截断之后进程仍在打印、却没有行发出时照样发保活。客户端保持连接却 `client_stall`（120 秒，与 T10-2 的空闲超时一致）不取走任何事件时，按 `client_disconnected` 结束：断开进程连接，助手杀进程组。响应通道容量 8。
 
@@ -1233,7 +1235,7 @@ harness 必须带 `session` 与 `call`（`ExecOrigin::Authorized`，由服务经
 
 #### 4.12.10 PTY（T06-18）
 
-终端只给 operator（`andromeda exec -t`、`andromeda chat` 的 LISA REPL）；harness 与内核的 `tty: true` 一律 400 `bad_request`（harness 的照例记 `exec.rejected`），没有 `tty` 却给了 `tty_size` 也是 400。不改变任何能力集。
+终端只给 operator（`andromeda exec -t`、将来的 LISA REPL，F02 §11 第 1 条）；harness 与内核的 `tty: true` 一律 400 `bad_request`（harness 的照例记 `exec.rejected`），没有 `tty` 却给了 `tty_size` 也是 400。不改变任何能力集。
 
 **`/v2/exec` 一侧（`ExecService`）**：
 
@@ -1437,12 +1439,13 @@ impl ExecService {
 
 ```json
 {"exec":"3f0c9a1e-…","session":"7979a783-…","call":"c1d0b3f4-…","reason":"exited","exit_code":0,"signal":null,
- "wall_ms":32104,"cpu_user_ms":51020,"cpu_sys_ms":3980,"memory_peak_bytes":812646400,"oom_killed":false,
+ "wall_ms":32104,"duration_ms":32104,"cpu_user_ms":51020,"cpu_sys_ms":3980,"memory_peak_bytes":812646400,"oom_killed":false,
  "leftovers_killed":0,"stdout_bytes":1203311,"stderr_bytes":2048,"truncated":true,"spill_bytes":156783,
  "spill_dropped_bytes":0,"egress":{"connections":0,"bytes":0,"denied":0},"error":null}
 ```
 
 - 环境变量只记名字，不记值；参数只记前 1 KiB 的预览与摘要，完整动作在 T03 的会话事件日志里。
+- `duration_ms` 与 `wall_ms` 是同一个数：前者是审计统一的时长键，也是 viewer 能看到的键（T03 §4.4.4）；后者与 `exit` 事件同名。
 - `tty`：执行是否有终端（§4.12.10）；有终端时 `exec.finished` 另带 `pty_bytes`。键盘输入不进审计。
 - 被 §4.12.3 拒绝的请求记 `exec.rejected`（§10 #5 已在 00 采纳）。
 - apt 通道的运行（§4.4.3）同样记 `exec.started`、`exec.finished`，主体为 `kernel`，另带 `kind = "apt"`、操作、名称与 `approval: {change, generation, purpose}`（`purpose` 为 `apply` 或 `undo`，#289）；`exec.finished` 带结果、预检拒绝、完整性发现、新的 setuid 与文件能力、出网计数。

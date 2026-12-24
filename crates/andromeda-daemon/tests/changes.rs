@@ -18,7 +18,8 @@ use andromeda_daemon::approvals::{
 };
 use andromeda_daemon::changes::{
     Activated, Applier, ApplyFailure, ApprovedChange, Caller, ChangeError, ChangeJudge,
-    ChangeRecord, ChangeService, ChangeState, Effect, Judgement, MAX_PENDING, Reason, Recovered,
+    ChangeRecord, ChangeService, ChangeState, Effect, Judgement, KERNEL_PLACES, MAX_PENDING,
+    OPERATOR_PLACES, Reason, Recovered,
 };
 use andromeda_harness::change::{
     ChangeRequest, Finding, Operation, Preview, Proposal, Severity, Submitter, Validation, preview,
@@ -359,6 +360,15 @@ impl Fixture {
 
     /// T08-5's proposal of a tool file, from `session` (or an operator's).
     fn proposal_by(&self, session: Option<SessionId>, content: &str) -> Proposal {
+        let by = if session.is_some() {
+            Submitter::Harness
+        } else {
+            Submitter::Operator
+        };
+        self.proposal_of(by, session, content)
+    }
+
+    fn proposal_of(&self, by: Submitter, session: Option<SessionId>, content: &str) -> Proposal {
         let request: ChangeRequest = serde_json::from_value(json!({
             "base_generation": 1,
             "title": "add a tool",
@@ -368,11 +378,6 @@ impl Fixture {
                             "mode": "0644", "content_b64": b64(content.as_bytes())}],
         }))
         .unwrap();
-        let by = if session.is_some() {
-            Submitter::Harness
-        } else {
-            Submitter::Operator
-        };
         propose(&self.store, &self.layout, &request, by).unwrap()
     }
 
@@ -1404,26 +1409,119 @@ async fn a_rolled_back_change_uses_its_approval() {
     assert_eq!(f.broker.get(x).unwrap().state, State::Approved);
 }
 
-/// T08 §4.12: past 64 pending changes a new one is refused (429), and
-/// accepted again once one is no longer pending.
+/// T08 §4.12: 64 changes may wait, the last places not for everyone: the
+/// harness is refused (429) with 48 waiting, the kernel with 56, so
+/// neither keeps an operator from proposing. A place is free again once a
+/// change no longer waits. `admit` (before the content is staged) and
+/// `submit` agree.
 #[tokio::test]
-async fn the_sixty_fifth_pending_change_is_refused() {
+async fn the_queue_keeps_places_for_the_kernel_and_an_operator() {
     let f = Fixture::new().await;
+    let session = SessionId::new();
+    let harness = MAX_PENDING - OPERATOR_PLACES - KERNEL_PLACES;
+    assert_eq!((harness, KERNEL_PLACES, OPERATOR_PLACES), (48, 8, 8));
+    let mut n = 0;
     let mut first = None;
-    for i in 0..MAX_PENDING {
-        let rec = f.submit(SessionId::new(), &format!("n = {i}\n")).await;
-        first.get_or_insert(rec.id);
+    for (by, session, places) in [
+        (Submitter::Harness, Some(session), harness),
+        (Submitter::System, None, KERNEL_PLACES),
+        (Submitter::Operator, None, OPERATOR_PLACES),
+    ] {
+        let mut next = || {
+            n += 1;
+            f.proposal_of(by, session, &format!("n = {n}\n"))
+        };
+        for _ in 0..places {
+            f.changes.admit(by, now()).unwrap();
+            let rec = f.submit_with(next(), &ok()).await.unwrap();
+            first.get_or_insert(rec.id);
+        }
+        let refused = f.submit_with(next(), &ok()).await.unwrap_err();
+        assert_eq!(refused.wire(), (429, "limit_exceeded"), "{by:?}");
+        assert_eq!(f.changes.admit(by, now()), Err(refused), "{by:?}");
     }
-    let err = f
-        .submit_with(f.proposal(SessionId::new(), "n = -1\n"), &ok())
-        .await
-        .unwrap_err();
-    assert_eq!(err.wire(), (429, "limit_exceeded"));
     f.changes
         .withdraw(first.unwrap(), Caller::Operator, now())
         .await
         .unwrap();
-    f.submit(SessionId::new(), "n = -1\n").await;
+    f.changes.admit(Submitter::Operator, now()).unwrap();
+    f.changes.admit(Submitter::System, now()).unwrap_err();
+}
+
+/// A change T02 allowed has no item to expire, so it kept its place in the
+/// queue for good when nobody applied it. It ends (`rejected`) with the
+/// session that proposed it, at the next follow for a session that closed
+/// while nobody told the service (a restart), or once it waited as long as
+/// a person would be waited for (24 hours).
+#[tokio::test]
+async fn an_allowed_change_does_not_wait_for_good() {
+    let f = Fixture::new().await;
+    let (closed, open) = (SessionId::new(), SessionId::new());
+    let orphan = f.submit(closed, "a = 1\n").await;
+    let kept = f.submit(open, "b = 1\n").await;
+    let operators = f
+        .submit_with(f.proposal_by(None, "c = 1\n"), &ok())
+        .await
+        .unwrap();
+    assert_eq!(f.changes.sync(now()).await.unwrap(), vec![], "all waiting");
+
+    let changes = f.reopen().with_sessions(move |s| s != closed);
+    assert_eq!(changes.sync(now()).await.unwrap(), vec![orphan.id]);
+    let rec = changes.get(orphan.id).unwrap();
+    assert_eq!(rec.state, ChangeState::Rejected);
+    assert_eq!(rec.result.as_ref().unwrap()["code"], "session_closed");
+    assert_eq!(f.on_disk(orphan.id), rec);
+    let ended = f.audit.last("change.rejected");
+    assert_eq!(
+        (ended.change, ended.principal),
+        (Some(orphan.id), Principal::Kernel)
+    );
+    assert_eq!(
+        changes
+            .apply(orphan.id, &digest_of(&orphan), Caller::Operator, now())
+            .await,
+        Err(ChangeError::Finished("rejected"))
+    );
+
+    let almost = now() + TimeDelta::hours(24) - TimeDelta::seconds(1);
+    assert_eq!(changes.sync(almost).await.unwrap(), vec![]);
+    let mut late = changes.sync(now() + TimeDelta::hours(24)).await.unwrap();
+    late.sort();
+    let mut want = vec![kept.id, operators.id];
+    want.sort();
+    assert_eq!(late, want);
+    for id in want {
+        let rec = changes.get(id).unwrap();
+        assert_eq!(rec.state, ChangeState::Rejected);
+        assert_eq!(rec.result.as_ref().unwrap()["code"], "change_expired");
+    }
+    assert!(f.apply.calls.lock().unwrap().is_empty());
+}
+
+/// The broker tells the service of a closed session even when it had no
+/// item to cancel: the session's allowed changes have ended when the close
+/// is answered, and nobody else's.
+#[tokio::test]
+async fn a_closed_session_ends_its_allowed_changes_at_once() {
+    use andromeda_daemon::approvals::ChangeFollower;
+    let f = Fixture::new().await;
+    let follower: Arc<dyn ChangeFollower> = Arc::new(f.changes.clone());
+    f.broker.follow_changes(Arc::downgrade(&follower));
+    let session = SessionId::new();
+    let mine = f.submit(session, "a = 1\n").await;
+    let other = f.submit(SessionId::new(), "b = 1\n").await;
+    assert_eq!(
+        f.broker.cancel_session(session, now()).await.unwrap(),
+        vec![],
+        "no item to cancel"
+    );
+    let rec = f.changes.get(mine.id).unwrap();
+    assert_eq!(rec.state, ChangeState::Rejected);
+    assert_eq!(rec.result.as_ref().unwrap()["code"], "session_closed");
+    assert_eq!(
+        f.changes.get(other.id).unwrap().state,
+        ChangeState::Approved
+    );
 }
 
 /// #269 minor 5: a record renamed into place whose directory sync then

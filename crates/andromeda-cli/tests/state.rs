@@ -590,7 +590,7 @@ fn an_import_cut_short_is_resumed_first() {
         without_audit: false,
         invoker: 0,
         sudo_user: None,
-        andromeda_version: "0.2.0".into(),
+        andromeda_version: env!("CARGO_PKG_VERSION").into(),
         now: chrono::Utc::now(),
     };
     {
@@ -725,7 +725,7 @@ fn an_invalid_call_ttl_is_refused_never_defaulted() {
 fn target_settings() -> andromeda_state::import::TargetSettings {
     andromeda_state::import::TargetSettings {
         call_ttl_seconds: andromeda_state::import::DEFAULT_CALL_TTL_SECONDS,
-        andromeda_version: "0.2.0".into(),
+        andromeda_version: env!("CARGO_PKG_VERSION").into(),
     }
 }
 

@@ -160,6 +160,13 @@ impl OutputBudget {
         self.truncated
     }
 
+    /// Output was lost before it got here: the output counts as truncated.
+    /// `true` when it was not yet (emit `truncated`).
+    #[must_use]
+    pub const fn cut(&mut self) -> bool {
+        !std::mem::replace(&mut self.truncated, true)
+    }
+
     /// Bytes sent in the response so far.
     #[must_use]
     pub const fn streamed(&self) -> u64 {

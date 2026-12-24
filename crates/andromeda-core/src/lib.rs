@@ -10,6 +10,7 @@ pub mod budget;
 pub mod call;
 pub mod capability_signing;
 pub mod change;
+pub mod describe;
 pub mod encoding;
 pub mod envelope;
 pub mod grant;

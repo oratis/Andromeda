@@ -1037,6 +1037,9 @@ struct Hooks {
     services_hang: std::sync::atomic::AtomicBool,
     /// The resume hook waits for this.
     held: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+    resume_fails: std::sync::atomic::AtomicBool,
+    /// The resume hooks that ran to their end.
+    resumed: std::sync::atomic::AtomicU32,
 }
 
 impl Hooks {
@@ -1095,6 +1098,11 @@ impl andromeda_daemon::stop::StopHooks for Hooks {
             if let Some(n) = held {
                 n.notified().await;
             }
+            if self.resume_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("no privileged helper is connected".into());
+            }
+            self.resumed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         })
     }
@@ -1570,6 +1578,97 @@ async fn a_stop_during_a_slow_resume_takes_effect_at_once() {
     kernel.stop("test").await;
 }
 
+/// A resume whose hooks failed (503: resumed, but the services did not
+/// come back) can be asked for again, and then drives them again; before,
+/// the state said running and every further resume did nothing but answer
+/// 200. The one stop was lifted once, so there is one `resume` record; a
+/// resume with nothing left to do drives nothing.
+#[tokio::test]
+async fn a_resume_that_did_not_complete_can_be_repeated() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    hooks.resume_fails.store(true, Ordering::SeqCst);
+    kernel.emergency.set_hooks(hooks.clone());
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let resume = || call(&router, operator, "POST", "/v2/resume", "");
+    let stopped = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(stopped.0, 200);
+    for tries in 1..=2 {
+        let (status, body) = resume().await;
+        assert_eq!((status, count(&hooks.resumes)), (503, tries), "{body}");
+        assert_eq!(body["error"], "sandbox_unavailable");
+        assert_eq!(body["details"]["stopped"], false);
+    }
+    hooks.resume_fails.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        let (status, body) = resume().await;
+        assert_eq!((status, &body["stopped"]), (200, &Value::Bool(false)));
+        assert_eq!((count(&hooks.resumes), count(&hooks.resumed)), (3, 1));
+    }
+    let gateway = hooks
+        .calls()
+        .iter()
+        .filter(|c| *c == "gateway:false")
+        .count();
+    assert_eq!(gateway, 3, "with the gateway's switch each time");
+    assert_eq!(f.kinds().iter().filter(|k| *k == "resume").count(), 1);
+
+    // A stop after an unfinished resume starts over: the next resume is a
+    // whole one, with its own record.
+    hooks.resume_fails.store(true, Ordering::SeqCst);
+    assert_eq!(
+        call(&router, operator, "POST", "/v2/stop-all", "").await.0,
+        200
+    );
+    assert_eq!(resume().await.0, 503);
+    assert_eq!(
+        call(&router, operator, "POST", "/v2/stop-all", "").await.0,
+        200
+    );
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    hooks.resume_fails.store(false, Ordering::SeqCst);
+    assert_eq!(resume().await.0, 200);
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+    assert_eq!(f.kinds().iter().filter(|k| *k == "resume").count(), 3);
+    kernel.stop("test").await;
+}
+
+/// As a stop (#249 re-review 2, minor 2): a resume whose caller goes away
+/// while its hooks run (the CLI gives up after 30 s, the hooks may take
+/// 60) still brings the services back.
+#[tokio::test]
+async fn a_resume_whose_caller_goes_away_still_completes() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let stopped = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(stopped.0, 200);
+    let held = std::sync::Arc::new(tokio::sync::Notify::new());
+    *hooks.held.lock().unwrap() = Some(held.clone());
+    let mut resume = Box::pin(call(&router, operator, "POST", "/v2/resume", ""));
+    while count(&hooks.resumes) == 0 {
+        let step = std::time::Duration::from_millis(5);
+        assert!(tokio::time::timeout(step, &mut resume).await.is_err());
+    }
+    drop(resume);
+    held.notify_one();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while count(&hooks.resumed) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the dropped resume never finished its hooks"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    kernel.stop("test").await;
+}
+
 /// #249 re-review minor 5: a stop that comes in while a resume is still
 /// recording itself (its audit write held up here) takes the resume's
 /// place. The flag never drops, no resume hook runs, and the stop then
@@ -1643,7 +1742,7 @@ async fn stop_as(
 }
 
 async fn resume_as(
-    stop: &andromeda_daemon::stop::EmergencyStop,
+    stop: &std::sync::Arc<andromeda_daemon::stop::EmergencyStop>,
 ) -> andromeda_daemon::stop::StopView {
     stop.resume(andromeda_core::Principal::Operator, Utc::now())
         .await

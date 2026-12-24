@@ -3,10 +3,10 @@
 use std::fmt::Write as _;
 
 use super::{
-    ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, ChangeMsg, Code, ConsoleMsg, ConsoleState,
-    DoctorMsg, ExecEnd, ExecMsg, FootprintItem, FootprintNote, GenMsg, GenSource, KeysMsg,
-    Membership, Msg, OpsMsg, RescueMsg, RescueTarget, SessionMsg, StateMsg, StateResumed, Step,
-    ViewMsg, Who, bytes, grouped,
+    ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, ChangeMsg, ChatMsg, Code, ConsoleMsg,
+    ConsoleState, DoctorMsg, ExecEnd, ExecMsg, FootprintItem, FootprintNote, GenMsg, GenSource,
+    KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, SessionMsg, StateMsg, StateResumed,
+    Step, ViewMsg, Who, bytes, grouped,
 };
 
 fn who(who: &Who) -> String {
@@ -340,6 +340,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Approvals(message) => approvals(message),
         Msg::Audit(message) => audit(message),
         Msg::View(message) => view(message),
+        Msg::Chat(message) => chat(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
@@ -379,6 +380,48 @@ fn probe_failed(provider: &str, kind: &str, status: Option<u16>, message: &str) 
             format!("{provider} ✘ the provider is not enabled; run `andromeda setup` to choose it.")
         }
         _ => format!("{provider} ✘ the provider answered with an error{http}: {message}"),
+    }
+}
+
+fn chat(message: &ChatMsg) -> String {
+    match message {
+        ChatMsg::Ready { address } => {
+            format!("LISA is ready. It listens on {address}, inside this machine only.")
+        }
+        ChatMsg::Forward => "To talk to it, run this on the computer that runs the container (it \
+                             needs socat), with the container's name in place of <container>:"
+            .to_owned(),
+        ChatMsg::Browse => "While it runs, open http://127.0.0.1:5757/ in a browser there. Ctrl-C \
+                            ends it."
+            .to_owned(),
+        ChatMsg::Exposure => "As long as it runs, every user and program of that computer can \
+                              talk to LISA as you: stop it when you are done, and do not let it \
+                              listen on another address than 127.0.0.1."
+            .to_owned(),
+        ChatMsg::Approvals => "What Andromeda asks you is answered in `andromeda console`, never \
+                               in the conversation."
+            .to_owned(),
+        ChatMsg::PipeTerminal => "chat pipe carries a browser's connection, not a terminal: run \
+                                  it from a forwarder, with `docker exec -i` (not `-it`). \
+                                  `andromeda chat` shows how."
+            .to_owned(),
+        ChatMsg::NotReady { state, detail } => format!(
+            "LISA is not ready (it is {state}{}). `andromeda services list` shows when it is, \
+             `andromeda doctor` what is wrong.",
+            detail
+                .as_ref()
+                .map(|detail| format!(": {detail}"))
+                .unwrap_or_default()
+        ),
+        ChatMsg::NotLisa { address } => format!(
+            "andromedad says LISA is ready, but {address} could not be confirmed as LISA's own \
+             port, so nothing was sent to it. Try again in a few seconds; if it stays, see \
+             `andromeda doctor`."
+        ),
+        ChatMsg::ConnectFailed { address, error } => {
+            format!("could not connect to LISA at {address}: {error}")
+        }
+        ChatMsg::Broken { error } => format!("the connection to LISA broke: {error}"),
     }
 }
 
@@ -956,7 +999,7 @@ fn keys(message: &KeysMsg) -> String {
             .to_owned(),
         KeysMsg::WizardConfirm => "Continue? [Y/n]: ".to_owned(),
         KeysMsg::WizardActivated { generation, change } => format!("Generation {} is active (change {change}); it passed its verification.", generation.map_or_else(|| "?".to_owned(), |g| g.to_string())),
-        KeysMsg::WizardDone => "Done. Model usage: andromeda usage. Keys: andromeda keys list.".to_owned(),
+        KeysMsg::WizardDone => "Done. Talk to LISA: andromeda chat says how to open the conversation. Model usage: andromeda usage. Keys: andromeda keys list.".to_owned(),
         KeysMsg::WizardEnded { stored } => if stored.is_empty() { "Stopped: nothing was stored and no routes were written. Run andromeda setup again to continue.".to_owned() } else { format!("Stopped: the keys stored stay ({}); no routes were written. Run andromeda setup again to choose the default model.", stored.join(", ")) },
         KeysMsg::WizardCannotEnablePriced { provider } => format!(
             "{provider} cannot be enabled here: models/providers.toml turns pricing on \
@@ -1244,6 +1287,12 @@ fn approvals(message: &ApprovalsMsg) -> String {
         ApprovalsMsg::ChangeDiffers { what } => format!(
             "andromedad's record of the change does not agree with the approval ({what}); nothing \
              was sent. Report this."
+        ),
+        ApprovalsMsg::ChangeCut { files } => format!(
+            "This change cannot be approved: andromedad shows at most 64 KiB of a file's \
+             difference, and cuts it here ({}), so the rest would be approved unread. Nothing was \
+             sent. Deny it, and ask for the change in parts small enough to read.",
+            files.join(", ")
         ),
         ApprovalsMsg::ChangeNotAwaiting { state } => {
             format!("The change is no longer awaiting approval (it is {state}); nothing was sent.")
@@ -1889,7 +1938,7 @@ fn doctor(message: &DoctorMsg) -> String {
             format!("the sandbox is not ready ({state}): commands get sandbox_unavailable")
         }
         DoctorMsg::ServicesReady { count } => format!(
-            "{count} {} ready",
+            "{count} {} ready (to talk to LISA: andromeda chat)",
             if *count == 1 { "service" } else { "services" }
         ),
         DoctorMsg::ServicesNotReady { services } => format!("not ready: {}", list(services)),

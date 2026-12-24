@@ -15,12 +15,13 @@
 use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 use super::addr::{is_forbidden, is_metadata};
 use super::credentials::{CredentialTable, Holder, Lease};
@@ -365,43 +366,90 @@ fn host_header(host: &str, port: u16) -> String {
     }
 }
 
+/// When something last moved through a tunnel, in either direction.
+struct Activity(Mutex<Instant>);
+
+impl Activity {
+    fn new() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+
+    fn last(&self) -> MutexGuard<'_, Instant> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn moved(&self) {
+        *self.last() = Instant::now();
+    }
+
+    /// Resolves once nothing has moved for `idle`.
+    async fn stopped_for(&self, idle: Duration) {
+        loop {
+            let until = *self.last() + idle;
+            if until <= Instant::now() {
+                return;
+            }
+            tokio::time::sleep_until(until).await;
+        }
+    }
+}
+
+/// One direction of a tunnel: what `from` sends goes to `to`, counted as
+/// it is written, and the end of `from` closes `to` for writing. An error
+/// ends the whole tunnel: a side failed, or the lease is over.
+async fn carry<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut from: R,
+    mut to: W,
+    lease: &Lease<'_>,
+    activity: &Activity,
+) -> io::Result<()> {
+    let mut buf = vec![0_u8; CHUNK];
+    loop {
+        let n = from.read(&mut buf).await?;
+        activity.moved();
+        if n == 0 {
+            return to.shutdown().await;
+        }
+        let mut left = &buf[..n];
+        while !left.is_empty() {
+            let written = to.write(left).await?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            activity.moved();
+            left = &left[written..];
+            if !lease.add_bytes(written as u64) {
+                return Err(io::Error::other("the credential's lease is over"));
+            }
+        }
+    }
+}
+
 /// Copy both ways, counting bytes as they pass, until both sides close,
 /// either side fails, nothing moves for the idle timeout, the credential is
-/// revoked or its byte limit is used up (#158 review).
-async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
-    client: &mut S,
-    upstream: &mut TcpStream,
-    lease: &mut Lease<'_>,
-    idle: Duration,
-) {
-    let mut up = vec![0_u8; CHUNK];
-    let mut down = vec![0_u8; CHUNK];
-    let (mut client_open, mut upstream_open) = (true, true);
-    while client_open || upstream_open {
-        let carried = tokio::select! {
-            read = client.read(&mut up), if client_open => match read {
-                Ok(0) => {
-                    client_open = false;
-                    bounded(upstream.shutdown(), lease, idle).await.map(|()| 0)
-                }
-                Ok(n) => bounded(upstream.write_all(&up[..n]), lease, idle).await.map(|()| n),
-                Err(err) => Err(err),
-            },
-            read = upstream.read(&mut down), if upstream_open => match read {
-                Ok(0) => {
-                    upstream_open = false;
-                    bounded(client.shutdown(), lease, idle).await.map(|()| 0)
-                }
-                Ok(n) => bounded(client.write_all(&down[..n]), lease, idle).await.map(|()| n),
-                Err(err) => Err(err),
-            },
-            () = tokio::time::sleep(idle) => return,
-            () = lease.revoked() => return,
-        };
-        match carried {
-            Ok(n) if lease.add_bytes(n as u64) => {}
-            _ => return,
-        }
+/// revoked or its byte limit is used up (#158 review). Each direction has
+/// a loop of its own: a side that does not read for now stops only what is
+/// sent to it, while what it sends goes on (one that writes before it
+/// reads would otherwise wait for the tunnel, and the tunnel for it, until
+/// the idle timeout).
+async fn tunnel<C, U>(client: &mut C, upstream: &mut U, lease: &Lease<'_>, idle: Duration)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let activity = Activity::new();
+    let (client_read, client_write) = tokio::io::split(client);
+    let (upstream_read, upstream_write) = tokio::io::split(upstream);
+    let both = async {
+        tokio::try_join!(
+            carry(client_read, upstream_write, lease, &activity),
+            carry(upstream_read, client_write, lease, &activity),
+        )
+    };
+    tokio::select! {
+        _ = both => {}
+        () = activity.stopped_for(idle) => {}
+        () = lease.revoked() => {}
     }
 }
 
@@ -579,6 +627,10 @@ impl EgressProxy {
                 if let Ok(Ok(connected)) =
                     tokio::time::timeout(self.timeouts.connect, TcpStream::connect(address)).await
                 {
+                    // Small writes (a TLS handshake, an interactive
+                    // protocol) are passed on at once. The listener sets
+                    // it on the client's side.
+                    let _ = connected.set_nodelay(true);
                     return Some(connected);
                 }
             }
@@ -604,7 +656,7 @@ impl EgressProxy {
         )
         .await?;
         if lease.add_bytes(rest.len() as u64) {
-            tunnel(&mut stream, &mut upstream, &mut lease, idle).await;
+            tunnel(&mut stream, &mut upstream, &lease, idle).await;
         }
         Ok(())
     }
@@ -847,6 +899,134 @@ mod tests {
         opened.unwrap();
         assert_eq!(answer, ESTABLISHED);
         assert_eq!(&sent, b"resthead");
+    }
+
+    const BIG: usize = 1 << 20;
+
+    /// The bug: a write that waited in one direction stopped the other
+    /// one's reads. A destination that sends all of its answer before it
+    /// reads on then waited for the tunnel and the tunnel for it, until
+    /// the idle timeout.
+    #[tokio::test]
+    async fn a_direction_that_waits_does_not_stop_the_other() {
+        let table = CredentialTable::default();
+        let (lease, id) = leased(&table);
+        let (mut client, client_far) = tokio::io::duplex(1024);
+        let (mut upstream, mut upstream_far) = tokio::io::duplex(1024);
+        let ends = async {
+            let (mut read, mut write) = tokio::io::split(client_far);
+            let client = async {
+                let mut answer = Vec::new();
+                let sent = async {
+                    write.write_all(&vec![1_u8; BIG]).await.unwrap();
+                    write.shutdown().await.unwrap();
+                };
+                let (read, ()) = tokio::join!(read.read_to_end(&mut answer), sent);
+                read.unwrap()
+            };
+            let destination = async {
+                upstream_far.write_all(&vec![2_u8; BIG]).await.unwrap();
+                upstream_far.shutdown().await.unwrap();
+                let mut request = Vec::new();
+                upstream_far.read_to_end(&mut request).await.unwrap()
+            };
+            tokio::join!(client, destination)
+        };
+        let idle = Duration::from_secs(300);
+        let done = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(tunnel(&mut client, &mut upstream, &lease, idle), ends).1
+        })
+        .await
+        .expect("the directions waited for each other");
+        assert_eq!(done, (BIG, BIG));
+        assert_eq!(
+            table.stats(&format!("exec-{id}")).unwrap().bytes,
+            2 * BIG as u64
+        );
+    }
+
+    /// The idle time is the tunnel's: one direction that waits is fine
+    /// while the other one moves; when neither does, the tunnel ends. The
+    /// bytes written until then are counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_is_idle_only_when_neither_direction_moves() {
+        let table = CredentialTable::default();
+        let (lease, id) = leased(&table);
+        let (mut client, mut client_far) = tokio::io::duplex(1024);
+        let (mut upstream, mut upstream_far) = tokio::io::duplex(1024);
+        let idle = Duration::from_secs(300);
+        let started = Instant::now();
+        let ends = async {
+            // Never read by the destination: this direction waits.
+            client_far.write_all(&[1; 1500]).await.unwrap();
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_secs(200)).await;
+                upstream_far.write_all(b"tick").await.unwrap();
+                let mut tick = [0_u8; 4];
+                client_far.read_exact(&mut tick).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = tunnel(&mut client, &mut upstream, &lease, idle) => {}
+            () = ends => unreachable!(),
+        }
+        assert_eq!(started.elapsed(), Duration::from_secs(5 * 200) + idle);
+        assert_eq!(
+            table.stats(&format!("exec-{id}")).unwrap().bytes,
+            1024 + 5 * 4
+        );
+    }
+
+    /// Revoking the credential and using up its bytes end a tunnel whose
+    /// two directions both wait or both move.
+    #[tokio::test(start_paused = true)]
+    async fn the_lease_ends_both_directions() {
+        for revoke in [true, false] {
+            let table = CredentialTable::default();
+            let (lease, id) = leased(&table);
+            if !revoke {
+                table.set_byte_limit(CredentialKind::Exec, id, Some(100_000));
+            }
+            let (mut client, client_far) = tokio::io::duplex(1024);
+            let (mut upstream, upstream_far) = tokio::io::duplex(1024);
+            let pump = async |far: tokio::io::DuplexStream| {
+                let (mut read, mut write) = tokio::io::split(far);
+                let sent = async {
+                    let chunk = [0_u8; 512];
+                    for _ in 0..2048 {
+                        write.write_all(&chunk).await.unwrap();
+                    }
+                };
+                if revoke {
+                    sent.await;
+                } else {
+                    let mut sink = tokio::io::sink();
+                    let _ = tokio::join!(tokio::io::copy(&mut read, &mut sink), sent);
+                }
+            };
+            let ends = async {
+                tokio::join!(pump(client_far), pump(upstream_far));
+            };
+            let revoker = async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if revoke {
+                    let _ = table.revoke(CredentialKind::Exec, id);
+                }
+                std::future::pending::<()>().await;
+            };
+            let started = Instant::now();
+            tokio::select! {
+                () = tunnel(&mut client, &mut upstream, &lease, Duration::from_secs(300)) => {}
+                () = ends => unreachable!(),
+                () = revoker => unreachable!(),
+            }
+            assert!(started.elapsed() <= Duration::from_secs(10));
+            if !revoke {
+                let bytes = table.stats(&format!("exec-{id}")).unwrap().bytes;
+                assert!((100_000..101_024).contains(&bytes), "{bytes}");
+            }
+        }
     }
 
     #[test]

@@ -570,6 +570,49 @@ impl DeploymentConfig {
         }
     }
 
+    /// The settings this file changes that nothing reads in this version.
+    /// They are parsed and checked like the others, so without this the
+    /// operator who sets one is told nothing: the start warns of each and
+    /// `--check` prints it. A key leaves the list with the work that reads
+    /// it.
+    #[must_use]
+    pub fn unused_settings(&self) -> Vec<&'static str> {
+        let (posture, channel) = (PostureConfig::default(), HostChannel::default());
+        let (sessions, usage) = (Sessions::default(), UsageConfig::default());
+        [
+            (
+                "listen.legacy_tasks_tcp",
+                !self.listen.legacy_tasks_tcp.is_empty(),
+            ),
+            (
+                "posture.memory_limit_bytes",
+                self.posture.memory_limit_bytes != posture.memory_limit_bytes,
+            ),
+            (
+                "host_channel.vsock_port",
+                self.host_channel.vsock_port != channel.vsock_port,
+            ),
+            (
+                "sessions.checkpoint_every_records",
+                self.sessions.checkpoint_every_records != sessions.checkpoint_every_records,
+            ),
+            (
+                "sessions.cache_bytes",
+                self.sessions.cache_bytes != sessions.cache_bytes,
+            ),
+            (
+                "usage.egress_reserve_chunk_bytes",
+                self.usage.egress_reserve_chunk_bytes != usage.egress_reserve_chunk_bytes,
+            ),
+            // T06 §5's section: `executor.rs` still takes its defaults,
+            // whatever is written here, and nothing checks the keys.
+            ("executor", !self.executor.is_empty()),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
+    }
+
     /// Semantic checks that serde cannot express.
     ///
     /// # Errors

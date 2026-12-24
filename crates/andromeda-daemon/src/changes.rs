@@ -56,7 +56,28 @@ use crate::approvals::{
 pub const RECORD: &str = "change.json";
 
 /// At most this many changes wait for a person or an apply (T08 §4.12).
+/// The last of them are not for everyone ([`pending_limit`]).
 pub const MAX_PENDING: usize = 64;
+
+/// Of [`MAX_PENDING`], the places only an operator may take: whatever the
+/// harness and the kernel have waiting, a person can still change the
+/// system.
+pub const OPERATOR_PLACES: usize = 8;
+
+/// Of the places left to the others, those only the kernel may take: what
+/// a drift revert put back is still proposed while the harness's own
+/// changes fill the queue.
+pub const KERNEL_PLACES: usize = 8;
+
+/// With this many changes waiting, `by` may not add another (T08 §4.12).
+#[must_use]
+pub const fn pending_limit(by: Submitter) -> usize {
+    match by {
+        Submitter::Operator => MAX_PENDING,
+        Submitter::System => MAX_PENDING - OPERATOR_PLACES,
+        Submitter::Harness => MAX_PENDING - OPERATOR_PLACES - KERNEL_PLACES,
+    }
+}
 
 /// The content of finished changes that did not take effect (`rejected`,
 /// `withdrawn`, `superseded`, `rolled_back`) kept at most: past it a new
@@ -512,8 +533,9 @@ pub trait Applier: Send + Sync + 'static {
 pub enum ChangeError {
     #[error("change {0} not found")]
     NotFound(ChangeId),
-    #[error("more than {MAX_PENDING} changes are waiting")]
-    TooManyPending,
+    /// The proposer's [`pending_limit`].
+    #[error("{0} changes are waiting: no new one until some are applied, withdrawn or decided")]
+    TooManyPending(usize),
     /// The content kept of changes that did not take effect is at the cap
     /// ([`MAX_REFUSED_BYTES`]).
     #[error(
@@ -548,7 +570,7 @@ impl ChangeError {
     pub fn wire(&self) -> (u16, &str) {
         match self {
             Self::NotFound(_) => (404, "not_found"),
-            Self::TooManyPending | Self::TooMuchRefused(..) => (429, "limit_exceeded"),
+            Self::TooManyPending(_) | Self::TooMuchRefused(..) => (429, "limit_exceeded"),
             Self::ApprovalRequired(_) => (422, "approval_required"),
             Self::Finished(_) => (409, "revision_conflict"),
             Self::DigestMismatch => (409, "approval_digest_mismatch"),
@@ -815,6 +837,20 @@ fn not_granted(approval: ApprovalId, state: &str) -> Value {
     json!({"code": "approval_not_granted", "approval": approval, "state": state})
 }
 
+fn session_ended(session: SessionId) -> Value {
+    json!({"code": "session_closed", "session": session,
+           "message": "the session that proposed it is closed"})
+}
+
+/// Whether `by` may add a change to those waiting.
+fn room(records: &BTreeMap<ChangeId, ChangeRecord>, by: Submitter) -> Result<(), ChangeError> {
+    let waiting = records.values().filter(|r| r.state.pending()).count();
+    if waiting >= pending_limit(by) {
+        return Err(ChangeError::TooManyPending(waiting));
+    }
+    Ok(())
+}
+
 /// The records, in memory and on disk.
 struct Book {
     dir: PathBuf,
@@ -870,6 +906,8 @@ pub struct ChangeService {
     applier: Arc<dyn Applier>,
     /// [`MAX_REFUSED_BYTES`], or a test's.
     refused_cap: u64,
+    /// [`ChangeService::with_sessions`].
+    is_open: Arc<dyn Fn(SessionId) -> bool + Send + Sync>,
 }
 
 impl std::fmt::Debug for ChangeService {
@@ -881,7 +919,8 @@ impl std::fmt::Debug for ChangeService {
 }
 
 /// The broker's [`ChangeFollower`]: each change whose item moved follows
-/// it at once (T08 §4.6). What fails is logged; the periodic follow
+/// it at once (T08 §4.6), and a closed session's allowed changes end with
+/// it. What fails is logged; the periodic follow
 /// (`change_routes::maintain`) tries again.
 impl ChangeFollower for ChangeService {
     fn items_moved(&self, changes: Vec<ChangeId>, now: DateTime<Utc>) -> PortFuture<'_, ()> {
@@ -890,6 +929,14 @@ impl ChangeFollower for ChangeService {
                 if let Err(e) = self.sync_change(change, now).await {
                     tracing::warn!(%change, error = %e, "a change could not follow its item");
                 }
+            }
+        })
+    }
+
+    fn session_closed(&self, session: SessionId, now: DateTime<Utc>) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            if let Err(e) = self.end_with_session(session, now).await {
+                tracing::warn!(%session, error = %e, "a closed session's changes did not all end");
             }
         })
     }
@@ -937,7 +984,20 @@ impl ChangeService {
             judge,
             applier,
             refused_cap: MAX_REFUSED_BYTES,
+            is_open: Arc::new(|_| true),
         })
+    }
+
+    /// Whether a session is open, for the changes T02 allowed: they have no
+    /// item a closed session would cancel, so [`Self::sync`] asks. Without
+    /// it (a service opened alone) no session counts as closed.
+    #[must_use]
+    pub fn with_sessions(
+        mut self,
+        is_open: impl Fn(SessionId) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.is_open = Arc::new(is_open);
+        self
     }
 
     /// The cap of [`ChangeService::admit`] in place of
@@ -964,19 +1024,17 @@ impl ChangeService {
     }
 
     /// Whether a new change may be staged now, asked before T08-5 writes
-    /// its content (T08 §4.12, §4.14): fewer than [`MAX_PENDING`] waiting,
-    /// and the content kept of finished changes that did not take effect
-    /// under the cap. An operator is not held by that cap: a harness that
-    /// filled it must not lock the person out of changing the system
-    /// (#347 review); the pending limit holds for everyone.
+    /// its content (T08 §4.12, §4.14): fewer than its [`pending_limit`]
+    /// waiting, and the content kept of finished changes that did not take
+    /// effect under the cap. An operator is not held by that cap, and has
+    /// places in the queue of their own: a harness that filled either must
+    /// not lock the person out of changing the system (#347 review).
     ///
     /// # Errors
     /// [`ChangeError::TooManyPending`], [`ChangeError::TooMuchRefused`].
     pub fn admit(&self, by: Submitter, now: DateTime<Utc>) -> Result<(), ChangeError> {
         let records = self.book.records();
-        if records.values().filter(|r| r.state.pending()).count() >= MAX_PENDING {
-            return Err(ChangeError::TooManyPending);
-        }
+        room(&records, by)?;
         let refused: u64 = records
             .values()
             .filter(|r| r.state.terminal() && r.state != ChangeState::Applied && r.live_at(now))
@@ -1066,8 +1124,8 @@ impl ChangeService {
     /// # Errors
     /// [`ChangeError::Internal`] when the proposal is not sealed or the
     /// preview is of other content; [`ChangeError::TooManyPending`] past
-    /// [`MAX_PENDING`]; storage, the audit log, the broker or T02
-    /// unavailable.
+    /// the proposer's [`pending_limit`]; storage, the audit log, the broker
+    /// or T02 unavailable.
     pub async fn submit(
         &self,
         proposal: Proposal,
@@ -1087,15 +1145,7 @@ impl ChangeService {
             ));
         }
         let _w = self.writes.lock().await;
-        let waiting = self
-            .book
-            .records()
-            .values()
-            .filter(|r| r.state.pending())
-            .count();
-        if waiting >= MAX_PENDING {
-            return Err(ChangeError::TooManyPending);
-        }
+        room(&self.book.records(), proposal.proposer)?;
         let id = ChangeId::new();
         let rec = ChangeRecord {
             id,
@@ -1279,7 +1329,12 @@ impl ChangeService {
     /// F04 §5.2) or gone. A `proposed` or `validated` record is what an
     /// interrupted `submit` left (it holds the write lock throughout, so
     /// nothing else is seen here): it is rejected (`submit_interrupted`)
-    /// and an item it made cancelled (`change_rejected`). Idempotent; run
+    /// and an item it made cancelled (`change_rejected`). A change T02
+    /// allowed has no item to end it, so it is rejected here once the
+    /// session that proposed it is closed (`session_closed`, as an item
+    /// would be cancelled) or it waited `[approvals] change_ttl_seconds`
+    /// for its apply (`change_expired`): it does not hold its place in the
+    /// queue for good. Idempotent; run
     /// at start, every 30 seconds (`change_routes::maintain`) and after
     /// every change request; the broker has one change follow at once when
     /// it decides, cancels or expires its item or closes its session
@@ -1339,9 +1394,19 @@ impl ChangeService {
             rec.result = Some(json!({"code": "submit_interrupted"}));
             return Ok((self.end(rec, ChangeState::Rejected, None, now).await?, true));
         }
-        // Allowed by T02: no item to follow.
+        // Allowed by T02: no item to follow, only its session and its age.
         let Some(approval) = rec.decision.as_ref().and_then(|d| d.approval) else {
-            return Ok((rec, false));
+            let closed = rec.proposal.session.filter(|s| !(self.is_open)(*s));
+            let expired = now - rec.created_at >= self.broker.change_ttl();
+            rec.result = Some(if let Some(session) = closed {
+                session_ended(session)
+            } else if expired {
+                json!({"code": "change_expired",
+                       "message": "allowed, but not applied in time: propose it again"})
+            } else {
+                return Ok((rec, false));
+            });
+            return Ok((self.end(rec, ChangeState::Rejected, None, now).await?, true));
         };
         let state = match self.grant(id, approval) {
             Grant::Granted { .. } if rec.state == ChangeState::AwaitingApproval => {
@@ -1353,6 +1418,33 @@ impl ChangeService {
         };
         rec.result = Some(not_granted(approval, state));
         Ok((self.end(rec, ChangeState::Rejected, None, now).await?, true))
+    }
+
+    /// `session` closed: the changes it proposed that T02 allowed, not
+    /// applied yet, are rejected (`session_closed`). Those a person was
+    /// asked about follow their items.
+    async fn end_with_session(
+        &self,
+        session: SessionId,
+        now: DateTime<Utc>,
+    ) -> Result<(), ChangeError> {
+        let _w = self.writes.lock().await;
+        let allowed: Vec<ChangeRecord> = self
+            .book
+            .records()
+            .values()
+            .filter(|r| {
+                r.state == ChangeState::Approved
+                    && r.proposal.session == Some(session)
+                    && r.decision.as_ref().is_none_or(|d| d.approval.is_none())
+            })
+            .cloned()
+            .collect();
+        for mut rec in allowed {
+            rec.result = Some(session_ended(session));
+            self.end(rec, ChangeState::Rejected, None, now).await?;
+        }
+        Ok(())
     }
 
     /// `POST /v2/changes/{id}/withdraw` (T08 §4.11): by the proposing
@@ -1386,9 +1478,16 @@ impl ChangeService {
         self.end(rec, ChangeState::Withdrawn, Some(by), now).await
     }
 
-    /// The current generation is `current`: every pending change on
-    /// another base is `superseded` and its live item cancelled
-    /// (`change_superseded`, T08 §4.6). Run after every activation.
+    /// The current generation is `current`: every pending change on an
+    /// older base can only be refused now (`generation_conflict`), so it is
+    /// `superseded` and its live item cancelled (`change_superseded`, T08
+    /// §4.6). Run after every activation: a change's own
+    /// ([`Self::apply`]), and through `change_routes::follow_generation`
+    /// after a rollback and a drift adoption, and periodically.
+    ///
+    /// Older, not other: every activation makes a new, higher generation,
+    /// so a change on a higher base than `current` was proposed after the
+    /// caller read it, and is not stale.
     ///
     /// # Errors
     /// A record could not be stored or audited, or an item cancelled.
@@ -1410,7 +1509,7 @@ impl ChangeService {
             .book
             .records()
             .values()
-            .filter(|r| r.state.pending() && r.proposal.base_generation != current)
+            .filter(|r| r.state.pending() && r.proposal.base_generation < current)
             .cloned()
             .collect();
         let mut out = Vec::new();

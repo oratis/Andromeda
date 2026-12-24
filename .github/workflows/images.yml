@@ -74,7 +74,7 @@ jobs:
     permissions:
       contents: read
       packages: write            # used only by push and schedule: images and the layer cache
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       ARCH: ${{ matrix.arch }}
       PROFILE: ${{ matrix.profile }}
