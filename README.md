@@ -11,10 +11,10 @@ asks you before risky actions and records what happened. The agent inside is
 [LISA](https://github.com/oratis/LISA), an open-source agent from the same
 author, used without patches.
 
-> **Status: v0.2.1, an early release.** It ships the Linux CLI container and is
+> **Status: v0.2.2, an early release.** It ships the Linux CLI container and is
 > meant for one owner per machine. LISA runs inside, and you talk to it in a
-> browser ([step 4](#4-talk-to-lisa)). On v0.2.0, please
-> [upgrade](https://github.com/oratis/Andromeda/releases/tag/v0.2.1). Read
+> browser ([step 4](#4-talk-to-lisa)). On an older version, please
+> [upgrade](https://github.com/oratis/Andromeda/releases/tag/v0.2.2). Read
 > [Known limitations](#known-limitations) before giving it untrusted content or
 > credentials that matter.
 
@@ -45,10 +45,10 @@ provider. Linux 6.7 or newer is recommended
 ### 1. Verify the image
 
 Needs [cosign](https://github.com/sigstore/cosign) 3 or newer. The digest is
-the multi-architecture index of `0.2.1-cli`.
+the multi-architecture index of `0.2.2-cli`.
 
 ```sh
-IMAGE=ghcr.io/oratis/andromeda@sha256:b8469caac70744e04a23b4986c0979fb5dd371f81316d887fc97c0af6d954d99
+IMAGE=ghcr.io/oratis/andromeda@sha256:9c6e8dfff2a4e836280b51cd25e2be5a4f1d571a72db61b0c834976741bd44e2
 
 cosign verify "$IMAGE" \
   --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
@@ -109,13 +109,13 @@ connect.
 ### Standalone CLI
 
 The image already contains the `andromeda` CLI. The
-[v0.2.1 release](https://github.com/oratis/Andromeda/releases/tag/v0.2.1)
+[v0.2.2 release](https://github.com/oratis/Andromeda/releases/tag/v0.2.2)
 also has it as a binary for Linux (x86-64, arm64, static) and macOS (arm64).
 These archives hold only the CLI, not the kernel service.
 
 ```sh
-gh release download v0.2.1 --repo oratis/Andromeda \
-  --pattern 'andromeda-v0.2.1-x86_64-unknown-linux-musl.tar.gz' --pattern 'SHA256SUMS*'
+gh release download v0.2.2 --repo oratis/Andromeda \
+  --pattern 'andromeda-v0.2.2-x86_64-unknown-linux-musl.tar.gz' --pattern 'SHA256SUMS*'
 
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
   --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
@@ -209,8 +209,10 @@ for injection through MCP and channels. The
 - **The chat has no login.** While you forward it to your machine (step 4),
   every local user and program that can connect to the port can talk to LISA
   as you. Do not do this on a machine you share.
-- **A file's change larger than 64 KiB cannot be approved**, only denied:
-  Andromeda does not show it in full. Have the agent split it.
+- **A file whose diff is over 64 KiB cannot be approved**, only denied:
+  Andromeda does not show it in full. Have the agent split it. Bytes that are
+  not text take four characters each, so keep a script and its archive in two
+  files.
 - **Without `NET_ADMIN`, the network boundary is partly cooperative.**
   LISA's subagents, task engine and connectors can then fetch a URL with a
   literal IP address directly, past the proxy.
@@ -231,7 +233,7 @@ for injection through MCP and channels. The
 - **Providers are tested against mock servers.** The live-provider workflow has
   not run with real keys yet.
 
-The [release notes](https://github.com/oratis/Andromeda/releases/tag/v0.2.1)
+The [release notes](https://github.com/oratis/Andromeda/releases/tag/v0.2.2)
 and the [residual risks](./docs/v0.2/dev/README.md#8-已知残余风险) (Chinese) have
 the details.
 
@@ -239,7 +241,8 @@ the details.
 
 | Version | Scope |
 |---|---|
-| **v0.2.1** (released 2026-12-23) | `andromeda chat`, and fixes from a review of v0.2.0 |
+| **v0.2.2** (released 2026-12-24) | Fixes from a review of v0.2.1; one closes a way around the model allowlist |
+| v0.2.1 (released 2026-12-23) | `andromeda chat`, and fixes from a review of v0.2.0 |
 | v0.2.0 (released 2026-12-21) | Linux CLI container for amd64 and arm64, standalone CLI |
 | v0.2.x (planned) | `web_fetch` through the proxy, sandboxed MCP servers, per-session network access for LISA |
 | v0.3 (planned) | Graphical desktop and a macOS app |
