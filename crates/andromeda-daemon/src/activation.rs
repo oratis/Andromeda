@@ -52,8 +52,7 @@ use crate::reload::{
 };
 use crate::scheduler::Scheduler;
 use crate::supervisor::{
-    BLOCKED_PREFIX, EXITED_ZERO, HELD_DETAIL, Membership, RELOADED, STOPPED_DETAIL, ServiceState,
-    Supervisor,
+    EXITED_ZERO, HELD_DETAIL, Membership, RELOADED, ServiceState, Supervisor, parked_by_stop,
 };
 
 /// A port of another track that has no API to call yet: it fails, so the
@@ -310,7 +309,7 @@ enum Ran {
 fn kept_parked(state: ServiceState, detail: &str) -> bool {
     match state {
         ServiceState::Failed => detail == HELD_DETAIL,
-        ServiceState::Stopped => detail == STOPPED_DETAIL || detail.starts_with(BLOCKED_PREFIX),
+        ServiceState::Stopped => parked_by_stop(state, Some(detail)),
         _ => false,
     }
 }

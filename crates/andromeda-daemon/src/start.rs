@@ -644,8 +644,13 @@ pub struct KernelStopHooks {
     gateway: crate::gateway::GatewayStop,
     /// What the stop stopped, and what step 13 registered stopped during
     /// one: what the resume starts again, with whatever is listed with the
-    /// stop's detail by then (a reload's, #340 follow-up).
+    /// stop's detail by then (a reload's, #340 follow-up). A name leaves
+    /// once the resume has seen to it, so a resume that is cut short leaves
+    /// the rest to the next.
     stopped: StdMutex<BTreeSet<String>>,
+    /// The last resume ran with the helper's block still on: a tool service
+    /// whose start is under way at the next one may yet be refused.
+    still_blocked: std::sync::atomic::AtomicBool,
 }
 
 impl KernelStopHooks {
@@ -670,6 +675,7 @@ impl KernelStopHooks {
             executor: None,
             gateway,
             stopped: StdMutex::new(stopped),
+            still_blocked: false.into(),
         }
     }
 
@@ -783,20 +789,28 @@ impl StopHooks for KernelStopHooks {
                     .await
                     .map_err(|e| e.to_string()),
             };
-            let mut names = std::mem::take(&mut *self.stopped());
-            // And what was parked with the stop's detail since it ran: a
-            // service a reload added, or kept parked, while the stop was in
-            // force (#340 follow-up).
-            names.extend(
-                self.supervisor
-                    .status()
-                    .into_iter()
-                    .filter(|s| {
-                        s.state == crate::supervisor::ServiceState::Stopped
-                            && s.detail.as_deref() == Some(crate::supervisor::STOPPED_DETAIL)
-                    })
-                    .map(|s| s.name),
-            );
+            let was_blocked = self
+                .still_blocked
+                .swap(unblocked.is_err(), std::sync::atomic::Ordering::SeqCst);
+            // And what the stop parked since it ran: a service a reload
+            // added, or kept parked, while the stop was in force (#340
+            // follow-up); one an earlier resume started in vain, because
+            // the helper still blocked its account, refused by now or not
+            // yet.
+            let parked: Vec<String> = self
+                .supervisor
+                .status()
+                .into_iter()
+                .filter(|s| {
+                    crate::supervisor::parked_by_stop(s.state, s.detail.as_deref())
+                        || (was_blocked
+                            && s.account == Account::Tool.as_str()
+                            && s.state == crate::supervisor::ServiceState::Starting)
+                })
+                .map(|s| s.name)
+                .collect();
+            self.stopped().extend(parked);
+            let names = self.stopped().clone();
             let critical: BTreeSet<String> = self
                 .supervisor
                 .status()
@@ -822,9 +836,11 @@ impl StopHooks for KernelStopHooks {
                 if holds {
                     tracing::warn!(service = %name, "held by safe mode: not started by the resume");
                     self.supervisor.hold(&name).await;
+                    self.stopped().remove(&name);
                     continue;
                 }
                 self.supervisor.restart_because(&name, "resumed").await;
+                self.stopped().remove(&name);
             }
             unblocked
         })

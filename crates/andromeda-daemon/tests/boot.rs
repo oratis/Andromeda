@@ -4057,6 +4057,187 @@ async fn a_stop_stops_the_services_and_the_resume_starts_them_unless_held() {
     kernel.stop("test").await;
 }
 
+/// The helper's spawn block, as an emergency stop sees it: `kill_all` puts
+/// it on, `unblock` lifts it unless `broken`, and a tool service that starts
+/// meanwhile is refused.
+struct Blocking {
+    runs: std::sync::Arc<StepHelper>,
+    blocked: std::sync::atomic::AtomicBool,
+    broken: std::sync::atomic::AtomicBool,
+}
+
+impl Blocking {
+    /// Answer `andromedad`'s control connection at `socket`.
+    fn serve(self: &std::sync::Arc<Self>, socket: &Path) {
+        use andromeda_executor::proto::{
+            ClientMessage, Direction, ErrorCode, ErrorMessage, Frame, FrameDecoder, HelperMessage,
+            KillAllOk,
+        };
+        use std::sync::atomic::Ordering::SeqCst;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let helper = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut decoder = FrameDecoder::new(Direction::ToHelper);
+            let mut buf = vec![0_u8; 65536];
+            while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                decoder.push(&buf[..n]);
+                while let Ok(Some(Frame::Control(text))) = decoder.next_frame() {
+                    let answer = match ClientMessage::decode(&text).unwrap() {
+                        ClientMessage::Hello(_) => serde_json::from_str(include_str!(
+                            "../../andromeda-executor/tests/golden/hello_ok.json"
+                        ))
+                        .unwrap(),
+                        ClientMessage::KillAll(kill) => {
+                            helper.blocked.fetch_or(kill.block_new, SeqCst);
+                            HelperMessage::KillAllOk(KillAllOk {
+                                accounts: kill.accounts,
+                                killed_spawns: 0,
+                                swept_pids: Some(0),
+                                remaining: Some(0),
+                                blocked: kill.block_new,
+                            })
+                        }
+                        ClientMessage::Unblock(_) if helper.broken.load(SeqCst) => {
+                            HelperMessage::Error(ErrorMessage {
+                                code: ErrorCode::Internal,
+                                rule: None,
+                                message: "not now".into(),
+                            })
+                        }
+                        ClientMessage::Unblock(_) => {
+                            helper.blocked.store(false, SeqCst);
+                            HelperMessage::Ok {}
+                        }
+                        ClientMessage::Ping {} => HelperMessage::Pong {},
+                        other => panic!("not expected here: {other:?}"),
+                    };
+                    let frame = answer.to_frame().unwrap();
+                    let bytes = frame.encode(Direction::ToClient).unwrap();
+                    stream.write_all(&bytes).await.unwrap();
+                }
+            }
+        });
+    }
+}
+
+impl andromeda_daemon::supervisor::Launch for Blocking {
+    fn spawn(
+        &self,
+        request: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::supervisor::ServiceProcess, String>,
+    > {
+        use andromeda_daemon::supervisor::{ServiceEvent, ServiceProcess};
+        if request.account != andromeda_executor::proto::Account::Tool
+            || !self.blocked.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return self.runs.spawn(request);
+        }
+        Box::pin(async {
+            let (events, rx) = tokio::sync::mpsc::channel(1);
+            let refused = ServiceEvent::Refused {
+                code: "blocked".into(),
+                message: "tool is blocked".into(),
+            };
+            events.send(refused).await.unwrap();
+            Ok(ServiceProcess {
+                events: rx,
+                signals: tokio::sync::mpsc::channel(1).0,
+            })
+        })
+    }
+}
+
+/// T04 §4.9: a resume whose helper would not lift the block says so (503),
+/// and the services the block then refused come back with the resume that
+/// lifts it, as often as it takes; those that came back meanwhile are left
+/// running.
+#[tokio::test]
+async fn a_repeated_resume_starts_what_the_block_refused() {
+    use andromeda_core::Principal;
+    use andromeda_daemon::posture::{HelperLink, connect_helper};
+    use andromeda_daemon::stop::StopError;
+    use andromeda_daemon::supervisor::{BLOCKED_PREFIX, ServiceState};
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[(
+            "services/web.toml",
+            "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+        )],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    let helper = std::sync::Arc::new(Blocking {
+        runs: StepHelper::new(60_000),
+        blocked: false.into(),
+        broken: true.into(),
+    });
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+    let socket = dir.path().join("helper.sock");
+    helper.serve(&socket);
+    let client = connect_helper(&socket).await.expect("the helper answers");
+    kernel.helper = HelperLink::new(Some(client));
+    // Its own link has no helper: the stop's `kill_all` goes to this one.
+    kernel.executor = None;
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let web = || {
+        let all = supervisor.status();
+        let web = all.into_iter().find(|s| s.name == "web").unwrap();
+        (web.state, web.detail.unwrap_or_default())
+    };
+    let spawned = |label: &str| {
+        let runs = helper.runs.spawned();
+        runs.iter().filter(|s| s.label == label).count()
+    };
+    let both = || (spawned("service:lisa"), spawned("service:web"));
+    wait_until("both started", || both() == (1, 1)).await;
+
+    let now = chrono::Utc::now();
+    kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), now)
+        .await
+        .unwrap();
+    assert!(helper.blocked.load(SeqCst));
+    for _ in 0..2 {
+        let resumed = kernel.emergency.resume(Principal::Operator, now).await;
+        let Err(StopError::ResumedIncomplete { message, .. }) = resumed else {
+            panic!("the block is still on: {resumed:?}")
+        };
+        assert!(message.contains("resume again to retry"), "{message}");
+        wait_until("web refused", || {
+            let (state, detail) = web();
+            state == ServiceState::Stopped && detail.starts_with(BLOCKED_PREFIX)
+        })
+        .await;
+        wait_until("lisa is back", || both() == (2, 1)).await;
+    }
+
+    helper.broken.store(false, SeqCst);
+    kernel
+        .emergency
+        .resume(Principal::Operator, now)
+        .await
+        .unwrap();
+    wait_until("web is back", || web().0 == ServiceState::Ready).await;
+    assert_eq!(both(), (2, 2), "lisa ran on");
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
 /// #314 re-review: a service that only waits for one it comes after is
 /// stopped by the stop and comes back with the resume (waiting again),
 /// not left stopped until someone restarts it.
