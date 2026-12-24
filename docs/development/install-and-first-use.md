@@ -22,7 +22,7 @@
 - 镜像，v0.2.1 或更新（更早的没有 `andromeda chat`，第 3 步做不了）。按 digest 引用，用之前先验证签名，做法见[仓库首页](../../README.md)与该版本的发布说明：
 
 ```sh
-IMAGE=ghcr.io/oratis/andromeda@sha256:b8469caac70744e04a23b4986c0979fb5dd371f81316d887fc97c0af6d954d99     # 0.2.1-cli
+IMAGE=ghcr.io/oratis/andromeda@sha256:9c6e8dfff2a4e836280b51cd25e2be5a4f1d571a72db61b0c834976741bd44e2     # 0.2.2-cli
 ```
 
 也可以从本仓库构建：

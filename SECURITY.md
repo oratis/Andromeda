@@ -4,11 +4,11 @@
 
 | Version | Security reports |
 |---|---|
-| v0.2.1 and `main` | Accepted |
-| v0.2.0 | Upgrade to v0.2.1, which fixes problems described in its release notes |
+| v0.2.2 and `main` | Accepted |
+| v0.2.1 and v0.2.0 | Upgrade to v0.2.2, which fixes problems described in its release notes |
 | v0.1 desktop preview (`legacy/desktop`) | End of support |
 
-v0.2.1 is a release of the Linux CLI edge machine: a container with the `andromedad` kernel service and the LISA agent. It is meant for one owner per machine. No external security audit has been published, and some of its acceptance gates are not enforced yet (see [Limits](#limits)). Do not use it as the only protection for production secrets.
+v0.2.2 is a release of the Linux CLI edge machine: a container with the `andromedad` kernel service and the LISA agent. It is meant for one owner per machine. No external security audit has been published, and some of its acceptance gates are not enforced yet (see [Limits](#limits)). Do not use it as the only protection for production secrets.
 
 ## Reporting a vulnerability
 
@@ -50,7 +50,7 @@ The main attacker is an agent that was steered by untrusted content. These are o
 
 **Network.** The image's listeners are on the container's loopback. Commands reach the network through a proxy with an allowlist.
 
-**Releases.** Images and checksums are signed with Sigstore. The [release notes](https://github.com/oratis/Andromeda/releases/tag/v0.2.1) give the verification commands.
+**Releases.** Images and checksums are signed with Sigstore. The [release notes](https://github.com/oratis/Andromeda/releases/tag/v0.2.2) give the verification commands.
 
 ## Limits
 

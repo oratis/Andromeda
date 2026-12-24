@@ -6,7 +6,7 @@
 
 Andromeda 是一个小型 Linux 容器，用来运行一个能改动自身系统、但拿不到系统钥匙的 AI agent。Rust 写的内核服务保管模型 API key，用单独的账户运行 agent 的命令，在有风险的操作前征求你的同意，并记录发生过的事。里面的 agent 是同一作者的开源项目 [LISA](https://github.com/oratis/LISA)，没有打补丁。
 
-> **状态：v0.2.1，早期版本。** 它交付 Linux CLI 容器，面向一台机器一个所有者的用法。LISA 在容器里运行，你在浏览器里和它对话（[第 4 步](#4-与-lisa-对话)）。还在用 v0.2.0 的话，建议[升级](https://github.com/oratis/Andromeda/releases/tag/v0.2.1)。在让它接触不可信内容或重要凭据之前，请先读[已知限制](#已知限制)。
+> **状态：v0.2.2，早期版本。** 它交付 Linux CLI 容器，面向一台机器一个所有者的用法。LISA 在容器里运行，你在浏览器里和它对话（[第 4 步](#4-与-lisa-对话)）。还在用更早版本的话，建议[升级](https://github.com/oratis/Andromeda/releases/tag/v0.2.2)。在让它接触不可信内容或重要凭据之前，请先读[已知限制](#已知限制)。
 
 ## 为什么需要它
 
@@ -24,10 +24,10 @@ Andromeda 把边界设在机器内部：
 
 ### 1. 校验镜像
 
-需要 [cosign](https://github.com/sigstore/cosign) 3 或更新版本。下面的 digest 是 `0.2.1-cli` 的多架构索引。
+需要 [cosign](https://github.com/sigstore/cosign) 3 或更新版本。下面的 digest 是 `0.2.2-cli` 的多架构索引。
 
 ```sh
-IMAGE=ghcr.io/oratis/andromeda@sha256:b8469caac70744e04a23b4986c0979fb5dd371f81316d887fc97c0af6d954d99
+IMAGE=ghcr.io/oratis/andromeda@sha256:9c6e8dfff2a4e836280b51cd25e2be5a4f1d571a72db61b0c834976741bd44e2
 
 cosign verify "$IMAGE" \
   --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
@@ -77,11 +77,11 @@ CI 在真容器里检查转接命令 `andromeda chat pipe`；`socat` 加浏览�
 
 ### 独立的 CLI
 
-镜像里已经包含 `andromeda` CLI。[v0.2.1 Release](https://github.com/oratis/Andromeda/releases/tag/v0.2.1) 另外提供 Linux（x86-64、arm64，静态链接）和 macOS（arm64）的二进制。这些压缩包只有 CLI，不含内核服务。
+镜像里已经包含 `andromeda` CLI。[v0.2.2 Release](https://github.com/oratis/Andromeda/releases/tag/v0.2.2) 另外提供 Linux（x86-64、arm64，静态链接）和 macOS（arm64）的二进制。这些压缩包只有 CLI，不含内核服务。
 
 ```sh
-gh release download v0.2.1 --repo oratis/Andromeda \
-  --pattern 'andromeda-v0.2.1-x86_64-unknown-linux-musl.tar.gz' --pattern 'SHA256SUMS*'
+gh release download v0.2.2 --repo oratis/Andromeda \
+  --pattern 'andromeda-v0.2.2-x86_64-unknown-linux-musl.tar.gz' --pattern 'SHA256SUMS*'
 
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
   --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
@@ -162,13 +162,14 @@ CI 在 amd64 和 arm64 上强制执行的验收门包括：
 - **按会话的模型预算还不生效。** 每日和每月预算有效。
 - **服务商只用模拟服务器测试过。** 真实服务商的工作流还没有用真实 key 跑过。
 
-详情见[发布说明](https://github.com/oratis/Andromeda/releases/tag/v0.2.1)和[已知残余风险](./docs/v0.2/dev/README.md#8-已知残余风险)。
+详情见[发布说明](https://github.com/oratis/Andromeda/releases/tag/v0.2.2)和[已知残余风险](./docs/v0.2/dev/README.md#8-已知残余风险)。
 
 ## 状态与路线
 
 | 版本 | 范围 |
 |---|---|
-| **v0.2.1**（2026-12-23 发布） | `andromeda chat`，以及对 v0.2.0 评审后的修复 |
+| **v0.2.2**（2026-12-24 发布） | 对 v0.2.1 评审后的修复，其中一处与模型白名单有关 |
+| v0.2.1（2026-12-23 发布） | `andromeda chat`，以及对 v0.2.0 评审后的修复 |
 | v0.2.0（2026-12-21 发布） | amd64 与 arm64 的 Linux CLI 容器、独立 CLI |
 | v0.2.x（计划） | 经代理的 `web_fetch`、沙箱内的 MCP 服务器、LISA 按会话的网络权限 |
 | v0.3（计划） | 图形桌面与 macOS 应用 |
