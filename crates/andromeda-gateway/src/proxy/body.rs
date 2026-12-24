@@ -31,10 +31,23 @@ const READ: [&str; 9] = [
 /// (`OpenRouter`), `fallbacks` (Anthropic and `OpenRouter`). G11 admits one
 /// model and G16 prices one, so no request may carry them.
 const OTHER_MODELS: [&str; 4] = ["models", "fallbacks", "plugins", "preset"];
-/// The start of the `type` of a provider's own tool that runs another
-/// model: Anthropic's advisor (`advisor_20260301`), and every tool that
-/// `OpenRouter` runs itself (`openrouter:advisor`, `openrouter:fusion`).
-const OTHER_MODEL_TOOLS: [&str; 2] = ["advisor_", "openrouter:"];
+/// The start of the `type` of a tool that the provider runs with another
+/// model: Anthropic's advisor (`advisor_20260301`), and what `OpenRouter`
+/// runs itself (`openrouter:advisor`), which has short names too.
+const OTHER_MODEL_TOOLS: [&str; 5] = [
+    "advisor",
+    "openrouter:",
+    "fusion",
+    "subagent",
+    "image_generation",
+];
+/// The tool types an `OpenAI`-family request may name: the caller's own
+/// (`function`, `custom`), `Moonshot`'s `builtin_function`, and searches
+/// ([`SEARCH_TOOLS`]). Chat completions know few, so others are refused
+/// rather than guessed at: a provider may run a model for them.
+const OPENAI_TOOLS: [&str; 3] = ["function", "custom", "builtin_function"];
+/// The start of the search tools' types (`web_search_preview`).
+const SEARCH_TOOLS: &str = "web_search";
 /// The keys it reads in `stream_options`.
 const READ_IN_STREAM_OPTIONS: [&str; 1] = ["include_usage"];
 /// The keys it reads in `generationConfig`.
@@ -183,6 +196,16 @@ pub fn prepare(
             (provider.clone(), Some(model), body)
         }
     };
+    // The preset form of `OTHER_MODELS`: `openai/gpt-5@preset/x`, which an
+    // entry `openai/*` would admit.
+    if let Some(model) = &model
+        && fold(model).contains("@preset/")
+    {
+        return Err(Refusal::bad_request(
+            "other_models",
+            "a preset may let another model answer: name the model itself in \"model\"",
+        ));
+    }
     if target.family == Family::Openai
         && stream
         && providers
@@ -208,14 +231,13 @@ pub fn prepare(
 
 /// Only the model G11 judges may answer: refuses the [`OTHER_MODELS`] keys
 /// in any case (a `null` one asks for nothing) and the tools that run
-/// another model ([`OTHER_MODEL_TOOLS`]), in `tools` and, for Anthropic, in
-/// the definitions a conversation adds later ([`added_tools`]).
+/// another model ([`runs_no_model`]), in `tools` and, for Anthropic, in the
+/// definitions a conversation adds later ([`added_tools`]).
 ///
 /// # Errors
-/// 400 `bad_request`: `other_models`; `tools` for a list whose types cannot
-/// be read for certain.
+/// 400 `bad_request`: `other_models`; `tools` for tools that cannot be read
+/// for certain.
 fn one_model(family: Family, members: &[(String, Box<RawValue>)]) -> Result<(), Refusal> {
-    let find = |name: &str| members.iter().find(|(key, _)| key == name);
     for (key, value) in members {
         let folded = fold(key);
         if OTHER_MODELS.contains(&folded.as_str()) && value.get() != "null" {
@@ -229,92 +251,126 @@ fn one_model(family: Family, members: &[(String, Box<RawValue>)]) -> Result<(), 
     if family == Family::Gemini {
         return Ok(());
     }
-    if let Some((_, tools)) = find("tools")
+    if let Some(tools) = member(members, "tools")
         && tools.get() != "null"
     {
         let tools: Vec<&RawValue> = serde_json::from_str(tools.get())
             .map_err(|_| Refusal::bad_request("tools", "tools must be a list"))?;
         for tool in tools {
-            runs_no_model(tool)?;
+            runs_no_model(family, tool)?;
         }
     }
     if family == Family::Anthropic
-        && let Some((_, messages)) = find("messages")
+        && let Some(messages) = member(members, "messages")
     {
-        for tool in added_tools(messages) {
-            runs_no_model(tool)?;
-        }
+        added_tools(messages)?;
     }
     Ok(())
 }
 
-/// One tool of a request: its `type` is read as the top level is, so a
-/// provider cannot read another.
+fn member<'a>(members: &'a [(String, Box<RawValue>)], name: &str) -> Option<&'a RawValue> {
+    members
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, raw)| &**raw)
+}
+
+/// The members of `raw`, a part of the body that says what tools there are,
+/// read as the top level is, so that the provider cannot read others.
+///
+/// # Errors
+/// 400 `bad_request` (`tools`).
+fn tool_members(raw: &RawValue, what: &str) -> Result<Vec<(String, Box<RawValue>)>, Refusal> {
+    top_level(raw.get().as_bytes()).map_err(|_| {
+        Refusal::bad_request(
+            "tools",
+            format!("{what} must be an object without repeated keys"),
+        )
+    })
+}
+
+/// One tool of a request: in the `OpenAI` family its `type` must be known
+/// ([`OPENAI_TOOLS`]); in Anthropic's, which adds a type with every version
+/// of a tool, it must not be one that runs another model
+/// ([`OTHER_MODEL_TOOLS`]). Without a type it is the caller's own.
 ///
 /// # Errors
 /// 400 `bad_request` (`tools`, `other_models`).
-fn runs_no_model(tool: &RawValue) -> Result<(), Refusal> {
-    let unreadable = |why: &str| Refusal::bad_request("tools", format!("a tool {why}"));
-    let tool = top_level(tool.get().as_bytes())
-        .map_err(|_| unreadable("must be an object without repeated keys"))?;
+fn runs_no_model(family: Family, tool: &RawValue) -> Result<(), Refusal> {
+    let tool = tool_members(tool, "a tool")?;
     exact_keys(&tool, &["type"])?;
-    let Some((_, kind)) = tool.iter().find(|(key, _)| key == "type") else {
+    let Some(kind) = member(&tool, "type") else {
         return Ok(());
     };
-    let kind: Option<String> =
-        serde_json::from_str(kind.get()).map_err(|_| unreadable("has a type that is no string"))?;
+    let kind: Option<String> = serde_json::from_str(kind.get())
+        .map_err(|_| Refusal::bad_request("tools", "a tool's type must be a string"))?;
     let Some(kind) = kind else {
         return Ok(());
     };
     let folded = fold(&kind);
-    if OTHER_MODEL_TOOLS
-        .iter()
-        .any(|start| folded.starts_with(start))
-    {
-        return Err(Refusal::bad_request(
-            "other_models",
-            format!("the tool type {kind:?} runs another model at the provider"),
-        ));
+    let known = match family {
+        Family::Openai => OPENAI_TOOLS.contains(&kind.as_str()) || kind.starts_with(SEARCH_TOOLS),
+        _ => !OTHER_MODEL_TOOLS
+            .iter()
+            .any(|start| folded.starts_with(start)),
+    };
+    if known {
+        return Ok(());
     }
-    Ok(())
+    Err(Refusal::bad_request(
+        "other_models",
+        format!("the provider may run another model for a tool of type {kind:?}"),
+    ))
 }
 
 /// The tools that Anthropic `messages` define on the way (beta
-/// `inline-tools`): a `tool_addition` block whose `tool` is a
-/// `tool_definition`. What does not have that shape defines none, and is the
-/// provider's to judge.
-fn added_tools(messages: &RawValue) -> Vec<&RawValue> {
-    #[derive(serde::Deserialize)]
-    struct Message<'a> {
-        #[serde(borrow)]
-        content: Option<&'a RawValue>,
+/// `inline-tools`): [`runs_no_model`] for each `tool_addition` among the
+/// content blocks, and among the `tool_changes` of a `compaction` block. An
+/// object on the way there is read as the top level is; anything else
+/// defines no tool, and is the provider's to judge.
+///
+/// # Errors
+/// 400 `bad_request` (`tools`, `key_case`, `other_models`).
+fn added_tools(messages: &RawValue) -> Result<(), Refusal> {
+    fn list(raw: Option<&RawValue>) -> Vec<&RawValue> {
+        raw.and_then(|raw| serde_json::from_str(raw.get()).ok())
+            .unwrap_or_default()
     }
-    #[derive(serde::Deserialize)]
-    struct Block<'a> {
-        #[serde(borrow, rename = "type")]
-        kind: Option<&'a RawValue>,
-        #[serde(borrow)]
-        tool: Option<&'a RawValue>,
+    fn block(raw: &RawValue, inner: bool) -> Result<(), Refusal> {
+        if !raw.get().starts_with('{') {
+            return Ok(());
+        }
+        let members = tool_members(raw, "a content block")?;
+        exact_keys(&members, &["type", "tool", "tool_changes"])?;
+        if let Some(tool) = member(&members, "tool")
+            && tool.get().starts_with('{')
+        {
+            let tool = tool_members(tool, "a block's tool")?;
+            exact_keys(&tool, &["definition"])?;
+            if let Some(definition) = member(&tool, "definition")
+                && definition.get() != "null"
+            {
+                runs_no_model(Family::Anthropic, definition)?;
+            }
+        }
+        if !inner {
+            for change in list(member(&members, "tool_changes")) {
+                block(change, true)?;
+            }
+        }
+        Ok(())
     }
-    #[derive(serde::Deserialize)]
-    struct Addition<'a> {
-        #[serde(borrow)]
-        definition: Option<&'a RawValue>,
+    for message in list(Some(messages)) {
+        if !message.get().starts_with('{') {
+            continue;
+        }
+        let message = tool_members(message, "a message")?;
+        exact_keys(&message, &["content"])?;
+        for part in list(member(&message, "content")) {
+            block(part, false)?;
+        }
     }
-    fn read<'a, T: serde::Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
-        serde_json::from_str(raw.get()).ok()
-    }
-    let blocks = read::<Vec<&RawValue>>(messages)
-        .into_iter()
-        .flatten()
-        .filter_map(|message| read::<Message<'_>>(message)?.content)
-        .filter_map(read::<Vec<&RawValue>>)
-        .flatten();
-    blocks
-        .filter_map(read::<Block<'_>>)
-        .filter(|block| block.kind.and_then(read::<String>).as_deref() == Some("tool_addition"))
-        .filter_map(|block| read::<Addition<'_>>(block.tool?)?.definition)
-        .collect()
+    Ok(())
 }
 
 /// The output limit — `max_tokens` (Anthropic), the larger of
@@ -702,6 +758,9 @@ mod tests {
             (CHAT, r#"{"model":"m","models":[]}"#.to_owned()),
             (CHAT, r#"{"model":"m","plugins":[{"id":"fusion"}]}"#.to_owned()),
             (CHAT, r#"{"model":"m","preset":"p"}"#.to_owned()),
+            (CHAT, r#"{"model":"@preset/p"}"#.to_owned()),
+            (CHAT, r#"{"model":"openai/gpt-5@Preset/p"}"#.to_owned()),
+            (AUTO, r#"{"model":"@openrouter/v/m@preset/p"}"#.to_owned()),
             (CHAT, r#"{"model":"m","fallbacks":["other"]}"#.to_owned()),
             (AUTO, r#"{"model":"@openrouter/m","models":["other"]}"#.to_owned()),
             (MESSAGES, r#"{"model":"m","fallbacks":"default"}"#.to_owned()),
@@ -713,6 +772,10 @@ mod tests {
                     .to_owned(),
             ),
             (CHAT, r#"{"model":"m","tools":[{"type":"OpenRouter:fusion"}]}"#.to_owned()),
+            (CHAT, r#"{"model":"m","tools":[{"type":"advisor"}]}"#.to_owned()),
+            (CHAT, r#"{"model":"m","tools":[{"type":"image_generation"}]}"#.to_owned()),
+            (CHAT, r#"{"model":"m","tools":[{"type":"Function"}]}"#.to_owned()),
+            (MESSAGES, r#"{"model":"m","tools":[{"type":"subagent"}]}"#.to_owned()),
             (
                 MESSAGES,
                 r#"{"model":"m","tools":[{"type":"advisor_20260301","name":"advisor","model":"other"}]}"#
@@ -726,6 +789,11 @@ mod tests {
             (
                 MESSAGES,
                 added(r#"{"type":"advisor_20260301","name":"advisor","model":"other"}"#),
+            ),
+            (
+                MESSAGES,
+                r#"{"model":"m","messages":[{"role":"user","content":[{"type":"compaction","tool_changes":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"advisor_20260301"}}}]}]}]}"#
+                    .to_owned(),
             ),
         ] {
             let refusal = run("POST", target, &body).unwrap_err();
@@ -771,6 +839,26 @@ mod tests {
                 "{body}"
             );
         }
+        // Nor may a repeated key hide a tool that a conversation adds.
+        let hidden = r#"{"type":"advisor_20260301","name":"advisor","model":"other"}"#;
+        let addition = format!(r#"{{"type":"tool_definition","definition":{hidden}}}"#);
+        let block = format!(r#"{{"type":"tool_addition","tool":{addition}}}"#);
+        for message in [
+            format!(r#"{{"role":"system","content":"x","content":[{block}]}}"#),
+            format!(
+                r#"{{"role":"system","content":[{{"type":"text","type":"tool_addition","tool":{addition}}}]}}"#
+            ),
+            format!(
+                r#"{{"role":"system","content":[{{"type":"tool_addition","tool":{{}},"tool":{addition}}}]}}"#
+            ),
+            format!(
+                r#"{{"role":"system","content":[{{"type":"tool_addition","tool":{{"definition":{{}},"definition":{hidden}}}}}]}}"#
+            ),
+        ] {
+            let body = format!(r#"{{"model":"m","messages":[{message}]}}"#);
+            let refusal = run("POST", MESSAGES, &body).unwrap_err();
+            assert_eq!(refusal.reason, Some("tools"), "{body}");
+        }
         // What asks for no other model passes, bytes unchanged.
         for (target, body) in [
             (CHAT, r#"{"model":"m","models":null,"tools":null}"#.to_owned()),
@@ -784,7 +872,19 @@ mod tests {
                 r#"{"model":"m","tools":[{"name":"advisor_x","input_schema":{}},{"type":null,"name":"y"},{"type":"web_search_20260318","name":"web_search"}]}"#
                     .to_owned(),
             ),
+            (
+                CHAT,
+                r#"{"model":"m","tools":[{"type":"custom","custom":{"name":"c"}},{"type":"builtin_function","function":{"name":"$web_search"}},{"type":"web_search_preview"},{"function":{"name":"f"}}]}"#
+                    .to_owned(),
+            ),
             (MESSAGES, added(r#"{"name":"later","input_schema":{}}"#)),
+            (MESSAGES, added("null")),
+            // Shapes that are the provider's to judge.
+            (
+                MESSAGES,
+                r#"{"model":"m","messages":["x",{"role":"user","content":"hi"},{"role":"user","content":["y",{"type":"tool_addition","tool":"z"},{"type":"tool_addition","tool":{"type":"tool_reference","name":"later"}}]}]}"#
+                    .to_owned(),
+            ),
             // What a tool was called with is text to the provider.
             (
                 MESSAGES,

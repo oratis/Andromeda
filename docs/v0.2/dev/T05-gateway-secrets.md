@@ -661,12 +661,14 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
   不分大小写的解析器（如 Go 的 `encoding/json`）会把 `MODEL` 当成 `model`，绕过路由与计价；折叠含 `ſ`（U+017F）与 `K`（U+212A）。网关不读的键不管；
   `model` 须为字符串，`stream` 须为布尔或 null；
   **只有 `model` 可以作答**（v0.2.1 发布后评审）：G11 只准入一个模型、G16 只按一个模型计价，而有些服务商允许请求再点名别的模型。所以不分族、不分大小写，顶层出现下列键且不是 `null` → 400（`reason = "other_models"`）：
-  `models`（OpenRouter：`model` 出错时依次改用，按实际作答的模型收费）、`fallbacks`（Anthropic 的服务端回退，OpenRouter 也认）、`plugins`（OpenRouter：自动路由、融合等）、`preset`（OpenRouter：预设可以换模型）。
-  由服务商运行、会调用另一个模型的工具同样拒绝：`tools[].type` 以 `advisor_`（Anthropic 的 advisor，模型写在工具定义里）或 `openrouter:`（OpenRouter 自己运行的工具，含 `openrouter:advisor`、`openrouter:fusion`、`openrouter:subagent`）开头；
-  Anthropic 的对话里追加的工具定义（beta `inline-tools`：`messages[].content[]` 的 `tool_addition`，`tool.definition`）也查。工具不是对象、有重复键、`type` 不是字符串，或 `tools` 不是列表时读不准，→ 400（`reason = "tools"`）；Gemini 没有这类工具，不查 `tools`。
-  代价：OpenRouter 的 `plugins` 与 `openrouter:*` 工具整类不可用，包括只做网页搜索或解析文件的；备用模型用路由的 `[fallback]`（§4.5），每次改用都经过准入与计价。
-  **没有覆盖的**：服务商自己运行、不换模型但另外收费的工具与选项（Anthropic `web_search_*`、OpenAI `web_search_options`、Moonshot `builtin_function` 等）照常放行，它们按次的费用不在价格表里，用量因此偏低；
-  服务商以后新增的同类字段要靠更新这张表。`model` 自己写成路由器（`openrouter/auto`）或预设（`@preset/…`）时由白名单决定，运维把它写进路由就是允许了它。
+  `models`（OpenRouter：`model` 出错时依次改用，按实际作答的模型收费）、`fallbacks`（Anthropic 的服务端回退，OpenRouter 也认）、`plugins`（OpenRouter：自动路由、融合等）、`preset`（OpenRouter：预设可以换模型）。预设的另一种写法，`model` 里带 `@preset/`（`openai/gpt-5@preset/x`，会命中 `openai/*` 这样的白名单条目），同样拒绝，写进路由也不行。
+  由服务商运行、会调用另一个模型的工具同样拒绝（也是 `other_models`）。OpenAI 族的对话接口只有几种工具，所以只放行认识的 `type`：`function`、`custom`、`builtin_function`（Moonshot）与 `web_search*`，其余拒绝；
+  OpenRouter 自己运行的工具（`openrouter:advisor` 等）还有不带前缀的写法，列不全。Anthropic 族每个工具版本换一个 `type`，所以反过来，拒绝以 `advisor`（模型写在工具定义里）、`openrouter:`、`fusion`、`subagent`、`image_generation` 开头的。没有 `type` 的是调用方自己的工具，放行。
+  Anthropic 的对话里追加的工具定义（beta `inline-tools`：`messages[].content[]` 里的 `tool.definition`，以及 `compaction` 块的 `tool_changes[]` 里的）也查。
+  读不准时 → 400（`reason = "tools"`）：`tools` 不是列表，工具不是对象，`type` 不是字符串，或者工具、消息、内容块、块里的 `tool` 有重复键。Gemini 没有这类工具，不查 `tools`。
+  代价：OpenRouter 的预设、`plugins` 与 `openrouter:*` 工具整类不可用，包括只做网页搜索或解析文件的；OpenAI 兼容的服务商自己定义的其他工具类型，要先加进这张表才能用；备用模型用路由的 `[fallback]`（§4.5），每次改用都经过准入与计价。
+  **没有覆盖的**：服务商自己运行、不换模型但另外收费的工具与选项（Anthropic `web_search_*` 与 `speed: "fast"`、OpenAI `web_search_options`、Moonshot `builtin_function` 等）照常放行，它们的费用不在价格表里，用量因此偏低；
+  服务商以后新增的同类字段要靠更新这张表。`model` 自己写成路由器（`openrouter/auto`）时由白名单决定：命中它的条目（含 `*` 与 `openrouter/*`）就是允许了它。
   `_auto`：`@<id>/<m>` 发往 `<id>`、模型改为 `<m>`，没有 `@` 发往 `openai`，只能到 OpenAI 族服务商；改写只替换 `model` 的值，其余成员的字节与顺序不变，模型不变时正文原样。
   OpenAI 族流式请求在 `require_stream_usage` 的服务商上须带 `stream_options.include_usage: true`（`reason = "include_usage"`）。GET 不得带正文。
   T05-9 起 G7 还读出输出上限与回答数（`Prepared.limits`），读不出时 400（`reason = "output_limit"`，§4.8.1 现状）。
