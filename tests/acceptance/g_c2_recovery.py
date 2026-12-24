@@ -10,12 +10,12 @@ The faults are real ones in the image under test: andromedad is killed with
 SIGKILL (g_c2_strike.py picks the moment), LISA's program is taken away, and
 a tool's selftest fails. CASES, in this order:
 
-    good_tool            the control: a tool whose selftest passes is held
-                         for a person, applied, verified, and marked good
+    good_tool            the control: a tool whose selftest passes is
+                         applied, verified, and marked good
     a1_selftest          F07-A1: the same tool, its selftest failing
     crash_after_switch   andromedad dies when the new generation is current
-                         and not verified yet: the next start verifies it,
-                         it fails, and it is rolled back
+                         and not verified yet: the next start says so,
+                         verifies it, it fails, and it is rolled back
     a3_good_generation   F07-A3: LISA cannot start on the good generation:
                          safe mode, no rollback; repaired and restarted
     crash_before_switch  andromedad dies with LISA's files half written: the
@@ -61,6 +61,7 @@ HELD = "the container stays up for rescue"  # restart.rs, in andromeda-init's lo
 # Enough files that writing them (two fsyncs each) can be interrupted.
 SKILLS = 120
 STRIKES = 3
+VERIFY_SECONDS = 180  # a start's verification: LISA ready, then the selftest's 30 s
 TOOL = """schema = 1
 name = "{name}"
 description = "G-C2: a tool that only reports success or failure"
@@ -213,7 +214,9 @@ def tool(name, selftest):
 
 
 def propose(env, title, operations):
-    """The operator's change, approved through the CLI where T02 asks."""
+    """The operator's change, its id. T02 §4.10 lets it through without a
+    second person (row 3), or asks where the accounts are not separate: then
+    it is approved through the CLI. What LISA proposes is G-C1's."""
     status, body = env.api("POST", "/v2/changes", {"base_generation": pointers(env)[0], "title": f"G-C2: {title}",
                                                    "rationale": "G-C2", "operations": operations})
     change = unwrap(body, "change")
@@ -222,7 +225,7 @@ def propose(env, title, operations):
         raise RuntimeError(f"the change \"{title}\" answered {status} {change.get('state') or str(body)[:200]}")
     if asked:
         approve(env, change)
-    return change["id"], asked
+    return change["id"]
 
 
 def approve(env, change):
@@ -241,6 +244,15 @@ def apply(env, change):
 
 def state_of(env, change):
     return get(env, f"/v2/changes/{change}", "change")["state"]
+
+
+def ended(env, change):
+    """Whether the change is applied or rolled back for good. A start that
+    finds it switched and not verified says `applied` with `verified: false`
+    at once, and verifies it when LISA is up (T04 §4.3 step 8): not an end."""
+    now = get(env, f"/v2/changes/{change}", "change")
+    return now["state"] == "rolled_back" or (
+        now["state"] == "applied" and (now.get("result") or {}).get("verified") is not False)
 
 
 def of(records, kind, **fields):
@@ -287,8 +299,8 @@ def rolled_back_problems(env, change, base, name, records):
 
 def good_tool(env, s):
     base, _ = pointers(env)
-    change, asked = propose(env, "a tool that works", tool("gc2_good", "exit 0"))
-    problems = [] if asked else ["a tool with a program did not wait for a person"]
+    change = propose(env, "a tool that works", tool("gc2_good", "exit 0"))
+    problems = []
     if apply(env, change) != 0:
         problems.append("applying it failed")
     problems += applied_problems(env, change, base)
@@ -303,7 +315,7 @@ def good_tool(env, s):
 
 def a1_selftest(env, s):
     base, _ = pointers(env)
-    change, _ = propose(env, "a tool whose selftest fails", tool("gc2_bad", "exit 3"))
+    change = propose(env, "a tool whose selftest fails", tool("gc2_bad", "exit 3"))
     code = apply(env, change)
     problems = [] if code != 0 else ["applying it exited 0"]
     return problems + rolled_back_problems(env, change, base, "gc2_bad", s.records)
@@ -312,13 +324,15 @@ def a1_selftest(env, s):
 def crash_after_switch(env, s):
     base, _ = pointers(env)
     before = settled(env)
-    change, _ = propose(env, "a tool whose selftest fails, interrupted", tool("gc2_crash", "sleep 5\nexit 3"))
+    change = propose(env, "a tool whose selftest fails, interrupted", tool("gc2_crash", "sleep 5\nexit 3"))
     hit = env.strike("apply", "--change", change, "--phase", "switched")
     if not hit["struck"]:
         return [f"andromedad was not killed: {hit['why']}"]
     started_after(env, before)
-    until("the interrupted change settled", lambda: state_of(env, change) in ("applied", "rolled_back"), 180)
-    problems = rolled_back_problems(env, change, base, "gc2_crash", s.records)
+    problems = []
+    if not soon(lambda: ended(env, change), VERIFY_SECONDS):
+        problems.append(f"the start did not finish verifying the change within {VERIFY_SECONDS} s")
+    problems += rolled_back_problems(env, change, base, "gc2_crash", s.records)
     if not of(s.records(), "generation.activated", change=change, recovered=True):
         problems.append("no generation.activated record says the start recovered the activation")
     return problems
@@ -329,7 +343,7 @@ def crash_before_switch(env, s):
         base, _ = pointers(env)
         before, prefix = settled(env), f"gc2-{attempt}-"
         names = [f"{prefix}{n:03}" for n in range(SKILLS)]
-        change, _ = propose(env, f"{SKILLS} skills, interrupted",
+        change = propose(env, f"{SKILLS} skills, interrupted",
                             [put("lisa", f"skills/{name}/SKILL.md", SKILL.format(name=name)) for name in names])
         cursor = s.tail()
         hit = env.strike("apply", "--change", change, "--phase", "aligning")
@@ -470,7 +484,7 @@ def a2_lisa_broken(env, s):
 
 
 def a5_boot_loop(env, s):
-    change, _ = propose(env, "a schedule", [put("andromeda", "schedules/gc2_boot.toml",
+    change = propose(env, "a schedule", [put("andromeda", "schedules/gc2_boot.toml",
                                                 SCHEDULE.format(name="gc2_boot"))])
     if apply(env, change) != 0:
         return ["applying the schedule failed"]

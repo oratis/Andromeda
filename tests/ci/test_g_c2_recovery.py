@@ -50,13 +50,13 @@ class Clock:
 class Kernel:
     """Box's interface over a model of the kernel. `broken` names a defect."""
 
-    def __init__(self, broken=None):
-        self.broken, self.clock = broken, Clock()
+    def __init__(self, broken=None, accounts_shared=False):
+        self.broken, self.clock, self.accounts_shared = broken, Clock(), accounts_shared
         self.content, self.verify = {1: {}}, {1: {"ok": True, "checks": []}}
         self.current, self.good, self.last = 1, None, 1
         self.changes, self.log, self.marker, self.asked = {}, [], None, None
         self.lisa_ok, self.lisa_parked, self.down, self.failures, self.gave_up = True, False, False, 0, 0
-        self.missed, self.starts, self.case = 0, 0, None
+        self.missed, self.starts, self.case, self.due = 0, 0, None, None
         self.start()
 
     # The kernel.
@@ -97,6 +97,7 @@ class Kernel:
     def verified(self, cid):
         """The verification of the change's generation, and what follows."""
         change = self.changes[cid]
+        change.pop("result", None)
         name = change["tool"]
         ok = not (name and change["selftest"] != "exit 0")
         check = "lisa.health" if self.broken == "it fails for another reason" else f"tool.selftest:{name}"
@@ -119,6 +120,13 @@ class Kernel:
             self.audit("change.rejected", cid, state="rolled_back")
         return 1
 
+    def recovered(self, cid):
+        """A start found the change switched and not verified: `applied`,
+        said to be unverified, until its verification ran in the background."""
+        self.changes[cid].update(state="applied", result={"verified": False, "code": "recovered_unverified"})
+        if self.broken != "the start does not verify":
+            self.due = self.clock.now + 12, cid
+
     def switch(self, cid):
         change = self.changes[cid]
         change["base"] = self.current
@@ -138,12 +146,15 @@ class Kernel:
     def api(self, method, path, body=None):
         if self.down:
             raise RuntimeError("curl: exit 7")
+        if self.due and self.clock.now >= self.due[0]:
+            cid, self.due = self.due[1], None
+            self.verified(cid)
         if method == "POST" and path == "/v2/changes":
             assert body["base_generation"] == self.current
             files = {op["path"]: base64.b64decode(op["content_b64"]).decode() for op in body["operations"]}
             cid = f"change-{len(self.changes)}"
             program = next((text for path, text in files.items() if path.endswith("/run")), None)
-            asks = program is not None and self.broken != "a program needs no person"
+            asks = program is not None and self.accounts_shared
             self.changes[cid] = {"id": cid, "title": body["title"], "files": files, "state": "awaiting_approval" if asks else "approved",
                                  "tool": program and next(iter(files)).split("/")[1],
                                  "selftest": program and program.splitlines()[-1], "decision": {"approval": f"a-{cid}"}}
@@ -239,10 +250,7 @@ class Kernel:
         if phase == "switched":
             if self.broken != "the recovery is unrecorded":
                 self.audit("generation.activated", cid, recovered=True, verified=False)
-            if self.broken == "the start does not verify":
-                change["state"] = "applied"
-            else:
-                self.verified(cid)
+            self.recovered(cid)
             return hit
         self.current = change["base"]
         if self.broken != "the unfinished generation is kept":
@@ -419,10 +427,31 @@ class RecoveryGateTests(unittest.TestCase):
         problems, fields = self.run_gate(Kernel())
         self.assertEqual(problems, [])
         self.assertEqual(fields["cases"], "8")
+        # Where T02 asks a person for the operator's own change, it is approved.
+        self.assertEqual(self.run_gate(Kernel(accounts_shared=True))[0], [])
+
+    def test_applied_and_unverified_is_not_an_end(self):
+        """The first run in a real container (51505418554) read the change in
+        the moment between the start's record and its verification, and took
+        the rollback that was to come for one that never came."""
+        answers = {"state": "applied", "result": {"generation": 5, "previous": 4, "verified": False}}
+        env = mock.Mock(api=lambda method, path: (200, {"change": answers}))
+        self.assertFalse(g.ended(env, "c"))
+        for end in ({"state": "rolled_back"}, {"state": "applied", "result": {"generation": 5}}, {"state": "applied"},
+                    {"state": "applied", "result": {"verified": True}}):
+            answers.clear()
+            answers.update(end)
+            self.assertTrue(g.ended(env, "c"), end)
+        for on in ("applying", "verifying", "approved"):
+            answers["state"] = on
+            self.assertFalse(g.ended(env, "c"), on)
+        source = (ROOT / "crates/andromeda-daemon/src/changes.rs").read_text()
+        self.assertIn('result["verified"] = json!(false);', source)
+        with mock.patch.object(g, "ended", lambda env, change: g.state_of(env, change) == "applied"):
+            self.assertIn("crash_after_switch: the change is applied, not rolled_back", self.run_gate(Kernel())[0])
 
     def test_every_defect_fails(self):
         for broken, needle in {
-            "a program needs no person": "good_tool: a tool with a program did not wait for a person",
             "the selftest is not run": "good_tool: its verification did not run the tool's selftest",
             "nothing is marked good": "good_tool: generation 2 could not be marked good",
             "a failed change stays": "a1_selftest: the change is applied, not rolled_back",
@@ -431,7 +460,7 @@ class RecoveryGateTests(unittest.TestCase):
             "the rollback is unrecorded": "a1_selftest: 0 generation.rolled_back records",
             "it fails for another reason": "a1_selftest: the rollback names ['lisa.health']",
             "the change's end is unrecorded": "a1_selftest: no audit record of the change says rolled_back",
-            "the start does not verify": "crash_after_switch: the change is applied, not rolled_back",
+            "the start does not verify": "crash_after_switch: the start did not finish verifying the change within 180 s",
             "the recovery is unrecorded": "crash_after_switch: no generation.activated record",
             "LISA's crash loop goes on": "a3_good_generation: safe mode: not within",
             "safe mode unrecorded": "a3_good_generation: no service.exited record",
@@ -477,7 +506,7 @@ class RecoveryGateTests(unittest.TestCase):
                 env.api = lambda method, path, body=None: (status, {"change": {"id": "c", "state": state}})
                 with self.assertRaisesRegex(RuntimeError, f"answered {status} {state}"):
                     g.propose(env, "x", [])
-        env = Kernel()
+        env = Kernel(accounts_shared=True)
         command(None, "approvals approve", FAILS)(env)
         with self.assertRaisesRegex(RuntimeError, 'approving the change "G-C2: x" exited 1'):
             g.propose(env, "x", g.tool("x", "exit 0"))
@@ -495,7 +524,7 @@ class RecoveryGateTests(unittest.TestCase):
         self.assertIn("not finished", problems[1])
 
     def test_a_restart_that_leaves_safe_mode_on_fails_and_the_other_cases_still_run(self):
-        """What the kernel does today: F07 §3.3 says the restart ends it."""
+        """What the kernel did before #512: F07 §3.3 says the restart ends it."""
         problems, fields = self.run_gate(Kernel("a restart does not end safe mode"))
         why = "safe mode did not end with services restart lisa"
         self.assertEqual(problems, [f"a3_good_generation: {why}", f"a2_lisa_broken: {why}"])
