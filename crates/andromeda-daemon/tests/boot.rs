@@ -4064,6 +4064,8 @@ struct Blocking {
     runs: std::sync::Arc<StepHelper>,
     blocked: std::sync::atomic::AtomicBool,
     broken: std::sync::atomic::AtomicBool,
+    /// How long a refused start takes to be refused.
+    refuse_after_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Blocking {
@@ -4136,13 +4138,19 @@ impl andromeda_daemon::supervisor::Launch for Blocking {
         {
             return self.runs.spawn(request);
         }
-        Box::pin(async {
+        let after = self
+            .refuse_after_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
             let (events, rx) = tokio::sync::mpsc::channel(1);
             let refused = ServiceEvent::Refused {
                 code: "blocked".into(),
                 message: "tool is blocked".into(),
             };
-            events.send(refused).await.unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(after)).await;
+                let _ = events.send(refused).await;
+            });
             Ok(ServiceProcess {
                 events: rx,
                 signals: tokio::sync::mpsc::channel(1).0,
@@ -4151,18 +4159,13 @@ impl andromeda_daemon::supervisor::Launch for Blocking {
     }
 }
 
-/// T04 §4.9: a resume whose helper would not lift the block says so (503),
-/// and the services the block then refused come back with the resume that
-/// lifts it, as often as it takes; those that came back meanwhile are left
-/// running.
-#[tokio::test]
-async fn a_repeated_resume_starts_what_the_block_refused() {
-    use andromeda_core::Principal;
+/// A kernel over [`Blocking`], with LISA and `web`, a service of the tool
+/// account; the directory holds the helper's socket.
+async fn blocking_kernel(
+    f: &Fixture,
+    blocked: bool,
+) -> (Booted, std::sync::Arc<Blocking>, tempfile::TempDir) {
     use andromeda_daemon::posture::{HelperLink, connect_helper};
-    use andromeda_daemon::stop::StopError;
-    use andromeda_daemon::supervisor::{BLOCKED_PREFIX, ServiceState};
-    use std::sync::atomic::Ordering::SeqCst;
-    let f = fixture!();
     f.boot().await.unwrap().stop("test").await;
     write_generation_files(
         &f.home(),
@@ -4181,8 +4184,9 @@ async fn a_repeated_resume_starts_what_the_block_refused() {
     };
     let helper = std::sync::Arc::new(Blocking {
         runs: StepHelper::new(60_000),
-        blocked: false.into(),
-        broken: true.into(),
+        blocked: blocked.into(),
+        broken: false.into(),
+        refuse_after_ms: 0.into(),
     });
     let dir = tempfile::tempdir_in("/var/tmp").unwrap();
     let socket = dir.path().join("helper.sock");
@@ -4192,12 +4196,32 @@ async fn a_repeated_resume_starts_what_the_block_refused() {
     // Its own link has no helper: the stop's `kill_all` goes to this one.
     kernel.executor = None;
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
-    let supervisor = kernel.supervisor.clone().unwrap();
-    let web = || {
-        let all = supervisor.status();
-        let web = all.into_iter().find(|s| s.name == "web").unwrap();
-        (web.state, web.detail.unwrap_or_default())
-    };
+    (kernel, helper, dir)
+}
+
+/// The state and detail of `name`.
+fn service_state(
+    kernel: &Booted,
+    name: &str,
+) -> (andromeda_daemon::supervisor::ServiceState, String) {
+    let all = kernel.supervisor.as_ref().unwrap().status();
+    let service = all.into_iter().find(|s| s.name == name).unwrap();
+    (service.state, service.detail.unwrap_or_default())
+}
+
+/// T04 §4.9: a resume whose helper would not lift the block says so (503),
+/// and the services the block then refused come back with the resume that
+/// lifts it, as often as it takes; those that came back meanwhile are left
+/// running.
+#[tokio::test]
+async fn a_repeated_resume_starts_what_the_block_refused() {
+    use andromeda_core::Principal;
+    use andromeda_daemon::stop::StopError;
+    use andromeda_daemon::supervisor::{BLOCKED_PREFIX, ServiceState};
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = fixture!();
+    let (kernel, helper, _dir) = blocking_kernel(&f, false).await;
+    let web = || service_state(&kernel, "web");
     let spawned = |label: &str| {
         let runs = helper.runs.spawned();
         runs.iter().filter(|s| s.label == label).count()
@@ -4206,14 +4230,16 @@ async fn a_repeated_resume_starts_what_the_block_refused() {
     wait_until("both started", || both() == (1, 1)).await;
 
     let now = chrono::Utc::now();
-    kernel
-        .emergency
-        .stop(Principal::Operator, Some("test".into()), now)
-        .await
-        .unwrap();
+    let stop = async || {
+        let why = Some("test".into());
+        kernel.emergency.stop(Principal::Operator, why, now).await
+    };
+    let resume = async || kernel.emergency.resume(Principal::Operator, now).await;
+    stop().await.unwrap();
     assert!(helper.blocked.load(SeqCst));
+    helper.broken.store(true, SeqCst);
     for _ in 0..2 {
-        let resumed = kernel.emergency.resume(Principal::Operator, now).await;
+        let resumed = resume().await;
         let Err(StopError::ResumedIncomplete { message, .. }) = resumed else {
             panic!("the block is still on: {resumed:?}")
         };
@@ -4225,16 +4251,54 @@ async fn a_repeated_resume_starts_what_the_block_refused() {
         .await;
         wait_until("lisa is back", || both() == (2, 1)).await;
     }
-
     helper.broken.store(false, SeqCst);
-    kernel
-        .emergency
-        .resume(Principal::Operator, now)
-        .await
-        .unwrap();
+    resume().await.unwrap();
     wait_until("web is back", || web().0 == ServiceState::Ready).await;
     assert_eq!(both(), (2, 2), "lisa ran on");
-    supervisor.stop_all().await;
+
+    // The same when the refusal is still on its way at the last resume.
+    stop().await.unwrap();
+    helper.broken.store(true, SeqCst);
+    helper.refuse_after_ms.store(1_000, SeqCst);
+    resume().await.unwrap_err();
+    wait_until("lisa is back", || both() == (3, 2)).await;
+    assert_eq!(web().0, ServiceState::Starting);
+    helper.broken.store(false, SeqCst);
+    resume().await.unwrap();
+    wait_until("web is back", || web().0 == ServiceState::Ready).await;
+    assert_eq!(both(), (3, 3), "lisa ran on");
+    kernel.supervisor.as_ref().unwrap().stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// The helper's block outlives an andromedad that ended before a resume
+/// could lift it: with nothing stopped, a resume lifts it and starts what
+/// it refused, once.
+#[tokio::test]
+async fn a_resume_after_a_restart_lifts_a_block_that_was_left() {
+    use andromeda_core::Principal;
+    use andromeda_daemon::supervisor::{BLOCKED_PREFIX, ServiceState};
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = fixture!();
+    let (kernel, helper, _dir) = blocking_kernel(&f, true).await;
+    wait_until("web refused", || {
+        service_state(&kernel, "web").1.starts_with(BLOCKED_PREFIX)
+    })
+    .await;
+    assert!(!kernel.emergency.view().stopped);
+    let runs = || helper.runs.spawned().len();
+    wait_until("lisa started", || runs() == 1).await;
+    let now = chrono::Utc::now();
+    let resume = async || kernel.emergency.resume(Principal::Operator, now).await;
+    resume().await.unwrap();
+    assert!(!helper.blocked.load(SeqCst));
+    wait_until("web is back", || {
+        service_state(&kernel, "web").0 == ServiceState::Ready
+    })
+    .await;
+    resume().await.unwrap();
+    assert_eq!(runs(), 2, "lisa ran on, and web was started once");
+    kernel.supervisor.as_ref().unwrap().stop_all().await;
     kernel.stop("test").await;
 }
 

@@ -89,6 +89,11 @@ pub trait StopHooks: Send + Sync {
     /// for the services the stop stopped (the scheduler kept running,
     /// skipping every run while the flag was set).
     fn resume(&self) -> HookFuture<'_, Result<(), String>>;
+    /// Whether these drive anything: a resume before they do leaves its
+    /// services to the next.
+    fn wired(&self) -> bool {
+        true
+    }
 }
 
 /// Nothing to stop yet: no gateway, helper connection or supervisor
@@ -112,6 +117,9 @@ impl StopHooks for NoHooks {
     }
     fn resume(&self) -> HookFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+    fn wired(&self) -> bool {
+        false
     }
 }
 
@@ -241,8 +249,9 @@ enum State {
     },
 }
 
-/// What a resume that is in effect and recorded has left to do: asked
-/// again, it does this and nothing else. A new stop starts over.
+/// What a resume that is in effect and recorded has left to do, or may
+/// have, after a start: asked again, it does this and nothing else. A new
+/// stop starts over.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Unfinished {
     /// The gateway's switch, the helper's block and step 13's services.
@@ -345,11 +354,18 @@ impl EmergencyStop {
             Err(()) => State::Running,
         };
         flag.store(state != State::Running, Ordering::SeqCst);
+        // An andromedad that ended with a resume half done left no trace of
+        // it but the helper's block, which outlives it: the first resume
+        // sees to the services though nothing is stopped.
+        let unfinished = Unfinished {
+            services: state == State::Running,
+            flag_file: false,
+        };
         Self {
             path: path.to_owned(),
             flag,
             state: RwLock::new(state),
-            serial: tokio::sync::Mutex::new(Unfinished::default()),
+            serial: tokio::sync::Mutex::new(unfinished),
             waiting: std::sync::Mutex::new(VecDeque::new()),
             tokens: AtomicU64::new(0),
             audit,
@@ -733,7 +749,7 @@ impl EmergencyStop {
                     view: self.view(),
                 });
             }
-            unfinished.services = false;
+            unfinished.services = !hooks.wired();
         }
         if unfinished.flag_file {
             if let Err(e) = self.remove_set_aside().await {
