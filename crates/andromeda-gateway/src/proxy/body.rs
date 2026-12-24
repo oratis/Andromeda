@@ -15,8 +15,9 @@ use super::route::{Method, ProviderRef, Target, provider as enabled_provider, un
 use crate::registry::{CompiledProviders, Family};
 
 /// The top-level keys the gateway reads, of any family.
-const READ: [&str; 8] = [
+const READ: [&str; 9] = [
     "model",
+    "tools",
     "stream",
     "stream_options",
     "max_tokens",
@@ -25,6 +26,15 @@ const READ: [&str; 8] = [
     "generationConfig",
     "generation_config",
 ];
+/// The top-level keys that let a model other than `model` answer, or run
+/// beside it, on the provider's side: `models`, `plugins` and `preset`
+/// (`OpenRouter`), `fallbacks` (Anthropic and `OpenRouter`). G11 admits one
+/// model and G16 prices one, so no request may carry them.
+const OTHER_MODELS: [&str; 4] = ["models", "fallbacks", "plugins", "preset"];
+/// The start of the `type` of a provider's own tool that runs another
+/// model: Anthropic's advisor (`advisor_20260301`), and every tool that
+/// `OpenRouter` runs itself (`openrouter:advisor`, `openrouter:fusion`).
+const OTHER_MODEL_TOOLS: [&str; 2] = ["advisor_", "openrouter:"];
 /// The keys it reads in `stream_options`.
 const READ_IN_STREAM_OPTIONS: [&str; 1] = ["include_usage"];
 /// The keys it reads in `generationConfig`.
@@ -99,8 +109,9 @@ impl Default for OutputLimits {
 /// # Errors
 /// 400 `bad_request` for a body that is not one JSON object, has a duplicate
 /// key or one that differs only in case from a key the gateway reads, lacks
-/// a string `model` where one is needed, has a non-boolean `stream`, or
-/// streams an OpenAI-family provider that needs usage without
+/// a string `model` where one is needed, could be answered by another model
+/// too ([`one_model`]), has a non-boolean `stream`, or streams an
+/// OpenAI-family provider that needs usage without
 /// `stream_options.include_usage: true`; 422 `provider_unknown` for an
 /// `_auto` provider that is not registered.
 pub fn prepare(
@@ -129,6 +140,7 @@ pub fn prepare(
     }
     let members = top_level(&body)?;
     exact_keys(&members, &READ)?;
+    one_model(target.family, &members)?;
     let field = |name: &str| {
         members
             .iter()
@@ -192,6 +204,117 @@ pub fn prepare(
         body,
         limits,
     })
+}
+
+/// Only the model G11 judges may answer: refuses the [`OTHER_MODELS`] keys
+/// in any case (a `null` one asks for nothing) and the tools that run
+/// another model ([`OTHER_MODEL_TOOLS`]), in `tools` and, for Anthropic, in
+/// the definitions a conversation adds later ([`added_tools`]).
+///
+/// # Errors
+/// 400 `bad_request`: `other_models`; `tools` for a list whose types cannot
+/// be read for certain.
+fn one_model(family: Family, members: &[(String, Box<RawValue>)]) -> Result<(), Refusal> {
+    let find = |name: &str| members.iter().find(|(key, _)| key == name);
+    for (key, value) in members {
+        let folded = fold(key);
+        if OTHER_MODELS.contains(&folded.as_str()) && value.get() != "null" {
+            return Err(Refusal::bad_request(
+                "other_models",
+                format!("{key:?} would let another model answer: name one model in \"model\""),
+            ));
+        }
+    }
+    // Gemini has no tool that runs another model, and its tools no `type`.
+    if family == Family::Gemini {
+        return Ok(());
+    }
+    if let Some((_, tools)) = find("tools")
+        && tools.get() != "null"
+    {
+        let tools: Vec<&RawValue> = serde_json::from_str(tools.get())
+            .map_err(|_| Refusal::bad_request("tools", "tools must be a list"))?;
+        for tool in tools {
+            runs_no_model(tool)?;
+        }
+    }
+    if family == Family::Anthropic
+        && let Some((_, messages)) = find("messages")
+    {
+        for tool in added_tools(messages) {
+            runs_no_model(tool)?;
+        }
+    }
+    Ok(())
+}
+
+/// One tool of a request: its `type` is read as the top level is, so a
+/// provider cannot read another.
+///
+/// # Errors
+/// 400 `bad_request` (`tools`, `other_models`).
+fn runs_no_model(tool: &RawValue) -> Result<(), Refusal> {
+    let unreadable = |why: &str| Refusal::bad_request("tools", format!("a tool {why}"));
+    let tool = top_level(tool.get().as_bytes())
+        .map_err(|_| unreadable("must be an object without repeated keys"))?;
+    exact_keys(&tool, &["type"])?;
+    let Some((_, kind)) = tool.iter().find(|(key, _)| key == "type") else {
+        return Ok(());
+    };
+    let kind: Option<String> =
+        serde_json::from_str(kind.get()).map_err(|_| unreadable("has a type that is no string"))?;
+    let Some(kind) = kind else {
+        return Ok(());
+    };
+    let folded = fold(&kind);
+    if OTHER_MODEL_TOOLS
+        .iter()
+        .any(|start| folded.starts_with(start))
+    {
+        return Err(Refusal::bad_request(
+            "other_models",
+            format!("the tool type {kind:?} runs another model at the provider"),
+        ));
+    }
+    Ok(())
+}
+
+/// The tools that Anthropic `messages` define on the way (beta
+/// `inline-tools`): a `tool_addition` block whose `tool` is a
+/// `tool_definition`. What does not have that shape defines none, and is the
+/// provider's to judge.
+fn added_tools(messages: &RawValue) -> Vec<&RawValue> {
+    #[derive(serde::Deserialize)]
+    struct Message<'a> {
+        #[serde(borrow)]
+        content: Option<&'a RawValue>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Block<'a> {
+        #[serde(borrow, rename = "type")]
+        kind: Option<&'a RawValue>,
+        #[serde(borrow)]
+        tool: Option<&'a RawValue>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Addition<'a> {
+        #[serde(borrow)]
+        definition: Option<&'a RawValue>,
+    }
+    fn read<'a, T: serde::Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
+        serde_json::from_str(raw.get()).ok()
+    }
+    let blocks = read::<Vec<&RawValue>>(messages)
+        .into_iter()
+        .flatten()
+        .filter_map(|message| read::<Message<'_>>(message)?.content)
+        .filter_map(read::<Vec<&RawValue>>)
+        .flatten();
+    blocks
+        .filter_map(read::<Block<'_>>)
+        .filter(|block| block.kind.and_then(read::<String>).as_deref() == Some("tool_addition"))
+        .filter_map(|block| read::<Addition<'_>>(block.tool?)?.definition)
+        .collect()
 }
 
 /// The output limit — `max_tokens` (Anthropic), the larger of
@@ -546,10 +669,133 @@ mod tests {
         // Keys the gateway does not read are the provider's business.
         for (target, body) in [
             (CHAT, r#"{"model":"gpt-5","Temperature":1,"temperature":0}"#),
-            (CHAT, r#"{"model":"gpt-5","models":["a"],"streams":1}"#),
+            (CHAT, r#"{"model":"gpt-5","modelss":["a"],"streams":1}"#),
             (GEMINI, r#"{"generationConfig":{"topK":1,"TopK":2}}"#),
         ] {
             assert!(run("POST", target, body).is_ok(), "{body}");
+        }
+    }
+
+    /// A conversation that adds a tool on the way (Anthropic).
+    fn added(definition: &str) -> String {
+        format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}},{{"role":"system","content":[{{"type":"text","text":"t"}},{{"type":"tool_addition","tool":{{"type":"tool_definition","definition":{definition}}}}}]}}]}}"#
+        )
+    }
+
+    /// Adversarial (G7, G11): the model that is admitted and priced is the
+    /// only one that may answer. What names others for the provider to use
+    /// is refused, in any case and any family, and so is a tool that runs
+    /// one, wherever a request can define it.
+    #[test]
+    fn a_request_that_another_model_could_answer_is_refused() {
+        const CHAT: &str = "/compat/openrouter/chat/completions";
+        const AUTO: &str = "/compat/_auto/chat/completions";
+        const MESSAGES: &str = "/anthropic/v1/messages";
+        const GEMINI: &str = "/gemini/v1beta/models/gemini-2.5-pro:generateContent";
+        for (target, body) in [
+            (CHAT, r#"{"model":"m","models":["m","other"]}"#.to_owned()),
+            (CHAT, r#"{"models":["other"],"model":"m"}"#.to_owned()),
+            (CHAT, r#"{"model":"m","Models":["other"]}"#.to_owned()),
+            (CHAT, "{\"model\":\"m\",\"model\u{17f}\":[\"other\"]}".to_owned()),
+            (CHAT, r#"{"model":"m","mod\u0065ls":["other"]}"#.to_owned()),
+            (CHAT, r#"{"model":"m","models":[]}"#.to_owned()),
+            (CHAT, r#"{"model":"m","plugins":[{"id":"fusion"}]}"#.to_owned()),
+            (CHAT, r#"{"model":"m","preset":"p"}"#.to_owned()),
+            (CHAT, r#"{"model":"m","fallbacks":["other"]}"#.to_owned()),
+            (AUTO, r#"{"model":"@openrouter/m","models":["other"]}"#.to_owned()),
+            (MESSAGES, r#"{"model":"m","fallbacks":"default"}"#.to_owned()),
+            (MESSAGES, r#"{"model":"m","fallbacks":[{"model":"other"}]}"#.to_owned()),
+            (GEMINI, r#"{"contents":[],"models":["other"]}"#.to_owned()),
+            (
+                CHAT,
+                r#"{"model":"m","tools":[{"type":"function","function":{"name":"f"}},{"type":"openrouter:advisor"}]}"#
+                    .to_owned(),
+            ),
+            (CHAT, r#"{"model":"m","tools":[{"type":"OpenRouter:fusion"}]}"#.to_owned()),
+            (
+                MESSAGES,
+                r#"{"model":"m","tools":[{"type":"advisor_20260301","name":"advisor","model":"other"}]}"#
+                    .to_owned(),
+            ),
+            (
+                MESSAGES,
+                r#"{"model":"m","tools":[{"name":"advisor","model":"other","type":"advis\u006fr_20260301"}]}"#
+                    .to_owned(),
+            ),
+            (
+                MESSAGES,
+                added(r#"{"type":"advisor_20260301","name":"advisor","model":"other"}"#),
+            ),
+        ] {
+            let refusal = run("POST", target, &body).unwrap_err();
+            assert_eq!(
+                (refusal.status, refusal.reason),
+                (400, Some("other_models")),
+                "{body}: {refusal:?}"
+            );
+        }
+    }
+
+    /// The other half: what two readers could read differently is refused
+    /// too, and what asks for no other model passes with its bytes as sent.
+    #[test]
+    fn a_request_for_one_model_passes_when_it_can_be_read_for_certain() {
+        const CHAT: &str = "/compat/openrouter/chat/completions";
+        const MESSAGES: &str = "/anthropic/v1/messages";
+        const GEMINI: &str = "/gemini/v1beta/models/gemini-2.5-pro:generateContent";
+        // Two readers could take another type from these.
+        for (body, reason) in [
+            (
+                r#"{"model":"m","tools":[{"type":"function","type":"openrouter:advisor"}]}"#,
+                "tools",
+            ),
+            (
+                r#"{"model":"m","tools":[{"type":["openrouter:advisor"]}]}"#,
+                "tools",
+            ),
+            (
+                r#"{"model":"m","tools":{"type":"openrouter:advisor"}}"#,
+                "tools",
+            ),
+            (
+                r#"{"model":"m","tools":[{"Type":"openrouter:advisor"}]}"#,
+                "key_case",
+            ),
+            (r#"{"model":"m","TOOLS":[]}"#, "key_case"),
+        ] {
+            let refusal = run("POST", CHAT, body).unwrap_err();
+            assert_eq!(
+                (refusal.status, refusal.reason),
+                (400, Some(reason)),
+                "{body}"
+            );
+        }
+        // What asks for no other model passes, bytes unchanged.
+        for (target, body) in [
+            (CHAT, r#"{"model":"m","models":null,"tools":null}"#.to_owned()),
+            (
+                CHAT,
+                r#"{"model":"m","tools":[{"type":"function","function":{"name":"advisor_x","parameters":{"type":"advisor_y"}}}]}"#
+                    .to_owned(),
+            ),
+            (
+                MESSAGES,
+                r#"{"model":"m","tools":[{"name":"advisor_x","input_schema":{}},{"type":null,"name":"y"},{"type":"web_search_20260318","name":"web_search"}]}"#
+                    .to_owned(),
+            ),
+            (MESSAGES, added(r#"{"name":"later","input_schema":{}}"#)),
+            // What a tool was called with is text to the provider.
+            (
+                MESSAGES,
+                r#"{"model":"m","messages":[{"role":"assistant","content":[{"type":"tool_use","input":{"type":"advisor_20260301","models":[]}}]}]}"#
+                    .to_owned(),
+            ),
+            (GEMINI, r#"{"contents":[],"tools":[{"functionDeclarations":[]}]}"#.to_owned()),
+            (GEMINI, r#"{"contents":[],"tools":{"functionDeclarations":[]}}"#.to_owned()),
+        ] {
+            let prepared = run("POST", target, &body).unwrap();
+            assert_eq!(prepared.body, body.as_bytes());
         }
     }
 
