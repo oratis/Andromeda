@@ -89,6 +89,11 @@ pub trait StopHooks: Send + Sync {
     /// for the services the stop stopped (the scheduler kept running,
     /// skipping every run while the flag was set).
     fn resume(&self) -> HookFuture<'_, Result<(), String>>;
+    /// Whether these drive anything: a resume before they do leaves its
+    /// services to the next.
+    fn wired(&self) -> bool {
+        true
+    }
 }
 
 /// Nothing to stop yet: no gateway, helper connection or supervisor
@@ -112,6 +117,9 @@ impl StopHooks for NoHooks {
     }
     fn resume(&self) -> HookFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+    fn wired(&self) -> bool {
+        false
     }
 }
 
@@ -241,8 +249,9 @@ enum State {
     },
 }
 
-/// What a resume that is in effect and recorded has left to do: asked
-/// again, it does this and nothing else. A new stop starts over.
+/// What a resume that is in effect and recorded has left to do, or may
+/// have, after a start: asked again, it does this and nothing else. A new
+/// stop starts over.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Unfinished {
     /// The gateway's switch, the helper's block and step 13's services.
@@ -345,11 +354,18 @@ impl EmergencyStop {
             Err(()) => State::Running,
         };
         flag.store(state != State::Running, Ordering::SeqCst);
+        // An andromedad that ended with a resume half done left no trace of
+        // it but the helper's block, which outlives it: the first resume
+        // sees to the services though nothing is stopped.
+        let unfinished = Unfinished {
+            services: state == State::Running,
+            flag_file: false,
+        };
         Self {
             path: path.to_owned(),
             flag,
             state: RwLock::new(state),
-            serial: tokio::sync::Mutex::new(Unfinished::default()),
+            serial: tokio::sync::Mutex::new(unfinished),
             waiting: std::sync::Mutex::new(VecDeque::new()),
             tokens: AtomicU64::new(0),
             audit,
@@ -612,8 +628,27 @@ impl EmergencyStop {
         by: Principal,
         now: DateTime<Utc>,
     ) -> Result<StopView, StopError> {
+        self.resume_as(Some((by, now))).await
+    }
+
+    /// `POST /v2/resume` with `unfinished_only`: what an earlier resume
+    /// left, and nothing else. A stop in effect stays, also one that came
+    /// just before: whoever asks this confirmed nothing.
+    ///
+    /// # Errors
+    /// [`StopError::ResumedIncomplete`], as for [`resume`](Self::resume).
+    pub async fn finish_resume(self: &Arc<Self>) -> Result<StopView, StopError> {
+        self.resume_as(None).await
+    }
+
+    /// A resume, on a task of its own: `lift` says who ends the stop and
+    /// when, `None` that nobody does.
+    async fn resume_as(
+        self: &Arc<Self>,
+        lift: Option<(Principal, DateTime<Utc>)>,
+    ) -> Result<StopView, StopError> {
         let this = Arc::clone(self);
-        let task = tokio::spawn(async move { this.resume_in_turn(by, now).await });
+        let task = tokio::spawn(async move { this.resume_in_turn(lift).await });
         match task.await {
             Ok(done) => done,
             Err(e) => {
@@ -634,11 +669,12 @@ impl EmergencyStop {
     /// A resume once it has the lock: the stop lifted, then the rest.
     async fn resume_in_turn(
         &self,
-        by: Principal,
-        now: DateTime<Utc>,
+        lift: Option<(Principal, DateTime<Utc>)>,
     ) -> Result<StopView, StopError> {
         let mut unfinished = self.serial.lock().await;
-        self.lift(by, now, &mut unfinished).await?;
+        if let Some((by, now)) = lift {
+            self.lift(by, now, &mut unfinished).await?;
+        }
         if self.snapshot() != State::Running {
             return Ok(self.view());
         }
@@ -733,7 +769,7 @@ impl EmergencyStop {
                     view: self.view(),
                 });
             }
-            unfinished.services = false;
+            unfinished.services = !hooks.wired();
         }
         if unfinished.flag_file {
             if let Err(e) = self.remove_set_aside().await {
@@ -869,10 +905,14 @@ struct StopBody {
     reason: Option<String>,
 }
 
-/// The body of `resume`: empty, or `{}`.
+/// The body of `resume`: empty, or `{"unfinished_only": …}`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResumeBody {}
+struct ResumeBody {
+    /// [`EmergencyStop::finish_resume`]: lift no stop.
+    #[serde(default)]
+    unfinished_only: bool,
+}
 
 fn parse<T: Default + serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
     if body.iter().all(u8::is_ascii_whitespace) {
@@ -922,10 +962,13 @@ pub async fn resume(
     Extension(caller): Extension<Caller>,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = parse::<ResumeBody>(&body) {
-        return r;
+    match parse::<ResumeBody>(&body) {
+        Err(r) => r,
+        Ok(ResumeBody {
+            unfinished_only: true,
+        }) => answer(stop.finish_resume().await),
+        Ok(_) => answer(stop.resume(caller.principal, Utc::now()).await),
     }
-    answer(stop.resume(caller.principal, Utc::now()).await)
 }
 
 #[cfg(test)]

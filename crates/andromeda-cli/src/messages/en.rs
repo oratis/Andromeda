@@ -1120,7 +1120,9 @@ fn ops(message: &OpsMsg) -> String {
         OpsMsg::ReasonDropped { too_long: false } => {
             "andromedad did not take the reason; the stop went through without it".to_owned()
         }
-        OpsMsg::NotStopped => "Andromeda is not in emergency stop; nothing to resume.".to_owned(),
+        OpsMsg::NotStopped => {
+            "Andromeda is not in emergency stop; no resume is left unfinished.".to_owned()
+        }
         OpsMsg::ResumePrompt { code } => {
             format!("Type {code} to lift the emergency stop, or press Enter to cancel: ")
         }

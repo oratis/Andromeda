@@ -396,6 +396,15 @@ pub const STOPPED_DETAIL: &str = "an emergency stop is in force";
 /// spawn because a `kill_all` blocked its account.
 pub const BLOCKED_PREFIX: &str = "blocked by an emergency stop: ";
 
+/// Whether a service is parked by an emergency stop: with
+/// [`STOPPED_DETAIL`], or because the helper refused its start while the
+/// stop's block was on ([`BLOCKED_PREFIX`]).
+#[must_use]
+pub fn parked_by_stop(state: ServiceState, detail: Option<&str>) -> bool {
+    state == ServiceState::Stopped
+        && detail.is_some_and(|d| d == STOPPED_DETAIL || d.starts_with(BLOCKED_PREFIX))
+}
+
 /// Whether an emergency stop's resume starts `status`'s service again: it
 /// runs or would run. Not when it failed; when stopped, only if it waits
 /// for a service it comes after (#314 re-review), or an emergency stop
@@ -404,9 +413,11 @@ pub const BLOCKED_PREFIX: &str = "blocked by an emergency stop: ";
 pub fn resumable(status: &ServiceStatus) -> bool {
     match status.state {
         ServiceState::Failed => false,
-        ServiceState::Stopped => status.detail.as_deref().is_some_and(|d| {
-            d.starts_with(WAITING_PREFIX) || d == STOPPED_DETAIL || d.starts_with(BLOCKED_PREFIX)
-        }),
+        ServiceState::Stopped => {
+            let detail = status.detail.as_deref();
+            parked_by_stop(status.state, detail)
+                || detail.is_some_and(|d| d.starts_with(WAITING_PREFIX))
+        }
         _ => true,
     }
 }
@@ -1473,9 +1484,7 @@ impl Service {
                 (s.state, s.detail.clone().unwrap_or_default())
             });
         let held = state == ServiceState::Failed && detail == HELD_DETAIL;
-        let by_stop = state == ServiceState::Stopped
-            && (detail == STOPPED_DETAIL || detail.starts_with(BLOCKED_PREFIX));
-        if held || by_stop {
+        if held || parked_by_stop(state, Some(&detail)) {
             return true;
         }
         if self.requests.stopping() {

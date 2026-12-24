@@ -373,7 +373,7 @@
 [Ops::StopEffects] Pending approvals can only be denied while stopped. To resume: `andromeda resume`
 [Ops::ReasonDropped] the reason is longer than 256 characters and was not recorded; the stop went through without it
 [Ops::ReasonDropped] andromedad did not take the reason; the stop went through without it
-[Ops::NotStopped] Andromeda is not in emergency stop; nothing to resume.
+[Ops::NotStopped] Andromeda is not in emergency stop; no resume is left unfinished.
 [Ops::ResumePrompt] Type K7Q2 to lift the emergency stop, or press Enter to cancel: 
 [Ops::ResumeCancelled] Not resumed; the emergency stop stays on.
 [Ops::ResumeNeedsYes] resuming asks for a confirmation code on a terminal; without one, run `andromeda resume --yes`

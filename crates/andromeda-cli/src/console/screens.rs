@@ -605,7 +605,16 @@ impl App {
                         code,
                         typed: String::new(),
                     }),
-                    Some(false) => self.status = Some(ConsoleMsg::NotStopped),
+                    // What an earlier resume left; it lifts no stop, so
+                    // there is nothing to confirm.
+                    Some(false) => {
+                        return vec![Command::Act {
+                            path: "/v2/resume".to_owned(),
+                            body: Some(json!({"unfinished_only": true})),
+                            done: ConsoleMsg::NotStopped,
+                            expect: Some(("/stopped", Value::Bool(false))),
+                        }];
+                    }
                     None => self.status = Some(ConsoleMsg::StopUnknown),
                 }
                 Vec::new()

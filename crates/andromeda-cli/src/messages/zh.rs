@@ -952,7 +952,7 @@ fn ops(message: &OpsMsg) -> String {
         OpsMsg::ReasonDropped { too_long: false } => {
             "andromedad 没有接受理由；停止已照常生效，理由未记录".to_owned()
         }
-        OpsMsg::NotStopped => "系统不在紧急停止状态，无需恢复。".to_owned(),
+        OpsMsg::NotStopped => "系统不在紧急停止状态，也没有未做完的恢复。".to_owned(),
         OpsMsg::ResumePrompt { code } => format!("输入确认码 {code} 解除紧急停止，直接回车取消: "),
         OpsMsg::ResumeCancelled => "未恢复，紧急停止仍然有效。".to_owned(),
         OpsMsg::ResumeNeedsYes => {

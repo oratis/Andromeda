@@ -976,7 +976,8 @@ $ andromeda stop --reason "可疑的外发请求"
   `--reason` 作为请求体 `{"reason": …}` 发出：可选，至多 256 个字符，记进审计的停止事件（协调会话 2026-12-06 的决定，T04 §4.9 由 Track A 补上）。
   超过 256 个字符的理由不发送，停止照常生效并提示理由未记录；守护进程以 400 拒绝带理由的请求时，CLI 去掉理由再发一次并同样提示。
   这个回退是永久的：停止绝不因为一个可选字段而失败。其他错误照常报告。
-- `resume` 先读 `GET /v2/health` 的 `stopped.active`：为 `false` 时说明没有停止、不提问、不发请求（`--json` 输出 `{"stopped":false,"since":null,"by":null}`，与恢复的响应同形）。
+- `resume` 先读 `GET /v2/health` 的 `stopped.active`：为 `false` 时不提问，以 `{"unfinished_only": true}` 发请求：补上次恢复没做完的部分（T04 §4.9），这样的请求不解除任何停止，所以两次请求之间来的停止仍在生效（退出 9）。
+  做完了就说明没有停止、也没有未做完的恢复；仍没做完退出 1（#527 评审：以前这时不发请求，守护进程说的“再次恢复以重试”从 CLI 做不到）。
   否则在终端上要求输入 4 位确认码：取自 `/dev/urandom`，字符表与 F04 §6.2.3 相同（拒绝采样，没有取模偏差），不区分大小写；提示之前用 `tcflush(TCIFLUSH)` 丢掉已经输入的内容，
   提前敲下的行（或终端应答的字节）不会被当作答案（对抗测试 `input_typed_ahead_is_discarded`，去掉冲刷后该测试失败）。输错或直接回车即取消，退出 1，不重试（§4.10）。
   `--yes` 跳过确认码（§4.4：它对批准无效，`resume` 不是批准）；没有终端又没有 `--yes` 时退出 6，与 `keys rm` 相同。
@@ -985,7 +986,7 @@ $ andromeda stop --reason "可疑的外发请求"
   - 503 时按 `details.stopped` 说明，与错误码无关：`stop` 已生效但有步骤失败时写出何时、由谁、哪些步骤（`details.failures`），退出 1；没有生效时说“没有生效”，退出 1；
     `resume` 没有恢复（仍在停止）退出 9，已恢复但没做完退出 1，原因取应答的 `message`。`--json` 时把错误体（含 `details`）写到 stdout。
   - `services restart` 的名字为空、`.` 或 `..` 时是用法错误，不发请求（百分号编码不处理点号）。`--yes` 的帮助写明它也跳过 `resume` 的确认码。
-- 尚未：`andromedad` 的路由还没有接上 `/v2/services`、`/v2/stop-all`、`/v2/resume`，对真守护进程今天得到 404（退出 7）；`/v2/health` 已接上，所以没有停止时 `resume` 照常回答。`session show|close` 属于 T10-13。
+- `session show|close` 属于 T10-13。
 
 #### 4.6.7 `exec`
 
@@ -1411,7 +1412,7 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
   - **4 预算**：`GET /v2/usage` 的 `budgets` 画成“已用/上限 ██░░”，用尽时注明维度；没有价格表（`pricing_enabled` 为假）时花费显示“—”而不是 $0.00（F05-A8），有花费上限时画成“已用/上限”；`rows` 按服务商汇总，失败数单列。
   - **5 代际**：`GET /v2/generations?limit=50`，标出当前、良好、已固定，以及待复核（`tainted` 为真，T08 §4.9：通过观察期也保留，只有人标记良好才清除）。Enter 看 `GET /v2/generations/{n}`，`=` 看与当前的差异（`/{current}/diff/{n}`，按变更详情的文件格式换行显示）。`R` 回滚到此（`POST /v2/generations/rollback {"to": n}`）要输入确认码；`p` 固定或取消固定、`m` 标记良好要回车确认。
   - **6 服务**：`GET /v2/services` 与内部组件；`R` 重启所选（`POST /v2/services/{name}/restart`）要输入确认码；`l` 说明 andromedad 还不提供服务日志。名字为空或全是 `.` 的服务不发请求。
-  - **7 紧急停止**：状态只取健康应答的 `stopped.active`；还没有健康应答、或健康请求正在失败时显示“尚不知道”，既不停止也不恢复（不看顶栏，顶栏混着其他线程的中断）。`S` 按两次才停（`POST /v2/stop-all`），按别的键取消；已停止时 `U` 输入确认码后恢复（`POST /v2/resume`）。两者都要回答里的 `stopped` 与所求一致才算成功，否则说明没有确认。在不合适的状态下说明原因，不发请求。
+  - **7 紧急停止**：状态只取健康应答的 `stopped.active`；还没有健康应答、或健康请求正在失败时显示“尚不知道”，既不停止也不恢复（不看顶栏，顶栏混着其他线程的中断）。`S` 按两次才停（`POST /v2/stop-all`），按别的键取消；已停止时 `U` 输入确认码后恢复（`POST /v2/resume`）；没有停止时 `U` 不要确认码，只补上次恢复没做完的部分（`unfinished_only`，§4.6.6）。两者都要回答里的 `stopped` 与所求一致才算成功，否则说明没有确认。在不合适的状态下说明原因，不发请求。
   - 每个动作之后立即刷新健康与当前屏。屏上的详情与正文一样按宽度换行。要输入确认码的提示同样遵守 F04 §6.2.1（先丢掉预先键入的输入，粘贴即取消），生成不了码就不打开提示。
   - 测试：`screens_ask_only_for_what_they_show`、`the_audit_screen_follows_and_filters`、`a_task_is_cancelled_by_its_lifecycle`、`generations_roll_back_only_with_the_code`、`the_stop_takes_two_presses_and_the_resume_a_code`、`the_budget_screen_and_routes_not_served`，快照 `golden/console/{tasks,audit,budget,generations,services,stop}.en.txt`。
   - `--viewer` 按 T10 §8 属 v0.3，不在这里。
