@@ -4829,7 +4829,7 @@ async fn the_audit_describes_a_call_from_its_actions() {
 /// T03 §4.4.4: what a viewer sees of the records `authorize` and
 /// `outcomes` really write, not of ones a test made up: the whitelist's
 /// keys are the keys those records have. The names they had until v0.2.0
-/// (`reasons`, `evidence`) are still written, for one more version.
+/// (`reasons`, `evidence`) are still written, for scripts that read them.
 #[tokio::test]
 async fn a_viewer_sees_the_whitelisted_keys_of_real_records() {
     let vol = Volume::new();

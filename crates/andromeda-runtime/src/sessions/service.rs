@@ -4335,7 +4335,7 @@ impl SessionService {
             "effect": judged.effect,
             "risk": judged.risk,
             "reason_codes": judged.reason_codes,
-            // Its name until v0.2.0, for readers of one more version.
+            // Its name until v0.2.0, for scripts that still read it.
             "reasons": judged.reason_codes,
             "action_kinds": describe::kinds(&actions),
             "envelope": judged.envelope,
@@ -4744,7 +4744,7 @@ impl SessionService {
             "exit_code": rec.exit_code,
             "output_bytes": rec.output_bytes,
             "evidence_count": rec.evidence.len(),
-            // Its name until v0.2.0, for readers of one more version.
+            // Its name until v0.2.0, for scripts that still read it.
             "evidence": rec.evidence.len(),
         });
         let durability = if sync {

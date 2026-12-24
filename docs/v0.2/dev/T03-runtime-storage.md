@@ -373,7 +373,7 @@ pub struct SessionState {
 | `audit.pruned`、`audit.exported`（待注册，§10） | `through_seq`、`last_hash`、`segments[]`、`bytes`；导出为 `format`、`filters`、`by` |
 
 v0.2.0 及之前写的键名与这张表不一致：`call.authorized` 写 `reasons`，`call.outcome` 写 `evidence` 且没有时长，`exec.finished` 只有 `wall_ms`，所以 §4.4.4 的 viewer 白名单对真实记录漏掉原因与时长。
-现在写表里的名字，旧键（`reasons`、`evidence`）再并写一个版本，供按旧名读的脚本过渡；读历史记录时两个名字都要认。
+现在写表里的名字，旧键（`reasons`、`evidence`）暂时并写，供按旧名读的脚本过渡（v0.2.1 的说明写的是只并写一个版本；v0.2.2 紧随其后、只含修复，所以仍然并写）；读历史记录时两个名字都要认。
 
 #### 4.4.2 分段与轮转
 
