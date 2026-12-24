@@ -655,7 +655,7 @@ harness 自述（不可信）  git push origin main
   变更（发布事项 35）：摘要按 T08 §4.5 从 `details` 重算，用 harness 自己的 `andromeda_harness::change::DigestInput`（#427，与 `andromedad` 同一个实现，不会漂移），不符即退出 1、不发送。
   批准变更之前还要 `andromedad` 对这个变更的记录与一次新的预览都与事项一致（`approvals::live_change`）：`GET /v2/changes/{id}` 的变更必须仍是 `awaiting_approval`（否则退出 6），从记录重算的摘要等于事项的，记录的 id 就是事项的 `change`；
   `POST /v2/changes/{id}/preview` 的 `digest` 等于事项的，`files` 与记录的 `operations` 一一对应、次序相同（domain、path、op 相同，put 的 mode 相同，二进制文件的 size 与 sha256 等于操作的；`is_text` 必须是布尔值，凡不是 `true` 的都按二进制显示、也按二进制核对）；任一处不符退出 1，说出哪一处，不发送。
-  文本文件的新内容只以差异给出，它的 sha256 由摘要绑定（`andromedad` 生成预览时按 sha256 从对象库读内容，不符即拒绝）。显示给人看的是这次新的预览：每个文件的差异（或二进制的大小与摘要）、`classification`、`effects`、T08-6 的发现、原因（`details.why`，含 `tool_program_exposed` 关于主机范围的说明）。
+  文本文件的新内容只以差异给出（只在 `\n` 处分行，行尾的 `\r` 显示为 `\x0d`：`#!/bin/sh\r` 是另一个解释器），它的 sha256 由摘要绑定（`andromedad` 生成预览时按 sha256 从对象库读内容，不符即拒绝）。显示给人看的是这次新的预览：每个文件的差异（或二进制的大小与摘要）、`classification`、`effects`、T08-6 的发现、原因（`details.why`，含 `tool_program_exposed` 关于主机范围的说明）。
   预览里任何一个文件的差异被截断（`truncated`，单文件超过 64 KiB，T08 §4.11；文件本身可到 2 MiB）时不批准，退出 1，列出这些文件，不发送：没给人看到的内容不能算读过（F04 §3.2 第 3 条）。
   `truncated` 不是布尔值时按截断算。拒绝不受影响。代价：文本差异超过 64 KiB 的变更（含删除一个大文本文件，以及操作员自己提出、需要确认的）在本版本里批准不了，只能拆小；要放开得先让 `andromedad` 能分段给出完整差异。
   `setup` 的预览证明本来就拒绝截断的预览（§4.6.1）。`rescue reset-routes` 的在线形式不需要批准时不经这里；需要批准而 `models/routes.toml` 的差异又超过 64 KiB 时，用它的离线形式。

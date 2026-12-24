@@ -235,6 +235,11 @@ fn a_script_cannot_pass_for_a_binary() {
             b"what is \\x00 and \0 and \\\n",
             "+what is \\\\x00 and \\x00 and \\\\\n",
         ),
+        // Nor does a character that the CLI writes out read as such a byte.
+        (
+            b"\xc2\x9b \x9b \xe2\x80\xae\n",
+            "+\\u{9b} \\x9b \\u{202e}\n",
+        ),
     ] {
         let file = one(content);
         assert!(file.is_text && !file.truncated, "{content:?}");

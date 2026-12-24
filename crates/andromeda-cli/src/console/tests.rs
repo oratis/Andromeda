@@ -1212,11 +1212,12 @@ fn generations_roll_back_only_with_the_code() {
     app.fetched(
         &Fetch::Diff,
         &json!({"files": [{"domain": "andromeda", "path": "routes.toml", "op": "put",
-                           "is_text": true, "mode": "0644", "diff": "-a\n+b"}]}),
+                           "is_text": true, "mode": "0644", "diff": "-a\n+b\r\n"}]}),
     );
     let text = draw(&mut app);
     assert!(text.contains("put andromeda:routes.toml 0644"), "{text}");
-    assert!(text.contains("+b"), "{text}");
+    // The end of a line is a change too, and is shown.
+    assert!(text.contains("+b\\x0d"), "{text}");
 }
 
 /// The stop takes S twice (any other key cancels); the resume a code;

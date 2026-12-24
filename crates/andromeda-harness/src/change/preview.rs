@@ -212,8 +212,9 @@ impl<'a> Shown<'a> {
     /// a binary, unread and with no limit on its length, for one byte that
     /// is not text (F04 §3.2 rule 3). So content is binary only when it
     /// holds a NUL, does not start as a script the kernel runs (`#!`), and
-    /// at least a tenth of it is not text: programs, archives and images
-    /// are all three.
+    /// at least a tenth of it is not text, as in a compiled program or a
+    /// compressed archive. A script with an archive behind it (a Python
+    /// zipapp) is therefore shown, and past the limit can only be denied.
     fn of(bytes: &'a [u8]) -> Self {
         let nul = bytes.contains(&0);
         match std::str::from_utf8(bytes) {
@@ -242,8 +243,10 @@ fn not_text(bytes: &[u8]) -> usize {
 }
 
 /// `bytes` with every NUL and every byte that is not UTF-8 written `\xNN`,
-/// and `\` written `\\`, so that no two contents read the same; and how many
-/// bytes were written `\xNN`.
+/// `\` written `\\`, and what a reader's terminal or the CLI would write in
+/// one of these ways itself (C1 controls, invisible characters) written
+/// `\u{…}`, so that no two contents read the same; and how many bytes were
+/// written `\xNN`.
 fn escape(bytes: &[u8]) -> (String, usize) {
     let (mut out, mut escaped) = (String::with_capacity(bytes.len()), 0);
     for chunk in bytes.utf8_chunks() {
@@ -254,6 +257,9 @@ fn escape(bytes: &[u8]) -> (String, usize) {
                     escaped += 1;
                 }
                 '\\' => out.push_str("\\\\"),
+                c if (c.is_control() && !c.is_ascii()) || andromeda_core::text::is_invisible(c) => {
+                    let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+                }
                 c => out.push(c),
             }
         }
