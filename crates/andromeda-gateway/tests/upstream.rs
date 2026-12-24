@@ -596,6 +596,49 @@ async fn requests_reach_the_provider_with_the_stored_key_only() {
     assert_eq!(requests[1].path, "/v1/chat/completions");
 }
 
+/// Adversarial (G7, G11): a request that another model could answer is
+/// refused in the provider's own error shape, and nothing is sent.
+#[tokio::test]
+async fn a_request_naming_other_models_never_leaves() {
+    let harness = start("local", None, GatewayConfig::default()).await;
+    let bearer = format!("Bearer {}", harness.token);
+    let openai = ("authorization", bearer.as_str());
+    let anthropic = ("x-api-key", harness.token.as_str());
+    for (path, auth, extra) in [
+        ("/openai/chat/completions", openai, r#""models":["other"]"#),
+        ("/openai/chat/completions", openai, r#""Preset":"p""#),
+        (
+            "/openai/chat/completions",
+            openai,
+            r#""tools":[{"type":"openrouter:subagent"}]"#,
+        ),
+        (
+            "/anthropic/v1/messages",
+            anthropic,
+            r#""fallbacks":"default""#,
+        ),
+        (
+            "/anthropic/v1/messages",
+            anthropic,
+            r#""tools":[{"type":"advisor_20260301","name":"advisor","model":"other"}]"#,
+        ),
+    ] {
+        let body = format!(
+            r#"{{"model":"gpt-mock-smoke","max_tokens":64,{extra},"messages":[{{"role":"user","content":"ping"}}]}}"#
+        );
+        let headers = [auth, ("content-type", "application/json")];
+        let reply = send(harness.address, path, &headers, &body).await;
+        assert_eq!(reply.status, 400, "{extra}: {}", reply.body);
+        assert_eq!(
+            json(&reply.body)["details"]["reason"],
+            "other_models",
+            "{extra}: {}",
+            reply.body
+        );
+    }
+    assert!(harness.mock.requests().is_empty(), "nothing was sent");
+}
+
 /// T05 §4.6.5: a redirect is never followed or passed on; a 401/403 body
 /// (which may echo the key) is replaced; other errors pass with their status.
 #[tokio::test]

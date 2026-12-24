@@ -21,6 +21,7 @@ pub use providers::{
     AuthTemplate, CompiledProviders, ModelPattern, NetworkClass, ProbeSpec, Provider,
     ProviderLimits, ProviderSource, Suggested, compile_providers,
 };
+pub(crate) use routes::names_preset;
 pub use routes::{
     AllowEntry, CompiledRoutes, FallbackTarget, Route, Tier, compile_routes, lisa_model,
 };

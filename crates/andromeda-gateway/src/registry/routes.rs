@@ -354,7 +354,16 @@ fn finish(
     }
 
     let mut warned = Vec::new();
-    for (provider, _) in compiled.model_grants() {
+    for (provider, models) in compiled.model_grants() {
+        for model in models.iter().filter(|model| names_preset(model)) {
+            findings.push(Finding {
+                code: "preset_refused".into(),
+                message: format!(
+                    "the gateway refuses every request for {model:?} of provider {provider}: \
+                     a preset may let another model answer; name the model itself"
+                ),
+            });
+        }
         let Some(secret) = providers.get(&provider).and_then(|p| p.secret.as_ref()) else {
             continue;
         };
@@ -377,6 +386,12 @@ fn finish(
         });
     }
     Ok((compiled, findings))
+}
+
+/// Whether `model` names an `OpenRouter` preset (`openai/gpt-5@preset/x`),
+/// which may choose another model: the gateway refuses it (T05 §4.6, G7).
+pub(crate) fn names_preset(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("@preset/")
 }
 
 /// Whether some model name matches both patterns.
@@ -738,6 +753,22 @@ mod tests {
         assert!(findings[0].message.contains("andromeda keys add openai"));
         assert_eq!(routes.route(ModelPurpose::Embed).unwrap().tier, Tier::None);
         assert_eq!(routes.route(ModelPurpose::Other).unwrap().tier, Tier::None);
+    }
+
+    /// A preset compiles as before, with a warning that it cannot be used.
+    #[test]
+    fn a_preset_in_a_route_is_a_warning() {
+        let (_, findings) = compile(
+            "[routes]\nchat = { provider = \"anthropic\", model = \"claude-a\" }\n\
+             other = { provider = \"openrouter\", model = \"openai/gpt-5@preset/x\" }\n",
+        )
+        .unwrap();
+        let preset: Vec<_> = findings
+            .iter()
+            .filter(|f| f.code == "preset_refused")
+            .collect();
+        assert_eq!(preset.len(), 1, "{findings:?}");
+        assert!(preset[0].message.contains("openai/gpt-5@preset/x"));
     }
 
     /// Review of #106: `inherited` is false for a route written in the file.
