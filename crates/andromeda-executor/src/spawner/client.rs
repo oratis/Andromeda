@@ -227,6 +227,9 @@ impl SpawnerClient {
                 }
                 let deadline = head.as_ref().map(|(_, at)| *at);
                 tokio::select! {
+                    // What the helper answered counts before what fails
+                    // after it.
+                    biased;
                     message = frames.recv() => match message {
                         Some(Ok(HelperMessage::CapabilitiesChanged(update))) => {
                             let _ = pushed.send(ControlEvent::CapabilitiesChanged(update.capabilities));
@@ -242,7 +245,10 @@ impl SpawnerClient {
                                 None => break,
                             }
                         }
-                        Some(Err(_)) | None => break,
+                        Some(Err(_)) | None => {
+                            failure = unsent.try_recv().unwrap_or(failure);
+                            break;
+                        }
                     },
                     next = pending_rx.recv(), if head.is_none() => match next {
                         Some(next) => {
