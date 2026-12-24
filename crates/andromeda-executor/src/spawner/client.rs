@@ -130,6 +130,34 @@ async fn handshake_now(
     }
 }
 
+/// The connection ended for `failure`: tell everyone who waits, the `head`
+/// of the line and the rest. A request that could not be written is the
+/// last, and hears why.
+async fn give_up(
+    head: Option<Reply>,
+    mut rest: mpsc::UnboundedReceiver<Pending>,
+    failure: ClientError,
+) {
+    let mut waiting: Vec<Reply> = head.into_iter().collect();
+    rest.close();
+    while let Some(pending) = rest.recv().await {
+        waiting.push(pending.reply);
+    }
+    let timed_out = matches!(failure, ClientError::Timeout);
+    if !matches!(failure, ClientError::Timeout | ClientError::Lost)
+        && let Some(reply) = waiting.pop()
+    {
+        let _ = reply.send(Err(failure));
+    }
+    for reply in waiting {
+        let _ = reply.send(Err(if timed_out {
+            ClientError::Timeout
+        } else {
+            ClientError::Lost
+        }));
+    }
+}
+
 impl SpawnerClient {
     /// Open the control connection and complete the handshake.
     ///
@@ -234,25 +262,7 @@ impl SpawnerClient {
                 }
             }
             let _ = pushed.send(ControlEvent::Disconnected);
-            let timed_out = matches!(failure, ClientError::Timeout);
-            let mut waiting: Vec<Reply> = head.into_iter().map(|(reply, _)| reply).collect();
-            pending_rx.close();
-            while let Some(pending) = pending_rx.recv().await {
-                waiting.push(pending.reply);
-            }
-            // Why it could not be written, for the one that was not.
-            if !matches!(failure, ClientError::Timeout | ClientError::Lost)
-                && let Some(reply) = waiting.pop()
-            {
-                let _ = reply.send(Err(failure));
-            }
-            for reply in waiting {
-                let _ = reply.send(Err(if timed_out {
-                    ClientError::Timeout
-                } else {
-                    ClientError::Lost
-                }));
-            }
+            give_up(head.map(|(reply, _)| reply), pending_rx, failure).await;
         });
 
         Ok(Self {
