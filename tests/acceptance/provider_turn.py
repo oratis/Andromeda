@@ -70,9 +70,9 @@ def configure(env, provider, model, key):
     wait_lisa(env, f"after {provider} is set up")
 
 
-def converse(env):
+def converse(env, message=PROMPT):
     """One turn: (exit status, how it ended, the answer's text events)."""
-    done = env.sut_exec(["python3", "-I", "-", "--message", PROMPT, "--lisa-approvals", "approve",
+    done = env.sut_exec(["python3", "-I", "-", "--message", message, "--lisa-approvals", "approve",
                          "--timeout", str(TURN_SECONDS)],
                         stdin=LISA_TURN.read_bytes(), check=False, timeout=TURN_SECONDS + 60)
     ended, texts = "none", []
