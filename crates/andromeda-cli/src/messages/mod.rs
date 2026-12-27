@@ -2570,6 +2570,12 @@ pub(crate) enum DoctorMsg {
     },
     PersonalDataHidden,
     PersonalDataUnhidden,
+    /// Hidden, but these mounts are only assumed to be personal: binds
+    /// whose origin could not be shown (T07 §4.3.5, M6). No command can
+    /// run in them, which surprises when one is the workspace.
+    PersonalDataUnknownBinds {
+        mounts: Vec<String>,
+    },
     HarnessSandboxed,
     HarnessUnsandboxed,
     HarnessUnknown,
@@ -6363,6 +6369,7 @@ mod tests {
             DoctorMsg::Resources { .. } => "Resources",
             DoctorMsg::PersonalDataHidden => "PersonalDataHidden",
             DoctorMsg::PersonalDataUnhidden => "PersonalDataUnhidden",
+            DoctorMsg::PersonalDataUnknownBinds { .. } => "PersonalDataUnknownBinds",
             DoctorMsg::HarnessSandboxed => "HarnessSandboxed",
             DoctorMsg::HarnessUnsandboxed => "HarnessUnsandboxed",
             DoctorMsg::HarnessUnknown => "HarnessUnknown",
@@ -6544,6 +6551,7 @@ mod tests {
         "OfflineVolume",
         "PersonalDataHidden",
         "PersonalDataUnhidden",
+        "PersonalDataUnknownBinds",
         "PostureBasis",
         "PostureDegraded",
         "PostureLimits",
@@ -6817,6 +6825,9 @@ mod tests {
             },
             DoctorMsg::PersonalDataHidden,
             DoctorMsg::PersonalDataUnhidden,
+            DoctorMsg::PersonalDataUnknownBinds {
+                mounts: vec!["/srv/data".into(), "/workspace".into()],
+            },
             DoctorMsg::HarnessSandboxed,
             DoctorMsg::HarnessUnsandboxed,
             DoctorMsg::HarnessUnknown,

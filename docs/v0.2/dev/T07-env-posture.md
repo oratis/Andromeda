@@ -514,7 +514,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.egress` | `enforced` | `cooperative` | `none` |
 | `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退；单次执行的 cgroup 限额与批准来源检查第 2 条（F04 §6.2.2）都不可用，说明默认的 Docker 容器无法委派，提示改用 VM 单元（`Delegate=yes`），或把 `[spawner] cgroup_base` 设为属 root、cpu/memory/pids 控制器可用的子树——T06 §4.10 验证过的两种做法；`--cgroupns=private` 不行：`auto` 下助手的基是 cgroup2 的根，`Cgroups::prepare` 拒绝它，#317 评审） | — |
 | `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
-| `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
+| `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | 都已隐藏，但 `personal_mounts` 里有按 M6（来历不明的绑定）判成个人数据的挂载：列出这些挂载点，说明命令不能在被隐藏的目录里运行，里面没有个人数据就改挂 Docker 命名卷或整个文件系统（如 tmpfs）。规则在 `report.mounts` 里，只有 operator 与 host 的视图带它，别的主体不警告 | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
 | `posture.lisa_web` | — | 没有 `lisa_web_loopback_trusted` 时为 skip（“尚未报告”）：在 T07 报告这个码之前（T11-10），它不出现证明不了什么 | `lisa_web_loopback_trusted`：工具进程能连到 LISA 回环上的 Web 服务，而固定的 LISA 把回环客户端当作机主（T11 §4.11，T11-10） |
 | `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，且没有 T06-18 的命名空间，受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回。doctor 先看 `report.sandbox.package_channel.withdrawn`（operator、host 看得到），否则看 `message` 末尾的 `(integrity)` 或 `(integrity_unknown)`，显示为“integrity”或“integrity unknown”（其余一律按 unknown），并给出 `withdrawn.json` 的位置 |

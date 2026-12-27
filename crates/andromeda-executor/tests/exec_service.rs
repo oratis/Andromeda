@@ -1345,20 +1345,54 @@ async fn personal_data_is_hidden_unless_granted() {
         w.backend.spawned.lock().unwrap()[0].hidden_paths,
         std::slice::from_ref(&photos)
     );
-    // A cwd inside hidden personal data is refused.
-    let mut inside = execute(&w, "echo", &[]);
-    std::fs::create_dir_all(&photos).unwrap();
-    if let Action::Execute { cwd, .. } = &mut inside {
-        *cwd = photos;
-    }
-    assert_eq!(
-        w.service
+    // A cwd inside hidden personal data is refused, and the refusal names
+    // the mount and the reason: the quick start's `--cwd /workspace` on a
+    // workspace that counts as personal data is not a wrong path.
+    std::fs::create_dir_all(photos.join("2024")).unwrap();
+    for inside_of in [photos.clone(), photos.join("2024")] {
+        let mut inside = execute(&w, "echo", &[]);
+        if let Action::Execute { cwd, .. } = &mut inside {
+            cwd.clone_from(&inside_of);
+        }
+        let refused = w
+            .service
             .start(ExecOrigin::Operator, request(inside, None))
             .await
-            .err()
-            .unwrap()
-            .status(),
-        400
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(refused.status(), 400);
+        let andromeda_executor::ExecError::BadRequest(message) = &refused else {
+            panic!("{refused:?}");
+        };
+        let cwd = std::fs::canonicalize(&inside_of).unwrap();
+        assert_eq!(
+            *message,
+            format!(
+                "cwd {} is hidden from this command: the mount at {} counts as personal data \
+                 (andromeda doctor lists it under Personal)",
+                cwd.display(),
+                photos.display()
+            )
+        );
+    }
+    // A cwd in a deny root that is personal data too keeps the profile's
+    // reason: the profile is checked first.
+    let lisa = w.root.join("home/lisa");
+    std::fs::create_dir_all(&lisa).unwrap();
+    *w.ctx.posture.lock().unwrap() = posture(std::slice::from_ref(&lisa));
+    let mut denied = execute(&w, "echo", &[]);
+    if let Action::Execute { cwd, .. } = &mut denied {
+        *cwd = lisa;
+    }
+    let refused = w
+        .service
+        .start(ExecOrigin::Operator, request(denied, None))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(&refused, andromeda_executor::ExecError::BadRequest(m) if m.ends_with("is outside the profile")),
+        "{refused:?}"
     );
 }
 
