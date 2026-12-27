@@ -35,7 +35,9 @@ pub const OURS_RULE: &str = "M5 Andromeda volume";
 /// mounts (an M3 or M6 one keeps its reliability).
 pub const WORKSPACE_HOME_RULE: &str = "M5h workspace holds a home or a host root";
 /// A bind whose source is neither a whole filesystem nor a container
-/// volume (M6).
+/// volume (M6). A named volume is known by the spelling of its root
+/// ([`VOLUME_PREFIXES`], the rootless shapes) or, for Docker, by the data
+/// root the mount table itself shows ([`docker_data_root`]).
 pub const UNKNOWN_BIND_RULE: &str = "M6 bind of unknown origin";
 /// Anything else: reported, nothing concluded (M7).
 pub const OTHER_RULE: &str = "M7 other";
@@ -192,7 +194,11 @@ pub const HOST_ROOT_MARKERS: &[&str] = &["etc/passwd"];
 /// noted as not checked.
 pub const MAX_WORKSPACE_ENTRIES: usize = 1024;
 /// Where container runtimes keep named volumes; binds from here are not
-/// host data (M6).
+/// host data (M6). A root reads like this only while the directory is on
+/// the host's root filesystem: the kernel writes the path inside the
+/// filesystem, so a data directory on a disk of its own loses the front of
+/// it (`/docker/volumes/…` when `/var/lib` is that disk). For Docker,
+/// [`docker_data_root`] finds the directory wherever it is.
 pub const VOLUME_PREFIXES: &[&str] = &[
     "/var/lib/docker/volumes/",
     "/var/lib/containers/storage/volumes/",
@@ -204,6 +210,31 @@ pub const ROOTLESS_VOLUME_DIRS: &[&str] = &[
     ".local/share/containers/storage/volumes",
     ".local/share/docker/volumes",
 ];
+/// The files Docker binds into every container out of its own directory
+/// for that container, `<data root>/containers/<id>/`: the mount point and
+/// the file's name there. They are how [`docker_data_root`] finds the data
+/// root.
+pub const DOCKER_RUNTIME_FILES: &[(&str, &str)] = &[
+    ("/etc/hostname", "hostname"),
+    ("/etc/hosts", "hosts"),
+    ("/etc/resolv.conf", "resolv.conf"),
+];
+/// Length of a Docker container id, a SHA-256 in lowercase hex.
+pub const DOCKER_ID_LEN: usize = 64;
+
+/// The data root of the Docker daemon that runs this container, as the
+/// mount table shows it (see [`docker_data_root`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerDataRoot {
+    /// `major:minor` of the filesystem that holds it.
+    pub device: String,
+    /// Its path inside that filesystem: `/var/lib/docker` on the host's
+    /// root filesystem, `/docker` when it is that directory of another
+    /// disk (Colima binds its data disk's to `/var/lib/docker`) or
+    /// `/var/lib` is a disk of its own, `/` when the data root is a
+    /// filesystem of its own.
+    pub path: PathBuf,
+}
 
 /// Whether `finding` is a mount that cannot be hidden by its reported path.
 #[must_use]
@@ -258,6 +289,14 @@ fn canonical(path: &Path) -> bool {
         .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
+/// `<name>/_data`, optionally followed by a path inside the volume: what
+/// is left of a named volume's root after its volumes directory.
+fn volume_data_dir(rest: &Path) -> bool {
+    let mut parts = rest.components();
+    matches!(parts.next(), Some(Component::Normal(_)))
+        && matches!(parts.next(), Some(Component::Normal(d)) if d == "_data")
+}
+
 /// A rootless named volume: `/home/<user>/<dir>/<name>/_data` or
 /// `/root/<dir>/<name>/_data` with `<dir>` from [`ROOTLESS_VOLUME_DIRS`],
 /// optionally followed by a path inside the volume.
@@ -276,21 +315,96 @@ fn rootless_volume(root: &Path) -> bool {
     } else {
         return false;
     };
-    ROOTLESS_VOLUME_DIRS.iter().any(|dir| {
-        rest.strip_prefix(dir).is_ok_and(|volume| {
-            let mut parts = volume.components();
-            matches!(parts.next(), Some(Component::Normal(_)))
-                && matches!(parts.next(), Some(Component::Normal(d)) if d == "_data")
-        })
-    })
+    ROOTLESS_VOLUME_DIRS
+        .iter()
+        .any(|dir| rest.strip_prefix(dir).is_ok_and(volume_data_dir))
 }
 
-/// A container runtime's named volume ([`VOLUME_PREFIXES`] or a rootless
-/// one).
-fn volume_root(root: &str) -> bool {
+/// The data root `root` lies in when it is Docker's own file `file` of a
+/// container: `<data root>/containers/<id>/<file>`, the id
+/// [`DOCKER_ID_LEN`] lowercase hex digits.
+fn docker_container_file(root: &str, file: &str) -> Option<PathBuf> {
+    let path = Path::new(root);
+    if !path.has_root() || !canonical(path) {
+        return None;
+    }
+    let container = path.parent()?;
+    let containers = container.parent()?;
+    let id = container.file_name()?.to_str()?;
+    let shaped = path.file_name()? == file
+        && containers.file_name()? == "containers"
+        && id.len() == DOCKER_ID_LEN
+        && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !shaped {
+        return None;
+    }
+    containers.parent().map(Path::to_owned)
+}
+
+/// Where the Docker daemon that runs this container keeps its data, read
+/// off the binds it makes itself: [`DOCKER_RUNTIME_FILES`] come from
+/// `<data root>/containers/<id>/`, so their roots give the data root's
+/// path inside its filesystem and their device says which filesystem.
+/// That holds wherever the data root is: on a disk of its own (Colima's
+/// `/docker`, a `/var` or `/var/lib` partition), in a btrfs subvolume,
+/// under a `data-root` from `daemon.json` or under `userns-remap`'s
+/// `<uid>.<gid>`.
+///
+/// `None` without such a bind (another runtime, or the operator bound
+/// files of their own over all three), and when two of them disagree: the
+/// data root is then unknown, and only [`VOLUME_PREFIXES`] and the
+/// rootless shapes name a volume.
+#[must_use]
+pub fn docker_data_root(entries: &[MountEntry]) -> Option<DockerDataRoot> {
+    let mut found: Option<DockerDataRoot> = None;
+    for entry in entries {
+        let Some(path) = DOCKER_RUNTIME_FILES
+            .iter()
+            .find(|(point, _)| entry.mount_point == Path::new(point))
+            .and_then(|(_, file)| docker_container_file(&entry.root, file))
+        else {
+            continue;
+        };
+        let this = DockerDataRoot {
+            device: entry.device.clone(),
+            path,
+        };
+        match &found {
+            None => found = Some(this),
+            Some(first) if *first == this => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+/// A named volume of the Docker daemon whose data root is `docker`:
+/// `<data root>/volumes/<name>/_data` on the data root's own filesystem,
+/// optionally followed by a path inside the volume. Nothing else on the
+/// host has such a root, whatever its path there: a bind of a host
+/// directory passes only if it is that directory of the daemon.
+fn docker_volume(entry: &MountEntry, docker: &DockerDataRoot) -> bool {
+    let root = Path::new(&entry.root);
+    entry.device == docker.device
+        && canonical(root)
+        && root
+            .strip_prefix(docker.path.join("volumes"))
+            .is_ok_and(volume_data_dir)
+}
+
+/// A named volume by the spelling of its root alone: [`VOLUME_PREFIXES`]
+/// or a rootless one.
+fn spelled_volume(root: &str) -> bool {
     let path = Path::new(root);
     canonical(path)
         && (VOLUME_PREFIXES.iter().any(|p| root.starts_with(p)) || rootless_volume(path))
+}
+
+/// A container runtime's named volume: by the spelling of its root
+/// ([`spelled_volume`]), or in the data root the table shows for Docker
+/// ([`docker_volume`]).
+fn volume_root(entry: &MountEntry, docker: Option<&DockerDataRoot>) -> bool {
+    spelled_volume(&entry.root) || docker.is_some_and(|d| docker_volume(entry, d))
 }
 
 fn shared_fs(fstype: &str, point: &Path) -> bool {
@@ -317,11 +431,14 @@ fn system(entry: &MountEntry) -> bool {
 }
 
 /// Classify one mount (rules M0–M7). M7 concludes nothing, so it has no
-/// reliability.
+/// reliability. `docker` is what the rest of the table shows about
+/// Docker's data root ([`docker_data_root`]); without it a named volume is
+/// known by the spelling of its root alone.
 #[must_use]
 pub fn classify_one(
     entry: &MountEntry,
     ctx: &MountContext,
+    docker: Option<&DockerDataRoot>,
 ) -> (MountClass, &'static str, Option<Reliability>) {
     let point = entry.mount_point.as_path();
     // Fail closed: what cannot be named exactly cannot be shown harmless.
@@ -342,7 +459,11 @@ pub fn classify_one(
             Some(Reliability::High),
         );
     }
-    if host_home(&entry.root) && !rootless_volume(Path::new(&entry.root)) {
+    // A named volume kept under a home (rootless, or a data root there) is
+    // the runtime's data, not the home's.
+    let home_volume =
+        rootless_volume(Path::new(&entry.root)) || docker.is_some_and(|d| docker_volume(entry, d));
+    if host_home(&entry.root) && !home_volume {
         return (
             MountClass::Personal,
             HOME_BIND_RULE,
@@ -361,7 +482,7 @@ pub fn classify_one(
         return (MountClass::System, SYSTEM_RULE, Some(Reliability::High));
     }
     // M6 decides before M5: being our path does not vouch for the source.
-    let unknown_bind = !whole && !volume_root(&entry.root);
+    let unknown_bind = !whole && !volume_root(entry, docker);
     if !unknown_bind && ctx.ours.iter().any(|o| point == o) {
         return (MountClass::Ours, OURS_RULE, Some(Reliability::High));
     }
@@ -445,13 +566,22 @@ pub fn home_markers(fs: &dyn HostFs, point: &Path, skip: &[PathBuf]) -> Vec<Stri
 }
 
 /// Classify a parsed mount table. A mount point that is not UTF-8 is
-/// reported with U+FFFD for the invalid bytes (rule M0).
+/// reported with U+FFFD for the invalid bytes (rule M0). Docker's data
+/// root is taken from the table itself ([`docker_data_root`]).
 #[must_use]
 pub fn classify(entries: &[MountEntry], ctx: &MountContext) -> Vec<MountFinding> {
+    classify_with(entries, ctx, docker_data_root(entries).as_ref())
+}
+
+fn classify_with(
+    entries: &[MountEntry],
+    ctx: &MountContext,
+    docker: Option<&DockerDataRoot>,
+) -> Vec<MountFinding> {
     entries
         .iter()
         .map(|entry| {
-            let (class, rule, reliability) = classify_one(entry, ctx);
+            let (class, rule, reliability) = classify_one(entry, ctx, docker);
             MountFinding {
                 mount_point: PathBuf::from(entry.mount_point.to_string_lossy().into_owned()),
                 fstype: entry.fstype.clone(),
@@ -518,7 +648,34 @@ pub fn mounts(
             ));
         }
     }
-    let mut findings = classify(&entries, ctx);
+    let docker = docker_data_root(&entries);
+    if let Some(docker) = &docker {
+        // Say what vouched for a volume its root's spelling does not show.
+        let points: Vec<String> = entries
+            .iter()
+            .filter(|e| !spelled_volume(&e.root) && docker_volume(e, docker))
+            .map(|e| e.mount_point.to_string_lossy().into_owned())
+            .collect();
+        if !points.is_empty() {
+            let counted = if points.len() == 1 {
+                "counted as a Docker named volume: its root is"
+            } else {
+                "counted as Docker named volumes: their roots are"
+            };
+            notes.push(format!(
+                "{} {counted} in the volumes directory of Docker's data root, {} on filesystem {}, which Docker's own binds of {} show",
+                points.join(", "),
+                docker.path.display(),
+                docker.device,
+                DOCKER_RUNTIME_FILES
+                    .iter()
+                    .map(|(point, _)| *point)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    let mut findings = classify_with(&entries, ctx, docker.as_ref());
     for finding in &mut findings {
         let at_workspace = ctx
             .workspace

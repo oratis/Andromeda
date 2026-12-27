@@ -615,6 +615,7 @@
 [Doctor::Resources] CPU unknown · memory unknown (2000m and 5.5 GiB recommended)
 [Doctor::PersonalDataHidden] no personal data visible to tools
 [Doctor::PersonalDataUnhidden] personal data is visible to the agent's tools
+[Doctor::PersonalDataUnknownBinds] no personal data visible to tools, but hidden only because its origin could not be shown: /srv/data, /workspace (a bind that is not a known volume counts as personal data, and no command can run in a hidden directory; if it holds none, mount a Docker named volume or a whole filesystem such as a tmpfs there)
 [Doctor::HarnessSandboxed] LISA runs sandboxed
 [Doctor::HarnessUnsandboxed] LISA runs without a sandbox
 [Doctor::HarnessUnknown] LISA's isolation is not reported (not running, or not shown to this principal)

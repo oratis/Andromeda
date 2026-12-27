@@ -50,6 +50,10 @@ docker exec andromeda andromeda doctor
 - 建议加 `--cap-add NET_ADMIN`：Andromeda 据此在容器自己的网络命名空间里装包过滤，挡住绕过代理的直接连接。不加时出网控制是协作式的，`doctor` 会如实说。
 - `doctor` 报 `lisa_web_loopback_trusted` 失败时（内核低于 6.7 又没有 `NET_ADMIN`），`agent` 运行的命令连得到 LISA 的端口、能冒充你和 LISA 说话。先解决它，再让 LISA 处理不可信的内容。
 - 不要把 `/tmp` 挂成 tmpfs（它计入内存限额），不要用 `-p` 发布端口：里面的服务只听容器回环，发布了也连不上。
+- **Colima 上，v0.2.2 认不出这两个命名卷。** Colima 把 Docker 的数据放在虚拟机的一块单独的数据盘上，卷在挂载表里的来源是 `/docker/volumes/<卷名>/_data`，不是 v0.2.2 认得的 `/var/lib/docker/volumes/…`。它于是把两个卷当成来历不明的宿主目录，按个人数据处理、对命令隐藏：`doctor` 的姿态是 `personal`，并显示 `Personal   /var/lib/andromeda, /workspace (hidden from tools)`；`docker exec andromeda andromeda exec --cwd /workspace -- id -un` 被拒绝，说 `cwd /workspace is outside the profile`。凡是 Docker 数据目录不是宿主根文件系统上的 `/var/lib/docker` 的环境都会这样。
+  - **v0.2.2 的绕过办法**：把 `-v andromeda-ws:/workspace` 换成 `--tmpfs /workspace:rw,nosuid,nodev,exec,mode=2775,uid=1000,gid=953,size=512m`。整个文件系统挂在工作区上，不会被当成宿主目录。代价：它在内存里，计入 `--memory`，容器每次重启（`docker restart`、`docker stop` 再 `start`）后都是空的，第 6 步的 `andromeda-ws` 卷也就不存在，要留的文件请自己拷出来。状态卷照常用命名卷；它仍按个人数据处理，所以姿态还是 `personal`（两种里更严的一种），命令读不到它本来就是应该的。
+  - **从 `main` 构建的镜像**（第 0 步的 `build.sh`）不需要绕过：它从 Docker 自己绑进容器的 `/etc/hostname`、`/etc/hosts`、`/etc/resolv.conf` 认出 Docker 的数据目录在哪里，那个目录下的卷就是命名卷。规则见 [T07 §4.3.5](../v0.2/dev/T07-env-posture.md)。依据有两个：夹具 `docker-data-disk` 是 Colima 容器里的真实挂载表；判定挂载的那段代码也在 Colima 的容器里实际跑过，两个卷都认作命名卷，换成宿主目录的绑定（包括 Docker 数据盘上的目录）仍按个人数据处理。⚠️ `main` 构建的整个镜像还没有在 Colima 上跑过。
+  - 之后仍认不出来的绑定挂载（例如别的容器运行时把卷放在非默认的盘上）照旧按个人数据隐藏。`main` 上的 `doctor` 会在 `posture.personal_data` 一项给出警告，列出只因来历不明而被隐藏的挂载；在这样的目录里运行命令被拒绝时，说明里也会写出是哪个挂载。办法相同：改挂 Docker 命名卷，或把整个文件系统（如上面的 tmpfs）挂在那里。
 
 ## 2. 录入 key，选默认模型
 

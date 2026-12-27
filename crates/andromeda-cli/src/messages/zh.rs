@@ -1615,6 +1615,10 @@ fn doctor(message: &DoctorMsg) -> String {
         }
         DoctorMsg::PersonalDataHidden => "没有对工具可见的个人数据".to_owned(),
         DoctorMsg::PersonalDataUnhidden => "个人数据对 agent 的工具可见".to_owned(),
+        DoctorMsg::PersonalDataUnknownBinds { mounts } => format!(
+            "没有对工具可见的个人数据，但其中只因来历不明才被隐藏的有：{}（认不出是卷的绑定挂载按个人数据处理，命令不能在被隐藏的目录里运行；里面没有个人数据的话，改挂 Docker 命名卷，或 tmpfs 这样的整个文件系统）",
+            mounts.join("、")
+        ),
         DoctorMsg::HarnessSandboxed => "LISA 在沙箱中运行".to_owned(),
         DoctorMsg::HarnessUnsandboxed => "LISA 没有在沙箱中运行".to_owned(),
         DoctorMsg::LisaWebReachable => {

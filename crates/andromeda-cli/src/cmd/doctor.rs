@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use andromeda_core::paths::{Executable, InstallLayout, Paths, install_layout};
+use andromeda_env::linux::mounts::UNKNOWN_BIND_RULE;
 use chrono::Timelike as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -230,6 +231,31 @@ fn limits(report: &Value, predicted: bool, degraded: bool) -> Check {
     }
 }
 
+/// The posture's personal mounts that are only assumed to be personal:
+/// binds whose origin could not be shown (T07 §4.3.5, M6), in the report's
+/// order. A waived one is not in `personal_mounts`, so it is not listed.
+/// The rules are in the report, which only the operator and the host see:
+/// without it nothing is listed.
+fn unknown_binds(posture: &Value, report: &Value) -> Vec<String> {
+    let personal: Vec<&str> = posture["personal_mounts"]
+        .as_array()
+        .map(|mounts| mounts.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut found: Vec<String> = Vec::new();
+    for mount in report["mounts"].as_array().into_iter().flatten() {
+        let Some(point) = mount["mount_point"].as_str() else {
+            continue;
+        };
+        if mount["rule"] == UNKNOWN_BIND_RULE && personal.contains(&point) {
+            let point = sanitize_line(point);
+            if !found.contains(&point) {
+                found.push(point);
+            }
+        }
+    }
+    found
+}
+
 /// T07 §4.10's `posture.*` checks from `GET /v2/posture` (T07 §4.9). A
 /// security property that is missing or degraded fails: no boundary, no
 /// separation of principals, no sandbox, no egress control, personal data
@@ -360,11 +386,23 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
             DoctorMsg::PersonalDataUnhidden,
         )
     } else {
-        check(
-            "posture.personal_data",
-            Status::Pass,
-            DoctorMsg::PersonalDataHidden,
-        )
+        // Hidden is the safe side, but a mount hidden only because its
+        // origin is unknown may be the workspace: say so before the first
+        // command there is refused.
+        let unknown = unknown_binds(posture, &body["report"]);
+        if unknown.is_empty() {
+            check(
+                "posture.personal_data",
+                Status::Pass,
+                DoctorMsg::PersonalDataHidden,
+            )
+        } else {
+            check(
+                "posture.personal_data",
+                Status::Warn,
+                DoctorMsg::PersonalDataUnknownBinds { mounts: unknown },
+            )
+        }
     });
     let report = &body["report"];
     checks.push(if reason("harness_unsandboxed").is_some() {
@@ -3016,6 +3054,87 @@ mod tests {
             }
             assert!(!text.contains("--cgroupns"), "an untested fix: {text}");
         }
+    }
+
+    /// A personal mount that is a bind of unknown origin (T07 M6) is
+    /// hidden, which is safe, but it may be the workspace (a named volume
+    /// the runtime keeps somewhere unexpected): the check warns, names it
+    /// and says what to mount instead. A waived one, a personal mount under
+    /// another rule and an answer without the report do not warn.
+    #[test]
+    fn a_hidden_bind_of_unknown_origin_warns_with_the_fix() {
+        let mount = |point: &str, root: &str, rule: &str| {
+            json!({"mount_point": point, "fstype": "ext4", "root": root, "class": "personal",
+                   "rule": rule, "reliability": "medium"})
+        };
+        let unknown = "M6 bind of unknown origin";
+        let mut body = healthy();
+        body["posture"]["kind"] = json!("personal");
+        body["posture"]["personal_mounts"] =
+            json!(["/home/alice", "/var/lib/andromeda", "/workspace"]);
+        body["report"]["mounts"] = json!([
+            {"mount_point": "/", "fstype": "overlay", "root": "/", "class": "system",
+             "rule": "M4 system mount", "reliability": "high"},
+            mount("/workspace", "/storage/volumes/ws/_data", unknown),
+            mount("/workspace", "/storage/volumes/ws/_data", unknown),
+            mount("/home/alice", "/home/alice", "M3 host home directory bind"),
+            mount("/var/lib/andromeda", "/storage/volumes/state/_data", unknown),
+            mount("/data", "/srv/data", unknown),
+        ]);
+        let checks = posture(&Answer::Body(body.clone()), "operator", "/x/withdrawn.json");
+        let found = checks
+            .iter()
+            .find(|c| c.name == "posture.personal_data")
+            .unwrap();
+        assert_eq!(found.status, Status::Warn);
+        // `/data` is waived (not in `personal_mounts`), `/home/alice` is
+        // personal by another rule.
+        assert_eq!(
+            found.message,
+            DoctorMsg::PersonalDataUnknownBinds {
+                mounts: vec!["/workspace".into(), "/var/lib/andromeda".into()],
+            }
+        );
+        for (language, mounts, fixes) in [
+            (
+                crate::messages::Lang::En,
+                "/workspace, /var/lib/andromeda",
+                ["no personal data visible to tools", "named volume", "tmpfs"],
+            ),
+            (
+                crate::messages::Lang::Zh,
+                "/workspace、/var/lib/andromeda",
+                ["没有对工具可见的个人数据", "命名卷", "tmpfs"],
+            ),
+        ] {
+            let text = Msg::Doctor(found.message.clone()).render(language);
+            for part in fixes.into_iter().chain([mounts]) {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+
+        let personal_data = |body: &Value| status_in(&posture_of(body), "posture.personal_data");
+        // Nothing but the home bind is personal.
+        let mut known = body.clone();
+        known["posture"]["personal_mounts"] = json!(["/home/alice"]);
+        assert_eq!(personal_data(&known), Status::Pass);
+        // Not hidden at all fails, whatever the mounts are.
+        let mut unhidden = body.clone();
+        unhidden["posture"]["degraded"] = json!([{"code": "personal_data_unhidden"}]);
+        assert_eq!(personal_data(&unhidden), Status::Fail);
+        // A viewer's answer has no report: nothing says which rule.
+        let mut viewer = body.clone();
+        viewer["report"] = Value::Null;
+        assert_eq!(personal_data(&viewer), Status::Pass);
+        // A rule spelled otherwise, or a mount list that is not one.
+        let mut other = body.clone();
+        other["report"]["mounts"][1]["rule"] = json!("M6");
+        other["report"]["mounts"][2]["rule"] = json!("M5 Andromeda volume");
+        other["report"]["mounts"][4]["rule"] = json!(6);
+        assert_eq!(personal_data(&other), Status::Pass);
+        let mut odd = body;
+        odd["report"]["mounts"] = json!("none");
+        assert_eq!(personal_data(&odd), Status::Pass);
     }
 
     /// #245 review blocker: T07 §4.10's failure rows fail.

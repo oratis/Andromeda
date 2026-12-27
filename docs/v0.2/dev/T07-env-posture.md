@@ -242,12 +242,12 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 | M0 | 挂载点含非 UTF-8 字节 | `Personal`（无法隐藏） | 中 |
 | M1 | 挂载点等于或位于部署配置 `[posture] personal_mounts` 中某项之下 | `Personal`（声明） | 高 |
 | M2 | 文件系统类型属于共享目录、网络或可移动介质类：`virtiofs`、`9p`、`vboxsf`、`vmhgfs`、`fuse.vmhgfs-fuse`、`prl_fs`、`fakeowner`、`fuse.grpcfuse`、`fuse.sshfs`、`nfs`、`nfs4`、`cifs`、`smb3`、`smbfs`、`ceph`、`glusterfs`、`afs`、`lustre`、`beegfs`、`gpfs`、`fuseblk`、`vfat`、`exfat`、`ntfs`、`ntfs3`；或其他任何 FUSE 类型（`fuse`、`fuse.*`，如 rclone、s3fs、gcsfuse、`fuse.osxfs`）。例外：系统 FUSE（`fuse.lxcfs`、`fusectl`、`fuse.fuse-overlayfs`）与挂在 `/proc`、`/sys` 之下的 FUSE；挂在 `/boot`、`/efi` 之下的 `vfat`（EFI 系统分区） | `Personal`（共享、网络或可移动） | 高 |
-| M3 | root 字段以 `/home/`、`/Users/`、`/root/` 开头，或匹配 `^/mnt/[a-z]/Users/`（WSL）；rootless 命名卷除外（见下） | `Personal`（宿主家目录绑定） | 高 |
+| M3 | root 字段以 `/home/`、`/Users/`、`/root/` 开头，或匹配 `^/mnt/[a-z]/Users/`（WSL）；rootless 命名卷与 Docker 数据根里的命名卷除外（见下） | `Personal`（宿主家目录绑定） | 高 |
 | M3b | 整盘，且挂载点等于或位于 `/home`、`/Users`、`/root`、`/host`、`/hostfs`、`/rootfs`、`/run/host`、`/media`、`/run/media`、`/mnt` 之下 | `Personal`（宿主数据目录） | 中 |
 | M4 | 以下任一：挂载点为 `/`（root 不限：btrfs 子卷、ostree 部署）；挂载点等于或位于 `/proc`、`/sys` 之下；伪文件系统 `proc sysfs devtmpfs devpts mqueue cgroup cgroup2 securityfs debugfs tracefs bpf hugetlbfs nsfs fusectl fuse.lxcfs`（root 不限）；整盘且挂载点为 `/dev`、`/run`、`/tmp`；整盘且类型为能装数据的 `tmpfs overlay fuse.fuse-overlayfs autofs`；挂载点等于或位于运行时绑定 `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`、`/run/.containerenv`、`/run/secrets`、`/var/run/secrets/kubernetes.io/serviceaccount` 之下 | `System` | 高 |
 | M5 | 挂载点是 `ANDROMEDA_HOME` 或工作区，且不满足 M6（整盘或容器卷） | `Ours` | 高 |
 | M5h | 挂载点等于或位于工作区之下、按 M3、M5、M6 或 M7 归类，且里面看起来是家目录、一组家目录或宿主根目录（见下） | `Personal`（工作区里是家目录或宿主根） | 中（由 M3、M6 改判时保留原来的高或中） |
-| M6 | 绑定挂载（root ≠ `/`），且 root 不是容器卷：不以 `/var/lib/docker/volumes/`、`/var/lib/containers/storage/volumes/`、`/var/lib/kubelet/` 开头，也不是 rootless 命名卷；root 含 `..` 时不算容器卷 | `Personal`（未知来源的绑定） | 中 |
+| M6 | 绑定挂载（root ≠ `/`），且 root 不是容器卷：不以 `/var/lib/docker/volumes/`、`/var/lib/containers/storage/volumes/`、`/var/lib/kubelet/` 开头，不是 rootless 命名卷，也不是挂载表自己指明的 Docker 数据根里的命名卷（见下）；root 含 `..` 时不算容器卷 | `Personal`（未知来源的绑定） | 中 |
 | M7 | 其他（如挂在别处的整盘、PVC、容器卷） | `Other`，只报告 | — |
 
 - M3 排在 M5 之前：`-v ~/code:/workspace` 这样把宿主家目录绑成工作区，结果是 `Personal`，这是有意的。
@@ -266,6 +266,14 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 - M4 对能装数据的文件系统只认整盘。从 tmpfs 的 `$XDG_RUNTIME_DIR` 或 `/tmp` 绑定出来的东西（`-v $SSH_AUTH_SOCK:/ssh-agent`、`-v /run/user/1000/gnupg:…`、tmpfs `/tmp` 上的 `-v /tmp/data:/data`）与 ext4 上同样的绑定一样落到 M6。固定挂载点 `/dev`、`/run`、`/tmp` 同样只认整盘，绑到 `/tmp` 的宿主目录也落到 M6。运行时自己注入的东西另有覆盖：podman 从 `/run` 的 tmpfs 绑进来的 `/run/.containerenv`、`/etc/hosts` 等属于运行时绑定；运行时用 `/dev/null` 或空 tmpfs 遮住的 `/proc/kcore`、`/sys/firmware` 等位于 `/proc`、`/sys` 之下（runc 不允许把别的目录绑进 `/proc`）。
 - M2 与 M3b 同样是失败关闭。FUSE（rclone、s3fs、gcsfuse 等）可以挂任何东西，U 盘类与网络文件系统装的多是用户数据，都按个人数据处理。整盘挂在宿主存放用户数据的位置也是：`-v /home:/home` 且宿主 `/home` 是独立分区，`-v /:/host`，监控代理惯用的 `-v /:/hostfs`（Metricbeat）与 `-v /:/rootfs`（cAdvisor），toolbox 与 distrobox 的 `/run/host`，可移动磁盘。代价是噪声，例如 Azure VM 挂在 `/mnt` 的临时盘、Kubernetes 的 CephFS 卷也算个人数据，操作员用 Ring 1 的 `not_personal` 放宽（§4.7）。
 - rootless podman 与 rootless Docker 的命名卷在用户家目录下。root 恰为 `/home/<用户>/.local/share/containers/storage/volumes/<卷名>/_data` 或 `/home/<用户>/.local/share/docker/volumes/<卷名>/_data`（`/root/…` 同理，其后可以再跟卷内路径）时按容器卷处理，既不是 M3 也不是 M6；家目录下的其他路径，包括形状不符或含 `..` 的，仍是 M3。
+- **Docker 数据根不在默认位置时的命名卷**。root 字段是挂载源在它所在文件系统里的路径，不是宿主上的路径。Docker 的数据根不在宿主根文件系统上时，命名卷的 root 就不以 `/var/lib/docker/volumes/` 开头：Colima 把数据盘上的 `docker` 目录绑到 `/var/lib/docker`，root 是 `/docker/volumes/<卷名>/_data`（`/var/lib` 是独立分区时也是）；`/var` 是独立分区时是 `/lib/docker/volumes/…`；`/var/lib/docker` 自成文件系统时是 `/volumes/…`；btrfs 子卷、`daemon.json` 的 `data-root`、`userns-remap` 的 `<uid>.<gid>` 目录同理。只按写法认，这些卷都落到 M6，`/workspace` 与 `ANDROMEDA_HOME` 成了对工具隐藏的个人数据，快速开始的 `andromeda exec --cwd /workspace` 被拒绝（v0.2.2 在 Colima 上就是这样）。直接把 `/docker/volumes/` 加进前缀表不行：宿主上任何一个恰好叫这个名字的目录都会被当成卷。所以不看写法，看 Docker 自己留下的证据（`mounts::docker_data_root`）：
+  - Docker 给每个容器绑定三个文件：`/etc/hostname`、`/etc/hosts`、`/etc/resolv.conf`，来源是 `<数据根>/containers/<容器 ID>/` 下的同名文件（`hostname`、`hosts`、`resolv.conf`；`--network host` 时是拷贝，`--network container:<别的容器>` 时是那个容器的文件，数据根相同）。挂载点恰为这三者之一、root 恰为 `<X>/containers/<64 位小写十六进制>/<对应文件名>` 的挂载，给出数据根在其文件系统里的路径 `X`（可以是 `/`）和所在文件系统的设备号（mountinfo 的 `major:minor`，`MountEntry.device`）。
+  - 这样的挂载必须全部一致（同一设备号、同一 `X`），有一处不同就当作不知道数据根。形状不符的不算证据也不算反证：操作员自己 `-v` 覆盖了其中一两个文件时，剩下的照常作数；三个都覆盖了，或者运行时不是 Docker（Podman 的在 `…/overlay-containers/<id>/userdata/`，containerd 的在 `…/sandboxes/<id>/`，nerdctl 的在 `…/containers/<命名空间>/<id>/`，形状都不符），就没有数据根，只剩按写法认。
+  - 知道数据根之后，设备号相同、root 恰为 `<X>/volumes/<卷名>/_data`（其后可以再跟卷内路径）的挂载是命名卷：既不是 M6，也不是 M3（数据根设在某个家目录下时）。root 含 `..` 时不算。
+  - **为什么宿主绑定混不进来**：能通过的只有 Docker 守护进程自己的卷目录里的东西。设备号不同的同名路径（宿主根文件系统上碰巧有 `/docker/volumes/x/_data`）、数据盘上的其他目录（`/srv/data`、`/docker`、`/docker/volumes/x`、`/dockerx/volumes/x/_data`、`/backup/docker/volumes/x/_data`）都仍是 M6。把某个命名卷在宿主上的目录按路径绑进来（`-v /var/lib/docker/volumes/x/_data:/workspace`）会通过，那本来就是这个卷的数据，按写法认时也一样。`local` 驱动加 `o=bind,device=/home/alice` 的“卷”不会通过：它的 root 是被绑目录自己的路径，照旧是 M3 或 M6。
+  - 只靠数据根（而不是写法）认出的卷记一条 `notes`，写明挂载点、数据根、设备号与依据。认出来的卷照常归 M5 或 M7，工作区上的照常被 M5h 查看。
+  - **一次实测**（2026-12-26，Colima 0.10.3，Docker 29.5.2，Ubuntu 24.04 的虚拟机，arm64）：把 `mounts::mounts` 编成静态的探针，放进用快速开始的两个命名卷启动的容器里运行，读的是容器自己的 `/proc/self/mountinfo`。两个卷都是 M5，`personal_mounts` 为空，`notes` 写明数据根是 253:17 上的 `/docker`。把工作区换成虚拟机里的宿主目录，路径都以 `/docker/volumes/x/_data` 结尾，试了三次：一次就在 Docker 的数据盘上（设备号同为 253:17，root 是 `/andromeda-probe-fake/docker/volumes/x/_data`），两次在虚拟机的根盘上。三次工作区都是 M6，状态卷不受影响。跑的是归类这一段代码，不是整个 `andromedad`：`main` 构建的镜像还没有在 Colima 上跑过。
+  - 局限：只对 Docker 有效。Podman 的运行时文件在 `/run` 的 tmpfs 上，和卷不在同一个文件系统，推不出存储目录；rootful Podman 的 `/var/lib/containers`、kubelet 的 `/var/lib/kubelet` 不在宿主根文件系统上时，卷仍落到 M6，用 Ring 1 的 `not_personal` 放宽，或者把整个文件系统挂到工作区（`--tmpfs`、PVC）。
 - M6 是“证明不了就从严”：来历不明的宿主绑定按个人数据处理，操作员可以用 Ring 1 的 `not_personal` 放宽（§4.7）。
 - 局限：M3 只认 root 的写法，宿主 `/home` 是独立分区或 btrfs 子卷时认不出，落到 M6（中，仍是个人数据）。最可靠的方式始终是在部署配置里声明。
 - `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的可豁免项，再并上部署配置声明的全部路径，按路径排序去重。可豁免的只有检测项 M2、M3、M3b、M5h、M6（`mounts::WAIVABLE_RULES`，是白名单）；M0、M1 与以后新增的规则（如 §4.11 macOS guest 的 `host_declared`）都不可豁免。声明的路径总是计入，不论它是不是挂载点、是否位于某个被豁免的挂载之内、挂载表是否读得到：声明 `/data/personal` 而挂载的是 `/data`（M6）时，即使 `not_personal = ["/data"]`，`personal_mounts` 仍含 `/data/personal`。没有任何挂载点等于或位于其下的声明路径各记一条 `notes`。
@@ -506,7 +514,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.egress` | `enforced` | `cooperative` | `none` |
 | `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退；单次执行的 cgroup 限额与批准来源检查第 2 条（F04 §6.2.2）都不可用，说明默认的 Docker 容器无法委派，提示改用 VM 单元（`Delegate=yes`），或把 `[spawner] cgroup_base` 设为属 root、cpu/memory/pids 控制器可用的子树——T06 §4.10 验证过的两种做法；`--cgroupns=private` 不行：`auto` 下助手的基是 cgroup2 的根，`Cgroups::prepare` 拒绝它，#317 评审） | — |
 | `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
-| `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
+| `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | 都已隐藏，但 `personal_mounts` 里有按 M6（来历不明的绑定）判成个人数据的挂载：列出这些挂载点，说明命令不能在被隐藏的目录里运行，里面没有个人数据就改挂 Docker 命名卷或整个文件系统（如 tmpfs）。规则在 `report.mounts` 里，只有 operator 与 host 的视图带它，别的主体不警告 | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
 | `posture.lisa_web` | — | 没有 `lisa_web_loopback_trusted` 时为 skip（“尚未报告”）：在 T07 报告这个码之前（T11-10），它不出现证明不了什么 | `lisa_web_loopback_trusted`：工具进程能连到 LISA 回环上的 Web 服务，而固定的 LISA 把回环客户端当作机主（T11 §4.11，T11-10） |
 | `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，且没有 T06-18 的命名空间，受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回。doctor 先看 `report.sandbox.package_channel.withdrawn`（operator、host 看得到），否则看 `message` 末尾的 `(integrity)` 或 `(integrity_unknown)`，显示为“integrity”或“integrity unknown”（其余一律按 unknown），并给出 `withdrawn.json` 的位置 |
@@ -693,6 +701,7 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | `docker-no-landlock` | 助手特征无 `landlock` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_unavailable`、`lisa_web_loopback_trusted` |
 | `k8s-nonroot` | serviceaccount 目录；无助手 | container | disposable | degraded | cooperative | `egress_not_enforced`、`lisa_web_loopback_trusted`、`no_privileged_helper` |
 | `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf`，Landlock ABI ≥ 4（`owner_isolation = landlock_port`，Q3） | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced` |
+| `docker-data-disk` | Colima 的真实挂载表：Docker 数据根是数据盘上的 `/docker`，两个命名卷的 root 为 `/docker/volumes/<卷名>/_data`，由 Docker 自己的 `/etc/hostname` 等绑定指明数据根（§4.3.5），记 `notes` | container | disposable | full | enforced | — |
 | `docker-bind-home` | `/workspace` 的 root 为 `/home/alice/code` | container | personal | full | enforced | — |
 | `docker-workspace-home` | `/workspace` 是整盘（root 为 `/`），里面是一组家目录（`alice/.ssh`）：宿主 `/home` 是独立分区时的 `-v /home:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |
 | `docker-workspace-home-direct` | `/workspace` 是 root 为 `/alice` 的绑定（M6），顶层有 `.ssh`：宿主 `/home` 是独立分区时的 `-v ~:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |
@@ -718,9 +727,9 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载或路径（包括位于被豁免挂载之内的声明路径） |
 | Golden | `GET /v2/posture` 的三种主体视图；`posture.determined` 的 `data`；`doctor` 姿态块的 (a)(b)(c) 三个示例 |
 | 真实环境（T17 CI） | 在默认 Docker、加了 `NET_ADMIN` 的 Docker、QEMU VM 里运行 `andromeda doctor --json`，断言边界、主体分离、出网控制与预期一致 |
-| 隐私 | 断言探测代码不打开任何 `*_serial`、`product_uuid`、`/etc/machine-id` 路径与主机名（对 `HostFs` 的调用记录做检查）：`tests/boundary.rs` 只查边界探测，`tests/determine.rs` 查一次完整采集，`tests/fixtures.rs` 对全部 21 个夹具查完整采集 |
+| 隐私 | 断言探测代码不打开任何 `*_serial`、`product_uuid`、`/etc/machine-id` 路径与主机名（对 `HostFs` 的调用记录做检查）：`tests/boundary.rs` 只查边界探测，`tests/determine.rs` 查一次完整采集，`tests/fixtures.rs` 对全部 22 个夹具查完整采集 |
 
-与最初的表相比：`bare-metal-x86`、`unknown-arm64` 与 `forced-personal` 多了 `personal_data_unhidden`，因为 `personal` 姿态而 `personal_mounts` 为空时不给 `PersonalDataHidden`（§4.5，与 T06 §4.11 同一条规则）；`podman-rootless` 的 `disposable` 要靠 rootless 命名卷不算 M3（§4.3.5）才成立；`meminfo-only` 的输入写成了实际情形（容器不设上限，内存只剩 `MemTotal` 可用），期望不变：它与 T07-4 一致，内存来源为 `meminfo` 并记 `notes`，`resources_below_minimum` 不触发，因为宿主的 64 GiB 高于门槛（容器里把宿主总量当上限的问题见 §4.3.2 的可靠度一条）。
+与最初的表相比：`bare-metal-x86`、`unknown-arm64` 与 `forced-personal` 多了 `personal_data_unhidden`，因为 `personal` 姿态而 `personal_mounts` 为空时不给 `PersonalDataHidden`（§4.5，与 T06 §4.11 同一条规则）；`podman-rootless` 的 `disposable` 要靠 rootless 命名卷不算 M3（§4.3.5）才成立；`docker-data-disk` 的 `disposable` 要靠从 Docker 自己的绑定认出数据根（§4.3.5）才成立，否则两个卷都是 M6、姿态是 `personal`；`meminfo-only` 的输入写成了实际情形（容器不设上限，内存只剩 `MemTotal` 可用），期望不变：它与 T07-4 一致，内存来源为 `meminfo` 并记 `notes`，`resources_below_minimum` 不触发，因为宿主的 64 GiB 高于门槛（容器里把宿主总量当上限的问题见 §4.3.2 的可靠度一条）。
 
 “真实环境”一行尚未实现：它需要可启动的 cli 镜像（T12、T04-7）与 `andromeda doctor --json`（T10-6、T07-11），再由 T17 的 CI 在默认 Docker、加了 `NET_ADMIN` 的 Docker 与 QEMU VM 里运行。“Golden”一行分属 T07-10（`GET /v2/posture`）、T07-9（`posture.determined`）与 T07-11（`doctor` 姿态块）。
 
@@ -741,7 +750,7 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | T07-9 | 重新评估循环、挂载表监听、`posture.determined`、通知 T03 与 T06 | T07-7、T04-4 | M1 | 2 人日 |
 | T07-10 | `GET /v2/posture` 与主体视图 | T07-7、T04-3 | M1 | 1 人日 |
 | T07-11 | `doctor` 姿态块与 `posture.*` 检查（与 T10-6 联调） | T07-10 | M1 | 1 人日 |
-| T07-12 | 21 个夹具、期望表测试、真实环境 CI 检查（后者待 cli 镜像与 `doctor --json`，见 §6） | T07-7、T17 | M1 | 3 人日 |
+| T07-12 | 22 个夹具、期望表测试、真实环境 CI 检查（后者待 cli 镜像与 `doctor --json`，见 §6） | T07-7、T17 | M1 | 3 人日 |
 | T07-13 | macOS guest（`HostFacts`）、FreeBSD、Android 桩 | T07-7 | M3、M4（推迟到 v0.3、v0.4，README §4 方案 A） | 1 人日 |
 
 合计约 20 人日。

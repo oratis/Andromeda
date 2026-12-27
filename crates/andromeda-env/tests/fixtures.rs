@@ -32,6 +32,7 @@ const FIXTURES: &[&str] = &[
     "docker-no-landlock",
     "k8s-nonroot",
     "podman-rootless",
+    "docker-data-disk",
     "docker-bind-home",
     "docker-workspace-home",
     "docker-workspace-home-direct",

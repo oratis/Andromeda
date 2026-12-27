@@ -1866,6 +1866,13 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::PersonalDataUnhidden => {
             "personal data is visible to the agent's tools".to_owned()
         }
+        DoctorMsg::PersonalDataUnknownBinds { mounts } => format!(
+            "no personal data visible to tools, but hidden only because its origin could not \
+             be shown: {} (a bind that is not a known volume counts as personal data, and no \
+             command can run in a hidden directory; if it holds none, mount a Docker named \
+             volume or a whole filesystem such as a tmpfs there)",
+            mounts.join(", ")
+        ),
         DoctorMsg::HarnessSandboxed => "LISA runs sandboxed".to_owned(),
         DoctorMsg::HarnessUnsandboxed => "LISA runs without a sandbox".to_owned(),
         DoctorMsg::LisaWebReachable => "tools can reach LISA's web server on the loopback, \

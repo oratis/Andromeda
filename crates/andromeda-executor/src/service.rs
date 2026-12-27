@@ -1359,12 +1359,23 @@ impl ExecService {
             Vec::new()
         };
         let readable = profile.read.iter().any(|r| cwd.starts_with(r))
-            && !profile.deny.iter().any(|d| cwd.starts_with(&d.path))
-            && !hidden.iter().any(|h| cwd.starts_with(h));
+            && !profile.deny.iter().any(|d| cwd.starts_with(&d.path));
         if !readable {
             return Err(ExecError::BadRequest(format!(
                 "cwd {} is outside the profile",
                 cwd.display()
+            )));
+        }
+        // Inside the profile, but in a personal mount this run hides: say
+        // which mount and why, or the refusal reads as a wrong path. The
+        // posture lists its personal mounts to every principal (T07 §4.9),
+        // so this tells the caller nothing new.
+        if let Some(mount) = hidden.iter().find(|h| cwd.starts_with(h)) {
+            return Err(ExecError::BadRequest(format!(
+                "cwd {} is hidden from this command: the mount at {} counts as personal data \
+                 (andromeda doctor lists it under Personal)",
+                cwd.display(),
+                mount.display()
             )));
         }
         let write_roots = write_roots
