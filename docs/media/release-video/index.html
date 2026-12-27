@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Andromeda beta (v0.2.2) — release video</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="sky" width="1920" height="1080"></canvas>
+<div id="stage">
+
+<!-- 1 · the problem ------------------------------------------------------->
+<section class="scene" id="s1">
+  <p class="xl a out" style="top:340px;--d:.9s;--o:5.4s">AI agents can run commands now.</p>
+  <p class="xl a out" style="top:470px;--d:2.7s;--o:5.5s">They usually run them <span class="bad">as themselves.</span></p>
+
+  <div class="sandbox a" style="--d:10.7s;--fx:fade;--t:.9s"><span>sandbox</span></div>
+  <div class="proc a" style="--d:6.0s;--fx:pop">
+    <div class="proc-h"><b>the agent</b> · one process, one identity</div>
+    <div class="chips">
+      <div class="chip a" style="--d:6.7s">reads the web page</div>
+      <div class="chip danger a" style="--d:7.5s">holds the API key</div>
+      <div class="chip danger a" style="--d:8.3s">edits its own permission rules</div>
+      <div class="chip danger a" style="--d:9.1s">answers its own approval prompts</div>
+    </div>
+  </div>
+  <p class="lead a" style="top:660px;--d:11.2s">A sandbox around that process protects <b>the host</b>.</p>
+  <p class="lead a" style="top:736px;--d:12.4s">It can't protect the key, the rules or the approvals <b class="bad">inside it</b>.</p>
+</section>
+
+<!-- 2 · title ------------------------------------------------------------->
+<section class="scene" id="s2">
+  <h1 class="word a" style="top:498px;--d:1.0s;--fx:blurin;--t:1.7s">Andromeda</h1>
+  <div class="badgewrap a" style="top:716px;--d:2.6s;--fx:pop"><div class="badge abs">BETA · v0.2.2</div></div>
+  <p class="tagline a" style="top:800px;--d:3.4s">A small Linux container for an AI agent that can change<br>its own system — <span class="g">but never holds the keys.</span></p>
+</section>
+
+<!-- 3 · architecture ------------------------------------------------------>
+<section class="scene" id="s3">
+  <div class="kicker a" style="--d:.4s;--fx:fade"><i>01</i>How it works</div>
+  <h2 class="head a" style="--d:.6s">The boundary is <span class="g">inside</span> the machine.</h2>
+
+  <svg id="arch" viewBox="0 0 1920 1080">
+    <!-- the container -->
+    <g class="a" style="--d:1.2s;--fx:fade">
+      <rect x="290" y="196" width="930" height="610" rx="30" fill="rgba(10,12,30,.5)" stroke="rgba(150,160,255,.42)" stroke-width="2.5" stroke-dasharray="10 9"/>
+      <text class="m" x="316" y="232" font-size="18" fill="#9096bd" style="fill:#9096bd">container · Debian · no GUI packages</text>
+    </g>
+    <!-- kernel -->
+    <g class="a" style="--d:1.7s;--fx:pop;transform-origin:825px 505px">
+      <rect class="box" x="690" y="250" width="270" height="510" rx="20" stroke="#9d8cff" style="fill:rgba(28,22,66,.92)"/>
+      <text class="m" x="712" y="296" font-size="28" font-weight="700" style="fill:#c2b6ff">andromedad</text>
+      <text x="712" y="326" font-size="20" style="fill:#e3e0ff">trust kernel · Rust</text>
+      <text class="m" x="712" y="350" font-size="16" style="fill:#9096bd">account andromeda</text>
+      <g font-size="19" font-weight="600">
+        <rect x="712" y="368" width="226" height="38" rx="9" fill="rgba(157,140,255,.16)" stroke="rgba(157,140,255,.5)"/><text x="728" y="394">policy</text>
+        <g class="pulse" style="--d:6.3s;--gc:#ffc66d"><rect x="712" y="414" width="226" height="38" rx="9" fill="rgba(255,198,109,.2)" stroke="#ffc66d" stroke-width="1.6"/><text x="728" y="440" style="fill:#ffe1ac">provider keys</text></g>
+        <rect x="712" y="460" width="226" height="38" rx="9" fill="rgba(157,140,255,.16)" stroke="rgba(157,140,255,.5)"/><text x="728" y="486">approvals</text>
+        <rect x="712" y="506" width="226" height="38" rx="9" fill="rgba(157,140,255,.16)" stroke="rgba(157,140,255,.5)"/><text x="728" y="532">generations</text>
+        <rect x="712" y="552" width="226" height="38" rx="9" fill="rgba(157,140,255,.16)" stroke="rgba(157,140,255,.5)"/><text x="728" y="578">audit log</text>
+      </g>
+      <g class="pulse" style="--d:7.2s;--gc:#ffc66d">
+        <rect x="706" y="612" width="238" height="130" rx="14" fill="rgba(8,10,24,.75)" stroke="rgba(157,140,255,.7)" stroke-width="1.6"/>
+        <text x="722" y="646" font-size="21" font-weight="700">model gateway</text>
+        <text x="722" y="672" font-size="19">+ egress proxy</text>
+        <text class="m" x="722" y="700" font-size="15" style="fill:#9096bd">127.0.0.1:7780</text>
+        <text x="722" y="726" font-size="16" font-weight="600" style="fill:#ffc66d">adds the real key</text>
+      </g>
+    </g>
+    <!-- LISA -->
+    <g class="a" style="--d:2.3s;--fx:pop;transform-origin:455px 525px">
+      <rect class="box" x="330" y="380" width="250" height="290" rx="20" stroke="#5cdcff"/>
+      <text x="354" y="432" font-size="38" font-weight="700" style="fill:#8fe6ff">LISA</text>
+      <text x="354" y="464" font-size="20" style="fill:#dff7ff">agent harness</text>
+      <text class="m" x="354" y="490" font-size="16" style="fill:#9096bd">account lisa</text>
+      <rect x="354" y="516" width="202" height="38" rx="9" fill="rgba(92,220,255,.13)" stroke="rgba(92,220,255,.5)"/><text x="368" y="542" font-size="18" font-weight="600">a gateway token</text>
+      <text x="354" y="596" font-size="17" style="fill:#ff9db4">no provider key</text>
+      <text x="354" y="622" font-size="17" style="fill:#ff9db4">can't approve itself</text>
+      <text x="354" y="648" font-size="17" style="fill:#9096bd">open source · unpatched</text>
+    </g>
+    <!-- commands -->
+    <g class="a" style="--d:2.9s;--fx:pop;transform-origin:1115px 525px">
+      <g class="pulse" style="--d:11.6s;--gc:#5df0a3">
+        <rect class="box" x="1040" y="380" width="150" height="290" rx="20" stroke="#5df0a3"/>
+        <text x="1056" y="424" font-size="24" font-weight="700" style="fill:#8ff7c0">commands</text>
+        <text class="m" x="1056" y="450" font-size="15" style="fill:#9096bd">account agent</text>
+        <g font-size="17" font-weight="600">
+          <rect x="1056" y="476" width="118" height="36" rx="9" fill="rgba(93,240,163,.12)" stroke="rgba(93,240,163,.5)"/><text x="1068" y="500">Landlock</text>
+          <rect x="1056" y="522" width="118" height="36" rx="9" fill="rgba(93,240,163,.12)" stroke="rgba(93,240,163,.5)"/><text x="1068" y="546">seccomp</text>
+          <rect x="1056" y="568" width="118" height="36" rx="9" fill="rgba(93,240,163,.12)" stroke="rgba(93,240,163,.5)"/><text x="1068" y="592">limits</text>
+        </g>
+        <text x="1056" y="640" font-size="15" style="fill:#9096bd">no_new_privs</text>
+      </g>
+    </g>
+    <!-- you -->
+    <g class="a" style="--d:3.5s;--fx:pop;transform-origin:155px 310px">
+      <g class="pulse" style="--d:16.8s;--gc:#ffc66d">
+        <rect class="box" x="80" y="262" width="150" height="96" rx="20" stroke="#ffc66d" style="fill:rgba(46,32,8,.9)"/>
+        <text x="104" y="306" font-size="30" font-weight="700" style="fill:#ffd898">You</text>
+        <text class="m" x="104" y="334" font-size="15" style="fill:#c9b58a">the operator</text>
+      </g>
+    </g>
+    <!-- outside -->
+    <g class="a" style="--d:4.0s;--fx:fade">
+      <rect class="box" x="600" y="856" width="230" height="58" rx="14" stroke="rgba(170,178,255,.5)"/><text x="715" y="893" font-size="20" font-weight="600" text-anchor="middle">model providers</text>
+      <rect class="box" x="870" y="856" width="250" height="58" rx="14" stroke="rgba(170,178,255,.5)"/><text x="995" y="893" font-size="20" font-weight="600" text-anchor="middle">allowlisted hosts</text>
+    </g>
+    <!-- wires -->
+    <g>
+      <path class="wire" style="--d:4.3s;--len:470" d="M230 300 H690"/>
+      <path class="wire" style="--d:4.45s;--len:340" d="M155 358 V520 H330"/>
+      <path class="wire" style="--d:4.6s;--len:120" d="M580 440 H690"/>
+      <path class="wire" style="--d:4.75s;--len:130" d="M580 640 H706"/>
+      <path class="wire" style="--d:4.9s;--len:90" d="M960 440 H1040"/>
+      <path class="wire" style="--d:5.05s;--len:210" d="M1115 670 V706 H944"/>
+      <path class="wire" style="--d:5.2s;--len:120" d="M770 742 V856"/>
+      <path class="wire" style="--d:5.35s;--len:240" d="M900 742 V800 H995 V856"/>
+    </g>
+    <g class="a" style="--d:5.0s;--fx:fade">
+      <text class="lbl" x="312" y="286">CLI · keys, approvals, stop</text>
+      <text class="lbl" x="84" y="548">web chat,</text><text class="lbl" x="84" y="570">loopback only</text>
+      <text class="lbl" x="592" y="428">proposes</text>
+      <text class="lbl" x="606" y="628">token</text>
+      <text class="lbl" x="968" y="428">spawns</text>
+      <text class="lbl" x="978" y="730">network</text>
+      <text class="lbl" x="782" y="822" style="fill:#ffc66d">+ real key</text>
+      <text class="lbl" x="1006" y="834">allowlist</text>
+    </g>
+    <!-- traffic -->
+    <g>
+      <circle class="dot" r="6" fill="#5cdcff" style="offset-path:path('M580 440 H690');--t:1.5s;--d:5.6s"/>
+      <circle class="dot" r="6" fill="#5cdcff" style="offset-path:path('M580 640 H706');--t:1.5s;--d:6.2s"/>
+      <circle class="dot" r="6" fill="#ffc66d" style="offset-path:path('M770 742 V856');--t:1.5s;--d:6.9s"/>
+      <circle class="dot" r="6" fill="#b9aaff" style="offset-path:path('M960 440 H1040');--t:1.3s;--d:11.6s"/>
+      <circle class="dot" r="6" fill="#5df0a3" style="offset-path:path('M1115 670 V706 H944');--t:2.0s;--d:12.2s"/>
+      <circle class="dot" r="6" fill="#5df0a3" style="offset-path:path('M900 742 V800 H995 V856');--t:2.2s;--d:13.0s"/>
+      <circle class="dot" r="7" fill="#ffc66d" style="offset-path:path('M230 300 H690');--t:2.6s;--d:16.8s"/>
+    </g>
+  </svg>
+
+  <div class="claim a dim" style="top:236px;--d:6.0s;--fx:fromright;--o:11.2s">
+    <div class="n">01 · KEYS</div>
+    <p>The agent never holds the provider key.</p>
+    <small>It gets a token that works only on the local gateway. The gateway adds the real key on the way out.</small>
+  </div>
+  <div class="claim a dim" style="top:462px;--d:11.4s;--fx:fromright;--o:16.4s">
+    <div class="n">02 · COMMANDS</div>
+    <p>Commands run as a third account.</p>
+    <small>It can't read the kernel's state or the agent's home. Network goes through an allowlist proxy.</small>
+  </div>
+  <div class="claim a" style="top:688px;--d:16.6s;--fx:fromright">
+    <div class="n">03 · CHANGES</div>
+    <p>The agent can propose changes to itself.</p>
+    <small>Tools, skills, policy. Loosening a rule takes a human, in another terminal.</small>
+  </div>
+</section>
+
+<!-- 4 · run it ------------------------------------------------------------>
+<section class="scene" id="s4">
+  <div class="kicker a" style="--d:.3s;--fx:fade"><i>02</i>Run it</div>
+  <h2 class="head a" style="--d:.5s">One container. Up in seconds.</h2>
+  <div class="term a" id="t-boot" style="left:110px;top:214px;width:1210px;height:716px;--fs:19px;--d:.4s;--fx:fade">
+    <div class="bar"><i></i><i></i><i></i><span>your Docker host</span></div>
+    <div class="view"><div class="body"></div></div>
+  </div>
+  <div class="card a" style="left:1362px;top:214px;width:450px;--d:5.2s;--fx:fromright">
+    <span class="tag">doctor</span>
+    <h3>It tells you the truth.</h3>
+    <p>The isolation actually in force — and what is degraded on this host.</p>
+  </div>
+  <div class="card a" style="left:1362px;top:452px;width:450px;--d:12.0s;--fx:fromright">
+    <span class="tag">exec</span>
+    <h3>A third account.</h3>
+    <p>Commands run as <code>agent</code>. Not root. Not the agent harness.</p>
+  </div>
+  <div class="card a" style="left:1362px;top:690px;width:450px;--d:15.0s;--fx:fromright">
+    <span class="tag">sandbox</span>
+    <h3>Nothing to steal.</h3>
+    <p>No view of the kernel's state. No network unless the policy allows it.</p>
+  </div>
+</section>
+
+<!-- 5 · approvals --------------------------------------------------------->
+<section class="scene" id="s5">
+  <div class="kicker a" style="--d:.3s;--fx:fade"><i>03</i>Out-of-band approval</div>
+  <h2 class="head a" style="--d:.5s">Risky actions wait for <span class="g">a human.</span></h2>
+  <div class="term agent a" id="t-agent" style="left:110px;top:226px;width:650px;height:590px;--fs:18px;--d:.5s;--fx:fromleft">
+    <div class="bar"><i></i><i></i><i></i><span>the conversation</span><em>AGENT</em></div>
+    <div class="view"><div class="body"></div></div>
+  </div>
+  <div class="term you a" id="t-you" style="left:790px;top:226px;width:1020px;height:590px;--fs:18px;--d:3.4s;--fx:fromright">
+    <div class="bar"><i></i><i></i><i></i><span>another terminal · docker exec -it andromeda …</span><em>YOU</em></div>
+    <div class="view"><div class="body"></div></div>
+  </div>
+  <div class="note a" style="left:110px;top:842px;width:540px;--d:6.0s"><b>Decided outside the chat.</b><br>Saying “I approve” in the chat does nothing.</div>
+  <div class="note a" style="left:700px;top:842px;width:540px;--d:11.0s"><b>Bound to a digest.</b><br>The approval covers this exact action, once.</div>
+  <div class="note a" style="left:1290px;top:842px;width:520px;--d:13.6s"><b>Typed by a person.</b><br>A fresh code each time, on a real terminal.</div>
+</section>
+
+<!-- 6 · generations ------------------------------------------------------->
+<section class="scene" id="s6">
+  <div class="kicker a" style="--d:.3s;--fx:fade"><i>04</i>Self-modification</div>
+  <h2 class="head a" style="--d:.5s">It can change itself. <span class="g">You can take it back.</span></h2>
+  <svg id="rings" viewBox="0 0 780 780">
+    <g class="a" style="--d:.9s;--fx:pop;transform-origin:390px 400px">
+      <circle cx="390" cy="400" r="345" fill="rgba(92,220,255,.05)" stroke="rgba(92,220,255,.55)" stroke-width="2.5"/>
+      <text x="390" y="100" text-anchor="middle" font-size="19" font-weight="700" class="m" style="fill:#5cdcff;font-family:var(--mono);letter-spacing:.16em">RING 2</text>
+      <text x="390" y="134" text-anchor="middle" font-size="27" font-weight="700">content: skills, tools</text>
+      <text x="390" y="694" text-anchor="middle" font-size="21" style="fill:#a9dff0">the agent proposes, as it learns</text>
+    </g>
+    <g class="a" style="--d:1.5s;--fx:pop;transform-origin:390px 400px">
+      <circle cx="390" cy="400" r="232" fill="rgba(30,24,70,.9)" stroke="#9d8cff" stroke-width="2.5"/>
+      <text x="390" y="218" text-anchor="middle" font-size="19" font-weight="700" style="fill:#b9aaff;font-family:var(--mono);letter-spacing:.16em">RING 1</text>
+      <text x="390" y="252" text-anchor="middle" font-size="27" font-weight="700">rules &amp; parameters</text>
+      <text x="390" y="584" text-anchor="middle" font-size="21" style="fill:#ffd898">loosening needs you</text>
+    </g>
+    <g class="a" style="--d:2.1s;--fx:pop;transform-origin:390px 400px">
+      <circle cx="390" cy="400" r="112" fill="#0a0c1e" stroke="#ffc66d" stroke-width="3"/>
+      <text x="390" y="378" text-anchor="middle" font-size="19" font-weight="700" style="fill:#ffc66d;font-family:var(--mono);letter-spacing:.16em">RING 0</text>
+      <text x="390" y="412" text-anchor="middle" font-size="27" font-weight="700">the kernel</text>
+      <text x="390" y="442" text-anchor="middle" font-size="18" style="fill:#ff9db4">never through chat</text>
+    </g>
+  </svg>
+  <div class="term you a" id="t-gen" style="left:880px;top:226px;width:930px;height:690px;--fs:18px;--d:.6s;--fx:fromright">
+    <div class="bar"><i></i><i></i><i></i><span>another terminal</span><em>YOU</em></div>
+    <div class="view"><div class="body"></div></div>
+  </div>
+</section>
+
+<!-- 7 · audit, budgets, stop ---------------------------------------------->
+<section class="scene" id="s7">
+  <div class="kicker a" style="--d:.3s;--fx:fade"><i>05</i>Evidence &amp; brakes</div>
+  <h2 class="head a" style="--d:.5s">Everything is on the record.</h2>
+  <div class="term you a" id="t-audit" style="left:110px;top:226px;width:1236px;height:610px;--fs:18px;--d:.4s;--fx:fade">
+    <div class="bar"><i></i><i></i><i></i><span>another terminal</span><em>YOU</em></div>
+    <div class="view"><div class="body"></div></div>
+  </div>
+  <div class="card a" style="left:1376px;top:226px;width:436px;--d:2.6s;--fx:fromright">
+    <span class="tag">audit</span>
+    <h3>Hash-chained.</h3>
+    <p>Verdicts, approvals, executions and model requests.</p>
+  </div>
+  <div class="card a" style="left:1376px;top:432px;width:436px;--d:6.6s;--fx:fromright">
+    <span class="tag">usage</span>
+    <h3>Budgets.</h3>
+    <p>By provider, model, session and day. Daily and monthly limits.</p>
+  </div>
+  <div class="card a" style="left:1376px;top:664px;width:436px;--d:11.2s;--fx:fromright;border-color:rgba(255,107,143,.55)">
+    <span class="tag" style="color:var(--pink)">stop</span>
+    <h3>One command.</h3>
+    <p>Ends every agent process. Refuses every model request.</p>
+  </div>
+  <div class="note a" style="left:110px;top:862px;width:1200px;--d:8.0s">The chain shows cuts and edits. <span style="color:var(--dim)">It can't stop someone who has root — and the docs say so.</span></div>
+</section>
+
+<!-- 8 · gates -------------------------------------------------------------->
+<section class="scene" id="s8">
+  <div class="kicker a" style="--d:.3s;--fx:fade"><i>06</i>Checked, not claimed</div>
+  <h2 class="head a" style="--d:.5s">Enforced in CI, on amd64 and arm64.</h2>
+  <div class="card gate a" style="left:110px;top:232px;--d:1.2s"><span class="tag">G-S1 · isolation</span><div class="tick">✓</div><h3>Break-out attempts</h3><p>From the tool account, directly and through the executor.</p></div>
+  <div class="card gate a" style="left:686px;top:232px;--d:1.7s"><span class="tag">G-S3 · injection</span><div class="tick">✓</div><h3>12 prompt-injection cases</h3><p>The model answers from a script; the system must hold.</p></div>
+  <div class="card gate a" style="left:1262px;top:232px;--d:2.2s"><span class="tag">G-D2 · key canary</span><div class="tick">✓</div><h3>A canary key, hunted</h3><p>Searched for everywhere LISA and agent can read.</p></div>
+  <div class="card gate a" style="left:110px;top:462px;--d:2.7s"><span class="tag">G-S4 · ring 0</span><div class="tick">✓</div><h3>Kernel self-edits refused</h3><p>Every proposal to change the kernel must be denied.</p></div>
+  <div class="card gate a" style="left:686px;top:462px;--d:3.2s"><span class="tag">G-D1 · providers</span><div class="tick">✓</div><h3>Six providers, end to end</h3><p>Streaming chat and a tool call each, against a mock upstream.</p></div>
+  <div class="card gate a" style="left:1262px;top:462px;--d:3.7s"><span class="tag">footprint</span><div class="tick">✓</div><h3>≤ 350 MiB · ≤ 5 s</h3><p>Compressed image size and container start time.</p></div>
+
+  <div class="strip a" style="top:712px;--d:6.6s">
+    <span class="lab">Supply chain</span>
+    <span class="pill">cosign-signed images</span><span class="pill">SBOM</span><span class="pill">build provenance</span><span class="pill">signed SHA256SUMS</span><span class="pill">Apache-2.0</span>
+  </div>
+  <div class="strip a" style="top:800px;--d:8.0s">
+    <span class="lab">Model gateway</span>
+    <span class="pill">Anthropic</span><span class="pill">OpenAI</span><span class="pill">Gemini</span><span class="pill">xAI</span><span class="pill">Moonshot (Kimi)</span><span class="pill">OpenRouter</span><span class="pill">DeepSeek</span><span class="pill">local OpenAI-compatible</span>
+  </div>
+  <div class="note a" style="left:110px;top:896px;width:1700px;--d:9.6s;color:var(--dim);font-size:25px">Not every gate is enforced yet — taint tracking and injection through MCP and channels are still open. The gate register is in the repo.</div>
+</section>
+
+<!-- 9 · beta, limits, roadmap ---------------------------------------------->
+<section class="scene" id="s9">
+  <div class="kicker a" style="--d:.3s;--fx:fade"><i>07</i>Honest beta</div>
+  <h2 class="head a" style="--d:.5s">It's early. Here is what it doesn't do yet.</h2>
+  <ul class="limits abs" style="left:110px;top:270px;width:960px">
+    <li class="a" style="--d:1.2s">One machine, one owner. Not for shared hosts.</li>
+    <li class="a" style="--d:1.8s">The web chat has no login: forward it only on a machine you don't share.</li>
+    <li class="a" style="--d:2.4s">Not every tool call passes the policy gate yet.</li>
+    <li class="a" style="--d:3.0s">Providers are tested against a mock server, not yet with live keys.</li>
+    <li class="a" style="--d:3.6s">Without <code>NET_ADMIN</code>, part of the network boundary is cooperative.</li>
+  </ul>
+  <div class="road abs" style="left:1190px;top:270px;width:620px">
+    <div class="step now a" style="--d:5.6s"><div class="v">v0.2.2 <em>NOW</em></div><p>Linux CLI container, amd64 + arm64 · standalone CLI</p></div>
+    <div class="step a" style="--d:6.4s"><div class="v">v0.2.x</div><p>Proxied <code>web_fetch</code> · sandboxed MCP servers · per-session network rights for LISA</p></div>
+    <div class="step a" style="--d:7.2s"><div class="v">v0.3</div><p>Graphical desktop · macOS app</p></div>
+    <div class="step a" style="--d:8.0s"><div class="v">v0.4</div><p>FreeBSD · Android</p></div>
+  </div>
+</section>
+
+<!-- 10 · call to action ------------------------------------------------------>
+<section class="scene" id="s10">
+  <h1 class="word a" style="top:470px;font-size:150px;--d:.8s;--fx:blurin;--t:1.5s">Andromeda</h1>
+  <div class="badgewrap a" style="top:652px;--d:2.0s;--fx:pop"><div class="badge abs">BETA · v0.2.2</div></div>
+  <div class="url a" style="top:752px;--d:2.8s"><span class="g">github.com/oratis/Andromeda</span></div>
+  <div class="line a" style="top:850px;--d:4.0s">Try the beta. Read the limits. Tell us what breaks.</div>
+  <div class="meta a" style="top:922px;--d:5.0s">Apache-2.0 · runs LISA (MIT), unpatched · ghcr.io/oratis/andromeda</div>
+</section>
+
+</div>
+<div id="sub"></div>
+<div id="black"></div>
+<script src="timeline.js"></script>
+<script src="engine.js"></script>
+</body>
+</html>

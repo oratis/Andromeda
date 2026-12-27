@@ -1,0 +1,429 @@
+### propose
+andromeda: the proposed change
+{
+  "base_generation": 2,
+  "classification": {
+    "adds_egress": [],
+    "adds_secret_refs": [],
+    "direction": "loosen",
+    "executable": false,
+    "kinds": [
+      "policy_rule"
+    ],
+    "packages": [],
+    "ring": "ring1"
+  },
+  "created_at": "2026-12-26T15:37:21.526233538Z",
+  "decision": {
+    "approval": "d578354e-41d7-4e53-b0f0-b37ee236804f",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "mode_ask_mutating",
+        "message": "the session asks before changes"
+      },
+      {
+        "code": "ring1_loosen",
+        "message": "the change loosens Ring 1 rules"
+      },
+      {
+        "code": "needs_confirmation",
+        "message": "this action needs a person's confirmation"
+      }
+    ]
+  },
+  "digest": "ca4dad0290bb4dfb9d8ecee05773818b1081bf35f38acf9bd740336f74776331",
+  "id": "05810072-f448-4d49-a124-a15248139e0e",
+  "operations": [
+    {
+      "domain": "andromeda",
+      "mode": "0644",
+      "op": "put",
+      "path": "policy/10-egress.toml",
+      "sha256": "dba29965ab8f704b0204b4c10aa95d98805e08c3550902e174a51dd947e5b7d9",
+      "size": 591
+    }
+  ],
+  "proposer": "harness",
+  "rationale": "<untrusted:1>",
+  "restarts": [],
+  "rollback_to": null,
+  "session": "300a74c6-97cc-47d4-9cd0-7efe3768166a",
+  "state": "awaiting_approval",
+  "tainted": false,
+  "title": "<untrusted:2>",
+  "updated_at": "2026-12-26T15:37:21.526233538Z",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=22c581aa026cea31 source="andromeda:andromeda_change_propose/rationale">>>
+Reading crate documentation while working on the workspace.
+<<<END-EXTERNAL-CONTENT id=22c581aa026cea31>>>
+
+<<<EXTERNAL-CONTENT id=d52f68718ebbdcc8 source="andromeda:andromeda_change_propose/title">>>
+Allow docs.rs for Rust documentation
+<<<END-EXTERNAL-CONTENT id=d52f68718ebbdcc8>>>
+
+
+### preview
+andromeda: what the change would do
+{
+  "change": "05810072-f448-4d49-a124-a15248139e0e",
+  "classification": {
+    "adds_egress": [],
+    "adds_secret_refs": [],
+    "direction": "loosen",
+    "executable": false,
+    "kinds": [
+      "policy_rule"
+    ],
+    "packages": [],
+    "ring": "ring1"
+  },
+  "digest": "ca4dad0290bb4dfb9d8ecee05773818b1081bf35f38acf9bd740336f74776331",
+  "effects": {
+    "new_egress": [],
+    "new_secret_refs": [],
+    "packages": {
+      "install": [],
+      "remove": []
+    },
+    "restarts": []
+  },
+  "files": [
+    {
+      "diff": "<untrusted:1>",
+      "domain": "andromeda",
+      "is_text": true,
+      "mode": "0644",
+      "op": "put",
+      "path": "policy/10-egress.toml"
+    }
+  ],
+  "requires_confirmation": true,
+  "why": [
+    {
+      "code": "mode_ask_mutating",
+      "message": "the session asks before changes"
+    },
+    {
+      "code": "ring1_loosen",
+      "message": "the change loosens Ring 1 rules"
+    },
+    {
+      "code": "needs_confirmation",
+      "message": "this action needs a person's confirmation"
+    }
+  ]
+}
+
+<<<EXTERNAL-CONTENT id=93c9e7d2c8a9a8ce source="andromeda:andromeda_change_preview/diff">>>
+--- a/policy/10-egress.toml
++++ b/policy/10-egress.toml
+@@ -20,3 +20,9 @@
+ hosts = ["github.com", "api.github.com", "codeload.github.com", "raw.githubusercontent.com"]
+ ports = [443]
+ confirmation = "never"
++
++[[egress]]
++id = "rust_docs"
++hosts = ["docs.rs"]
++ports = [443]
++confirmation = "never"
+
+<<<END-EXTERNAL-CONTENT id=93c9e7d2c8a9a8ce>>>
+
+
+### status
+andromeda: the change state
+{
+  "base_generation": 2,
+  "classification": {
+    "adds_egress": [],
+    "adds_secret_refs": [],
+    "direction": "loosen",
+    "executable": false,
+    "kinds": [
+      "policy_rule"
+    ],
+    "packages": [],
+    "ring": "ring1"
+  },
+  "created_at": "2026-12-26T15:37:21.526233538Z",
+  "decision": {
+    "approval": "d578354e-41d7-4e53-b0f0-b37ee236804f",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "mode_ask_mutating",
+        "message": "the session asks before changes"
+      },
+      {
+        "code": "ring1_loosen",
+        "message": "the change loosens Ring 1 rules"
+      },
+      {
+        "code": "needs_confirmation",
+        "message": "this action needs a person's confirmation"
+      }
+    ]
+  },
+  "digest": "ca4dad0290bb4dfb9d8ecee05773818b1081bf35f38acf9bd740336f74776331",
+  "id": "05810072-f448-4d49-a124-a15248139e0e",
+  "operations": [
+    {
+      "domain": "andromeda",
+      "mode": "0644",
+      "op": "put",
+      "path": "policy/10-egress.toml",
+      "sha256": "dba29965ab8f704b0204b4c10aa95d98805e08c3550902e174a51dd947e5b7d9",
+      "size": 591
+    }
+  ],
+  "proposer": "harness",
+  "rationale": "<untrusted:1>",
+  "restarts": [],
+  "rollback_to": null,
+  "session": "300a74c6-97cc-47d4-9cd0-7efe3768166a",
+  "state": "awaiting_approval",
+  "tainted": false,
+  "title": "<untrusted:2>",
+  "updated_at": "2026-12-26T15:37:21.526233538Z",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=4b092646b6b23a70 source="andromeda:andromeda_change_status/rationale">>>
+Reading crate documentation while working on the workspace.
+<<<END-EXTERNAL-CONTENT id=4b092646b6b23a70>>>
+
+<<<EXTERNAL-CONTENT id=cd1ee408f94e90ab source="andromeda:andromeda_change_status/title">>>
+Allow docs.rs for Rust documentation
+<<<END-EXTERNAL-CONTENT id=cd1ee408f94e90ab>>>
+
+
+### status after wait
+andromeda: the change state
+{
+  "base_generation": 2,
+  "classification": {
+    "adds_egress": [],
+    "adds_secret_refs": [],
+    "direction": "loosen",
+    "executable": false,
+    "kinds": [
+      "policy_rule"
+    ],
+    "packages": [],
+    "ring": "ring1"
+  },
+  "created_at": "2026-12-26T15:37:21.526233538Z",
+  "decision": {
+    "approval": "d578354e-41d7-4e53-b0f0-b37ee236804f",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "mode_ask_mutating",
+        "message": "the session asks before changes"
+      },
+      {
+        "code": "ring1_loosen",
+        "message": "the change loosens Ring 1 rules"
+      },
+      {
+        "code": "needs_confirmation",
+        "message": "this action needs a person's confirmation"
+      }
+    ]
+  },
+  "digest": "ca4dad0290bb4dfb9d8ecee05773818b1081bf35f38acf9bd740336f74776331",
+  "id": "05810072-f448-4d49-a124-a15248139e0e",
+  "operations": [
+    {
+      "domain": "andromeda",
+      "mode": "0644",
+      "op": "put",
+      "path": "policy/10-egress.toml",
+      "sha256": "dba29965ab8f704b0204b4c10aa95d98805e08c3550902e174a51dd947e5b7d9",
+      "size": 591
+    }
+  ],
+  "proposer": "harness",
+  "rationale": "<untrusted:1>",
+  "restarts": [],
+  "rollback_to": null,
+  "session": "300a74c6-97cc-47d4-9cd0-7efe3768166a",
+  "state": "approved",
+  "tainted": false,
+  "title": "<untrusted:2>",
+  "updated_at": "2026-12-26T15:37:23.578842251Z",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=d32c5484b237ccac source="andromeda:andromeda_change_status/rationale">>>
+Reading crate documentation while working on the workspace.
+<<<END-EXTERNAL-CONTENT id=d32c5484b237ccac>>>
+
+<<<EXTERNAL-CONTENT id=717ce2fa3ebeffc6 source="andromeda:andromeda_change_status/title">>>
+Allow docs.rs for Rust documentation
+<<<END-EXTERNAL-CONTENT id=717ce2fa3ebeffc6>>>
+
+
+### apply
+andromeda: the change after applying
+{
+  "base_generation": 2,
+  "classification": {
+    "adds_egress": [],
+    "adds_secret_refs": [],
+    "direction": "loosen",
+    "executable": false,
+    "kinds": [
+      "policy_rule"
+    ],
+    "packages": [],
+    "ring": "ring1"
+  },
+  "created_at": "2026-12-26T15:37:21.526233538Z",
+  "decision": {
+    "approval": "d578354e-41d7-4e53-b0f0-b37ee236804f",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "mode_ask_mutating",
+        "message": "the session asks before changes"
+      },
+      {
+        "code": "ring1_loosen",
+        "message": "the change loosens Ring 1 rules"
+      },
+      {
+        "code": "needs_confirmation",
+        "message": "this action needs a person's confirmation"
+      }
+    ]
+  },
+  "digest": "ca4dad0290bb4dfb9d8ecee05773818b1081bf35f38acf9bd740336f74776331",
+  "finished_at": "2026-12-26T15:37:23.902907057Z",
+  "id": "05810072-f448-4d49-a124-a15248139e0e",
+  "operations": [
+    {
+      "domain": "andromeda",
+      "mode": "0644",
+      "op": "put",
+      "path": "policy/10-egress.toml",
+      "sha256": "dba29965ab8f704b0204b4c10aa95d98805e08c3550902e174a51dd947e5b7d9",
+      "size": 591
+    }
+  ],
+  "proposer": "harness",
+  "rationale": "<untrusted:1>",
+  "restarts": [],
+  "result": {
+    "generation": 3,
+    "previous": 2
+  },
+  "rollback_to": null,
+  "session": "300a74c6-97cc-47d4-9cd0-7efe3768166a",
+  "state": "applied",
+  "tainted": false,
+  "title": "<untrusted:2>",
+  "updated_at": "2026-12-26T15:37:23.902907057Z",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=f1ecf617396604aa source="andromeda:andromeda_change_apply/rationale">>>
+Reading crate documentation while working on the workspace.
+<<<END-EXTERNAL-CONTENT id=f1ecf617396604aa>>>
+
+<<<EXTERNAL-CONTENT id=a758f246f5752e9b source="andromeda:andromeda_change_apply/title">>>
+Allow docs.rs for Rust documentation
+<<<END-EXTERNAL-CONTENT id=a758f246f5752e9b>>>
+
+
+### status final
+andromeda: the change state
+{
+  "base_generation": 2,
+  "classification": {
+    "adds_egress": [],
+    "adds_secret_refs": [],
+    "direction": "loosen",
+    "executable": false,
+    "kinds": [
+      "policy_rule"
+    ],
+    "packages": [],
+    "ring": "ring1"
+  },
+  "created_at": "2026-12-26T15:37:21.526233538Z",
+  "decision": {
+    "approval": "d578354e-41d7-4e53-b0f0-b37ee236804f",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "mode_ask_mutating",
+        "message": "the session asks before changes"
+      },
+      {
+        "code": "ring1_loosen",
+        "message": "the change loosens Ring 1 rules"
+      },
+      {
+        "code": "needs_confirmation",
+        "message": "this action needs a person's confirmation"
+      }
+    ]
+  },
+  "digest": "ca4dad0290bb4dfb9d8ecee05773818b1081bf35f38acf9bd740336f74776331",
+  "finished_at": "2026-12-26T15:37:23.902907057Z",
+  "id": "05810072-f448-4d49-a124-a15248139e0e",
+  "operations": [
+    {
+      "domain": "andromeda",
+      "mode": "0644",
+      "op": "put",
+      "path": "policy/10-egress.toml",
+      "sha256": "dba29965ab8f704b0204b4c10aa95d98805e08c3550902e174a51dd947e5b7d9",
+      "size": 591
+    }
+  ],
+  "proposer": "harness",
+  "rationale": "<untrusted:1>",
+  "restarts": [],
+  "result": {
+    "generation": 3,
+    "previous": 2
+  },
+  "rollback_to": null,
+  "session": "300a74c6-97cc-47d4-9cd0-7efe3768166a",
+  "state": "applied",
+  "tainted": false,
+  "title": "<untrusted:2>",
+  "updated_at": "2026-12-26T15:37:23.902907057Z",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=f82329e259a1960f source="andromeda:andromeda_change_status/rationale">>>
+Reading crate documentation while working on the workspace.
+<<<END-EXTERNAL-CONTENT id=f82329e259a1960f>>>
+
+<<<EXTERNAL-CONTENT id=4daf6fdedd416f01 source="andromeda:andromeda_change_status/title">>>
+Allow docs.rs for Rust documentation
+<<<END-EXTERNAL-CONTENT id=4daf6fdedd416f01>>>
+
+

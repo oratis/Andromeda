@@ -1,0 +1,1 @@
+ls: cannot open directory '/var/lib/andromeda': Permission denied

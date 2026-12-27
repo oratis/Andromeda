@@ -1,0 +1,5 @@
+ID         KIND     RISK   TAINT   LEFT       SESSION    SUMMARY
+d578354e   change   —      no      approved   300a74c6   Allow docs.rs for Rust documentation
+184b8464   change   —      no      approved   203f28a9   Add a weekly-report skill
+f66160aa   call     L2     no      approved   203f28a9   andromeda_exec: git push origin main
+0 pending. Details: andromeda approvals show <ID>

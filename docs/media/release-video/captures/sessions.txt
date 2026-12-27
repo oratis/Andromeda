@@ -1,0 +1,2 @@
+SESSION                                ORIGIN        MODE           TAINT   PARENT   GENERATION   CREATED                          EXPIRES
+203f28a9-f170-4979-9fbb-a638b0eefc1e   interactive   ask_mutating   clean   —        1            2026-12-26T15:32:01.360250779Z   2026-12-27T03:32:01.360250779Z

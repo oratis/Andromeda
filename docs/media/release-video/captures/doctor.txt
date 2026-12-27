@@ -1,0 +1,39 @@
+error: some checks failed; see the report
+Andromeda 0.2.2 · andromedad 0.2.2 · API v2 · state volume schema 1
+Posture    personal · boundary container · principal separation full · egress control enforced
+Boundary   PID 1 is andromeda-init (high) · /.dockerenv (high) · the root is overlay (medium)
+Sandbox    linux-landlock: uid_separation, no_new_privs, rlimits, landlock(abi 4), seccomp, personal_data_hidden
+Limits     CPU 2000m (cgroup v2) · memory 5.8 GiB (MemTotal)
+Personal   /var/lib/andromeda (hidden from tools)
+Degraded   cgroup_not_delegated, landlock_abi_limited
+✔ daemon                        andromedad 0.2.2 answers (up 10s)
+✔ api_version                   control API v2
+✔ identity                      operator (uid 0)
+✔ posture.boundary              personal · boundary container
+✔ posture.principal_separation  principals separated (full)
+✔ posture.sandbox               linux-landlock: uid_separation, no_new_privs, rlimits, landlock, seccomp, personal_data_hidden
+✔ posture.egress                outbound network enforced
+! posture.limits                cgroups not delegated: per-execution cgroup limits and approval-origin check 2 are unavailable (limits fall back to rlimits). The default Docker container cannot delegate them; use the VM unit (Delegate=yes), or set [spawner] cgroup_base to a root-owned subtree with the cpu, memory and pids controllers
+✔ posture.resources             CPU 2000m · memory 5.8 GiB (2000m and 5.5 GiB recommended)
+✔ posture.personal_data         no personal data visible to tools
+! posture.harness               LISA's isolation is not reported (not running, or not shown to this principal)
+✔ posture.lisa_web              LISA's owner port is closed to the tool account (agent): the packet filter (nft) rejects its connections
+✔ posture.package_channel       the package channel reports normally
+- sandbox                       andromedad did not report it
+✔ services                      1 service ready (to talk to LISA: andromeda chat)
+✘ providers                     no enabled provider has a key: add one with `andromeda keys add <provider>`
+✔ mcp_servers                   no third-party MCP server is configured for LISA
+✔ generation                    1 (marked good)
+- approvals                     andromedad did not report it
+✔ stopped                       not in emergency stop
+✔ audit                         the audit log is writable
+- disk                          andromedad did not report it
+✔ drift                         last scan 2026-12-26T15:28:37Z
+✔ tool_home                     the tool account's home is in place: a directory owned by agent, not writable by its group or by others
+✔ drift.adoption                skill-text drift is not held from adoption
+✔ factory_update                no image update recorded
+✔ cli_path                      /usr/bin/andromeda
+✔ approval_provenance           /proc shows other processes
+✔ approval_no_new_privs         this shell does not run with no_new_privs
+- operator_tty                  not run from a terminal
+30 checks: 23 passed, 2 warnings, 1 failed, 4 skipped

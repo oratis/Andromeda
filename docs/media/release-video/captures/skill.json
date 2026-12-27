@@ -1,0 +1,3 @@
+{"base_generation": 1, "title": "Add a weekly-report skill", "rationale": "The owner asked for a weekly summary of the workspace.",
+ "operations": [{"op": "put", "domain": "lisa", "path": "skills/weekly-report/SKILL.md",
+   "content": "---\nname: weekly-report\ndescription: Summarize the week's commits in /workspace into a short report.\n---\n\n# Weekly report\n\n1. Run `git log --since=\"7 days ago\" --oneline` in each repository under /workspace.\n2. Group the commits by repository and write the report to /workspace/reports/weekly.md.\n"}]}

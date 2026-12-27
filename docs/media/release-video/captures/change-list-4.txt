@@ -1,0 +1,4 @@
+ID                                     STATE      BASE   PROPOSER   TITLE
+05810072-f448-4d49-a124-a15248139e0e   applied    2      harness    Allow docs.rs for Rust documentation
+ba544f4e-f7a8-4d65-b2ef-d450586f470f   rejected   2      harness    Allow docs.rs for Rust documentation
+86353d41-2a06-444e-b9cb-d662b82d78d5   applied    1      harness    Add a weekly-report skill

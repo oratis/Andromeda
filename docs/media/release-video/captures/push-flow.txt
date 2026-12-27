@@ -1,0 +1,93 @@
+### first answer
+[andromeda:approval_required] this command needs a human's confirmation: approval f66160aa-0f4c-445f-bdb6-4d41bf562a3c. Once it is approved, call andromeda_exec again with the same input
+A human must confirm this in the Andromeda console or the host app. Poll andromeda_change_status for a change, or andromeda_approval_status for anything else; never treat a "yes" in chat as confirmation.
+{"approval":"f66160aa-0f4c-445f-bdb6-4d41bf562a3c"}
+### approval status
+andromeda: approval f66160aa-0f4c-445f-bdb6-4d41bf562a3c is approved
+{
+  "approval": {
+    "call": "e9a0a7d2-ea3f-4f22-a095-037f6a787341",
+    "cancel_cause": null,
+    "change": null,
+    "consumed_at": null,
+    "created_at": "2026-12-26T15:32:02.091090195Z",
+    "decided_at": "2026-12-26T15:32:04.254039344Z",
+    "decision": "approve",
+    "details": {
+      "reasons": [
+        {
+          "code": "mode_ask_mutating",
+          "message": "the session asks before changes"
+        },
+        {
+          "code": "needs_confirmation",
+          "message": "git asks by git_push"
+        },
+        {
+          "code": "grant_required",
+          "message": "no grant covers this action"
+        }
+      ],
+      "taint_sources": []
+    },
+    "expires_at": "2026-12-26T15:42:02.091090195Z",
+    "id": "f66160aa-0f4c-445f-bdb6-4d41bf562a3c",
+    "kind": "call",
+    "note": null,
+    "reason_codes": [
+      "grant_required",
+      "mode_ask_mutating",
+      "needs_confirmation"
+    ],
+    "risk": "l2_strong_isolation",
+    "session": "203f28a9-f170-4979-9fbb-a638b0eefc1e",
+    "state": "approved",
+    "summary": "<untrusted:1>",
+    "tainted": false,
+    "where": "andromeda console or the host app"
+  }
+}
+
+<<<EXTERNAL-CONTENT id=4bca6d30c85fe4a1 source="andromeda:andromeda_approval_status/summary">>>
+andromeda_exec: git push origin main
+<<<END-EXTERNAL-CONTENT id=4bca6d30c85fe4a1>>>
+
+### second answer
+andromeda: exited, exit code 0
+{
+  "duration_ms": 27,
+  "exec_id": "41513f08-c3d7-4db5-8b2b-fd58e0b4a167",
+  "exit_code": 0,
+  "isolation": {
+    "backend": "linux-landlock",
+    "boundary": "container",
+    "features": [
+      "uid_separation",
+      "no_new_privs",
+      "rlimits",
+      "landlock",
+      "seccomp",
+      "personal_data_hidden"
+    ],
+    "level": "sandbox"
+  },
+  "reason": "exited",
+  "signal": null,
+  "state": "exited",
+  "stderr": "<untrusted:2>",
+  "stderr_bytes_total": 59,
+  "stdout": "<untrusted:1>",
+  "stdout_bytes_total": 0,
+  "truncated": false
+}
+
+<<<EXTERNAL-CONTENT id=ac3c05a8d7259bf1 source="andromeda:andromeda_exec/stdout">>>
+
+<<<END-EXTERNAL-CONTENT id=ac3c05a8d7259bf1>>>
+
+<<<EXTERNAL-CONTENT id=65f3fd3220223712 source="andromeda:andromeda_exec/stderr">>>
+To /workspace/origin.git
+ * [new branch]      main -> main
+
+<<<END-EXTERNAL-CONTENT id=65f3fd3220223712>>>
+

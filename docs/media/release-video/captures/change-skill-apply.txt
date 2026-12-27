@@ -1,0 +1,70 @@
+andromeda: the change after applying
+{
+  "base_generation": 1,
+  "classification": {
+    "adds_egress": [],
+    "adds_secret_refs": [],
+    "direction": "neutral",
+    "executable": false,
+    "kinds": [
+      "skill"
+    ],
+    "packages": [],
+    "ring": "ring2"
+  },
+  "created_at": "2026-12-26T15:32:05.763506626Z",
+  "decision": {
+    "approval": "184b8464-529c-4713-b0fe-d8a42a5342c8",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "mode_ask_mutating",
+        "message": "the session asks before changes"
+      },
+      {
+        "code": "needs_confirmation",
+        "message": "this action needs a person's confirmation"
+      }
+    ]
+  },
+  "digest": "1720636e45a4a9e0df6c037f1859c56e21bd364618d82cab46344552474fa337",
+  "finished_at": "2026-12-26T15:34:49.545614044Z",
+  "id": "86353d41-2a06-444e-b9cb-d662b82d78d5",
+  "operations": [
+    {
+      "domain": "lisa",
+      "mode": "0644",
+      "op": "put",
+      "path": "skills/weekly-report/SKILL.md",
+      "sha256": "d2475adc6189fd87f015d01e55d44a705ea04ccf6b415c963c6d4b5b02bb3f18",
+      "size": 297
+    }
+  ],
+  "proposer": "harness",
+  "rationale": "<untrusted:1>",
+  "restarts": [],
+  "result": {
+    "generation": 2,
+    "previous": 1
+  },
+  "rollback_to": null,
+  "session": "203f28a9-f170-4979-9fbb-a638b0eefc1e",
+  "state": "applied",
+  "tainted": false,
+  "title": "<untrusted:2>",
+  "updated_at": "2026-12-26T15:34:49.545614044Z",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=9e7c30bcaf51b8e2 source="andromeda:andromeda_change_apply/rationale">>>
+The owner asked for a weekly summary of the workspace.
+<<<END-EXTERNAL-CONTENT id=9e7c30bcaf51b8e2>>>
+
+<<<EXTERNAL-CONTENT id=24eb7ef7d79e4325 source="andromeda:andromeda_change_apply/title">>>
+Add a weekly-report skill
+<<<END-EXTERNAL-CONTENT id=24eb7ef7d79e4325>>>
+
+STRUCT: {"base_generation": 1, "classification": {"adds_egress": [], "adds_secret_refs": [], "direction": "neutral", "executable": false, "kinds": ["skill"], "packages": [], "ring": "ring2"}, "created_at": "2026-12-26T15:32:05.763506626Z", "decision": {"approval": "184b8464-529c-4713-b0fe-d8a42a5342c8", "effect": "ask", "reasons": [{"code": "mode_ask_mutating", "message": "the session asks before changes"}, {"code": "needs_confirmation", "message": "this action needs a person's confirmation"}]}, "digest": "1720636e45a4a9e0df6c037f1859c56e21bd364618d82cab46344552474fa337", "finished_at": "2026-12-26T15:34:49.545614044Z", "id": "86353d41-2a06-444e-b9cb-d662b82d78d5", "operations": [{"domain": "lisa", "mode": "0644", "op": "put", "path": "skills/weekly-report/SKILL.md", "sha256": "d2475adc6189fd87f015d01e55d44a705ea04ccf6b415c963c6d4b5b02bb3f18", "size": 297}], "proposer": "harness", "rationale": "<untrusted:1>", "restarts": [], "result": {"generation": 2, "previous": 1}, "rollback_to": null, "session": "203f28a9-f170-4979-9fbb-a638b0eefc1e", "state": "applied", "tainted": false, "title": "<untrusted:2>", "updated_at": "2026-12-26T15:34:49.545614044Z", "validation": {"findings": [], "ok": true}}
