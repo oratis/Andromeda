@@ -19,7 +19,7 @@ say "session"; newsession video-demo > sid.txt; cat sid.txt
 say "git push through MCP, approved by the operator"
 rm -f approval-id.txt
 ( t 150 python3 flow.py andromeda_exec '{"argv":["git","push","origin","main"],"cwd":"/workspace/notes","wait_seconds":20}' > cap/push-flow.txt 2>&1 ) &
-approve_pending push; wait; cat cap/push-flow.txt | cut -c1-400
+approve_pending push; wait; cut -c1-400 cap/push-flow.txt
 say "change 1: a skill"
 ( t 200 python3 changeflow.py skill.json > cap/change-skill.txt 2>&1 ) &
 sleep 12; A change list > cap/change-list-1.txt; cat cap/change-list-1.txt
@@ -33,7 +33,7 @@ CH=$(cat change-id.txt); A change show "${CH:0:8}" --diff > cap/change-show-egre
 if A approvals list | grep -q pending; then approve_pending egress; fi
 wait; cut -c1-900 cap/change-egress.txt
 A gen list > cap/gen-list-3.txt; cat cap/gen-list-3.txt
-A gen diff 2 3 > cap/gen-diff.txt 2>&1; cat cap/gen-diff.txt | head -30
+A gen diff 2 3 > cap/gen-diff.txt 2>&1; head -30 cap/gen-diff.txt
 A gen show 3 > cap/gen-show-3.txt 2>&1
 say "rollback (operator)"
 TTY_TIMEOUT=12 t 40 python3 ptyrun.py gen rollback --previous | tr -d '\r' > cap/gen-rollback.txt; cat cap/gen-rollback.txt
