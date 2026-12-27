@@ -1,0 +1,21 @@
+Change 05810072-f448-4d49-a124-a15248139e0e · awaiting_approval · Allow docs.rs for Rust documentation
+on generation 2 · proposed by harness in session 300a74c6-97cc-47d4-9cd0-7efe3768166a
+rationale: Reading crate documentation while working on the workspace.
+ring1 · loosens · policy_rule · no executable content · new egress: none · new secret references: none · packages: none
+policy: ask (mode_ask_mutating: the session asks before changes; ring1_loosen: the change loosens Ring 1 rules; needs_confirmation: this action needs a person's confirmation)
+  put andromeda/policy/10-egress.toml 0644
+digest ca4dad0290bb4dfb9d8ecee05773818b1081bf35f38acf9bd740336f74776331
+
+=== andromeda/policy/10-egress.toml (put)
+  --- a/policy/10-egress.toml
+  +++ b/policy/10-egress.toml
+  @@ -20,3 +20,9 @@
+   hosts = ["github.com", "api.github.com", "codeload.github.com", "raw.githubusercontent.com"]
+   ports = [443]
+   confirmation = "never"
+  +
+  +[[egress]]
+  +id = "rust_docs"
+  +hosts = ["docs.rs"]
+  +ports = [443]
+  +confirmation = "never"

@@ -1,0 +1,27 @@
+Approval d578354e-41d7-4e53-b0f0-b37ee236804f · state pending · 23:59h left
+kind change · risk — · session 300a74c6 · generation 2
+Files the change touches:
+  put     andromeda:policy/10-egress.toml (591 B)
+The harness says (untrusted): Allow docs.rs for Rust documentation
+The harness says (untrusted): Reading crate documentation while working on the workspace.
+Why it asks: mode_ask_mutating: the session asks before changes; ring1_loosen: the change loosens Ring 1 rules; needs_confirmation: this action needs a person's confirmation
+Scopes offered: once
+Digest: sha256 ca4dad0290bb4dfb…6331
+This session was asked 1 times in the last 60 minutes, 0 denied.
+Proposed by "harness", on generation 2
+Classification (bound by the digest): {"adds_egress":[],"adds_secret_refs":[],"direction":"loosen","executable":false,"kinds":["policy_rule"],"packages":[],"ring":"ring1"}
+Effects: {"new_egress":[],"new_secret_refs":[],"packages":{"install":[],"remove":[]},"restarts":[]}
+The files below are as andromedad draws them; the digest binds each file's content by its sha256.
+── put andromeda:policy/10-egress.toml 0644 ──
+--- a/policy/10-egress.toml
++++ b/policy/10-egress.toml
+@@ -20,3 +20,9 @@
+ hosts = ["github.com", "api.github.com", "codeload.github.com", "raw.githubusercontent.com"]
+ ports = [443]
+ confirmation = "never"
++
++[[egress]]
++id = "rust_docs"
++hosts = ["docs.rs"]
++ports = [443]
++confirmation = "never"

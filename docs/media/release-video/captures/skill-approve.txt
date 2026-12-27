@@ -1,0 +1,30 @@
+Approval 184b8464-529c-4713-b0fe-d8a42a5342c8 · state pending · 23:59h left
+kind change · risk — · session 203f28a9 · generation 1
+Files the change touches:
+  put     lisa:skills/weekly-report/SKILL.md (297 B)
+The harness says (untrusted): Add a weekly-report skill
+The harness says (untrusted): The owner asked for a weekly summary of the workspace.
+Why it asks: mode_ask_mutating: the session asks before changes; needs_confirmation: this action needs a person's confirmation
+Scopes offered: once
+Digest: sha256 1720636e45a4a9e0…a337
+This session was asked 2 times in the last 60 minutes, 0 denied.
+Proposed by "harness", on generation 1
+Classification (bound by the digest): {"adds_egress":[],"adds_secret_refs":[],"direction":"neutral","executable":false,"kinds":["skill"],"packages":[],"ring":"ring2"}
+Effects: {"new_egress":[],"new_secret_refs":[],"packages":{"install":[],"remove":[]},"restarts":[]}
+The files below are as andromedad draws them; the digest binds each file's content by its sha256.
+── put lisa:skills/weekly-report/SKILL.md 0644 ──
+new file mode 0644
+--- /dev/null
++++ b/skills/weekly-report/SKILL.md
+@@ -0,0 +1,9 @@
++---
++name: weekly-report
++description: Summarize the week's commits in /workspace into a short report.
++---
++
++# Weekly report
++
++1. Run `git log --since="7 days ago" --oneline` in each repository under /workspace.
++2. Group the commits by repository and write the report to /workspace/reports/weekly.md.
+Type RNFY to approve, or press Enter to cancel: RNFY
+Approved (once). Audit seq 31.

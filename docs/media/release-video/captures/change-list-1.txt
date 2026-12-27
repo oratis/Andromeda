@@ -1,0 +1,2 @@
+ID                                     STATE               BASE   PROPOSER   TITLE
+86353d41-2a06-444e-b9cb-d662b82d78d5   awaiting_approval   1      harness    Add a weekly-report skill

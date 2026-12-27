@@ -1,0 +1,16 @@
+Approval f66160aa-0f4c-445f-bdb6-4d41bf562a3c · state pending · 09:58 left
+kind call · risk L2 · session 203f28a9 (interactive) · generation 1
+Tool: mcp__andromeda__andromeda_exec
+Actions the kernel resolved:
+  1  execute   git push origin main
+               cwd /workspace/notes · network allowlist
+               env minimal
+               limits output_bytes 1048576 · wall_seconds 120
+Also bound by the digest: {"call":"e9a0a7d2-ea3f-4f22-a095-037f6a787341","change_digest":null,"envelope":"1a6d79fc-6ecf-4654-8f28-2ed039b423c8","generation":1,"input_digest":"fc98150ed70c081df48dbd4440d914a57aca4aa93b0c788609c62e1088c0d719","posture_digest":"90c57467ae3e867cb324c0804a9178d58272c71bf9257aac6fee2f8070d4c4a9","session":"203f28a9-f170-4979-9fbb-a638b0eefc1e"}
+The harness says (untrusted): andromeda_exec: git push origin main
+Why it asks: mode_ask_mutating: the session asks before changes; needs_confirmation: git asks by git_push; grant_required: no grant covers this action
+Scopes offered: once
+Digest: sha256 0ffd626d7c16a5c3…3379
+This session was asked 1 times in the last 60 minutes, 0 denied.
+Type 6FQH to approve, or press Enter to cancel: 6FQH
+Approved (once). Audit seq 25.

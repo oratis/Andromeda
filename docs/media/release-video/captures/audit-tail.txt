@@ -1,0 +1,40 @@
+22   2026-12-26 15:32:01Z   harness    session.created        203f28a9   session created
+23   2026-12-26 15:32:02Z   harness    approval.requested     e9a0a7d2   f66160aa execute: git push origin main
+24   2026-12-26 15:32:02Z   harness    call.authorized        e9a0a7d2   execute: git push origin main → ask
+25   2026-12-26 15:32:04Z   operator   approval.decided       e9a0a7d2   f66160aa approve (once)
+26   2026-12-26 15:32:05Z   harness    call.authorized        e9a0a7d2   execute: git push origin main → allow
+27   2026-12-26 15:32:05Z   harness    exec.started           e9a0a7d2   git push origin main
+28   2026-12-26 15:32:05Z   harness    exec.finished          e9a0a7d2   git push origin main: Exited
+29   2026-12-26 15:32:05Z   harness    change.proposed        203f28a9   86353d41 proposed: 1 operation
+30   2026-12-26 15:32:05Z   harness    approval.requested     203f28a9   184b8464 approval requested for a change
+31   2026-12-26 15:32:19Z   operator   approval.decided       203f28a9   184b8464 approve (once)
+32   2026-12-26 15:32:20Z   harness    change.refused         203f28a9   change refused: generation_conflict
+33   2026-12-26 15:33:50Z   operator   audit.exported         —          audit exported (ndjson)
+34   2026-12-26 15:33:52Z   kernel     service.exited         —          service.exited lisa
+35   2026-12-26 15:33:51Z   operator   stop_all               —          emergency stop
+36   2026-12-26 15:33:53Z   operator   resume                 —          emergency stop lifted
+37   2026-12-26 15:33:53Z   kernel     service.started        —          service.started lisa
+38   2026-12-26 15:34:49Z   kernel     generation.activated   203f28a9   generation 2: change 86353d41-2a06-444e-b9cb-d662b82d78d5 applied
+39   2026-12-26 15:34:49Z   harness    change.applied         203f28a9   86353d41 applied: generation 2 → ask
+40   2026-12-26 15:34:51Z   harness    change.proposed        203f28a9   ba544f4e proposed: 1 operation
+41   2026-12-26 15:34:51Z   kernel     change.rejected        203f28a9   ba544f4e rejected (envelope_stale) → deny
+42   2026-12-26 15:36:28Z   operator   exec.started           —          ls /var/lib/andromeda
+43   2026-12-26 15:36:28Z   operator   exec.finished          —          ls /var/lib/andromeda: Exited
+44   2026-12-26 15:36:28Z   operator   exec.started           —          curl -sS -m 5 https://example.com
+45   2026-12-26 15:36:28Z   operator   exec.finished          —          curl -sS -m 5 https://example.com: Exited
+46   2026-12-26 15:36:28Z   operator   exec.started           —          id
+47   2026-12-26 15:36:28Z   operator   exec.finished          —          id: Exited
+48   2026-12-26 15:36:28Z   operator   audit.exported         —          audit exported (ndjson)
+49   2026-12-26 15:37:21Z   harness    session.created        300a74c6   session created
+50   2026-12-26 15:37:21Z   harness    change.proposed        300a74c6   05810072 proposed: 1 operation
+51   2026-12-26 15:37:21Z   harness    approval.requested     300a74c6   d578354e approval requested for a change
+52   2026-12-26 15:37:23Z   operator   approval.decided       300a74c6   d578354e approve (once)
+53   2026-12-26 15:37:23Z   kernel     generation.activated   300a74c6   generation 3: change 05810072-f448-4d49-a124-a15248139e0e applied
+54   2026-12-26 15:37:23Z   harness    change.applied         300a74c6   05810072 applied: generation 3 → ask
+55   2026-12-26 15:37:25Z   kernel     generation.activated   —          generation 4: rolled back to generation 2
+56   2026-12-26 15:37:26Z   operator   exec.started           —          ls /var/lib/andromeda
+57   2026-12-26 15:37:26Z   operator   exec.finished          —          ls /var/lib/andromeda: Exited
+58   2026-12-26 15:37:26Z   operator   exec.started           —          curl -sS -m 5 https://example.com
+59   2026-12-26 15:37:26Z   operator   exec.finished          —          curl -sS -m 5 https://example.com: Exited
+60   2026-12-26 15:37:26Z   operator   exec.started           —          id
+61   2026-12-26 15:37:26Z   operator   exec.finished          —          id: Exited

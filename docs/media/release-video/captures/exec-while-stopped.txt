@@ -1,0 +1,1 @@
+error: The system is in emergency stop. Resume it with `andromeda resume`. andromedad said: the system is in emergency stop; resume it first The command did not run.

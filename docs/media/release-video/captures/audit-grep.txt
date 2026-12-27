@@ -1,0 +1,6 @@
+23   2026-12-26 15:32:02Z   harness    approval.requested     e9a0a7d2   f66160aa execute: git push origin main
+24   2026-12-26 15:32:02Z   harness    call.authorized        e9a0a7d2   execute: git push origin main → ask
+25   2026-12-26 15:32:04Z   operator   approval.decided       e9a0a7d2   f66160aa approve (once)
+26   2026-12-26 15:32:05Z   harness    call.authorized        e9a0a7d2   execute: git push origin main → allow
+27   2026-12-26 15:32:05Z   harness    exec.started           e9a0a7d2   git push origin main
+28   2026-12-26 15:32:05Z   harness    exec.finished          e9a0a7d2   git push origin main: Exited

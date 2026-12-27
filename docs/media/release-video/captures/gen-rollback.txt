@@ -1,0 +1,6 @@
+This makes a new generation with the content of generation 2; numbers never go back and the history stays. From the current generation 3, 1 file changes:
+  andromeda/policy/10-egress.toml (put)
+Generation 2 is not pending review. Its verification passed.
+Whether this loosens the policy is not assessed here: read `andromeda gen diff 3 2` first.
+Continue? [y/N] y
+Generation 4 is active, with the content of generation 2. Verification passed.

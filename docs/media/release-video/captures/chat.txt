@@ -1,0 +1,8 @@
+LISA is ready. It listens on 127.0.0.1:5757, inside this machine only.
+To talk to it, run this on the computer that runs the container (it needs socat), with the container's name in place of <container>:
+
+  socat TCP-LISTEN:5757,bind=127.0.0.1,reuseaddr,fork EXEC:'docker exec -i <container> andromeda chat pipe'
+
+While it runs, open http://127.0.0.1:5757/ in a browser there. Ctrl-C ends it.
+As long as it runs, every user and program of that computer can talk to LISA as you: stop it when you are done, and do not let it listen on another address than 127.0.0.1.
+What Andromeda asks you is answered in `andromeda console`, never in the conversation.

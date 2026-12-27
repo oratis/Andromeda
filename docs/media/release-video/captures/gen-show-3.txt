@@ -1,0 +1,8 @@
+Generation 3: Allow docs.rs for Rust documentation
+parent 2 · created 2026-12-26 15:37 UTC · source change 05810072 (harness)
+ring1 · policy_rule · no executable content · new egress: none
+  ✔ policy.load (0 ms)
+
+DOMAIN      PATH                            OP    MODE   SHA256
+andromeda   policy/10-egress.toml           put   0644   dba29965ab8f
+lisa        skills/weekly-report/SKILL.md   put   0644   d2475adc6189

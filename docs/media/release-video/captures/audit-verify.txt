@@ -1,0 +1,5 @@
+Audit chain: 62 records (seq 1 → 62)
+  ✔ sequence continuous   ✔ hash chain intact   ✔ tail matches andromedad
+  ! 2 records earlier than the record before (the clock was set back)
+Tail: seq 62, hash 788ea8946c803d9be28fca84f2082826c99f0b40bb26b46ec26bab94c4bb2ebd. Keep both off this machine: a later check can show they are still on the chain.
+passed

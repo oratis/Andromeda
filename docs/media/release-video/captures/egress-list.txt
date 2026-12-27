@@ -1,0 +1,3 @@
+ID         KIND     RISK   TAINT   LEFT     SESSION    SUMMARY
+d578354e   change   —      no      23:59h   300a74c6   Allow docs.rs for Rust documentation
+1 pending. Details: andromeda approvals show <ID>

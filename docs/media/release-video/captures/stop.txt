@@ -1,0 +1,2 @@
+Emergency stop is on (since 2026-12-26 15:33 UTC, by operator). Processes running as agent were ended, lisa and the services were stopped, and the model gateway refuses every request.
+Pending approvals can only be denied while stopped. To resume: `andromeda resume`

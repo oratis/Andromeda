@@ -1,0 +1,3 @@
+ID         KIND     RISK   TAINT   LEFT     SESSION    SUMMARY
+184b8464   change   —      no      23:59h   203f28a9   Add a weekly-report skill
+1 pending. Details: andromeda approvals show <ID>

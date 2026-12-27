@@ -1,0 +1,12 @@
+COMPONENT   NAME            RING    DOMAIN      SINCE   SOURCE    SUMMARY
+skills      weekly-report   ring2   lisa        2       change    
+models      providers       ring1   andromeda   1       factory   
+models      routes          ring1   andromeda   1       factory   
+policy      10-egress       ring1   andromeda   4       factory   
+policy      20-packages     ring1   andromeda   1       factory   
+policy      30-exec         ring1   andromeda   1       factory   
+policy      40-templates    ring1   andromeda   1       factory   
+policy      50-confirm      ring1   andromeda   1       factory   
+hooks       andromeda       ring0   lisa        1       factory   the policy gate (Ring 0)
+params      harness         ring1   andromeda   1       factory   
+generation 4
