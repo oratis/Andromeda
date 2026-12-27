@@ -25,6 +25,10 @@ pub struct MountEntry {
     pub mount_point: PathBuf,
     /// The source path inside its filesystem (`/` for a whole filesystem).
     pub root: String,
+    /// `major:minor` of the filesystem, as the kernel writes it. Two mounts
+    /// with the same value are of the same filesystem, so their roots are
+    /// paths in the same tree.
+    pub device: String,
     pub fstype: String,
     pub source: String,
     /// Per-superblock options; for cgroup v1 they name the controllers.
@@ -104,6 +108,7 @@ pub fn parse<T: AsRef<[u8]> + ?Sized>(table: &T) -> (Vec<MountEntry>, usize) {
         entries.push(MountEntry {
             mount_point: path_from(unescape(fields[4])),
             root: text(&unescape(fields[3])),
+            device: text(fields[2]),
             fstype: text(fields[dash + 1]),
             source: text(&unescape(fields[dash + 2])),
             super_options: fields.get(dash + 3).map(|f| text(f)).unwrap_or_default(),
@@ -131,6 +136,8 @@ garbage line
         assert_eq!(entries[0].fstype, "overlay");
         assert_eq!(entries[0].mount_point, PathBuf::from("/"));
         assert_eq!(entries[2].root, "/home/alice/my code");
+        assert_eq!(entries[2].device, "8:1");
+        assert_eq!(entries[0].device, "0:30");
         assert_eq!(entries[2].mount_point, PathBuf::from("/workspace"));
         assert_eq!(entries[2].source, "/dev/sda1");
         assert_eq!(entries[2].super_options, "rw");

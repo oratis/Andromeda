@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use andromeda_env::linux::mountinfo::{self, MountEntry};
 use andromeda_env::linux::mounts::{
-    DECLARED_RULE, HOME_BIND_RULE, HOME_MARKERS, HOST_DATA_RULE, MountContext, NOT_UTF8_RULE,
-    OTHER_RULE, OURS_RULE, RULES, SHARED_FS_RULE, SYSTEM_RULE, UNKNOWN_BIND_RULE, WAIVABLE_RULES,
-    WORKSPACE_HOME_RULE, classify, classify_one, home_markers, mounts, personal_mounts, waivable,
+    DECLARED_RULE, DockerDataRoot, HOME_BIND_RULE, HOME_MARKERS, HOST_DATA_RULE, MountContext,
+    NOT_UTF8_RULE, OTHER_RULE, OURS_RULE, RULES, SHARED_FS_RULE, SYSTEM_RULE, UNKNOWN_BIND_RULE,
+    WAIVABLE_RULES, WORKSPACE_HOME_RULE, classify, classify_one, docker_data_root, home_markers,
+    mounts, personal_mounts, waivable,
 };
 use andromeda_env::report::{MountClass, MountFinding, Reliability};
 use support::Tree;
@@ -18,6 +19,7 @@ fn entry(point: &str, root: &str, fstype: &str) -> MountEntry {
     MountEntry {
         mount_point: point.into(),
         root: root.into(),
+        device: "8:1".into(),
         fstype: fstype.into(),
         source: "x".into(),
         super_options: "rw".into(),
@@ -281,7 +283,11 @@ fn each_rule_matches_its_case() {
     for &(point, root, fstype, rule) in CASES {
         let e = entry(point, root, fstype);
         let (class, reliability) = expected(rule);
-        assert_eq!(classify_one(&e, &c), (class, rule, reliability), "{e:?}");
+        assert_eq!(
+            classify_one(&e, &c, None),
+            (class, rule, reliability),
+            "{e:?}"
+        );
     }
 }
 
@@ -292,11 +298,11 @@ fn every_rule_is_listed_and_reachable() {
     let c = ctx(&["/srv/photos"]);
     let mut reached: BTreeSet<&str> = CASES
         .iter()
-        .map(|&(point, root, fstype, _)| classify_one(&entry(point, root, fstype), &c).1)
+        .map(|&(point, root, fstype, _)| classify_one(&entry(point, root, fstype), &c, None).1)
         .collect();
     let mut odd = entry("/", "/", "tmpfs");
     odd.mount_point = std::ffi::OsString::from_vec(b"/media/caf\xe9".to_vec()).into();
-    reached.insert(classify_one(&odd, &c).1);
+    reached.insert(classify_one(&odd, &c, None).1);
     // M5h comes from `mounts`, which looks inside the workspace.
     let tree = Tree::new()
         .file(
@@ -573,6 +579,522 @@ fn container_runtimes_add_no_personal_data() {
             .collect();
         assert_eq!(ours, paths(&["/var/lib/andromeda", "/workspace"]), "{name}");
     }
+}
+
+/// A Docker container id: 64 lowercase hex digits.
+const ID: &str = "2b69e1ec8086bfdcaff7d2d07f9ff315d6af2da85c1fa0464d32799666a1d0f8";
+
+/// Colima 0.10 (Docker 29, Ubuntu 24.04 guest) running the quick start,
+/// as its container showed it: Docker's data root is the directory
+/// `docker` of the VM's data disk, which the VM binds to `/var/lib/docker`,
+/// so no root starts with `/var/lib/docker/`. `{id}` is the container id,
+/// `{more}` further lines.
+const DOCKER_DATA_DISK: &str = "\
+457 300 0:42 / / rw,relatime - overlay overlay rw,lowerdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/384/fs,upperdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/385/fs,workdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/385/work,nouserxattr
+468 457 0:63 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+469 457 0:64 / /dev rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,inode64
+470 469 0:65 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,gid=5,mode=620,ptmxmode=666
+471 457 0:66 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro
+472 471 0:30 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,nsdelegate,memory_recursiveprot
+473 469 0:61 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw
+474 469 0:67 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k,inode64
+475 457 0:68 / /run rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=16384k,mode=755,inode64
+476 457 253:17 /docker/volumes/andromeda-ws/_data /workspace rw,relatime master:134 - ext4 /dev/vdb1 rw
+477 457 253:17 /docker/containers/{id}/resolv.conf /etc/resolv.conf rw,relatime - ext4 /dev/vdb1 rw
+478 457 253:17 /docker/containers/{id}/hostname /etc/hostname rw,relatime - ext4 /dev/vdb1 rw
+479 457 253:17 /docker/containers/{id}/hosts /etc/hosts rw,relatime - ext4 /dev/vdb1 rw
+480 457 253:17 /docker/volumes/andromeda-state/_data /var/lib/andromeda rw,relatime master:134 - ext4 /dev/vdb1 rw
+{more}301 468 0:63 /bus /proc/bus ro,nosuid,nodev,noexec,relatime - proc proc rw
+304 468 0:63 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw
+306 468 0:69 / /proc/acpi ro,relatime - tmpfs tmpfs ro,inode64
+308 468 0:64 /null /proc/kcore rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,inode64
+313 471 0:72 / /sys/firmware ro,relatime - tmpfs tmpfs ro,inode64
+";
+
+fn data_disk(more: &str) -> String {
+    DOCKER_DATA_DISK.replace("{id}", ID).replace("{more}", more)
+}
+
+/// `(mount point, class, rule)` of the mounts at `points`, in table order.
+fn rules_at(table: &str, points: &[&str]) -> Vec<(String, MountClass, String)> {
+    let (entries, malformed) = mountinfo::parse(table);
+    assert_eq!(malformed, 0, "{table}");
+    classify(&entries, &ctx(&[]))
+        .into_iter()
+        .filter(|f| points.iter().any(|p| f.mount_point == Path::new(p)))
+        .map(|f| {
+            (
+                f.mount_point.to_string_lossy().into_owned(),
+                f.class,
+                f.rule,
+            )
+        })
+        .collect()
+}
+
+/// What the quick start met on Colima (v0.2.2): a root of
+/// `/docker/volumes/<name>/_data` is no spelling of a named volume, so
+/// with nothing else to go by the workspace is a bind of unknown origin,
+/// personal data, hidden from the tool account.
+#[test]
+fn a_volume_root_off_the_default_path_alone_is_a_bind_of_unknown_origin() {
+    let line = "476 457 253:17 /docker/volumes/andromeda-ws/_data /workspace rw,relatime master:134 - ext4 /dev/vdb1 rw\n";
+    let (entries, malformed) = mountinfo::parse(line);
+    assert_eq!((entries.len(), malformed), (1, 0));
+    assert_eq!(entries[0].root, "/docker/volumes/andromeda-ws/_data");
+    assert_eq!(entries[0].device, "253:17");
+    assert_eq!(docker_data_root(&entries), None);
+    let c = ctx(&[]);
+    assert_eq!(
+        classify_one(&entries[0], &c, None),
+        (
+            MountClass::Personal,
+            UNKNOWN_BIND_RULE,
+            Some(Reliability::Medium)
+        )
+    );
+    let found = classify(&entries, &c);
+    assert_eq!(
+        personal_mounts(&found, &[], &[]),
+        [PathBuf::from("/workspace")]
+    );
+}
+
+/// The same root in the table Colima really shows: Docker's own binds of
+/// `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf` say its data root
+/// is `/docker` on that disk, so the two volumes are named volumes, ours,
+/// and nothing is personal. The note says what vouched for them.
+#[test]
+fn a_volume_in_the_data_root_docker_itself_shows_is_a_volume() {
+    let table = data_disk("");
+    let (entries, _) = mountinfo::parse(&table);
+    assert_eq!(
+        docker_data_root(&entries),
+        Some(DockerDataRoot {
+            device: "253:17".into(),
+            path: "/docker".into(),
+        })
+    );
+    let tree = Tree::new().file("/proc/self/mountinfo", &table);
+    let mut notes = Vec::new();
+    let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).expect("the table is known");
+    assert_eq!(personal_mounts(&found, &[], &[]), Vec::<PathBuf>::new());
+    let ours: Vec<(PathBuf, &str, Option<Reliability>)> = found
+        .iter()
+        .filter(|f| f.class == MountClass::Ours)
+        .map(|f| (f.mount_point.clone(), f.rule.as_str(), f.reliability))
+        .collect();
+    assert_eq!(
+        ours,
+        [
+            (
+                PathBuf::from("/workspace"),
+                OURS_RULE,
+                Some(Reliability::High)
+            ),
+            (
+                PathBuf::from("/var/lib/andromeda"),
+                OURS_RULE,
+                Some(Reliability::High)
+            ),
+        ]
+    );
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    for part in [
+        "/workspace, /var/lib/andromeda counted as Docker named volumes",
+        "data root, /docker on filesystem 253:17",
+        "/etc/hostname, /etc/hosts, /etc/resolv.conf",
+    ] {
+        assert!(notes[0].contains(part), "{part}: {notes:?}");
+    }
+}
+
+/// One such volume is noted as one: the state volume beside a workspace
+/// that is a tmpfs, a whole filesystem that needs nobody to vouch for it.
+#[test]
+fn one_volume_of_the_data_root_is_noted_as_one() {
+    let table = data_disk("").replace(
+        "253:17 /docker/volumes/andromeda-ws/_data /workspace rw,relatime master:134 - ext4 /dev/vdb1 rw",
+        "0:70 / /workspace rw,nosuid,nodev,relatime - tmpfs tmpfs rw,size=524288k,mode=2775,uid=1000,gid=953,inode64",
+    );
+    assert!(table.contains(" / /workspace "), "{table}");
+    let tree = Tree::new().file("/proc/self/mountinfo", &table);
+    let mut notes = Vec::new();
+    let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).expect("the table is known");
+    assert_eq!(personal_mounts(&found, &[], &[]), Vec::<PathBuf>::new());
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with(
+            "/var/lib/andromeda counted as a Docker named volume: its root is in the volumes directory of Docker's data root, /docker on filesystem 253:17,"
+        ),
+        "{notes:?}"
+    );
+}
+
+/// A volume its root's spelling already shows needs no note, with or
+/// without Docker's own binds in the table.
+#[test]
+fn a_volume_on_the_default_path_is_not_noted() {
+    let table = DOCKER.replace("abc", ID);
+    let (entries, _) = mountinfo::parse(&table);
+    assert_eq!(
+        docker_data_root(&entries),
+        Some(DockerDataRoot {
+            device: "8:1".into(),
+            path: "/var/lib/docker".into(),
+        })
+    );
+    let tree = Tree::new().file("/proc/self/mountinfo", &table);
+    let mut notes = Vec::new();
+    let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).expect("the table is known");
+    assert_eq!(notes, Vec::<String>::new());
+    assert_eq!(personal_mounts(&found, &[], &[]), Vec::<PathBuf>::new());
+}
+
+/// The data root vouches only for `<data root>/volumes/<name>/_data` on
+/// its own filesystem. A bind of a host directory does not pass as a named
+/// volume: not one elsewhere on the data disk, not a look-alike path, not
+/// the same path on another filesystem, not one that climbs out with `..`.
+#[test]
+fn a_host_bind_does_not_pass_as_a_volume_of_the_data_root() {
+    const BINDS: &[(&str, &str, &str)] = &[
+        // Elsewhere on the data disk, next to Docker's directory.
+        ("253:17", "/srv/data", UNKNOWN_BIND_RULE),
+        ("253:17", "/docker", UNKNOWN_BIND_RULE),
+        ("253:17", "/docker/volumes", UNKNOWN_BIND_RULE),
+        ("253:17", "/docker/containers", UNKNOWN_BIND_RULE),
+        ("253:17", "/docker/overlay2/x/diff", UNKNOWN_BIND_RULE),
+        // The volumes directory, but not a volume's data.
+        ("253:17", "/docker/volumes/ws", UNKNOWN_BIND_RULE),
+        ("253:17", "/docker/volumes/_data", UNKNOWN_BIND_RULE),
+        ("253:17", "/docker/volumes/ws/data", UNKNOWN_BIND_RULE),
+        ("253:17", "/docker/volumes/ws/_datax", UNKNOWN_BIND_RULE),
+        ("253:17", "/docker/volumes/metadata.db", UNKNOWN_BIND_RULE),
+        // Look-alikes of the data root.
+        ("253:17", "/dockerx/volumes/ws/_data", UNKNOWN_BIND_RULE),
+        ("253:17", "/volumes/ws/_data", UNKNOWN_BIND_RULE),
+        (
+            "253:17",
+            "/backup/docker/volumes/ws/_data",
+            UNKNOWN_BIND_RULE,
+        ),
+        ("253:17", "/docker/volumesx/ws/_data", UNKNOWN_BIND_RULE),
+        ("253:17", "/docker/old/volumes/ws/_data", UNKNOWN_BIND_RULE),
+        // The same path on another filesystem: a host directory that
+        // happens to be called that.
+        ("8:1", "/docker/volumes/ws/_data", UNKNOWN_BIND_RULE),
+        ("253:1", "/docker/volumes/ws/_data", UNKNOWN_BIND_RULE),
+        ("253:170", "/docker/volumes/ws/_data", UNKNOWN_BIND_RULE),
+        // `..` is never trusted to stay inside.
+        (
+            "253:17",
+            "/docker/volumes/../../home/alice",
+            UNKNOWN_BIND_RULE,
+        ),
+        (
+            "253:17",
+            "/docker/volumes/ws/_data/../../../../home/alice",
+            UNKNOWN_BIND_RULE,
+        ),
+        // A home is a home, on the data disk or off it.
+        ("253:17", "/home/alice/code", HOME_BIND_RULE),
+        ("8:1", "/Users/bob/docker/volumes/ws/_data", HOME_BIND_RULE),
+    ];
+    for &(device, root, rule) in BINDS {
+        // The bind is the workspace; Docker's own mounts are as on Colima.
+        let table = data_disk("").replace(
+            "253:17 /docker/volumes/andromeda-ws/_data /workspace",
+            &format!("{device} {root} /workspace"),
+        );
+        assert_eq!(
+            rules_at(&table, &["/workspace", "/var/lib/andromeda"]),
+            [
+                (
+                    "/workspace".to_owned(),
+                    MountClass::Personal,
+                    rule.to_owned()
+                ),
+                (
+                    "/var/lib/andromeda".to_owned(),
+                    MountClass::Ours,
+                    OURS_RULE.to_owned()
+                ),
+            ],
+            "{device} {root}"
+        );
+        // Elsewhere it is no less a bind of unknown origin.
+        let table = data_disk(&format!(
+            "481 457 {device} {root} /data rw,relatime - ext4 /dev/x rw\n"
+        ));
+        assert_eq!(
+            rules_at(&table, &["/data"]),
+            [("/data".to_owned(), MountClass::Personal, rule.to_owned())],
+            "{device} {root}"
+        );
+    }
+    // A path inside a volume is that volume's data: `--mount
+    // type=volume,volume-subpath=…`.
+    let table = data_disk(
+        "481 457 253:17 /docker/volumes/cache/_data/sub /cache rw,relatime - ext4 /dev/vdb1 rw\n",
+    );
+    assert_eq!(
+        rules_at(&table, &["/cache"]),
+        [(
+            "/cache".to_owned(),
+            MountClass::Other,
+            OTHER_RULE.to_owned()
+        )]
+    );
+}
+
+/// Docker's data root as a table of `(device, root, mount point)` lines
+/// shows it: `(device, path)`.
+fn data_root_of(lines: &[(&str, &str, &str)]) -> Option<(String, String)> {
+    let table = lines
+        .iter()
+        .enumerate()
+        .map(|(n, (device, root, point))| {
+            format!("{} 36 {device} {root} {point} rw - ext4 /dev/x rw", 40 + n)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (entries, malformed) = mountinfo::parse(&table);
+    assert_eq!(malformed, 0, "{table}");
+    docker_data_root(&entries).map(|d| (d.device, d.path.to_string_lossy().into_owned()))
+}
+
+/// Docker's own file `name` of the container [`ID`] under the data root
+/// `dir`.
+fn container_file(dir: &str, name: &str) -> String {
+    format!("{dir}/containers/{ID}/{name}")
+}
+
+/// The data root is read off Docker's own files of a container,
+/// `<data root>/containers/<64 hex>/<file>` at the mount point of that
+/// file, wherever the data root is.
+#[test]
+fn the_data_root_comes_from_dockers_own_binds() {
+    let at = |device: &str, path: &str| Some((device.to_owned(), path.to_owned()));
+    // The host's root filesystem, a disk mounted at /var/lib, /var or
+    // /var/lib/docker itself, a btrfs subvolume, `data-root` in
+    // daemon.json, `userns-remap`.
+    for (dir, path) in [
+        ("/var/lib/docker", "/var/lib/docker"),
+        ("/docker", "/docker"),
+        ("/lib/docker", "/lib/docker"),
+        ("", "/"),
+        ("/@/var/lib/docker", "/@/var/lib/docker"),
+        ("/srv/docker-data", "/srv/docker-data"),
+        (
+            "/var/lib/docker/100000.100000",
+            "/var/lib/docker/100000.100000",
+        ),
+    ] {
+        for (name, point) in [
+            ("hostname", "/etc/hostname"),
+            ("hosts", "/etc/hosts"),
+            ("resolv.conf", "/etc/resolv.conf"),
+        ] {
+            assert_eq!(
+                data_root_of(&[("8:3", &container_file(dir, name), point)]),
+                at("8:3", path),
+                "{dir} {name}"
+            );
+        }
+        assert_eq!(
+            data_root_of(&[
+                (
+                    "8:3",
+                    &container_file(dir, "resolv.conf"),
+                    "/etc/resolv.conf"
+                ),
+                ("8:3", &container_file(dir, "hostname"), "/etc/hostname"),
+                ("8:3", &container_file(dir, "hosts"), "/etc/hosts"),
+            ]),
+            at("8:3", path),
+            "{dir}"
+        );
+    }
+    // `--network container:<other>`: the other container's files, the
+    // same data root.
+    let other = format!("/docker/containers/{}/hosts", "0".repeat(64));
+    assert_eq!(
+        data_root_of(&[
+            (
+                "8:3",
+                &container_file("/docker", "hostname"),
+                "/etc/hostname"
+            ),
+            ("8:3", &other, "/etc/hosts"),
+        ]),
+        at("8:3", "/docker")
+    );
+    // Files the operator bound over some of them are no evidence either
+    // way; Docker's remaining ones decide.
+    assert_eq!(
+        data_root_of(&[
+            ("8:1", "/home/alice/hosts", "/etc/hosts"),
+            ("8:1", "/etc/resolv.conf", "/etc/resolv.conf"),
+            (
+                "8:3",
+                &container_file("/docker", "hostname"),
+                "/etc/hostname"
+            ),
+        ]),
+        at("8:3", "/docker")
+    );
+}
+
+/// What does not show a data root: a root that is not Docker's own file of
+/// a container, such a file mounted elsewhere, and two that disagree.
+#[test]
+fn nothing_else_shows_a_data_root() {
+    let roots = [
+        // Not a container id: short, upper case, too long, not hex.
+        "/docker/containers/abc/hostname".to_owned(),
+        format!("/docker/containers/{}/hostname", ID.to_uppercase()),
+        format!("/docker/containers/{ID}0/hostname"),
+        format!("/docker/containers/{}/hostname", "g".repeat(64)),
+        // Deeper, climbing, or not absolute.
+        format!("/docker/containers/{ID}/mounts/hostname"),
+        format!("/docker/containers/{ID}/../{ID}/hostname"),
+        format!("containers/{ID}/hostname"),
+        // Another file of the container, or the wrong one for the point.
+        container_file("/docker", "hosts"),
+        container_file("/docker", "config.v2.json"),
+        // Not in a `containers` directory.
+        format!("/docker/container/{ID}/hostname"),
+        format!("/docker/volumes/{ID}/hostname"),
+        format!("/{ID}/hostname"),
+        // Podman, containerd and nerdctl keep theirs elsewhere.
+        "/containers/storage/overlay-containers/abc/userdata/hostname".to_owned(),
+        format!("/containers/storage/overlay-containers/{ID}/userdata/hostname"),
+        format!("/var/lib/containerd/io.containerd.grpc.v1.cri/sandboxes/{ID}/hostname"),
+        format!("/var/lib/nerdctl/1935db59/containers/default/{ID}/hostname"),
+        "/".to_owned(),
+        "net:[4026531840]".to_owned(),
+    ];
+    for root in &roots {
+        assert_eq!(
+            data_root_of(&[("8:3", root, "/etc/hostname")]),
+            None,
+            "{root}"
+        );
+    }
+    // Docker's file, but mounted somewhere else.
+    let hostname = container_file("/docker", "hostname");
+    for point in ["/etc/hostnamex", "/etc", "/data/etc/hostname", "/hostname"] {
+        assert_eq!(data_root_of(&[("8:3", &hostname, point)]), None, "{point}");
+    }
+    // Two that disagree, by path or by filesystem: the data root is not
+    // known, whichever comes first.
+    for (first, second) in [
+        (("8:3", "/docker"), ("8:3", "/srv/docker")),
+        (("8:3", "/docker"), ("8:4", "/docker")),
+        (("8:3", ""), ("8:3", "/docker")),
+    ] {
+        let a = (first.0, container_file(first.1, "hostname"));
+        let b = (second.0, container_file(second.1, "hosts"));
+        assert_eq!(
+            data_root_of(&[(a.0, &a.1, "/etc/hostname"), (b.0, &b.1, "/etc/hosts")]),
+            None
+        );
+        assert_eq!(
+            data_root_of(&[(b.0, &b.1, "/etc/hosts"), (a.0, &a.1, "/etc/hostname")]),
+            None
+        );
+    }
+    assert_eq!(data_root_of(&[]), None);
+}
+
+/// Without a data root the table agrees on, a Colima-style root is what it
+/// was: a bind of unknown origin. Fail closed.
+#[test]
+fn a_data_root_the_table_does_not_agree_on_vouches_for_nothing() {
+    let disagreeing = data_disk("").replace(
+        &format!("/docker/containers/{ID}/hosts"),
+        &format!("/srv/docker/containers/{ID}/hosts"),
+    );
+    let none = data_disk("").replace(
+        &format!("/docker/containers/{ID}/"),
+        "/docker/containers/abc/",
+    );
+    for table in [disagreeing, none] {
+        let (entries, _) = mountinfo::parse(&table);
+        assert_eq!(docker_data_root(&entries), None, "{table}");
+        let tree = Tree::new().file("/proc/self/mountinfo", &table);
+        let mut notes = Vec::new();
+        let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).expect("the table is known");
+        assert_eq!(notes, Vec::<String>::new());
+        assert_eq!(
+            personal_mounts(&found, &[], &[]),
+            paths(&["/var/lib/andromeda", "/workspace"]),
+            "{table}"
+        );
+    }
+}
+
+/// The data root can be the whole filesystem (`/var/lib/docker` a disk of
+/// its own) or under a home (`"data-root": "/home/docker"`): its volumes
+/// are volumes all the same, and a bind out of that home is still M3.
+#[test]
+fn a_data_root_at_a_filesystem_root_or_under_a_home_has_volumes_too() {
+    for (dir, bind, bind_rule) in [
+        ("", "/code", UNKNOWN_BIND_RULE),
+        ("", "/volumes/x", UNKNOWN_BIND_RULE),
+        ("/home/docker", "/home/docker/code", HOME_BIND_RULE),
+        ("/home/docker", "/home/docker/volumes/x", HOME_BIND_RULE),
+        (
+            "/root/docker",
+            "/root/docker/volumes/x/data",
+            HOME_BIND_RULE,
+        ),
+    ] {
+        let table = data_disk("").replace("/docker/", &format!("{dir}/"))
+            + &format!("481 457 253:17 {bind} /data rw,relatime - ext4 /dev/vdb1 rw\n");
+        assert_eq!(
+            rules_at(&table, &["/workspace", "/var/lib/andromeda", "/data"]),
+            [
+                (
+                    "/workspace".to_owned(),
+                    MountClass::Ours,
+                    OURS_RULE.to_owned()
+                ),
+                (
+                    "/var/lib/andromeda".to_owned(),
+                    MountClass::Ours,
+                    OURS_RULE.to_owned()
+                ),
+                (
+                    "/data".to_owned(),
+                    MountClass::Personal,
+                    bind_rule.to_owned()
+                ),
+            ],
+            "{dir}"
+        );
+    }
+}
+
+/// A volume the data root vouches for is looked into like any other
+/// workspace volume (M5h): a home copied into it is still personal data.
+#[test]
+fn a_volume_of_the_data_root_that_holds_a_home_is_personal() {
+    let tree = Tree::new()
+        .file("/proc/self/mountinfo", &data_disk(""))
+        .dir("/workspace/.ssh");
+    let mut notes = Vec::new();
+    let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).expect("the table is known");
+    assert_eq!(
+        personal_mounts(&found, &[], &[]),
+        [PathBuf::from("/workspace")]
+    );
+    let workspace = found
+        .iter()
+        .find(|f| f.mount_point == Path::new("/workspace"))
+        .unwrap();
+    assert_eq!(workspace.rule, WORKSPACE_HOME_RULE);
+    assert_eq!(notes.len(), 2, "{notes:?}");
 }
 
 #[test]

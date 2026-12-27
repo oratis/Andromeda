@@ -1,0 +1,27 @@
+457 300 0:42 / / rw,relatime - overlay overlay rw,lowerdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/384/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/371/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/370/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/369/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/368/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/367/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/366/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/365/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/364/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/363/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/362/fs:/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/4/fs,upperdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/385/fs,workdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/385/work,nouserxattr
+468 457 0:63 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+469 457 0:64 / /dev rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,inode64
+470 469 0:65 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,gid=5,mode=620,ptmxmode=666
+471 457 0:66 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro
+472 471 0:30 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,nsdelegate,memory_recursiveprot
+473 469 0:61 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw
+474 469 0:67 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k,inode64
+475 457 0:68 / /run rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=16384k,mode=755,inode64
+476 457 253:17 /docker/volumes/andromeda-ws/_data /workspace rw,relatime master:134 - ext4 /dev/vdb1 rw
+477 457 253:17 /docker/containers/2b69e1ec8086bfdcaff7d2d07f9ff315d6af2da85c1fa0464d32799666a1d0f8/resolv.conf /etc/resolv.conf rw,relatime - ext4 /dev/vdb1 rw
+478 457 253:17 /docker/containers/2b69e1ec8086bfdcaff7d2d07f9ff315d6af2da85c1fa0464d32799666a1d0f8/hostname /etc/hostname rw,relatime - ext4 /dev/vdb1 rw
+479 457 253:17 /docker/containers/2b69e1ec8086bfdcaff7d2d07f9ff315d6af2da85c1fa0464d32799666a1d0f8/hosts /etc/hosts rw,relatime - ext4 /dev/vdb1 rw
+480 457 253:17 /docker/volumes/andromeda-state/_data /var/lib/andromeda rw,relatime master:134 - ext4 /dev/vdb1 rw
+301 468 0:63 /bus /proc/bus ro,nosuid,nodev,noexec,relatime - proc proc rw
+302 468 0:63 /fs /proc/fs ro,nosuid,nodev,noexec,relatime - proc proc rw
+303 468 0:63 /irq /proc/irq ro,nosuid,nodev,noexec,relatime - proc proc rw
+304 468 0:63 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw
+305 468 0:63 /sysrq-trigger /proc/sysrq-trigger ro,nosuid,nodev,noexec,relatime - proc proc rw
+306 468 0:69 / /proc/acpi ro,relatime - tmpfs tmpfs ro,inode64
+307 468 0:64 /null /proc/interrupts rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,inode64
+308 468 0:64 /null /proc/kcore rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,inode64
+309 468 0:64 /null /proc/keys rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,inode64
+310 468 0:64 /null /proc/latency_stats rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,inode64
+311 468 0:71 / /proc/scsi ro,relatime - tmpfs tmpfs ro,inode64
+312 468 0:64 /null /proc/timer_list rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,inode64
+313 471 0:72 / /sys/firmware ro,relatime - tmpfs tmpfs ro,inode64
