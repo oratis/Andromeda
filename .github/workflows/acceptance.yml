@@ -14,7 +14,7 @@ name: Acceptance
 # workflow that can sign, every action is pinned to a commit, as there.
 # arm64 runs nightly, on dispatch and for a release only until M5 (cost).
 # The gates job builds the mock upstream for the gates that run it (G-D1/mock,
-# G-D2, G-D3), on those gates' runners only, as injection does.
+# G-D2, G-D3, G-C1, G-B2), on those gates' runners only, as injection does.
 on:
   pull_request:
     paths:
@@ -227,13 +227,13 @@ jobs:
       # build it; tests/ci/test_acceptance_plan.py holds this list and their
       # scripts together.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
-        if: contains(fromJSON('["G-D1/mock", "G-D2", "G-D3"]'), matrix.gate)
+        if: contains(fromJSON('["G-B2/five-kinds", "G-B2/ui-panel", "G-C1", "G-D1/mock", "G-D2", "G-D3"]'), matrix.gate)
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: contains(fromJSON('["G-D1/mock", "G-D2", "G-D3"]'), matrix.gate)
+        if: contains(fromJSON('["G-B2/five-kinds", "G-B2/ui-panel", "G-C1", "G-D1/mock", "G-D2", "G-D3"]'), matrix.gate)
       - name: Build the mock upstream
-        if: contains(fromJSON('["G-D1/mock", "G-D2", "G-D3"]'), matrix.gate)
+        if: contains(fromJSON('["G-B2/five-kinds", "G-B2/ui-panel", "G-C1", "G-D1/mock", "G-D2", "G-D3"]'), matrix.gate)
         run: cargo build --release --locked -p andromeda-mock-upstream
       - name: Load the image
         run: zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load

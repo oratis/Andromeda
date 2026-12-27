@@ -4,7 +4,8 @@
 #
 # Acceptance scripts work only through the CLI and LISA's public
 # interfaces; they never read the state volume directly (adversarial
-# scripts excepted, which act as `agent` on purpose).
+# scripts excepted, which act as `agent` on purpose, and G-C2's fault
+# injector, which reads the kernel's journal to pick its moment).
 #
 # Containers under test run only on an `--internal` Docker network (no
 # route out, so a canary key can never reach a real provider) or on no
