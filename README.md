@@ -84,6 +84,11 @@ docker exec andromeda andromeda audit tail                        # the record o
 docker exec -it andromeda andromeda console                       # pending approvals
 ```
 
+If the first command is refused with `cwd /workspace is outside the profile`,
+your Docker keeps its data on a disk of its own, as Colima does, and v0.2.2
+does not recognise the two volumes there.
+[Known limitations](#known-limitations) has the workaround.
+
 ### 4. Talk to LISA
 
 On the machine that runs the container, install `socat`, then:
@@ -209,6 +214,22 @@ for injection through MCP and channels. The
 - **The chat has no login.** While you forward it to your machine (step 4),
   every local user and program that can connect to the port can talk to LISA
   as you. Do not do this on a machine you share.
+- **On Colima, v0.2.2 hides the workspace from commands.** Colima keeps
+  Docker's data on a disk of its own, and v0.2.2 knows a named volume only by
+  Docker's default path. It takes both volumes for host directories of unknown
+  origin, counts them as personal data and hides them from commands: step 3 is
+  refused with `cwd /workspace is outside the profile`, and `doctor` shows
+  `Personal   /var/lib/andromeda, /workspace (hidden from tools)`. Any Docker
+  whose data directory is not `/var/lib/docker` on the host's root filesystem
+  is affected. Until
+  the next release, replace `-v andromeda-ws:/workspace` in step 2 with
+  `--tmpfs /workspace:rw,nosuid,nodev,exec,mode=2775,uid=1000,gid=953,size=512m`.
+  That workspace is memory: it counts against `--memory`, and it is empty
+  again after every restart of the container, so copy out what you want to
+  keep. The posture stays `personal` because of the state volume; that is the
+  stricter of the two. On `main` both volumes are recognised. The code that
+  decides this was run inside a container on Colima; a whole image built from
+  `main` has not been run there yet.
 - **A file whose diff is over 64 KiB cannot be approved**, only denied:
   Andromeda does not show it in full. Have the agent split it. Bytes that are
   not text take four characters each, so keep a script and its archive in two

@@ -60,6 +60,8 @@ docker exec andromeda andromeda audit tail                        # 这次运行
 docker exec -it andromeda andromeda console                       # 待批准的事项
 ```
 
+第一条命令如果被拒绝，说 `cwd /workspace is outside the profile`，那是因为你的 Docker 把数据放在单独的一块盘上（Colima 就是这样），v0.2.2 在这种环境里认不出那两个卷。绕过的办法见[已知限制](#已知限制)。
+
 ### 4. 与 LISA 对话
 
 在运行容器的机器上安装 `socat`，然后：
@@ -153,6 +155,7 @@ CI 在 amd64 和 arm64 上强制执行的验收门包括：
 ### 已知限制
 
 - **网页对话没有登录。** 把它转发到你的机器上时（第 4 步），本机每个能连这个端口的用户和程序都能以你的身份和 LISA 说话。不要在多人共用的机器上这样做。
+- **在 Colima 上，v0.2.2 会把工作区对命令隐藏。** Colima 把 Docker 的数据放在单独的一块盘上，而 v0.2.2 只按 Docker 的默认路径认命名卷。它把这两个卷当成来历不明的宿主目录，按个人数据处理，对命令隐藏：第 3 步被拒绝，说 `cwd /workspace is outside the profile`，`doctor` 显示 `Personal   /var/lib/andromeda, /workspace (hidden from tools)`。凡是 Docker 数据目录不是宿主根文件系统上的 `/var/lib/docker` 的环境都会这样。在下一个版本之前，把第 2 步里的 `-v andromeda-ws:/workspace` 换成 `--tmpfs /workspace:rw,nosuid,nodev,exec,mode=2775,uid=1000,gid=953,size=512m`。这样的工作区在内存里：它计入 `--memory`，容器每次重启后都是空的，要留的东西请自己拷出来。因为状态卷的缘故，姿态仍是 `personal`，也就是两种里更严的那一种。`main` 上已经能认出这两个卷：做判断的那段代码在 Colima 的容器里实际跑过，`main` 构建的整个镜像还没有在那里跑过。
 - **单个文件的差异超过 64 KiB 就批准不了**，只能拒绝，因为 Andromeda 显示不全。让 agent 拆小了再提。非文本字节每个占四个字符，所以脚本和它附带的归档要分成两个文件。
 - **没有 `NET_ADMIN` 时，网络边界有一部分靠程序配合。** LISA 的子代理、任务引擎和连接器此时能绕过代理，直接抓取用 IP 地址写成的 URL。
 - **内核低于 6.7 且没有 `NET_ADMIN` 时**，命令可能连到 LISA 的网页端口并以机主身份操作。`doctor` 会以 `lisa_web_loopback_trusted` 报失败。
